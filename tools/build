@@ -81,8 +81,27 @@ def gpu_source(output, inputs):
     return source, pin['commit']
 
 
+_DOCKER_NCPU = None
+
+
+def docker_ncpu():
+    global _DOCKER_NCPU
+    if _DOCKER_NCPU is None:
+        info = subprocess.run(['docker', 'info', '--format', '{{.NCPU}}'], capture_output=True, text=True)
+        if info.returncode == 0 and info.stdout.strip().isdigit():
+            _DOCKER_NCPU = int(info.stdout.strip())
+        else:
+            _DOCKER_NCPU = 0
+    return _DOCKER_NCPU
+
+
 def build_jobs():
-    return str(max(1, int(os.environ.get('ERHAI_BUILD_JOBS') or os.cpu_count() or 8)))
+    jobs = max(1, int(os.environ.get('ERHAI_BUILD_JOBS') or os.cpu_count() or 8))
+    if sys.platform == 'darwin':
+        vm_cpus = docker_ncpu()
+        if vm_cpus:
+            jobs = min(jobs, vm_cpus)
+    return str(jobs)
 
 
 def in_container(output, image, script, *args):
@@ -657,7 +676,7 @@ def build_firmware(output, inputs, src, esp, board_config, memory_map):
             staged.rename(build)
     image = container_image(inputs, src)
     jobs = build_jobs()
-    run('docker', 'run', '--rm', '--network', 'none', '--user', f'{os.getuid()}:{os.getgid()}',
+    run('docker', 'run', '--rm', '--platform', 'linux/amd64', '--network', 'none', '--user', f'{os.getuid()}:{os.getgid()}',
         '--memory', '14g', '--memory-swap', '20g', '--cpus', jobs, '-v', f'{build}:/build',
         '-v', f'{REPO}:/project:ro', '-w', '/build', '-e', 'HOME=/build', '-e', f'JOBS={jobs}', image,
         'bash', '/project/tools/fw-compile-diagnostic.sh')
@@ -699,11 +718,12 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
               project=None):
     directory = output / 'boot-inputs'
     directory.mkdir(exist_ok=True)
+    deb_extract = runpy.run_path(str(REPO / 'tools/build-support/deb_extract.py'))['extract']
     for key in ('dtc', 'libfdt', 'linux_boot'):
         pin = PIN[key]
         deb = directory / pin['filename']
         stage_file(pin, inputs, deb)
-        run('dpkg-deb', '-x', deb, directory / ('linux' if key == 'linux_boot' else 'tools'))
+        deb_extract(deb, directory / ('linux' if key == 'linux_boot' else 'tools'))
     vendor, = (directory / 'linux/usr/lib/erhai/boot').glob('*/vendor_boot.img')
     with vendor.open('rb') as stream:
         header = stream.read(2128)
@@ -806,7 +826,7 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
         args += ' piano-boot-guard=180 piano-boot-guard-exec=WindowServer piano-reset-to=normal'
     command += ['--boot-args', args]
     jobs = build_jobs()
-    run('docker', 'run', '--rm', '--network', 'none', '--user', f'{os.getuid()}:{os.getgid()}',
+    run('docker', 'run', '--rm', '--platform', 'linux/amd64', '--network', 'none', '--user', f'{os.getuid()}:{os.getgid()}',
         '--memory', '14g', '--memory-swap', '20g', '--cpus', jobs, '-v', f'{output}:/build',
         '-v', f'{REPO}:/project:ro', *mounts, '-w', '/build', '-e', 'HOME=/build',
         '-e', 'PATH=/build/boot-inputs/tools/usr/bin:/usr/lib/llvm-21/bin:/usr/bin:/bin',
@@ -896,8 +916,9 @@ def graphics_compile(output, inputs, script):
     service = runpy.run_path(str(REPO / 'tools/build-support/darling.py'))
     image = container_image(inputs, output)
     jobs = build_jobs()
+    net = ['--add-host=host.docker.internal:host-gateway'] if sys.platform == 'darwin' else ['--network', 'none']
     with service['linker'](output, inputs, stage_file) as link_service:
-        run('docker', 'run', '--rm', '--network', 'none', '--platform', 'linux/amd64',
+        run('docker', 'run', '--rm', *net, '--platform', 'linux/amd64',
             '--memory', '14g', '--memory-swap', '20g', '--cpus', jobs, '--user', f'{os.getuid()}:{os.getgid()}',
             '-v', f'{output}:/build', '-v', f'{REPO}:/project:ro', '-v', f'{link_service}:/link-service',
             '-w', '/build/turnip', '-e', 'HOME=/build', '-e', 'TMPDIR=/build/graphics-tmp',
@@ -997,7 +1018,8 @@ def bundle(output, inputs, layout, memory_map, serial=None, recipe=None, esp_fil
         for problem in problems:
             print('  - ' + problem, file=sys.stderr)
         sys.exit(1)
-    print('==> Preflight: host tools, Docker, KVM, disk space and Apple inputs are in place', flush=True)
+    apfs_backend = 'native APFS' if sys.platform == 'darwin' else 'KVM'
+    print(f'==> Preflight: host tools, Docker, {apfs_backend}, disk space and Apple inputs are in place', flush=True)
     if not dry_run:
         shutil.rmtree(work, ignore_errors=True)
         work.mkdir(parents=True)

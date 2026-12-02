@@ -82,22 +82,28 @@ def inflate(data):
 
 def extract(archive, patterns, directory):
     workers = os.cpu_count() or 4
-    command = ['cpio', '-i', '-d', '--quiet', '--no-absolute-filenames', *patterns]
-    with archive.open('rb') as stream, ThreadPoolExecutor(workers) as pool, \
-            subprocess.Popen(command, cwd=directory, stdin=subprocess.PIPE) as cpio:
-        try:
-            for offset, length in streams(stream, archive):
-                window = deque()
-                for data in pieces(stream, offset, length):
-                    window.append(pool.submit(inflate, data))
-                    if len(window) > workers + 2:
+    # macOS bsdcpio refuses absolute paths by default and lacks --no-absolute-filenames.
+    command = ['cpio', '-i', '-d', '--quiet']
+    if sys.platform != 'darwin':
+        command.append('--no-absolute-filenames')
+    command += patterns
+    with archive.open('rb') as stream, ThreadPoolExecutor(workers) as pool:
+        for offset, length in streams(stream, archive):
+            # Each Content/Payload member is an independent cpio archive ending in TRAILER!!!,
+            # so spawn a fresh cpio per member (required for multi-package .pkg archives).
+            with subprocess.Popen(command, cwd=directory, stdin=subprocess.PIPE) as cpio:
+                try:
+                    window = deque()
+                    for data in pieces(stream, offset, length):
+                        window.append(pool.submit(inflate, data))
+                        if len(window) > workers + 2:
+                            cpio.stdin.write(window.popleft().result())
+                    while window:
                         cpio.stdin.write(window.popleft().result())
-                while window:
-                    cpio.stdin.write(window.popleft().result())
-        finally:
-            cpio.stdin.close()
-        if cpio.wait():
-            sys.exit(f'{archive}: cpio failed')
+                finally:
+                    cpio.stdin.close()
+                if cpio.wait():
+                    sys.exit(f'{archive}: cpio failed')
 
 
 def describe(sdk):

@@ -86,6 +86,17 @@ def _extract_bluetoothd_from_os(output, inputs, dest):
     if digest != member.get('plain_sha256', member['sha256']):
         raise ValueError(f'Wrong OS DMG digest for bluetoothd extraction: {os_img}')
 
+    if sys.platform == 'darwin':
+        apfs_macos = runpy.run_path(str(PROJECT / 'image/apfs_macos.py'))
+        with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
+            tmp_dir = Path(tmp)
+            with apfs_macos['mount_apfs_image'](os_img, tmp_dir / 'os', readonly=True) as mnt:
+                staged = tmp_dir / 'bluetoothd.orig'
+                shutil.copyfile(mnt / 'usr/sbin/bluetoothd', staged)
+                staged.chmod(0o644)
+                staged.replace(dest)
+        return
+
     tools_lock = tomllib.loads((PROJECT / 'pins/image-tools.lock.toml').read_text())
     guest_root = volumes_mod['prepare_guest'](vol_work, inputs, tools_lock['guest'])
     apfs_vm = runpy.run_path(str(PROJECT / 'image/apfs_vm.py'))

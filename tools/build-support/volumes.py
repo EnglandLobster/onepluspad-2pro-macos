@@ -123,7 +123,8 @@ def build(output, inputs, recipe, size):
                     'Project': ['project.img', 'scratch-project.img']}[volume]
         if all((work / name).is_file() for name in finished) or (volume == 'Project' and not recipe):
             continue
-        env['APFS_GUEST_ROOT'] = str(prepare_guest(work, inputs, tools['guest']))
+        if sys.platform != 'darwin':
+            env['APFS_GUEST_ROOT'] = str(prepare_guest(work, inputs, tools['guest']))
         command = [sys.executable, IMAGE / 'build_volumes.py', volume, cache, work]
         if recipe:
             command += ['--recipe', recipe.resolve()]

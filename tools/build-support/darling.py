@@ -6,6 +6,7 @@ import json
 import lzma
 import os
 from pathlib import Path
+import runpy
 import shlex
 import shutil
 import socketserver
@@ -65,6 +66,11 @@ def argument(value):
 
 @contextmanager
 def linker(output, inputs, stage_file):
+    if sys.platform == 'darwin':
+        native = runpy.run_path(str(Path(__file__).resolve().parent / 'darling_macos.py'))
+        with native['linker'](output, PROJECT) as directory:
+            yield directory
+        return
     image, tools = linker_tools(output, inputs, stage_file)
     # ld-classic and the Linux compiler share only the output tree, project sources and a link-request socket.
     # The Docker daemon socket stays on the host.

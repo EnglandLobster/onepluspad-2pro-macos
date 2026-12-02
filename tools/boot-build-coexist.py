@@ -59,7 +59,7 @@ def read_v4(path):
 
 
 def linux_inputs(package, work):
-    subprocess.run(['dpkg-deb', '-x', package, work / 'package'], check=True)
+    runpy.run_path(str(REPO / 'tools/build-support/deb_extract.py'))['extract'](package, work / 'package')
     release, = (work / 'package/usr/lib/erhai/boot').iterdir()
     meta = json.loads((release / 'meta.json').read_text())
     boot, linux, boot_ram = read_v4(release / 'boot.img')
@@ -196,12 +196,13 @@ def main():
     inputs = args.inputs.resolve()
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
         work = Path(tmp)
+        deb_extract = runpy.run_path(str(REPO / 'tools/build-support/deb_extract.py'))['extract']
         for name in ('linux_boot', 'dtc', 'libfdt'):
             pin = build['PIN'][name]
             path = work / pin['filename']
             build['stage_file'](pin, inputs, path)
             if name != 'linux_boot':
-                subprocess.run(['dpkg-deb', '-x', path, work / 'tools'], check=True)
+                deb_extract(path, work / 'tools')
         linux, ramdisk, dtb, cmdline, version, addresses, limit = linux_inputs(work / build['PIN']['linux_boot']['filename'], work)
         builder = runpy.run_path(str(REPO / 'tools/boot-build-linux.py'))
         release = builder['PIN']['release']

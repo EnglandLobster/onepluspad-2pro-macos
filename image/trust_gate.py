@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import struct
 import subprocess
+import sys
 import uuid
 import tomllib
 
@@ -18,8 +19,12 @@ def prepare_scanner(work):
     work = Path(work).resolve()
     work.mkdir(parents=True, exist_ok=True)
     project = Path(__file__).resolve().parents[1]
+    if sys.platform == 'darwin':
+        subprocess.run(['cc', '-O2', str(project / 'image/macho_inventory.c'),
+                        '-o', str(work / 'macho-inventory')], check=True)
+        return work / 'macho-inventory'
     image = tomllib.loads((project / 'pins/kernel-build.lock.toml').read_text())['container']['image']
-    subprocess.run(['docker', 'run', '--rm', '--network', 'none', '--user', f'{os.getuid()}:{os.getgid()}',
+    subprocess.run(['docker', 'run', '--rm', '--platform', 'linux/amd64', '--network', 'none', '--user', f'{os.getuid()}:{os.getgid()}',
                     '--memory', '2g', '--cpus', '2', '-v', f'{project}:/project:ro', '-v', f'{work}:/work', image,
                     'gcc', '-O2', '-static', '/project/image/macho_inventory.c', '-o', '/work/macho-inventory'], check=True)
     return work / 'macho-inventory'
@@ -107,32 +112,42 @@ def scan(root_image, data_seed, work, scanner, root_inventory=None, project_imag
                 f.seek(offset); f.write(block)
         unpacked.append(target)
     windows = [] if root_inventory else root_windows(root_image)
-    disks = [(root_image, False) for _ in windows] + [(p, False) for p in unpacked]
     labels = [name for name, _, _ in windows] + [name for name, _ in packed]
     outputs = [work / (name + '.inventory') for name in labels]
-    for p in outputs:
-        with p.open('wb') as f:
-            f.truncate(1024 << 20)
-    count = len(disks)
-    disks += [(p, True) for p in outputs]
-    script = ''
-    for i, name in enumerate(labels):
-        mount = '/image/' + name
-        script += f'mkdir -p {mount}\nmount -t apfs -o ro /dev/vd{chr(97+i)} {mount}\n'
-        script += f'{apfs_vm.q(scanner)} {mount} > /dev/vd{chr(97+count+i)}\numount {mount}\n'
-    original = apfs_vm._binaries
-    apfs_vm._binaries = lambda: [*original(), Path(scanner)]
-    try:
-        tools = apfs_vm.Tools(work)
-        guest = tools.work / ('guest-' + tools.release)
-        if guest.is_dir():
-            tools.kernel_image = guest / 'boot' / ('vmlinuz-' + tools.release)
-        apfs_vm.job(tools, 'macho-inventory', script, disks, work / 'inventory.log',
-                    timeout=1800, ranges={i: (off, size) for i, (_, off, size) in enumerate(windows)})
-    finally:
-        apfs_vm._binaries = original
-        for target in unpacked:
-            target.unlink(missing_ok=True)
+    if sys.platform == 'darwin':
+        import apfs_macos
+        targets = ([(root_image, (off, size), name) for name, off, size in windows]
+                   + [(p, None, name) for p, (name, _) in zip(unpacked, packed)])
+        try:
+            apfs_macos.scan_images(targets, outputs, scanner, work / 'inventory.log', escalate=True)
+        finally:
+            for target in unpacked:
+                target.unlink(missing_ok=True)
+    else:
+        disks = [(root_image, False) for _ in windows] + [(p, False) for p in unpacked]
+        for p in outputs:
+            with p.open('wb') as f:
+                f.truncate(1024 << 20)
+        count = len(disks)
+        disks += [(p, True) for p in outputs]
+        script = ''
+        for i, name in enumerate(labels):
+            mount = '/image/' + name
+            script += f'mkdir -p {mount}\nmount -t apfs -o ro /dev/vd{chr(97+i)} {mount}\n'
+            script += f'{apfs_vm.q(scanner)} {mount} > /dev/vd{chr(97+count+i)}\numount {mount}\n'
+        original = apfs_vm._binaries
+        apfs_vm._binaries = lambda: [*original(), Path(scanner)]
+        try:
+            tools = apfs_vm.Tools(work)
+            guest = tools.work / ('guest-' + tools.release)
+            if guest.is_dir():
+                tools.kernel_image = guest / 'boot' / ('vmlinuz-' + tools.release)
+            apfs_vm.job(tools, 'macho-inventory', script, disks, work / 'inventory.log',
+                        timeout=1800, ranges={i: (off, size) for i, (_, off, size) in enumerate(windows)})
+        finally:
+            apfs_vm._binaries = original
+            for target in unpacked:
+                target.unlink(missing_ok=True)
     records = [r for p in outputs for r in inventory_records(p)]
     if root_inventory:
         root = json.loads(Path(root_inventory).read_text())
