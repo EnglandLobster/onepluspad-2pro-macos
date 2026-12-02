@@ -141,7 +141,12 @@ struct ChargePolicy {
             break;
         case Limit9: issue(b,InputFor9,lower(available,transitionUA),i,now); break;
         case CheckLimit9:
-            if (i.inputSample!=inputMark && i.inputUA==lastInput) stage=Request9;
+            /* The readback is the fact that matters: this tablet's battmgr reports the new input limit
+             * once and then stops changing any sampled value, so waiting for a sample newer than the one
+             * taken at issue() never happened and the policy sat here (stage 8) until the battery died.
+             * The write already landed (inputUA == lastInput), so request 9 V now; the deadline below
+             * still catches a source that will not take it. */
+            if (i.inputUA==lastInput || (i.inputSample!=inputMark && i.inputUA==lastInput)) stage=Request9;
             else if (now>=voltageDeadline) { failed=true; stage=Recover; }
             break;
         case Request9: issue(b,Select9,9000,i,now); break;
