@@ -2,12 +2,13 @@
 """Native macOS APFS volume assembly and Mach-O inventory without QEMU/KVM.
 
 Uses macOS's own raw disk image attachment (hdiutil), APFS formatter (newfs_apfs),
-native kernel APFS mount (mount_apfs) and checker (fsck_apfs). Read-only operations
-(reading OS templates, verification, trust-gate Mach-O scanning) run unprivileged;
-writable volume staging escalates only this helper via sudo so root:wheel ownership,
-user uid/gid (501:20) and permissions are preserved on the target APFS volumes.
+native kernel APFS mount (mount_apfs) and checker (fsck_apfs). Operations that
+create root-owned APFS trees or read 0700 root:wheel template/dslocal paths
+escalate only this helper via sudo so root:wheel ownership, user uid/gid (501:20)
+and permissions are preserved on the target APFS volumes.
 """
 import argparse
+import base64
 from contextlib import contextmanager
 import filecmp
 import json
@@ -250,8 +251,8 @@ def _verify_overlay(overlay_tar, mounted_root):
                     raise RuntimeError(f'verify: owner mismatch at {rel}: {st.st_uid}:{st.st_gid} != {member.uid}:{member.gid}')
 
 
-def original_settings(os_image):
-    """Read stock macOS template preference files from the pinned OS image (read-only, unprivileged)."""
+def _read_original_settings(os_image):
+    """Read stock macOS template preference files from the pinned OS image (must run as root for 0700 dslocal)."""
     sys.path.insert(0, str(HERE))
     import seed_settings as seed
     sources = (seed.USERS, seed.STAFF, seed.ADMIN, seed.LOGIN, seed.DISABLED, seed.SETUP)
@@ -269,9 +270,21 @@ def original_settings(os_image):
                     global_plist = child / seed.GLOBAL
                     if global_plist.is_file():
                         result[str(global_plist.relative_to(template))] = global_plist.read_bytes()
-    if not result:
-        raise RuntimeError(f'{os_image}: no template settings found in OS image')
+    missing = [rel for rel in (seed.ADMIN, seed.STAFF) if rel not in result]
+    if missing:
+        raise RuntimeError(f'{os_image}: missing required template group plists: {", ".join(missing)}')
     return result
+
+
+def original_settings(os_image):
+    """Read stock macOS template preference files from the pinned OS image (escalating via sudo for 0700 dslocal)."""
+    if os.geteuid() != 0:
+        with tempfile.TemporaryDirectory(prefix='erhai-prefs-out-') as tmp:
+            out_json = Path(tmp) / 'prefs.json'
+            _run_privileged('prefs', os_image, out_json, str(os.getuid()), str(os.getgid()))
+            encoded = json.loads(out_json.read_text(encoding='utf-8'))
+            return {k: base64.b64decode(v) for k, v in encoded.items()}
+    return _read_original_settings(os_image)
 
 
 def _stage_cryptex_root(disk, sys_cryptex, app_cryptex):
@@ -580,6 +593,12 @@ def main():
     p_scan = sub.add_parser('scan')
     p_scan.add_argument('spec_json')
 
+    p_prefs = sub.add_parser('prefs')
+    p_prefs.add_argument('os_image', type=Path)
+    p_prefs.add_argument('out_json', type=Path)
+    p_prefs.add_argument('uid', type=int)
+    p_prefs.add_argument('gid', type=int)
+
     args = parser.parse_args()
     if args.cmd == 'cryptex':
         _stage_cryptex_root(args.disk, args.sys_cryptex, args.app_cryptex)
@@ -605,6 +624,11 @@ def main():
         for p in (*outputs, Path(spec['log_path'])):
             if p.exists():
                 os.chown(p, spec['uid'], spec['gid'])
+    elif args.cmd == 'prefs':
+        raw = _read_original_settings(args.os_image)
+        encoded = {k: base64.b64encode(v).decode('ascii') for k, v in raw.items()}
+        args.out_json.write_text(json.dumps(encoded), encoding='utf-8')
+        os.chown(args.out_json, args.uid, args.gid)
 
 
 if __name__ == '__main__':

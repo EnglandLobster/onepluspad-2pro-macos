@@ -206,6 +206,41 @@ class MacOSHostSupportTest(unittest.TestCase):
             records = trust_gate.inventory_records(inv_out)
             self.assertEqual(records, [])
 
+    def test_original_settings_escalates_and_requires_group_plists(self):
+        import base64
+        from contextlib import contextmanager
+        from unittest import mock
+        import apfs_macos
+        import seed_settings as seed
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            # Missing admin/staff plists must fail loudly instead of silently producing a non-admin account.
+            empty_mnt = tmp / 'empty'
+            (empty_mnt / 'System/Library/Templates/Data').mkdir(parents=True)
+
+            @contextmanager
+            def fake_mount(img, mountpoint, readonly=True, section=None):
+                yield empty_mnt
+
+            with mock.patch.object(apfs_macos, 'mount_apfs_image', side_effect=fake_mount):
+                with self.assertRaisesRegex(RuntimeError, 'missing required template group plists'):
+                    apfs_macos._read_original_settings(tmp / 'os.dmg')
+
+            # Unprivileged original_settings() must escalate via _run_privileged('prefs', ...).
+            def fake_priv(cmd, os_img, out_json, uid, gid):
+                self.assertEqual(cmd, 'prefs')
+                payload = {
+                    seed.ADMIN: base64.b64encode(b'admin-bytes').decode('ascii'),
+                    seed.STAFF: base64.b64encode(b'staff-bytes').decode('ascii'),
+                }
+                Path(out_json).write_text(json.dumps(payload), encoding='utf-8')
+
+            with mock.patch.object(apfs_macos.os, 'geteuid', return_value=501), \
+                 mock.patch.object(apfs_macos, '_run_privileged', side_effect=fake_priv):
+                got = apfs_macos.original_settings(tmp / 'os.dmg')
+            self.assertEqual(got[seed.ADMIN], b'admin-bytes')
+            self.assertEqual(got[seed.STAFF], b'staff-bytes')
+
 
 if __name__ == '__main__':
     unittest.main()
