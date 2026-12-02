@@ -41,9 +41,9 @@ member = "kernelcache.release.mac17j"
 sha256 = "d1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9"
 
 [linux_boot]
-url = "https://github.com/yzddmr6/onepluspad-2pro-mainline/releases/download/apt/erhai-kernel-image-7.4.0-rc2-erhai-dev-g658c139dd9f3-a464d6c0f_0.12.2_2bg658c139dd9f3.be7088577_arm64.deb"
+url = "https://github.com/yzddmr6/onepluspad-2pro-mainline/releases/download/apt/erhai-kernel-image-7.4.0-rc2-erhai-dev-g923afcd8b90b-ae18f84ce_1.0.1_2bg923afcd8b90b.b01d7f4f7_arm64.deb"
 filename = "erhai-kernel-image.deb"
-sha256 = "d6ce252447636810913faa7566b3287193a682c3ce276b1444ce105ccbf57c35"
+sha256 = "8d3f07765a97b6cc6d0a56d5b2a2b35d7cded7bb2bb5b44863976b86f87b0811"
 
 [dtc]
 url = "https://archive.ubuntu.com/ubuntu/pool/main/d/device-tree-compiler/device-tree-compiler_1.7.0-2build1_amd64.deb"

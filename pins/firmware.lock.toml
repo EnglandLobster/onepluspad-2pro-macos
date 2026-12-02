@@ -5,7 +5,7 @@ size = 0x2A8000
 ramoops_base = 0xAFFF00000
 console_offset = 0xA0000
 console_size = 0x40000
-dtb_sha256 = "c01b289bc24fe86f9cf3bfac521bd8de6fa5d9a0ee34212b4e907b7a3dd2d2ab"
+dtb_sha256 = "a6e9c82929b42d892caec72b63750edfc4c0dafd433126422ae8c83dafe8ed19"
 secpart_sha256 = "6970a330bd67203e7d6c05046ad5bf2f2f5e15cb239bfbbe0f33a556339d1c5e"
 
 [[tree]]

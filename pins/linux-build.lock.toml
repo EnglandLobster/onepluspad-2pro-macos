@@ -1,24 +1,22 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 [source]
 url = "https://github.com/yzddmr6/linux-sm8750.git"
-commit = "658c139dd9f3f51acd019545febb65f7a7956be2"
-tree = "24b4df7b325dfaf3bba61b02c7584d68f5d52c4a"
-patch = "boot/linux/0001-rpmh-preserve-inherited-voltage.patch"
-patch_sha256 = "15fa98bb255c900cca1ca2e929c5df30449063478274cd52d2b022fb6ff7a823"
+commit = "923afcd8b90b809a1a2925408b03434fe92df3ce"
+tree = "d93e967c7e8993fdfd7edfe6c2d00a4c081dfea7"
 
 [release]
 config_sha256 = "8a2c912279df8b5c852c46171cc719f3fba9002e5473c38d4a79a71b732127b2"
-kernelrelease = "7.4.0-rc2-erhai-dev-g658c139dd9f3-a464d6c0f"
-localversion = "-g658c139dd9f3-a464d6c0f"
-image_sha256 = "8829f3cfc6da7f66b6f9faac43d99a8161b2da8ba2b01275275f977a0d728585"
-vmlinux_symvers_sha256 = "968087c5949d85ba027df88d186d4744acfc027ef40e05ad4dc0e59fa3dac55d"
-timestamp = "2026-11-19T20:33:37+08:00"
+kernelrelease = "7.4.0-rc2-erhai-dev-g923afcd8b90b-ae18f84ce"
+localversion = "-g923afcd8b90b-ae18f84ce"
+image_sha256 = "845e2277a030e2cf93b480972a521f885b254f8ca71c8c7660a0edf4f471527b"
+vmlinux_symvers_sha256 = "47b34b15c89996bb0452cf83c85a672e32c269f2f4ee900453382e54c2238e8c"
+timestamp = "2026-12-02T11:19:02+08:00"
 
 [toolchain]
 container = "ubuntu@sha256:33ceb71981b602c1a7443a53469e4dba065f7503eab3078a2d7a57a2ab987517"
 debs = "pins/linux-toolchain-debs.sha256"
 debs_sha256 = "a4017263f047e757b3484f906ed926bc126105e39be456bb3f7dbbab925f1d74"
-mirrors = ["https://archive.ubuntu.com/ubuntu/", "https://snapshot.ubuntu.com/ubuntu/20261125T120000Z/"]
+mirrors = ["https://archive.ubuntu.com/ubuntu/", "https://snapshot.ubuntu.com/ubuntu/20261130T000000Z/", "https://snapshot.ubuntu.com/ubuntu/20261125T120000Z/"]
 gcc_sha256 = "cd90adc7801f4595267f61a5d25bd3a0c6beb2f9f1f107ab919a97a12972dc9a"
 
 [[archive]]

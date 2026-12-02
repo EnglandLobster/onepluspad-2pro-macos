@@ -75,7 +75,7 @@ def toolchain(inputs, work):
 
 def source_tree(inputs, work):
     pin = PIN['source']
-    patch = checked(REPO / pin['patch'], pin['patch_sha256'])
+    patch = checked(REPO / pin['patch'], pin['patch_sha256']) if pin.get('patch') else None
     local = inputs / 'git/linux'
     repo = local if local.is_dir() else work / 'git'
     if not local.is_dir():
@@ -95,14 +95,16 @@ def source_tree(inputs, work):
                 subprocess.run(['tar', '-xf', '-', '-C', stage], stdin=process.stdout, check=True)
                 if process.wait():
                     raise RuntimeError('Exporting Linux failed')
-            subprocess.run(['patch', '--batch', '-p1', '-i', patch], cwd=stage, check=True)
+            if patch is not None:
+                subprocess.run(['patch', '--batch', '-p1', '-i', patch], cwd=stage, check=True)
             stage.rename(src)
     return src
 
 
 def build_image(inputs, work, released):
     release = PIN['release']
-    checked(REPO / PIN['source']['patch'], PIN['source']['patch_sha256'])
+    if PIN['source'].get('patch'):
+        checked(REPO / PIN['source']['patch'], PIN['source']['patch_sha256'])
     work.mkdir(parents=True, exist_ok=True)
     image = work / 'Image'
     with (work / 'build.lock').open('a') as lock:
