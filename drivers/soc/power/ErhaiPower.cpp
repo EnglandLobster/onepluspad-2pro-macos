@@ -285,8 +285,6 @@ static void pump(uint64_t now) {
             pagani_bm_has(&b, PbmUsbOnline) && pagani_bm_has(&b, PbmUsbType) &&
             pagani_bm_has(&b, PbmUsbInputLimit) && pagani_bm_has(&b, PbmCapacity);
         input.online = c.connected && c.sink && b.value[PbmUsbOnline];
-        input.sdp = b.value[PbmUsbType] == 1;
-        input.pd = c.pd;
         input.contractKnown = piano_contract_fresh(&c, now);
         if (input.contractKnown) { input.contractMV = c.mv; input.contractUA = c.ma * 1000; }
         input.contractSample = c.seq;
@@ -297,6 +295,15 @@ static void pump(uint64_t now) {
                 input.fixed9 = true; input.sourceUA = (pdo & 1023) * 10000;
             }
         }
+        /* The ADSP's own "PD" flag reads No on a 5 V contract, even when the port negotiated one:
+         * with it false the policy never left Idle and the tablet stayed on PDO1 (5 V/3 A) while the
+         * charger advertised 9-20 V. A source that advertises a fixed 9 V PDO is a PD source. */
+        input.pd = c.pd || input.fixed9;
+        /* The ADSP also reports the port as SDP (PbmUsbType 1) while a PD source sits at 5 V.
+         * With sdp set, budget() is 0 and the policy returns before its state machine, so the
+         * 9 V request never happens however good the PD flags look. A port with a PD contract
+         * (here: a fixed 9 V PDO) is not a standard downstream port. */
+        input.sdp = (b.value[PbmUsbType] == 1) && !input.pd;
         input.inputKnown = pagani_bm_has(&b, PbmUsbInputLimit);
         input.inputUA = (uint32_t)b.value[PbmUsbInputLimit];
         input.inputSample = s.inputSample;
@@ -309,8 +316,18 @@ static void pump(uint64_t now) {
         input.voltageSample = s.voltageSample;
         s.policy.limit = __atomic_load_n(&chargeLimit, __ATOMIC_RELAXED);
         s.policy.stop = __atomic_load_n(&pdStop, __ATOMIC_RELAXED);
+        /* One pass of diagnosis: which early return keeps the policy out of its state machine. */
+        flag("InSdp", input.sdp);
+        flag("InKnown", input.known);
+        flag("InOnline", input.online);
+        number("InBudget", ChargePolicy::budget(input));
+        number("InSourceUA", input.sourceUA);
+        number("InInputUA", input.inputUA);
+        flag("InReadingPdos", s.readingPdos);
         s.policy.tick(b, input, now);
         number("PDPolicyStage", s.policy.stage);
+        flag("ContractPD", c.pd);
+        flag("ContractFixed9", input.fixed9);
         flag("PDRestoreFailed", s.policy.restoreFailed);
         number("PDPendingSetter", s.policy.pending);
         number("PDRequestedInputUA", s.policy.requestedUA);
