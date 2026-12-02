@@ -55,6 +55,35 @@ class DebExtractTest(unittest.TestCase):
             self.assertEqual((dest / 'usr/share/erhai/test.txt').read_bytes(), b'erhai-deb-test\n')
 
 
+class TrustGateVirtioFSTest(unittest.TestCase):
+    def test_root_matches_across_darwin_virtiofs_mount(self):
+        from unittest import mock
+        import trust_gate
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'root.img'
+            root.write_bytes(b'SHNGROOT' + b'\x01' * 4088)
+            st = trust_gate.root_stat(root)
+            header = trust_gate.root_header_sha256(root)
+            # Exact stat always matches.
+            inv = {'root_stat': st, 'root_platform': 'darwin', 'root_header_sha256': header}
+            self.assertTrue(trust_gate.root_matches(inv, root))
+            # Simulated VirtioFS mount in a Linux container changes st_dev/st_ino only.
+            virtio_stat = [999, 13731, st[2], st[3]]
+            with mock.patch.object(trust_gate, 'root_stat', return_value=virtio_stat), \
+                 mock.patch.object(trust_gate.sys, 'platform', 'linux'):
+                self.assertTrue(trust_gate.root_matches(inv, root))
+                # Any size, mtime, header or platform mismatch must still be rejected.
+                self.assertFalse(trust_gate.root_matches({**inv, 'root_platform': 'linux'}, root))
+                self.assertFalse(trust_gate.root_matches({**inv, 'root_header_sha256': '0' * 64}, root))
+                self.assertFalse(trust_gate.root_matches({**inv, 'root_header_sha256': ''}, root))
+                self.assertFalse(trust_gate.root_matches({**inv, 'root_stat': [st[0], st[1], st[2] + 1, st[3]]}, root))
+                self.assertFalse(trust_gate.root_matches({**inv, 'root_stat': [st[0], st[1], st[2], st[3] + 1]}, root))
+            # On darwin itself, synthetic dev/ino differences must never be accepted.
+            with mock.patch.object(trust_gate, 'root_stat', return_value=virtio_stat), \
+                 mock.patch.object(trust_gate.sys, 'platform', 'darwin'):
+                self.assertFalse(trust_gate.root_matches(inv, root))
+
+
 @unittest.skipUnless(sys.platform == 'darwin', 'macOS host tests')
 class MacOSHostSupportTest(unittest.TestCase):
     def test_lzfse_uses_native_libcompression(self):

@@ -80,6 +80,25 @@ def root_stat(path):
     return [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns]
 
 
+def root_header_sha256(path):
+    with Path(path).open('rb') as f:
+        return hashlib.sha256(f.read(4096)).hexdigest()
+
+
+def root_matches(inventory, root_image):
+    current = root_stat(root_image)
+    if inventory['root_stat'] == current:
+        return True
+    # Docker Desktop on macOS bind-mounts APFS files over VirtioFS, which
+    # synthesizes Linux st_dev/st_ino while preserving size, mtime_ns and bytes.
+    if inventory.get('root_platform') == 'darwin' and sys.platform == 'linux':
+        header = inventory.get('root_header_sha256')
+        return (bool(header)
+                and inventory['root_stat'][2:4] == current[2:4]
+                and header == root_header_sha256(root_image))
+    return False
+
+
 def root_windows(path):
     with Path(path).open('rb') as f:
         h = f.read(4096)
@@ -159,7 +178,9 @@ def scan(root_image, data_seed, work, scanner, root_inventory=None, project_imag
         st = Path(root_image).stat()
         (work / 'root-inventory.json').write_text(json.dumps(dict(root_stat=[st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns],
             records=[r for r in records if not r['path'].startswith(('/image/Data/', '/image/Project/'))]), indent=2) + '\n')
-    inventory = dict(root_stat=root_stat(root_image), seed_sha256=file_sha256(data_seed), project_sha256=file_sha256(project_image),
+    inventory = dict(root_stat=root_stat(root_image), root_platform=sys.platform,
+                     root_header_sha256=root_header_sha256(root_image),
+                     seed_sha256=file_sha256(data_seed), project_sha256=file_sha256(project_image),
                      records=records)
     _, excluded = signable_records(records)
     (work / 'non-user-executable.json').write_text(json.dumps(excluded, indent=2) + '\n')
@@ -253,7 +274,7 @@ def payload(path):
 
 
 def gate(inventory, root_image, data_seed, images, project_image=None):
-    if inventory['root_stat'] != root_stat(root_image):
+    if not root_matches(inventory, root_image):
         raise ValueError('Root image changed after signing inventory')
     if inventory['seed_sha256'] != hashlib.sha256(Path(data_seed).read_bytes()).hexdigest():
         raise ValueError('Data seed changed after signing inventory')

@@ -761,7 +761,10 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
         inventory = json.loads(previous.read_text()) if previous.is_file() else None
         if project and not project.is_file():
             sys.exit(f'Missing local project image: {project}')
-        if (not inventory or inventory['root_stat'] != trust_gate.root_stat(root_image) or inventory['seed_sha256'] != digest(data)
+        if (not inventory or inventory['root_stat'] != trust_gate.root_stat(root_image)
+                or (sys.platform == 'darwin' and (inventory.get('root_platform') != 'darwin'
+                                                  or inventory.get('root_header_sha256') != trust_gate.root_header_sha256(root_image)))
+                or inventory['seed_sha256'] != digest(data)
                 or inventory.get('project_sha256') != (digest(project) if project else None)):
             inventory_dir = output / 'boot-trust-inventory'
             inventory_dir.mkdir(exist_ok=True)
@@ -769,7 +772,11 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
             if tools.is_dir() and not (inventory_dir / 'tools').exists():
                 (inventory_dir / 'tools').symlink_to(tools.resolve(), target_is_directory=True)
             scanner = trust_gate.prepare_scanner(inventory_dir)
-            trust_gate.scan(root_image, data, inventory_dir, scanner, project_image=project)
+            root_inv = output / 'desktop/volumes/root-inventory.json'
+            inventory = trust_gate.scan(
+                root_image, data, inventory_dir, scanner,
+                root_inventory=root_inv if root_inv.is_file() else None,
+                project_image=project)
         mounts += ['-v', f'{root_image.resolve()}:/trust-root.img:ro',
                    '-v', f'{inventory_dir.resolve()}:/trust-inventory:ro']
         command += ['--root-image', '/trust-root.img', '--trust-inventory', '/trust-inventory/inventory.json']
@@ -832,6 +839,12 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
         '-e', 'PATH=/build/boot-inputs/tools/usr/bin:/usr/lib/llvm-21/bin:/usr/bin:/bin',
         '-e', 'LD_LIBRARY_PATH=/build/boot-inputs/tools/usr/lib/x86_64-linux-gnu',
         '-e', 'PYTHONDONTWRITEBYTECODE=1', PIN['container']['image'], *command)
+    if data and sys.platform == 'darwin':
+        # Re-verify the gate natively on macOS so exact host (st_dev, st_ino, st_size, st_mtime_ns)
+        # is checked alongside the in-container VirtioFS check.
+        payload_path = output / ('BOOT.BIN' if esp else filename)
+        if not trust_gate.gate(inventory, root_image, data, [payload_path], project):
+            sys.exit('Final Mach-O trust coverage failed on host')
     print(output / filename)
 
 
