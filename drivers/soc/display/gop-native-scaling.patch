@@ -1,0 +1,266 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Compose scaled surfaces across the panel and publish its internal-display product identifier.
+--- a/package/NativeGopDisplay/GopCompose.h
++++ b/package/NativeGopDisplay/GopCompose.h
+@@ -92,6 +92,8 @@
+   return makeRect(min64(a.x, b.x), min64(a.y, b.y), max64(a.right(), b.right()), max64(a.bottom(), b.bottom()));
+ }
+ 
++struct BaseGeometry { Rect source, destination; };
++
+ // What a cursor change redraws: where the cursor was drawn and where it is now (both on the panel already). One rectangle when they
+ // overlap or their bounding box is at most twice the two, else the two apart (a jump across the screen redraws 2 x 128 x 128 pixels,
+ // not the box between them).
+@@ -385,12 +387,14 @@
+ // cursor); a layer whose bit is clear stays as it is. Layer 1's origin on the panel (+97, +101) is read when bit 1 is set. dirty: the
+ // swap's dirty region (above), used for a new frame on layer 0.
+ struct SwapLayers {
++  BaseGeometry geometry;
+   uint32_t mask = 0;
+   const void *surface[kLayers] = {};
+   int32_t x1 = 0, y1 = 0;
+   DirtyRegion dirty;
+ };
+-struct LayerState {   // what each layer shows
++struct LayerState {
++  BaseGeometry geometry;   // what each layer shows
+   const void *surface[kLayers] = {};
+   int32_t x1 = 0, y1 = 0;
+ };
+@@ -413,6 +417,7 @@
+       c.released[i] = previous;
+     }
+     if (i == 0) {
++      state.geometry = swap.geometry;
+       c.base = next != nullptr;
+       c.baseOff = !next && previous;
+     } else if (i == 1) {
+@@ -432,6 +437,7 @@
+ // --------------------------------------------------------------------------------------------------------------------- the jobs
+ // What the copy thread draws: a snapshot of the layers (the caller holds a reference to base and overlay for the job's life).
+ struct Job {
++  BaseGeometry geometry;
+   enum Kind : uint8_t {kNone = 0, kCursor = 1, kFull = 2};
+   Kind kind = kNone;
+   bool refresh = false;   // a refresh copy (no swap waits for it)
+@@ -738,6 +744,7 @@
+ 
+   void snapshot(Job &job) const
+   {
++    job.geometry = layers.geometry;
+     job.base = layers.surface[0];
+     job.overlay = layers.surface[1];
+     job.x1 = layers.x1;
+--- a/package/NativeGopDisplay/NativeGopDisplay.cpp
++++ b/package/NativeGopDisplay/NativeGopDisplay.cpp
+@@ -51,7 +51,8 @@
+ #include "../PianoDpu/PianoDpuFlipClient.h"   // the zero-copy flip's request (native-gop-display-flip=1)
+ #include "../PianoDpu/DpuModes.h"
+ #include "../PianoDp/DpFake.h"                 // D6: the second, RAM-backed test display (piano-dp-fake)
+-#include "GopCompose.h"                        // the composition and the swap pipeline (portable, tests/gop_host.cpp)
++#include "GopCompose.h"
++#include "GopScale.h"                        // the composition and the swap pipeline (portable, tests/gop_host.cpp)
+ #include "GopFence.h"
+ #include "GopPanelPower.h"
+ #include "../PianoBacklight/PianoBacklightClient.h"
+@@ -1833,6 +1834,12 @@
+         memcpy(&layers.x1, reinterpret_cast<const uint8_t *>(swap) + kSwapLayer1X, sizeof(layers.x1));
+         memcpy(&layers.y1, reinterpret_cast<const uint8_t *>(swap) + kSwapLayer1Y, sizeof(layers.y1));
+     }
++    if ((layers.mask & 1) && layers.surface[0]) {
++        int32_t src[4], dst[4];
++        memcpy(src, reinterpret_cast<const uint8_t *>(swap) + kSwapLayerSourceRect, sizeof(src));
++        memcpy(dst, reinterpret_cast<const uint8_t *>(swap) + kSwapLayerDestRect, sizeof(dst));
++        layers.geometry = {{src[0],src[1],src[2],src[3]}, {dst[0],dst[1],dst[2],dst[3]}};
++    }
+     fSequence.next(swapID);
+     if ((layers.mask & 1) && layers.surface[0]) {   // a new frame: what of it changed, if the swap says (unaligned words)
+         uint32_t dirty[4];
+@@ -2210,6 +2217,10 @@
+     overlayOf(cursor, job.x1, job.y1, &o);
+     const uint32_t width = static_cast<uint32_t>(fVideo.v_width), height = static_cast<uint32_t>(fVideo.v_height);
+     const Rect onPanel = gopcompose::overlayOnPanel(o, width, height), whole = gopcompose::panelRect(width, height);
++    const auto geometry = base ? gopscale::resolve(job.geometry, uint32_t(ioSurfaceWidth(base)), uint32_t(ioSurfaceHeight(base)), width, height)
++                               : gopcompose::BaseGeometry{};
++    const bool scaled = base && !gopscale::identity(geometry, uint32_t(ioSurfaceWidth(base)), uint32_t(ioSurfaceHeight(base)), width, height);
++
+     // Damage (§5c): only for a frame the GPU's fence covered (a refresh: the frame on screen was), never once an audit failed, and not
+     // when the periodic whole composition is due.
+     const uint64_t jobStart = mach_absolute_time();
+@@ -2221,10 +2232,10 @@
+     }
+     const bool frameCovered = job.refresh ? fFrameCovered : covered;
+     gopcompose::Plan plan = gopcompose::planJob(fPanel, job, onPanel, whole,
+-                                                gopcompose::damageAllowed(fDamageMode && !fDamageAuditOff, frameCovered, fullDue));
++                                                gopcompose::damageAllowed(fDamageMode && !fDamageAuditOff && !scaled, frameCovered, fullDue));
+     PianoDpuFlipRequest request{};
+     bool copied = false, latched = false;
+-    if (plan.tryFlip && dpuFlip(base, &request, frameCovered)) {
++    if (plan.tryFlip && !scaled && dpuFlip(base, &request, frameCovered)) {
+         *flipped = true;
+         latched = request.latched != 0;
+         fFlips++;
+@@ -2796,11 +2807,24 @@
+                                    const Job &job, BandResult *result, IOLock *, uint32_t *)
+ {
+     const uint64_t lineBytes = uint64_t(fVideo.v_width) * 4;
+-    const uint64_t scratchBytes = uint64_t(fVideo.v_width) * 8;
++    const auto geometry = gopscale::resolve(job.geometry, base.width, base.height, uint32_t(fVideo.v_width), uint32_t(fVideo.v_height));
++    const bool scaled = haveBase && !gopscale::identity(geometry, base.width, base.height, uint32_t(fVideo.v_width), uint32_t(fVideo.v_height));
++    const uint64_t scratchBytes = gopcompose::max64(fVideo.v_width, base.width) * 8;
++    const uint64_t scaleBytes = scaled ? uint64_t(base.width) * 8 : 0;
++    const uint64_t mapBytes = scaled ? uint64_t(fVideo.v_width) * sizeof(gopscale::Axis) : 0;
++    auto *scaleRows = scaled ? static_cast<uint32_t *>(IOMalloc(scaleBytes)) : nullptr;
++    auto *xmap = scaled ? static_cast<gopscale::Axis *>(IOMalloc(mapBytes)) : nullptr;
++    gopscale::Rows scaleCache;
++    if (scaleRows) { scaleCache.a=scaleRows; scaleCache.b=scaleRows+base.width; }
++    if (xmap) for (int32_t x=r.x; x<r.right(); ++x)
++        if (x>=geometry.destination.x && x<geometry.destination.right())
++            xmap[x]=gopscale::axis(x,geometry.destination.x,geometry.destination.w,geometry.source.x,geometry.source.w);
+     uint32_t *line = static_cast<uint32_t *>(IOMalloc(lineBytes));
+     uint8_t *scratch = static_cast<uint8_t *>(IOMalloc(scratchBytes));
+     uint32_t *overlayScratch = static_cast<uint32_t *>(IOMalloc(uint64_t(fVideo.v_width) * 4));
+-    if (!line || !scratch || !overlayScratch) {
++    if (!line || !scratch || !overlayScratch || (scaled && (!scaleRows || !xmap))) {
++        if (scaleRows) IOFree(scaleRows,scaleBytes);
++        if (xmap) IOFree(xmap,mapBytes);
+         if (line) IOFree(line, lineBytes);
+         if (scratch) IOFree(scratch, scratchBytes);
+         if (overlayScratch) IOFree(overlayScratch, uint64_t(fVideo.v_width) * 4);
+@@ -2814,13 +2838,14 @@
+             result->aborted = true;
+             break;
+         }
+-        const uint32_t count = gopcompose::readBaseSpan(line, scratch, y, r.x, static_cast<int32_t>(r.right()),
+-                                                        haveBase ? &base : nullptr);
++        uint32_t count = 0;
++        if (scaled) gopscale::row(line,scratch,y,r.x,static_cast<int32_t>(r.right()),base,geometry,xmap,scaleCache,*fTables);
++        else count = gopcompose::readBaseSpan(line,scratch,y,r.x,static_cast<int32_t>(r.right()),haveBase ? &base : nullptr);
+         uint64_t now = mach_absolute_time(), ns = 0;
+         absolutetime_to_nanoseconds(now - mark, &ns);
+         result->readNs += ns;
+         mark = now;
+-        gopcompose::convertBaseSpan(line, scratch, r.x, static_cast<int32_t>(r.right()), count, haveBase ? &base : nullptr, *fTables);
++        if (!scaled) gopcompose::convertBaseSpan(line, scratch, r.x, static_cast<int32_t>(r.right()), count, haveBase ? &base : nullptr, *fTables);
+         if (haveCursor)
+             gopcompose::blendOverlayRow(line, overlayScratch, y, r.x, static_cast<int32_t>(r.right()), &cursor, o, onPanel);
+         // Sampling is done once the bands have joined, from the complete scanout row below.
+@@ -2838,6 +2863,8 @@
+     }
+     // Each worker drains its own WC stores before announcing completion to the copy thread.
+     __asm__ volatile("dsb sy" ::: "memory");
++    if (scaleRows) IOFree(scaleRows,scaleBytes);
++    if (xmap) IOFree(xmap,mapBytes);
+     IOFree(line, lineBytes);
+     IOFree(scratch, scratchBytes);
+     IOFree(overlayScratch, uint64_t(fVideo.v_width) * 4);
+@@ -2886,12 +2913,26 @@
+     const bool haveBase = base && openSource(base, &baseRows, &baseMap, true);
+     const bool haveCursor = cursor && o.visible && !onPanel.empty() && openSource(cursor, &cursorRows, &cursorMap, false);
+     if ((base && !haveBase) || (cursor && o.visible && !onPanel.empty() && !haveCursor)) return true;
++    const auto geometry = gopscale::resolve(job.geometry,baseRows.width,baseRows.height,uint32_t(fVideo.v_width),uint32_t(fVideo.v_height));
++    const bool scaled = haveBase && !gopscale::identity(geometry,baseRows.width,baseRows.height,uint32_t(fVideo.v_width),uint32_t(fVideo.v_height));
++    if (scaled) {
++        static uint64_t lastShape;
++        const uint64_t shape=uint64_t(baseRows.width)<<32 | baseRows.height;
++        if (shape!=lastShape) {
++            lastShape=shape;
++            GOPLOG("scaled desktop %ux%u: source %d,%d %dx%d to %d,%d %dx%d; integer bilinear composition\n",
++                baseRows.width,baseRows.height,geometry.source.x,geometry.source.y,geometry.source.w,geometry.source.h,
++                geometry.destination.x,geometry.destination.y,geometry.destination.w,geometry.destination.h);
++        }
++    }
+     lap(prepareNs);
+     if (baseMap.cached || cursorMap.cached) {   // native-gop-display-copy bit 1: the rows about to be read, from memory
+         for (unsigned i = 0; i < plan.count; i++) {
+             const Rect &r = plan.rect[i];
+-            if (haveBase && baseMap.cached)
+-                invalidateRows(baseRows, r.x, r.right(), r.y, r.bottom());
++            if (haveBase && baseMap.cached) {
++                if (scaled) invalidateRows(baseRows,0,baseRows.width,0,baseRows.height);
++                else invalidateRows(baseRows,r.x,r.right(),r.y,r.bottom());
++            }
+             const Rect c = gopcompose::intersect(r, onPanel);
+             if (haveCursor && cursorMap.cached && !c.empty())
+                 invalidateRows(cursorRows, int64_t(c.x) - o.x, c.right() - o.x, int64_t(c.y) - o.y, c.bottom() - o.y);
+@@ -3323,8 +3364,12 @@
+         // The serial number is the size: WindowServer keeps the chosen mode per display identity. LegacyManufacturerID is the EDID
+         // vendor code of the three letters ("XMI": 24 << 10 | 13 << 5 | 9 = 0x61a9), what a panel's EDID gives IOMFB and what
+         // CGDisplayVendorNumber returns (0 without it).
++        // SkyLight's internal SLCADisplay path decodes ProductID as little-endian ASCII "A" + decimal digits.
++        // Keep the software product number 0x8750 (34640) in that path too, rather than the unknown-model fallback.
++        // External displays continue to use their numeric EDID product. This changes identity metadata only.
++        const uint64_t productID = fExternal ? pianodp::kFakeProductId : fBuiltin ? 0x303436343341ULL : 0x8750;
+         if (!(appendString(product, "ManufacturerID", "OPL") && appendNumber(product, "LegacyManufacturerID", 0x3e0c) &&
+-              appendNumber(product, "ProductID", fExternal ? pianodp::kFakeProductId : 0x8750) &&
++              appendNumber(product, "ProductID", productID, fBuiltin ? 64 : 32) &&
+               appendNumber(product, "SerialNumber", width << 16 | height) &&
+               appendString(product, "ProductName", fExternal ? pianodp::kFakeProductName : "OnePlus Pad 2 Pro") &&
+               appendNumber(product, "WeekOfManufacture", 1) && appendNumber(product, "YearOfManufacture", 2025)))
+--- /dev/null
++++ b/package/NativeGopDisplay/GopScale.h
+@@ -0,0 +1,64 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Integer bilinear fallback for desktop surfaces whose source and destination differ.
++// Native-size surfaces retain the direct DPU flip path.
++#pragma once
++#include "GopCompose.h"
++namespace gopscale {
++using gopcompose::Rect;
++using gopcompose::BaseGeometry;
++using gopcompose::RowSource;
++using gopcompose::Tables;
++inline BaseGeometry resolve(BaseGeometry g, uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh) {
++  const Rect source=gopcompose::panelRect(sw,sh), dest=gopcompose::panelRect(dw,dh);
++  if (g.source.empty() || g.source.x<0 || g.source.y<0 || g.source.right()>sw || g.source.bottom()>sh) g.source=source;
++  if (g.destination.empty() || g.destination.x < -65536 || g.destination.y < -65536 ||
++      g.destination.right()>65536 || g.destination.bottom()>65536) g.destination=dest;
++  return g;
++}
++inline bool identity(const BaseGeometry &g, uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh) {
++  return sw==dw && sh==dh && g.source==gopcompose::panelRect(sw,sh) && g.destination==g.source;
++}
++struct Axis { uint32_t lo=0, hi=0, weight=0; };
++inline Axis axis(int32_t d, int32_t origin, int32_t length, int32_t start, int32_t count) {
++  int64_t p=(int64_t(d-origin)*2+1)*count*256/(int64_t(length)*2)-128;
++  if(p<=0) return {uint32_t(start),uint32_t(start),0};
++  if(p>=int64_t(count-1)*256) return {uint32_t(start+count-1),uint32_t(start+count-1),0};
++  const uint32_t lo=uint32_t(start+p/256);
++  return {lo,lo+1,uint32_t(p&255)};
++}
++inline uint32_t lerp(uint32_t a,uint32_t b,uint32_t w) {
++  const uint32_t rb=((((a&0x00ff00ffu)*(256-w)+(b&0x00ff00ffu)*w+0x00800080u)>>8)&0x00ff00ffu);
++  const uint32_t gg=((((a&0x0000ff00u)*(256-w)+(b&0x0000ff00u)*w+0x00008000u)>>8)&0x0000ff00u);
++  return 0xff000000u|rb|gg;
++}
++struct Rows { uint32_t *a=nullptr,*b=nullptr; int32_t ya=-1,yb=-1; };
++inline void loadRow(uint32_t *out,void *raw,const RowSource &s,uint32_t y,const Tables &t) {
++  const size_t n=size_t(s.width)*gopcompose::bytesPerPixel(s.format);
++  memcpy(raw,s.bytes+uint64_t(y)*s.rowBytes,n);
++  gopcompose::convertSpan(s.format,raw,out,s.width,t);
++}
++// xmap is indexed by panel x and prepared once per worker; raw holds source.width*8 bytes.
++// Rows are retained across output rows, so an upscaled source row is not re-read for each output row.
++inline void row(uint32_t *out,void *raw,int32_t y,int32_t x0,int32_t x1,const RowSource &s,
++                const BaseGeometry &g,const Axis *xmap,Rows &cache,const Tables &t) {
++  for(int32_t x=x0;x<x1;++x) out[x]=gopcompose::kBlack;
++  if(y<g.destination.y || y>=g.destination.bottom()) return;
++  const int32_t left=int32_t(gopcompose::max64(x0,g.destination.x));
++  const int32_t right=int32_t(gopcompose::min64(x1,g.destination.right()));
++  if(right<=left) return;
++  const Axis yy=axis(y,g.destination.y,g.destination.h,g.source.y,g.source.h);
++  if(cache.ya!=int32_t(yy.lo)) {
++    if(cache.yb==int32_t(yy.lo)) {auto *p=cache.a;cache.a=cache.b;cache.b=p;const int32_t q=cache.ya;cache.ya=cache.yb;cache.yb=q;}
++    else {loadRow(cache.a,raw,s,yy.lo,t);cache.ya=int32_t(yy.lo);}
++  }
++  const uint32_t *second=cache.a;
++  if(yy.hi!=yy.lo) {
++    if(cache.yb!=int32_t(yy.hi)) {loadRow(cache.b,raw,s,yy.hi,t);cache.yb=int32_t(yy.hi);}
++    second=cache.b;
++  }
++  for(int32_t x=left;x<right;++x) {
++    const Axis xx=xmap[x];
++    out[x]=lerp(lerp(cache.a[xx.lo],cache.a[xx.hi],xx.weight),lerp(second[xx.lo],second[xx.hi],xx.weight),yy.weight);
++  }
++}
++} // namespace gopscale
