@@ -33,4 +33,11 @@ target=/Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610
 /usr/bin/install -d -o root -g wheel -m 755 "$target"
 /usr/bin/install -o root -g wheel -m 644 "$profile" "$target/DisplayProductID-8750"
 /usr/bin/defaults write /Library/Preferences/com.apple.windowserver DisplayResolutionEnabled -bool true
-echo 'Installed twelve 2x HiDPI modes. Restart macOS to reload the display policy.'
+console_user=$(/usr/bin/stat -f %Su /dev/console)
+case "$console_user" in
+  root|loginwindow|_mbsetupuser|nobody) ;;
+  *) console_uid=$(/usr/bin/id -u "$console_user")
+     /bin/launchctl asuser "$console_uid" /usr/bin/sudo -u "$console_user" \
+       /usr/bin/defaults write com.apple.Displays-Settings.extension showListByDefault -bool false ;;
+esac
+echo 'Installed five 2x HiDPI choices: 150%, 175%, 200%, 225%, 250%. Restart macOS to reload the display policy.'

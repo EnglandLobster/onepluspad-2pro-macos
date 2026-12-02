@@ -7,43 +7,24 @@
 	<integer>34640</integer>
 	<key>DisplayVendorID</key>
 	<integer>1552</integer>
+	<key>IOGFlags</key>
+	<integer>4</integer>
 	<key>scale-resolutions</key>
 	<array>
 		<data>
-		AAAIwAAABjAAAAAB
+		AAARqgAADIA=
 		</data>
 		<data>
-		AAAJYAAABqIAAAAB
+		AAAPJAAACrY=
 		</data>
 		<data>
-		AAAKAAAABxQAAAAB
+		AAANQAAACWA=
 		</data>
 		<data>
-		AAAKUAAAB0wAAAAB
+		AAALyAAACFY=
 		</data>
 		<data>
-		AAAKoAAAB4QAAAAB
-		</data>
-		<data>
-		AAAK8AAAB74AAAAB
-		</data>
-		<data>
-		AAALQAAAB/YAAAAB
-		</data>
-		<data>
-		AAALwAAACFAAAAAB
-		</data>
-		<data>
-		AAAMMAAACKAAAAAB
-		</data>
-		<data>
-		AAAMgAAACNgAAAAB
-		</data>
-		<data>
-		AAANAAAACTIAAAAB
-		</data>
-		<data>
-		AAANQAAACWAAAAAB
+		AAAKmgAAB4A=
 		</data>
 	</array>
 </dict>

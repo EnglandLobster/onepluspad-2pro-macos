@@ -1,47 +1,58 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # 内置屏幕 HiDPI
 
-NativeGopDisplay 保持 `native-gop-display-builtin=1`，保留系统亮度滑块和「更大字体／更多空间」缩放界面。内部屏幕的 ProductID 需要采用 SkyLight 的内置显示器型号编码；直接使用外接显示器的数值格式会进入未知型号分支，导致对应的显示覆盖配置不被读取。
+屏幕保持 `native-gop-display-builtin=1`，保留亮度滑块及系统的「更大字体／默认／更多空间」界面。内部屏幕的 ProductID 使用 SkyLight 所需的内置显示器编码，使显示覆盖配置能匹配这块屏幕。
 
-先构建并安装包含此显示驱动的启动文件。然后在平板的 macOS 中，从仓库根目录运行：
+GPU 以 2× 分辨率绘制桌面。DPU 的四条 VIG/QSEED 管线将该画布缩放至 3392×2400 面板；200% 的画布恰好等于面板像素，直接扫描。GPU 合成的光标随桌面帧一同扫描；另外提供带占用检查的 DMA4/DMA5 光标路径，该路径需单独记录真机验证结果。没有 CPU 桌面缩放回退；硬件拒绝时记录 `hardware-scale-refusals`，不会将低清 CPU 合成作为成功呈现。
+
+百分比以 3392×2400 为 100%，逻辑宽高取最接近的整数。配置仅提供以下五个 2× HiDPI 选项：
+
+| 缩放 | 逻辑桌面 | GPU 渲染画布 |
+| --- | --- | --- |
+| 150% | 2261×1600 | 4522×3200 |
+| 175% | 1938×1371 | 3876×2742 |
+| 200%（默认） | 1696×1200 | 3392×2400 |
+| 225% | 1508×1067 | 3016×2134 |
+| 250% | 1357×960 | 2714×1920 |
+
+面板分辨率与 DSI 时序不随缩放改变。非整数比例需要重采样；200% 是逐像素对应的 2× 模式。目前 macOS 27 的原生图标界面仅推荐 200%、225%、250%；150%、175% 已通过硬件切换验证，但仍需从分辨率列表选择。五档全部出现在原生图标中这一界面问题尚未解决。系统在「显示所有分辨率」中另外生成的 1× 模式也不属于上表的 HiDPI 档位。
+
+## 安装显示配置
+
+先构建并安装包含此显示驱动的启动文件，再在平板 macOS 的仓库根目录运行：
 
 ```sh
 sudo tools/display-hidpi
 ```
 
-安装器先检查 OnePlus Pad 2 Pro 的 NativeGopDisplay，只写 macOS Data 卷中的显示配置，不刷写启动文件、不修改分区、不自动重启。重启 macOS 后生效。`tools/display-hidpi --check` 只检查设备与配置。
+安装器检查 OnePlus Pad 2 Pro 的 NativeGopDisplay，然后仅写 macOS Data 卷上的显示配置。重启后生效。`tools/display-hidpi --check` 只检查设备和配置，不执行安装。
 
-配置提供十二个 2× 档位，以下是逻辑桌面尺寸；实际渲染缓冲的宽高均为其两倍，面板仍扫描完整的 3392×2400 像素。
+配置路径为 `/Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610/DisplayProductID-8750`。删除该文件并重启可恢复系统自动生成的尺寸。
 
-| 逻辑桌面 | 渲染缓冲 |
-| --- | --- |
-| 1120×792 | 2240×1584 |
-| 1200×849 | 2400×1698 |
-| 1280×906 | 2560×1812 |
-| 1320×934 | 2640×1868 |
-| 1360×962 | 2720×1924 |
-| 1400×991 | 2800×1982 |
-| 1440×1019 | 2880×2038 |
-| 1504×1064 | 3008×2128 |
-| 1560×1104 | 3120×2208 |
-| 1600×1132 | 3200×2264 |
-| 1664×1177 | 3328×2354 |
-| 1696×1200 | 3392×2400 |
+## 硬件边界与恢复
 
-系统在原生图标界面中挑选推荐尺寸。其余尺寸可从显示设置的分辨率列表中选择；列表中的低分辨率版本属于系统另外生成的 1× 模式。
+缩放仅接管已验证的四条 VIG、线性 BGRA、全屏输出路径。源分割使用统一的 21 位相位进度，避免四条管线分别取整产生接缝。SMMU 每个映射窗口增至 64 MiB，保留四个窗口与末尾保护页；光标当前使用的窗口不能被淘汰。
 
-驱动将缩放或裁剪后的源矩形合成到完整的目标矩形，避免小尺寸桌面只占左上角。原生尺寸继续走原有直接翻页路径。缩放不会改变 DSI 时序。
+只有 DMA4/DMA5 未被任一 CTL 使用、四个混合器几何匹配且目标混合层空闲时，才启用硬件光标。光标支持预乘透明度、屏幕边缘裁剪及左右半屏交界。源几何、缩放寄存器、光标管线、混合器与活动管线掩码均保存原值，回到启动帧缓冲及错误恢复时还原。
 
-移除此配置时，仅删除 `/Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610/DisplayProductID-8750` 后重启。内置屏幕识别与亮度控制仍由驱动负责。
+此处的单条逻辑显示管线容量表示提交给 IOMFB 的完整桌面画布；物理扫描仍由四条 VIG 分担。渲染容量包括 150% 画布及行对齐余量，不改变面板时序。
 
-## 缩放合成测试
+## 主机测试
 
-在已按构建流程应用显示补丁的源码树上运行，`STAGED_DISPLAY` 指向该树的 `package/NativeGopDisplay`：
+在已应用驱动补丁的源码树中，令 `STAGED_PACKAGE` 指向其 `package` 目录：
 
 ```sh
-c++ -std=c++17 -O1 -g -fsanitize=address,undefined \
-  -I "$STAGED_DISPLAY" drivers/soc/display/tests/scaling.cpp -o /tmp/erhai-scaling-test
-/tmp/erhai-scaling-test
+mkdir -p /tmp/erhai-display-tests
+python3 drivers/soc/display/dpu/board-header.py boards/erhai/board.toml \
+  /tmp/erhai-display-tests/ErhaiDpuBoard.h
+c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined \
+  -I /tmp/erhai-display-tests -I "$STAGED_PACKAGE/PianoDpu" \
+  drivers/soc/display/tests/scaling.cpp -o /tmp/erhai-display-tests/scaling
+/tmp/erhai-display-tests/scaling
+c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined \
+  -I /tmp/erhai-display-tests -I "$STAGED_PACKAGE/PianoDpu" \
+  drivers/soc/display/tests/hardware-cursor.cpp -o /tmp/erhai-display-tests/cursor
+/tmp/erhai-display-tests/cursor
 ```
 
-该测试检查源／目标尺寸、双线性采样通道、行缓存边界、单像素输入和刷新任务的矩形传递。上游 `tests/gop_host.cpp` 仍检查原有的合成、翻页和帧完成时序。
+缩放测试检查五档源范围、分割相位连续性、寄存器还原与硬件版本拒绝；光标测试检查半屏分割、裁剪、混合、寄存器还原与管线占用拒绝。原有 `PianoDpu/tests/dpu_flip_host.cpp` 和 `NativeGopDisplay/tests/gop_host.cpp` 继续检查映射、翻页故障恢复与呈现时序。主机模型不能代替真机面板观察。
