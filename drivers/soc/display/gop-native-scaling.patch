@@ -1,0 +1,1509 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Full-panel QSEED scaling and built-in display identity.
+--- a/package/NativeGopDisplay/GopCompose.h
++++ b/package/NativeGopDisplay/GopCompose.h
+@@ -92,6 +92,8 @@
+   return makeRect(min64(a.x, b.x), min64(a.y, b.y), max64(a.right(), b.right()), max64(a.bottom(), b.bottom()));
+ }
+ 
++struct BaseGeometry { Rect source, destination; };
++
+ // What a cursor change redraws: where the cursor was drawn and where it is now (both on the panel already). One rectangle when they
+ // overlap or their bounding box is at most twice the two, else the two apart (a jump across the screen redraws 2 x 128 x 128 pixels,
+ // not the box between them).
+@@ -385,12 +387,14 @@
+ // cursor); a layer whose bit is clear stays as it is. Layer 1's origin on the panel (+97, +101) is read when bit 1 is set. dirty: the
+ // swap's dirty region (above), used for a new frame on layer 0.
+ struct SwapLayers {
++  BaseGeometry geometry;
+   uint32_t mask = 0;
+   const void *surface[kLayers] = {};
+   int32_t x1 = 0, y1 = 0;
+   DirtyRegion dirty;
+ };
+-struct LayerState {   // what each layer shows
++struct LayerState {
++  BaseGeometry geometry;   // what each layer shows
+   const void *surface[kLayers] = {};
+   int32_t x1 = 0, y1 = 0;
+ };
+@@ -413,6 +417,7 @@
+       c.released[i] = previous;
+     }
+     if (i == 0) {
++      state.geometry = swap.geometry;
+       c.base = next != nullptr;
+       c.baseOff = !next && previous;
+     } else if (i == 1) {
+@@ -432,6 +437,7 @@
+ // --------------------------------------------------------------------------------------------------------------------- the jobs
+ // What the copy thread draws: a snapshot of the layers (the caller holds a reference to base and overlay for the job's life).
+ struct Job {
++  BaseGeometry geometry;
+   enum Kind : uint8_t {kNone = 0, kCursor = 1, kFull = 2};
+   Kind kind = kNone;
+   bool refresh = false;   // a refresh copy (no swap waits for it)
+@@ -738,6 +744,7 @@
+ 
+   void snapshot(Job &job) const
+   {
++    job.geometry = layers.geometry;
+     job.base = layers.surface[0];
+     job.overlay = layers.surface[1];
+     job.x1 = layers.x1;
+--- a/package/NativeGopDisplay/GopDensity.h
++++ b/package/NativeGopDisplay/GopDensity.h
+@@ -0,0 +1,13 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Integer DPI for IOMFB's dot-pitch contract. One inch is exactly 25.4 mm.
++#pragma once
++#include <stdint.h>
++namespace gopdisplay {
++inline uint32_t dotsPerInch(uint32_t pixelsWide, uint32_t widthMM)
++{
++    if (!widthMM)
++        return 0;
++    return static_cast<uint32_t>((uint64_t(pixelsWide) * 254 + uint64_t(widthMM) * 5) /
++                                 (uint64_t(widthMM) * 10));
++}
++} // namespace gopdisplay
+--- a/package/NativeGopDisplay/GopScale.h
++++ b/package/NativeGopDisplay/GopScale.h
+@@ -0,0 +1,54 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Source/destination validation and hardware presentation policy.
++#pragma once
++#include "GopCompose.h"
++#include "../PianoDpu/PianoDpuFlipClient.h"
++namespace gopscale {
++using gopcompose::Rect;
++using gopcompose::BaseGeometry;
++inline BaseGeometry resolve(BaseGeometry g, uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh) {
++  const Rect source=gopcompose::panelRect(sw,sh), dest=gopcompose::panelRect(dw,dh);
++  if (g.source.empty() || g.source.x<0 || g.source.y<0 || g.source.right()>sw || g.source.bottom()>sh) g.source=source;
++  if (g.destination.empty() || g.destination.x < -65536 || g.destination.y < -65536 ||
++      g.destination.right()>65536 || g.destination.bottom()>65536) g.destination=dest;
++  return g;
++}
++inline bool identity(const BaseGeometry &g, uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh) {
++  // Allocation padding beyond an unshifted native ROI is not a scale operation.
++  return sw>=dw && sh>=dh && g.source==gopcompose::panelRect(dw,dh) && g.destination==g.source;
++}
++inline bool retryScaledRefusal(uint32_t result) {
++  // A paused panel or a busy window can become available. The DPU currently
++  // reverts on an underrun, SMMU fault or latch failure, disabling further flips.
++  return result == kPianoDpuFlipPaused || result == kPianoDpuFlipSlots;
++}
++inline bool skipRejectedRefresh(const gopcompose::Job &job, uint64_t rejectedContent) {
++  return job.refresh && rejectedContent && job.content == rejectedContent;
++}
++inline bool publishCounter(uint64_t count) {
++  return count == 1 || (count % 1024 == 0);
++}
++struct ScanoutPlan {
++  gopcompose::Plan draw;
++  bool alreadyScanning = false;
++};
++inline ScanoutPlan plan(const gopcompose::PanelState &panel, const gopcompose::Job &job,
++                        const BaseGeometry &geometry, const Rect &cursor, const Rect &whole,
++                        bool scaled, bool flipEnabled, bool retryPending, bool damageOk) {
++  ScanoutPlan result;
++  // A refresh of an already-presented surface needs no copy or cache clean.
++  // A failed newer frame is different: it must still be retried over the old scanout.
++  if (scaled && job.refresh && panel.flipped && !retryPending) {
++    result.alreadyScanning = true;
++    return result;
++  }
++  result.draw = gopcompose::planJob(panel, job, cursor, whole, damageOk && !scaled);
++  // Pipeline::retryJob creates a refresh with job.flip=false. Once its GPU fence
++  // retires, a scaled frame still requires hardware scanout instead of a CPU copy.
++  if (flipEnabled && job.base && (!job.refresh || scaled) && geometry.destination == whole) {
++    result.draw.tryFlip = true;
++    if (scaled) result.draw.cursorForced = false;
++  }
++  return result;
++}
++} // namespace gopscale
+--- a/package/NativeGopDisplay/NativeGopDisplay.cpp
++++ b/package/NativeGopDisplay/NativeGopDisplay.cpp
+@@ -51,7 +51,9 @@
+ #include "../PianoDpu/PianoDpuFlipClient.h"   // the zero-copy flip's request (native-gop-display-flip=1)
+ #include "../PianoDpu/DpuModes.h"
+ #include "../PianoDp/DpFake.h"                 // D6: the second, RAM-backed test display (piano-dp-fake)
+-#include "GopCompose.h"                        // the composition and the swap pipeline (portable, tests/gop_host.cpp)
++#include "GopCompose.h"
++#include "GopScale.h"                        // the composition and the swap pipeline (portable, tests/gop_host.cpp)
++#include "GopDensity.h"
+ #include "GopFence.h"
+ #include "GopPanelPower.h"
+ #include "../PianoBacklight/PianoBacklightClient.h"
+@@ -361,6 +363,8 @@
+     };
+     bool openSource(IOSurface *, gopcompose::RowSource *, Mapped *, bool base);
+     bool ensureBuffers();
++    uint64_t fHardwareScaleRefusals=0, fHardwareScaledFrames=0;
++    uint64_t fRejectedScaleContent = 0; // copy thread: skip refreshes of this permanently refused composition
+     void runJob(const Job &, bool retired, bool covered, bool *flipped);
+     bool overlayOf(IOSurface *, int32_t x, int32_t y, gopcompose::Overlay *);
+     bool compose(const gopcompose::Plan &, const Job &, IOSurface *base, IOSurface *cursor, const gopcompose::Overlay &, const Rect &onPanel, bool *copied);
+@@ -580,7 +584,7 @@
+     // The switch is also machdep.native_gop_flip_lossless (root writes 0/1, flip mode only): one boot compares copied and flipped frames.
+     bool fLosslessLayoutLogged;
+     uint64_t fLosslessFlips;
+-    bool dpuFlip(IOSurface *surface, PianoDpuFlipRequest *request, bool producerComplete = false);
++    bool dpuFlip(IOSurface *surface, PianoDpuFlipRequest *request, bool producerComplete = false, const gopcompose::BaseGeometry *geometry = nullptr, IOSurface *cursor=nullptr, const gopcompose::Overlay *overlay=nullptr);
+     // The PianoDpu callouts (docs/drivers/dpu.md §4.3-4.5), each off without its boot argument (and then nothing of this runs):
+     //   piano-dpu-pcc=1|2       swap_set_color_matrix / set_gamma_table: logged (their raw bytes, B1d-0) and handed to PianoDpu's
+     //                           PCC (PianoDpuColorMatrix / PianoDpuGammaTable); 2 also lets PianoDpu read a whole 0xc0c-byte table
+@@ -1833,6 +1837,12 @@
+         memcpy(&layers.x1, reinterpret_cast<const uint8_t *>(swap) + kSwapLayer1X, sizeof(layers.x1));
+         memcpy(&layers.y1, reinterpret_cast<const uint8_t *>(swap) + kSwapLayer1Y, sizeof(layers.y1));
+     }
++    if ((layers.mask & 1) && layers.surface[0]) {
++        int32_t src[4], dst[4];
++        memcpy(src, reinterpret_cast<const uint8_t *>(swap) + kSwapLayerSourceRect, sizeof(src));
++        memcpy(dst, reinterpret_cast<const uint8_t *>(swap) + kSwapLayerDestRect, sizeof(dst));
++        layers.geometry = {{src[0],src[1],src[2],src[3]}, {dst[0],dst[1],dst[2],dst[3]}};
++    }
+     fSequence.next(swapID);
+     if ((layers.mask & 1) && layers.surface[0]) {   // a new frame: what of it changed, if the swap says (unaligned words)
+         uint32_t dirty[4];
+@@ -1952,8 +1962,12 @@
+ 
+ // PianoDpu's "PianoDpuFlip" (the copy thread only): surface on the panel, or with nullptr the boot framebuffer back. True once the
+ // hardware latched it. PianoDpu's service is looked up once a second until found (it registers only with piano-dpu=2).
+-bool NativeGopDisplay::dpuFlip(IOSurface *surface, PianoDpuFlipRequest *request, bool producerComplete)
++bool NativeGopDisplay::dpuFlip(IOSurface *surface, PianoDpuFlipRequest *request, bool producerComplete, const gopcompose::BaseGeometry *geometry, IOSurface *cursor, const gopcompose::Overlay *overlay)
+ {
++    *request = {};
++    request->size = sizeof(*request);
++    request->version = kPianoDpuFlipVersion;
++    request->result = kPianoDpuFlipOff;
+     if (!fDpu) {
+         const uint64_t now = mach_absolute_time();
+         if (now < fDpuLookupNext)
+@@ -1969,9 +1983,6 @@
+         fDpu = dpu;
+         GOPLOG("flips through %s: a 'BGRA' swap is shown by the DPU itself, the others are copied\n", dpu->getName());
+     }
+-    *request = {};
+-    request->size = sizeof(*request);
+-    request->version = kPianoDpuFlipVersion;
+     bool normalized = false;
+     if (surface) {
+         const uint32_t format = ioSurfacePixelFormat(surface), planes = ioSurfacePlaneCount(surface);
+@@ -1988,6 +1999,12 @@
+         request->rowBytes = layout.rowBytes;
+         request->width = ioSurfaceWidth(surface);
+         request->height = ioSurfaceHeight(surface);
++        if (geometry) {
++            request->sourceX = uint32_t(geometry->source.x);
++            request->sourceY = uint32_t(geometry->source.y);
++            request->sourceWidth = uint32_t(geometry->source.w);
++            request->sourceHeight = uint32_t(geometry->source.h);
++        }
+         request->format = layout.format;
+         request->planes = planes;
+         request->copyUs = fCopies ? static_cast<uint32_t>(fCopyNs / fCopies / 1000) : 0;
+@@ -1997,12 +2014,27 @@
+                   request->offset, request->rowBytes);
+         }
+     }
++    PianoDpuFlipRequest cursorRequest{};
++    if(surface && cursor && overlay && overlay->visible){
++        cursorRequest.size=sizeof(cursorRequest);cursorRequest.version=kPianoDpuFlipVersion;
++        cursorRequest.surface=cursor;cursorRequest.memory=ioSurfaceMemory(cursor);
++        cursorRequest.offset=ioSurfaceBaseOffset(cursor);cursorRequest.rowBytes=ioSurfaceBytesPerRow(cursor);
++        cursorRequest.width=ioSurfaceWidth(cursor);cursorRequest.height=ioSurfaceHeight(cursor);
++        cursorRequest.format=ioSurfacePixelFormat(cursor);cursorRequest.planes=ioSurfacePlaneCount(cursor);
++        cursorRequest.sourceX = uint32_t(overlay->glyph.x);
++        cursorRequest.sourceY = uint32_t(overlay->glyph.y);
++        cursorRequest.sourceWidth = uint32_t(overlay->glyph.w);
++        cursorRequest.sourceHeight = uint32_t(overlay->glyph.h);
++        request->cursor=&cursorRequest;request->cursorX=overlay->x;request->cursorY=overlay->y;
++    }
+     void *handoff = producerComplete ? reinterpret_cast<void *>(kPianoDpuFlipProducerComplete) : nullptr;
+-    if (fDpu->callPlatformFunction(fDpuFlipSymbol, false, request, handoff, nullptr, nullptr) != kIOReturnSuccess)
++    const IOReturn status = fDpu->callPlatformFunction(fDpuFlipSymbol, false, request, handoff, nullptr, nullptr);
++    request->cursor = nullptr; // the nested request lives only for this call
++    if (status != kIOReturnSuccess)
+         return false;
+     static unsigned refusals;
+     if (surface && request->result != kPianoDpuFlipShown && refusals++ < 8)
+-        GOPLOG("flip refused (%s): %llux%llu row %llu format %#x%s; copied\n", pianoDpuFlipResultName(request->result),
++        GOPLOG("flip refused (%s): %llux%llu row %llu format %#x%s\n", pianoDpuFlipResultName(request->result),
+               request->width, request->height, request->rowBytes, request->format, normalized ? " (from '&BGA' plane 0)" : "");
+     if (normalized && request->result == kPianoDpuFlipShown)
+         fLosslessFlips++;
+@@ -2171,6 +2203,8 @@
+ void NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *flipped)
+ {
+     *flipped = false;
++    if (gopscale::skipRejectedRefresh(job, fRejectedScaleContent))
++        return;
+     if (job.kind == Job::kFull && !job.refresh)
+         fFrameCovered = covered;
+     if (!job.refresh) {   // the newest swap job's fence: what the panel's state needs
+@@ -2188,10 +2222,11 @@
+             fUnfinishedJobs++;
+             if (fPanel.flipped) {     // flip mode: the swap completes, so the surface the DPU scans must not stay on the panel
+                 PianoDpuFlipRequest request;
+-                dpuFlip(nullptr, &request);
+-                fPanel.flipped = false;
+-                fPanel.cursor = Rect();
+-                GOPLOG("flip mode: the boot framebuffer (an older frame) is back until the GPU finishes the frame\n");
++                if (dpuFlip(nullptr, &request)) {
++                    fPanel.flipped = false;
++                    fPanel.cursor = Rect();
++                    GOPLOG("flip mode: the boot framebuffer (an older frame) is back until the GPU finishes the frame\n");
++                }
+             }
+             static unsigned undrawn;
+             if (++undrawn <= 8 || undrawn % 100 == 0)
+@@ -2210,6 +2245,10 @@
+     overlayOf(cursor, job.x1, job.y1, &o);
+     const uint32_t width = static_cast<uint32_t>(fVideo.v_width), height = static_cast<uint32_t>(fVideo.v_height);
+     const Rect onPanel = gopcompose::overlayOnPanel(o, width, height), whole = gopcompose::panelRect(width, height);
++    const auto geometry = base ? gopscale::resolve(job.geometry, uint32_t(ioSurfaceWidth(base)), uint32_t(ioSurfaceHeight(base)), width, height)
++                               : gopcompose::BaseGeometry{};
++    const bool scaled = base && !gopscale::identity(geometry, uint32_t(ioSurfaceWidth(base)), uint32_t(ioSurfaceHeight(base)), width, height);
++
+     // Damage (§5c): only for a frame the GPU's fence covered (a refresh: the frame on screen was), never once an audit failed, and not
+     // when the periodic whole composition is due.
+     const uint64_t jobStart = mach_absolute_time();
+@@ -2220,15 +2259,33 @@
+         fullDue = jobStart - fLastFullCompose >= period;
+     }
+     const bool frameCovered = job.refresh ? fFrameCovered : covered;
+-    gopcompose::Plan plan = gopcompose::planJob(fPanel, job, onPanel, whole,
+-                                                gopcompose::damageAllowed(fDamageMode && !fDamageAuditOff, frameCovered, fullDue));
++    const auto scanout = gopscale::plan(fPanel, job, geometry, onPanel, whole, scaled, fFlipMode,
++        __atomic_load_n(&fUnfinished, __ATOMIC_ACQUIRE),
++        gopcompose::damageAllowed(fDamageMode && !fDamageAuditOff, frameCovered, fullDue));
++    if (scanout.alreadyScanning)
++        return;
++    gopcompose::Plan plan = scanout.draw;
+     PianoDpuFlipRequest request{};
++    request.result = kPianoDpuFlipOff;
+     bool copied = false, latched = false;
+-    if (plan.tryFlip && dpuFlip(base, &request, frameCovered)) {
++    if (plan.tryFlip && (!scaled || geometry.destination==whole) && dpuFlip(base, &request, frameCovered, &geometry, cursor, &o)) {
+         *flipped = true;
+         latched = request.latched != 0;
+         fFlips++;
+     }
++    if (scaled && !*flipped) {
++        if (gopscale::publishCounter(++fHardwareScaleRefusals))
++            setProperty("hardware-scale-refusals", fHardwareScaleRefusals, 64);
++        const bool retry = gopscale::retryScaledRefusal(request.result);
++        if (!retry) {
++            fRejectedScaleContent = job.content;
++            fPanel.current = false; // a subsequent native frame needs a full composition
++        }
++        __atomic_store_n(&fUnfinished, retry, __ATOMIC_RELEASE);
++        return;
++    }
++    if (*flipped && scaled && gopscale::publishCounter(++fHardwareScaledFrames))
++        setProperty("frames-dpu-scaled", fHardwareScaledFrames, 64);
+     if (fDamageMode && !*flipped && job.kind == Job::kFull && !job.refresh) {   // why a frame was composed whole, or that none of it was
+         if (plan.full)
+             ++*(job.frameAll ? &fWholeNoRegion : !frameCovered ? &fWholeUncovered : fullDue ? &fWholePeriodic : &fWholeOther);
+@@ -2259,8 +2316,7 @@
+         if (job.flip && (plan.full || plan.damage) && !job.refresh) {
+             fFlipCopies++;
+             if (plan.cursorForced && !fCursorForced++)
+-                GOPLOG("flip mode: a cursor is on the panel: frames are composed into the boot framebuffer (the DPU has no cursor "
+-                       "pipe yet); flips resume once it hides\n");
++                GOPLOG("flip mode: hardware cursor unavailable; composing the native frame and cursor into the boot framebuffer\n");
+         }
+     }
+     if (!onPanel.empty()) {
+@@ -2620,6 +2676,8 @@
+     else if (result == kIOReturnBusy)
+         return busy(gopshot::dpuBusyReason(dpuDiagnostics.busy),
+                     diagnose ? __atomic_load_n(&display->fShotEpoch, __ATOMIC_ACQUIRE) : epoch);
++    else if (result == kIOReturnUnsupported)
++        return ENOTSUP;
+     else if (result != kIOReturnSuccess)
+         return ENXIO;
+     __atomic_thread_fence(__ATOMIC_ACQ_REL);
+@@ -3323,8 +3381,12 @@
+         // The serial number is the size: WindowServer keeps the chosen mode per display identity. LegacyManufacturerID is the EDID
+         // vendor code of the three letters ("XMI": 24 << 10 | 13 << 5 | 9 = 0x61a9), what a panel's EDID gives IOMFB and what
+         // CGDisplayVendorNumber returns (0 without it).
++        // SkyLight's internal SLCADisplay path decodes ProductID as little-endian ASCII "A" + decimal digits.
++        // Keep the software product number 0x8750 (34640) in that path too, rather than the unknown-model fallback.
++        // External displays continue to use their numeric EDID product. This changes identity metadata only.
++        const uint64_t productID = fExternal ? pianodp::kFakeProductId : fBuiltin ? 0x303436343341ULL : 0x8750;
+         if (!(appendString(product, "ManufacturerID", "OPL") && appendNumber(product, "LegacyManufacturerID", 0x3e0c) &&
+-              appendNumber(product, "ProductID", fExternal ? pianodp::kFakeProductId : 0x8750) &&
++              appendNumber(product, "ProductID", productID, fBuiltin ? 64 : 32) &&
+               appendNumber(product, "SerialNumber", width << 16 | height) &&
+               appendString(product, "ProductName", fExternal ? pianodp::kFakeProductName : "OnePlus Pad 2 Pro") &&
+               appendNumber(product, "WeekOfManufacture", 1) && appendNumber(product, "YearOfManufacture", 2025)))
+@@ -3346,12 +3408,25 @@
+         if (!(appendString(transport, "Upstream", "Other") && appendString(transport, "Downstream", "Other")))
+             break;
+         if (!(appendNumber(sourceLimits, "MaxSrcBufferWidth", 16384) && appendNumber(sourceLimits, "MaxSrcBufferHeight", 16384) &&
+-              appendNumber(sourceLimits, "MaxSrcRectWidth", 8192) && appendNumber(sourceLimits, "MaxSrcRectTotal", 0) &&
++              appendNumber(sourceLimits, "MaxSrcRectWidth", 8192) && appendNumber(sourceLimits, "MaxSrcRectTotal", 4608u * 3200u) &&
+               appendNumber(sourceLimits, "IOMFBMaxCompressedSizeInBytes", 0)))
+             break;
+         if (!(appendNumber(scalingLimits, "RGBLayer_MinScaleFraction", 4) && appendNumber(scalingLimits, "RGBLayer_MaxScale", 4)))
+             break;
+-        // The CPU compositor consumes one composed desktop plane. Without this root property, CA may detach a fullscreen
++        // One flattened desktop plane is submitted to the four physical SSPPs. Each
++        // IOMFB logical pipe can accept that full canvas; DPU splits it for scanout.
++        OSArray *pipeWidths=OSArray::withCapacity(4),*pipeHeights=OSArray::withCapacity(4);
++        if(!pipeWidths || !pipeHeights){OSSafeReleaseNULL(pipeWidths);OSSafeReleaseNULL(pipeHeights);break;}
++        for(unsigned i=0;i<4;++i){
++            OSNumber *w=OSNumber::withNumber(i?0:4608,32),*h=OSNumber::withNumber(3200,32);
++            if(w)pipeWidths->setObject(w);if(h)pipeHeights->setObject(h);
++            OSSafeReleaseNULL(w);OSSafeReleaseNULL(h);
++        }
++        const bool limits=pipeWidths->getCount()==4 && pipeHeights->getCount()==4 &&
++          sourceLimits->setObject("MaxSrcRectWidthForPipe",pipeWidths) && sourceLimits->setObject("MaxSrcRectHeightForPipe",pipeHeights);
++        OSSafeReleaseNULL(pipeWidths);OSSafeReleaseNULL(pipeHeights);
++        if(!limits)break;
++        // The compositor consumes one composed desktop plane. Without this root property, CA may detach a fullscreen
+         // desktop/video onto slots reserved here for the cursor or ignored. start_hardware runs before the family registers us;
+         // failing this contract must fail start, never expose the permissive default. Cursor capability inputs stay unchanged.
+         if (!appendNumber(numLayers, "MaxNumLayers", 1, 32) || !setProperty("IOMFBNumLayers", numLayers))
+@@ -3383,6 +3458,8 @@
+         return false;
+     }
+     GOPLOG("layer policy: IOMFBNumLayers MaxNumLayers=1 (32-bit); single composed plane; cursor inputs unchanged; gpuoom-plane1\n");
++    if (fBuiltin && fFlipMode && !setProperty("hardware-scale-api", uint64_t(kPianoDpuFlipVersion), 32))
++        return false;
+     return true;
+ }
+ 
+@@ -3425,7 +3502,7 @@
+ // which this provider is not), in integer arithmetic.
+ IOReturn NativeGopDisplay::get_dot_pitch(unsigned int *pitch)
+ {
+-    *pitch = static_cast<unsigned int>((fVideo.v_width * 2546 + fWidthMM * 50) / (fWidthMM * 100));
++    *pitch = gopdisplay::dotsPerInch(static_cast<uint32_t>(fVideo.v_width), fWidthMM);
+     return kIOReturnSuccess;
+ }
+ 
+--- a/package/PianoDpu/DpuCursor.h
++++ b/package/PianoDpu/DpuCursor.h
+@@ -0,0 +1,74 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// SM8750 DPU12 source selection / premultiplied blend facts: msm dpu_hw_lm.c,
++// dpu_hw_ctl.c, dpu_hw_sspp.c at 658c139dd9f3f51acd019545febb65f7a7956be2.
++#pragma once
++#include "DpuHw.h"
++namespace pianodpu { namespace cursor {
++struct Target {
++  uint32_t base=0,stride=0,sx=0,sy=0,w=0,h=0;
++  int32_t x=0,y=0;
++  bool operator==(const Target &o)const{return base==o.base&&stride==o.stride&&sx==o.sx&&sy==o.sy&&w==o.w&&h==o.h&&x==o.x&&y==o.y;}
++};
++constexpr uint32_t kRegs[]={0,8,0xc,0x10,0x14,0x24,0x30,0x34,0x38,0x100,0x104,0x108,0x110,0x114,0x118,0x120,0x124,0x128,0x170};
++constexpr unsigned kCount=sizeof(kRegs)/sizeof(kRegs[0]);
++struct State {
++  bool ready=false; unsigned ctl=0; uint32_t active=0,fetch=0,format=0,unpack=0;
++  uint32_t dma[2][kCount]={},lm[4][3]={};
++  uint32_t flushMask()const{return ready?((1u<<13)|(1u<<14)|(1u<<17)|0x3c0):0;}
++  template<class Hw> bool capture(Hw &hw,unsigned control,uint64_t formatPipe) {
++    ctl=control;
++    for(unsigned c=0;c<kCtlCount;++c)
++      if((hw.rd(kMdp+kCtlBase+kCtlStride*c+kCtlPipeActive)|hw.rd(kMdp+kCtlBase+kCtlStride*c+kCtlFetchActive))&0x30) return false;
++    for(unsigned n=0;n<4;++n){
++      const uint64_t b=kMdp+kLmBase+kLmStride*n;
++      if(hw.rd(b+kLmOutSize)!=((kPanelHeight<<16)|(kPanelWidth/4)))return false;
++      if(bool(hw.rd(b+kLmOpMode)&(1u<<31))!=bool(n&1))return false;
++      const uint64_t a=b+lmStage(10);
++      for(unsigned j=0;j<3;++j)lm[n][j]=hw.rd(a+j*4);
++      if(lm[n][1]!=0xc0c0)return false;
++    }
++    const uint64_t c=kMdp+kCtlBase+kCtlStride*ctl;
++    active=hw.rd(c+kCtlPipeActive);fetch=hw.rd(c+kCtlFetchActive);
++    format=hw.rd(formatPipe+kSrcFormat);unpack=hw.rd(formatPipe+kUnpack);
++    for(unsigned n=0;n<2;++n)for(unsigned j=0;j<kCount;++j)dma[n][j]=hw.rd(kMdp+kPipes[8+n].base+kRegs[j]);
++    ready=true;return true;
++  }
++  template<class Hw> void restore(Hw &hw)const {
++    if(!ready)return;
++    for(unsigned n=0;n<2;++n)for(unsigned j=0;j<kCount;++j)hw.wr(kMdp+kPipes[8+n].base+kRegs[j],dma[n][j]);
++    for(unsigned n=0;n<4;++n)for(unsigned j=0;j<3;++j)hw.wr(kMdp+kLmBase+kLmStride*n+lmStage(10)+j*4,lm[n][j]);
++    const uint64_t c=kMdp+kCtlBase+kCtlStride*ctl;
++    hw.wr(c+kCtlPipeActive,active);hw.wr(c+kCtlFetchActive,fetch);
++  }
++  template<class Hw> void program(Hw &hw,const Target &t)const {
++    if(!ready)return;
++    uint32_t mask=0;
++    for(unsigned half=0;half<2;++half){
++      const int64_t origin=int64_t(half)*(kPanelWidth/2);
++      int64_t left=int64_t(t.x)+t.sx,right=left+t.w,top=int64_t(t.y)+t.sy,bottom=top+t.h;
++      if(left<origin)left=origin;if(right>origin+kPanelWidth/2)right=origin+kPanelWidth/2;
++      if(top<0)top=0;if(bottom>kPanelHeight)bottom=kPanelHeight;
++      const bool show=t.base&&right>left&&bottom>top;
++      for(unsigned n=half*2;n<half*2+2;++n){
++        const uint64_t a=kMdp+kLmBase+kLmStride*n+lmStage(10);
++        hw.wr(a,show?0x600:lm[n][0]);
++        hw.wr(a+4,show?(0xc000|uint32_t(4+half)):lm[n][1]);
++        hw.wr(a+8,show?0x03ff0000:lm[n][2]);
++      }
++      if(!show)continue;
++      mask|=1u<<(4+half);
++      const uint64_t b=kMdp+kPipes[8+half].base;
++      const uint32_t size=(uint32_t(bottom-top)<<16)|uint32_t(right-left);
++      hw.wr(b+kSrcSize,size);hw.wr(b+kOutSize,size);
++      hw.wr(b+kSrcXy,(uint32_t(top-t.y)<<16)|uint32_t(left-t.x));
++      hw.wr(b+kOutXy,(uint32_t(top)<<16)|uint32_t(left-origin));
++      hw.wr(b+kSrc0Addr,t.base);hw.wr(b+kYStride0,t.stride);
++      hw.wr(b+kSrcFormat,(format&~(3u<<30))|(1u<<8));hw.wr(b+kUnpack,unpack);
++      hw.wr(b+kOpMode,1u<<31);hw.wr(b+kMultirect,0);
++      for(unsigned c=0;c<3;++c){const uint64_t ext=b+0x100+c*0x10;hw.wr(ext,0);hw.wr(ext+4,0);hw.wr(ext+8,size);}
++    }
++    const uint64_t c=kMdp+kCtlBase+kCtlStride*ctl;
++    hw.wr(c+kCtlPipeActive,active|mask);hw.wr(c+kCtlFetchActive,fetch|mask);
++  }
++};
++}} // namespace pianodpu::cursor
+--- a/package/PianoDpu/DpuFlip.cpp
++++ b/package/PianoDpu/DpuFlip.cpp
+@@ -267,6 +267,8 @@
+ // ------------------------------------------------------------------------------------------------------------- the Hw
+ class KernelHw {
+  public:
++  IOService *scaleOwner = nullptr;  // under the flip transaction lock
++  void clearScaleCapability() { if (scaleOwner) scaleOwner->removeProperty("hardware-scale-api"); }
+   // The MDSS block (0xae00000) and the DPU behind it, one mapping: kMdss .. kMdp + kMdpBytes.
+   uintptr_t mdss = 0;
+   // The apps SMMU: page 0 (IDR0/IDR2) and the DPU bank's page (the only page ever stored to).
+@@ -568,10 +570,9 @@
+ constinit flip::Flipper<KernelHw> gFlipper(gHw);
+ IOLock *volatile gLock;
+ const OSSymbol *volatile gSymbol;
+-volatile bool gServing;            // step 4 ready: requests go to the engine (else refused without the lock)
++bool gStopped;                     // atomic: stop can precede setup of the transaction lock
+ bool gPanelPaused;                 // under gLock: no flips or watch while timing is stopped
+ pianoirq::Waiter gWatch;           // the watch thread's wake-up: a surface came on the panel
+-IOService *gOwner;
+ 
+ // The boot loader's table memory for the walk of a bank it translates (piano-dpu-smmu=3): pages mapped on demand, read only.
+ struct TablePage {
+@@ -598,12 +599,11 @@
+   return uint64_t(rd32(va + uintptr_t(pa & 0xfff))) | uint64_t(rd32(va + uintptr_t(pa & 0xfff) + 4)) << 32;
+ }
+ 
+-void publish(const char *what)
++void publish(IOService *owner, const char *what)
+ {
+-  if (!gOwner) return;
+   OSString *s = OSString::withCString(what);
+   if (s) {
+-    gOwner->setProperty("piano-dpu-b1b", s);
++    owner->setProperty("piano-dpu-b1b", s);
+     s->release();
+   }
+ }
+@@ -621,6 +621,10 @@
+   }
+ 
+   const auto target = gFlipper.current;
++  if (!flip::directSnapshot(target)) {
++    IOLockUnlock(lock);
++    return kIOReturnUnsupported;
++  }
+   const auto state = gFlipper.state;
+   const auto generation = [] { return gFlipper.st.flips + gFlipper.st.reshows + gFlipper.st.toBoot; };
+   const auto sample = [] {
+@@ -639,7 +643,7 @@
+     offset = target.base - smmu::slotIova(unsigned(shown));
+     __atomic_add_fetch(&cookie->references, 1, __ATOMIC_RELAXED);
+   }
+-  const bool boot = flip::sameTarget(target, flip::Target{}) && gFlipper.slots.pending < 0;
++  const bool boot = gFlipper.bootConfirmed();
+   IOLockUnlock(lock);
+   if (!cookie && !boot) return kIOReturnNotReadable;
+ 
+@@ -705,6 +709,7 @@
+   if (IOLock *lock = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE)) {
+     IOLockLock(lock);
+     gPanelPaused = paused;
++    if (!paused) gFlipper.invalidateCleanEpochs();
+     IOLockUnlock(lock);
+     gWatch.kick();
+   }
+@@ -716,30 +721,25 @@
+   if (!name || !ours || !name->isEqualTo(ours)) return false;
+   PianoDpuFlipRequest *r = static_cast<PianoDpuFlipRequest *>(request);
+   *result = kIOReturnSuccess;
+-  if (!r || r->size < sizeof(PianoDpuFlipRequest) || r->version != kPianoDpuFlipVersion) {
+-    if (r && r->size >= 4 * sizeof(uint32_t)) r->result = kPianoDpuFlipVersionMismatch;
++  if (!r || !pianoDpuFlipRequestValid(*r)) {
++    if (r && pianoDpuFlipResultFits(r->size)) r->result = kPianoDpuFlipVersionMismatch;
+     *result = kIOReturnBadArgument;
+     return true;
+   }
+-  if (!__atomic_load_n(&gServing, __ATOMIC_ACQUIRE)) {   // not serving: nothing on the panel but the boot framebuffer
+-    r->result = r->surface ? kPianoDpuFlipOff : kPianoDpuFlipShown;
+-    r->latchUs = r->workUs = 0;
+-    return true;
+-  }
+   IOLock *lock = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE);
+   IOLockLock(lock);
+-  if (gPanelPaused) {
++  if (gPanelPaused && gFlipper.state == flip::State::ready) {
+     r->result = kPianoDpuFlipPaused;
+-    r->latchUs = r->workUs = 0;
++    r->latched = r->latchUs = r->workUs = 0;
+     IOLockUnlock(lock);
+     return true;
+   }
+-  const bool before = gFlipper.watching();
++  const bool wasReady = gFlipper.state == flip::State::ready, before = gFlipper.watching();
+   gFlipper.request(*r, reinterpret_cast<uintptr_t>(handoff) == kPianoDpuFlipProducerComplete);
+   const bool after = gFlipper.watching();
+-  if (gFlipper.state != flip::State::ready) __atomic_store_n(&gServing, false, __ATOMIC_RELEASE);
++  const bool failed = wasReady && gFlipper.state == flip::State::failed;
+   IOLockUnlock(lock);
+-  if (after && !before) gWatch.kick();
++  if (failed || (after && !before)) gWatch.kick();
+   return true;
+ }
+ 
+@@ -798,7 +798,7 @@
+ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t smmuLevel)
+ {
+   using pianoirq::bootArg;
+-  gOwner = owner;
++  if (__atomic_load_n(&gStopped, __ATOMIC_ACQUIRE)) return;
+   flip::Config &cfg = gFlipper.cfg;
+   cfg.level = bootArg("piano-dpu-flip", 1);
+   if (cfg.level < 1) cfg.level = 1;
+@@ -832,7 +832,7 @@
+   IOMemoryMap *mdss = mapIo(kMdss, kMdp + kMdpBytes - kMdss);
+   if (!mdss) {
+     stage(-6, "B1b: the MDSS/DPU block does not map");
+-    publish("failed: no mapping");
++    publish(owner, "failed: no mapping");
+     return;
+   }
+   gHw.mdss = uintptr_t(mdss->getVirtualAddress());
+@@ -847,7 +847,7 @@
+     IOMemoryMap *pb = gHw.bankOff + 0x1000 <= kSmmuBytes ? mapIo(kSmmu + gHw.bankOff, 0x1000) : nullptr;
+     if (!p0 || !pb) {
+       stage(-6, "B1b: the SMMU's page 0 or the DPU bank's page does not map");
+-      publish("failed: SMMU pages");
++      publish(owner, "failed: SMMU pages");
+       return;
+     }
+     gHw.smmu0 = uintptr_t(p0->getVirtualAddress());
+@@ -868,10 +868,9 @@
+   const OSSymbol *symbol = OSSymbol::withCStringNoCopy(kPianoDpuFlipFunction);
+   if (!lock || !symbol) {
+     stage(-6, "B1b: no lock");
+-    publish("failed: no lock");
++    publish(owner, "failed: no lock");
+     return;
+   }
+-  __atomic_store_n(&gSymbol, symbol, __ATOMIC_RELEASE);
+   if (cfg.cleanSkip) {
+     registerCleanSkipSysctl();
+     note("piano-dpu-clean-skip=1: strict WC policy; machdep.piano_dpu_clean_skip selects the full-clean control");
+@@ -882,22 +881,33 @@
+            : cfg.level == 3 ? "B1b step 3: the DPU's SMMU bank in place and a test pattern"
+                             : "B1b step 4: the DPU's SMMU bank in place and flips for NativeGopDisplay");
+   IOLockLock(lock);
++  if (__atomic_load_n(&gStopped, __ATOMIC_ACQUIRE)) {
++    IOLockUnlock(lock);
++    symbol->release();
++    return;
++  }
++  gHw.scaleOwner = owner;
+   const bool ok = gFlipper.ladder(s, m, identity);
+   const bool ready = gFlipper.state == flip::State::ready;
+-  IOLockUnlock(lock);
++  const bool boot = gFlipper.bootConfirmed();
++  // Only publish the capability once the probe and flip ladder have completed.
++  __atomic_store_n(&gSymbol, symbol, __ATOMIC_RELEASE);
++  if (gFlipper.scaleAvailable() && !__atomic_load_n(&gStopped, __ATOMIC_ACQUIRE))
++    owner->setProperty("hardware-scale-api", uint64_t(kPianoDpuFlipVersion), 32);
+   note("B1b: %llu DPU stores, %llu SMMU stores (all to bank page %#x), %llu refused stores", (unsigned long long)gHw.stores,
+        (unsigned long long)gHw.smmuStores, gHw.bankOff, (unsigned long long)gHw.refusedStores);
+   char what[160];
+   snprintf(what, sizeof what, "step %u %s%s%s", cfg.level, ok ? (ready ? "serving" : "passed") : "failed", gFlipper.failure ? ": " : "",
+            gFlipper.failure ? gFlipper.failure : "");
+-  publish(what);
++  publish(owner, what);
+   if (!ok) {
+-    stage(-7, "B1b: a step failed (the lines above say which); the boot framebuffer stays");
++    stage(-7, boot ? "B1b: a step failed; boot framebuffer active" : "B1b: a step failed; boot latch unconfirmed");
++    IOLockUnlock(lock);
+     return;
+   }
+   stage(8, ready ? "B1b: serving" : "B1b: done");
++  IOLockUnlock(lock);
+   if (!ready) return;
+-  __atomic_store_n(&gServing, true, __ATOMIC_RELEASE);
+   // The watch: every piano-dpu-watch s while a surface is on the panel, else asleep until one is (an idle desktop on the boot
+   // framebuffer wakes nothing here).
+   for (;;) {
+@@ -906,19 +916,35 @@
+     if (!gPanelPaused) gFlipper.watch();
+     const bool watching = !gPanelPaused && gFlipper.watching();
+     const bool failed = gFlipper.state == flip::State::failed;
+-    if (failed) __atomic_store_n(&gServing, false, __ATOMIC_RELEASE);
+-    IOLockUnlock(lock);
+     if (failed) {
+-      IOLockLock(lock);
+       gFlipper.summary(true);
++      snprintf(what, sizeof what, "off for the boot (%s): %s",
++               gFlipper.bootConfirmed() ? "boot framebuffer" : "boot latch unconfirmed",
++               gFlipper.failure ? gFlipper.failure : "?");
++      publish(owner, what);
++      stage(-8, what);
+       IOLockUnlock(lock);
+-      snprintf(what, sizeof what, "off for the boot: %s", gFlipper.failure ? gFlipper.failure : "?");
+-      publish(what);
+-      stage(-8, "B1b: off for the boot (copies); the revert lines above say why");
+       return;
+     }
++    IOLockUnlock(lock);
+     gWatch.wait(seen, watching ? cfg.watchS * 1000 : 3600u * 1000);
+   }
+ }
+ 
++void flipStop(IOService *owner)
++{
++  __atomic_store_n(&gStopped, true, __ATOMIC_RELEASE);
++  if (IOLock *lock = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE)) {
++    IOLockLock(lock);
++    if (gFlipper.state == flip::State::ready) {
++      if (gPanelPaused) gFlipper.fail("service stopped with panel timing paused");
++      else gFlipper.revert("service stopped");
++    }
++    gHw.scaleOwner = nullptr;
++    IOLockUnlock(lock);
++    gWatch.kick();
++  }
++  owner->removeProperty("hardware-scale-api");
++}
++
+ }  // namespace pianodpu
+--- a/package/PianoDpu/DpuFlip.h
++++ b/package/PianoDpu/DpuFlip.h
+@@ -24,9 +24,10 @@
+ //   void surfaceRelease(void *cookie)
+ //   bool testBuffer(uint64_t *pages, unsigned max, unsigned *count, void **cookie)   level 3's 3200x2136 pattern, drawn and cleaned
+ //   void note(const char *fmt, ...)                 one "PianoDpu: ..." line
++//   void clearScaleCapability()                    withdraw the runtime IOService marker
+ // Every entry point is called with the caller's lock held (one flip at a time).
+ //
+-// Safety (any one of them puts the boot framebuffer back and turns flips off for the boot; the caller copies from then on): a latch
++// Safety (turn flips off and attempt to put the boot framebuffer back): a latch
+ // that does not come within piano-dpu-latch ms, an SMMU fault (FSR) seen at a latch or by the watch, an underrun (TOP INTR 26/28)
+ // seen at a latch or by the watch. The revert points the pipes at the boot framebuffer and waits for that latch; only once it
+ // latched is the translation put back as found and the surfaces let go (with a pipe that may still fetch a window, the window and its
+@@ -42,6 +43,8 @@
+ #include "DpuClean.h"
+ #include "DpuSmmu.h"
+ #include "DpuCadence.h"
++#include "DpuScale.h"
++#include "DpuCursor.h"
+ #include "PianoDpuFlipClient.h"
+ 
+ namespace pianodpu {
+@@ -141,12 +144,26 @@
+ struct Target {
+   uint32_t base = uint32_t(kSplash), stride = kSplashStride;
+   bool surface = false;       // not the boot framebuffer (the alpha bit cleared when the path has one)
++  uint32_t sourceX=0, sourceY=0, sourceWidth=kPanelWidth, sourceHeight=kPanelHeight;
++  cursor::Target cursor{};
+ };
+ constexpr uint32_t rectAddress(uint32_t offset, const Target &t)
+ {
+   return t.base + (offset / kSplashStride) * t.stride + offset % kSplashStride;
+ }
+-inline bool sameTarget(const Target &a, const Target &b) { return a.base == b.base && a.stride == b.stride && a.surface == b.surface; }
++inline bool sameTarget(const Target &a, const Target &b) { return a.base == b.base && a.stride == b.stride && a.surface == b.surface && a.sourceX==b.sourceX && a.sourceY==b.sourceY && a.sourceWidth==b.sourceWidth && a.sourceHeight==b.sourceHeight && a.cursor==b.cursor; }
++inline bool sameGeometry(const Target &a, const Target &b)
++{
++  return a.surface == b.surface && a.sourceX == b.sourceX && a.sourceY == b.sourceY &&
++         a.sourceWidth == b.sourceWidth && a.sourceHeight == b.sourceHeight;
++}
++// The diagnostic callback has no scaler/cursor composition contract. Refuse
++// those targets rather than returning a cropped raw surface as a panel image.
++inline bool directSnapshot(const Target &t)
++{
++  return !t.surface || (t.sourceX == 0 && t.sourceY == 0 && t.sourceWidth == kPanelWidth &&
++                        t.sourceHeight == kPanelHeight && !t.cursor.base);
++}
+ 
+ // The surface rules (the 'BGRA' requests NativeGopDisplay sends). Rows and offsets in multiples of 64 bytes is this driver's policy,
+ // not a measured DPU limit: the boot framebuffer's 12800 and msm's buffers on this DPU (32-pixel aligned pitch, 128 bytes) satisfy
+@@ -160,14 +177,19 @@
+ inline Need checkSurface(const PianoDpuFlipRequest &r)
+ {
+   Need n;
+-  if (r.size < sizeof(PianoDpuFlipRequest) || r.version != kPianoDpuFlipVersion) n.result = kPianoDpuFlipVersionMismatch;
+-  else if (r.format != kFourccBgra) n.result = kPianoDpuFlipFormat;
++  if (!pianoDpuFlipRequestValid(r)) {
++    n.result = kPianoDpuFlipVersionMismatch;
++    return n;
++  }
++  const uint32_t w=r.sourceWidth ? r.sourceWidth : kPanelWidth, h=r.sourceHeight ? r.sourceHeight : kPanelHeight;
++  if (r.format != kFourccBgra) n.result = kPianoDpuFlipFormat;
+   else if (r.planes > 1) n.result = kPianoDpuFlipPlanes;
+-  else if (r.width < kPanelWidth || r.height < kPanelHeight) n.result = kPianoDpuFlipSize;
+-  else if (r.rowBytes > 0xffff || r.rowBytes < uint64_t(kPanelWidth) * 4 || r.rowBytes % kRowAlign) n.result = kPianoDpuFlipStride;
++  else if (w>8192 || h>8192 || !scale::roiFits(r.sourceX,r.sourceY,w,h) ||
++           uint64_t(r.sourceX)+w>r.width || uint64_t(r.sourceY)+h>r.height) n.result = kPianoDpuFlipSize;
++  else if (r.rowBytes > 0xffff || r.width > r.rowBytes / 4 || r.rowBytes % kRowAlign) n.result = kPianoDpuFlipStride;
+   else if (r.offset % kRowAlign) n.result = kPianoDpuFlipAlign;
+   if (n.result != kPianoDpuFlipShown) return n;
+-  n.bytes = (uint64_t(kPanelHeight) - 1) * r.rowBytes + uint64_t(kPanelWidth) * 4;
++  n.bytes = (uint64_t(r.sourceY) + h - 1) * r.rowBytes + (uint64_t(r.sourceX)+w) * 4;
+   if (r.offset > smmu::kSlotBytes || r.offset + n.bytes + 4096 > smmu::kSlotBytes - smmu::kGuardPages * 4096ull)
+     n.result = kPianoDpuFlipSize;
+   return n;
+@@ -240,6 +262,7 @@
+   uint64_t flips = 0, reshows = 0, toBoot = 0, maps = 0, evictions = 0, cleans = 0, uncleaned = 0;
+   uint64_t latchUs = 0, latchMaxUs = 0, mapUs = 0, cleanUs = 0, workUs = 0, copyUs = 0;
+   uint64_t refused[kPianoDpuFlipResults] = {};
++  uint64_t cursorRefusals = 0;
+   uint64_t windowStartUs = 0, windowFlips = 0, windowRefused = 0;
+   uint64_t cleanSkips = 0, cleanInits = 0, cleanFailures = 0, aliasFailures = 0, cleanCheckUs = 0;
+   uint64_t cleanFull = 0, cleanPolicyWrites = 0, cleanUnderruns = 0;
+@@ -287,7 +310,16 @@
+   smmu::Tables tables;
+   smmu::Slots slots;
+   uint64_t guardPa = 0;
++  cursor::State cursorState;
++  int cursorSlot=-1;
++  scale::Saved scaling[4];
++  bool scaleReady=false;
++  bool scaleAvailable() const { return state == State::ready && scaleReady; }
+   Target current;             // what the pipes fetch (latched)
++  bool scanoutUncertain = false; // a flush timed out and no subsequent latch confirmed the target
++  bool bootConfirmed() const { return !scanoutUncertain && sameTarget(current, Target{}) && slots.pending < 0; }
++  Target programmed;          // shadow register state, including a flush that has not latched
++  bool programmedValid = false;
+   uint32_t intrEn = 0;        // TOP INTR_EN as this driver keeps it
+   uint32_t baseEn = 0;        // bits enabled whenever we run (the underruns, when their status does not latch by itself)
+   bool rawLatch = true;       // TOP INTR_STATUS latches the vsync with its enable off
+@@ -303,6 +335,7 @@
+   void invalidateCleanEpochs()
+   {
+     for (auto &epoch : cleanEpochs) epoch = {};
++    programmedValid = false; // timing/power discontinuities also invalidate register assumptions
+   }
+ 
+   // --------------------------------------------------------------------------------------------- the interrupt enables
+@@ -340,9 +373,15 @@
+   // ------------------------------------------------------------------------------------------------- program and latch
+   void program(const Target &t)
+   {
++    const bool geometryChanged = !programmedValid || !sameGeometry(programmed, t);
+     for (unsigned i = 0; i < path.count; ++i) {
+       const PipeState &ps = path.pipe[i];
+       const uint64_t b = kMdp + kPipes[ps.pipe].base;
++      if (scaleReady && geometryChanged) {
++        const bool resized=t.surface && (t.sourceWidth!=kPanelWidth || t.sourceHeight!=kPanelHeight || t.sourceX || t.sourceY);
++        if(resized) scale::program(hw,b,scaling[i],t.sourceWidth,t.sourceHeight,kPanelWidth,kPanelHeight,t.sourceX,t.sourceY);
++        else scale::restore(hw,b,scaling[i]);
++      }
+       hw.wr(b + kSrc0Addr, rectAddress(ps.offset[0], t));
+       if (ps.multirect) hw.wr(b + kSrc1Addr, rectAddress(ps.offset[1], t));
+       hw.wr(b + kYStride0, ps.multirect ? t.stride << 16 | t.stride : (ps.ystride0 & 0xffff0000u) | t.stride);
+@@ -350,6 +389,13 @@
+       hw.wr(b + kSrcFormat, ps.format[0] & ~clear);
+       if (ps.multirect) hw.wr(b + kSrcFormatRec1, ps.format[1] & ~clear);
+     }
++    if (cursorState.ready && (!programmedValid || programmed.surface != t.surface || !(programmed.cursor == t.cursor))) {
++      if (t.surface) cursorState.program(hw, t.cursor);
++      else cursorState.restore(hw);
++    }
++    // Follow staged values, not current: rollback must restore a failed flush too.
++    programmed = t;
++    programmedValid = true;
+     hw.barrier();
+     hw.wr(path.flushPa(), path.flushMask);
+     hw.barrier();
+@@ -386,6 +432,7 @@
+     program(t);
+     const Latch l = waitLatch();
+     vsyncOff();
++    scanoutUncertain = !l.ok;
+     if (l.ok) current = t;
+     return l;
+   }
+@@ -396,11 +443,22 @@
+   // baseline, the frame counter. True when the path can be flipped.
+   bool setup(const Survey &s)
+   {
++    programmedValid = false;
+     path = flipPath(s, cfg.flush);
+     if (!path.ok) {
+       hw.note("B1b: not flippable: %s", path.why);
+       return false;
+     }
++    scaleReady=path.count==4;
++    for(unsigned i=0;i<path.count && scaleReady;++i) {
++      const PipeState &ps=path.pipe[i];
++      scaleReady=kPipes[ps.pipe].vig && !ps.multirect && !ps.offset[0] &&
++        scale::capture(hw,kMdp+kPipes[ps.pipe].base,scaling[i],kPanelWidth,kPanelHeight);
++    }
++    if(scaleReady)cursorState.capture(hw,unsigned(path.ctl),kMdp+kPipes[path.pipe[0].pipe].base);
++    path.flushMask|=cursorState.flushMask();
++    hw.note("DPU cursor: %s",cursorState.ready?"DMA4/DMA5 ready":"unavailable");
++    hw.note("QSEED full-panel scaling: %s",scaleReady?"ready":"unsupported boot geometry");
+     foundIntrEn = hw.rd(kMdp + kTopIntrEn);
+     writeEn(0);
+     hw.wr(kMdp + kTopIntrClear, 0xffffffffu);
+@@ -592,6 +650,7 @@
+       return false;
+     }
+     slots.shown = -1;
++    cursorSlot=-1;slots.pinned=0;
+     unmap(0);
+     slots.clear(0);
+     hw.surfaceRelease(cookie);
+@@ -665,6 +724,33 @@
+     summary(false);
+     return why;
+   }
++  int prepareCursor(PianoDpuFlipRequest &r,uint32_t &result)
++  {
++    const Need need = checkSurface(r);
++    result = need.result;
++    if (result != kPianoDpuFlipShown) return -1;
++    if (!cursorState.ready || !r.sourceWidth || !r.sourceHeight || r.sourceWidth > 256 || r.sourceHeight > 256) {
++      result = kPianoDpuFlipSize;
++      return -1;
++    }
++    const uint64_t bytes = need.bytes;
++    const uint64_t length=hw.surfaceLength(r);
++    if(r.offset>length || bytes>length-r.offset || length>uint64_t(smmu::kSlotPages-smmu::kGuardPages)*4096){result=kPianoDpuFlipSize;return -1;}
++    int s=slots.find(r.surface,r.memory);
++    if(s<0){
++      s=slots.victim();if(s<0){result=kPianoDpuFlipSlots;return -1;}
++      if(slots.slot[s].key)evict(unsigned(s));
++      unsigned count=0;void *cookie=nullptr;const char *why="?";
++      if(!hw.surfaceMap(r,pages,smmu::kSlotPages-smmu::kGuardPages,&count,&cookie,&why)){result=kPianoDpuFlipMemory;return -1;}
++      if(uint64_t(count)*4096<r.offset+bytes || !mapPages(unsigned(s),count,&why)){
++        hw.surfaceRelease(cookie);result=kPianoDpuFlipMemory;return -1;
++      }
++      slots.take(unsigned(s),r.surface,r.memory,cookie,count);backingBytes[s]=length;cleanEpochs[s]={};++st.maps;
++    }
++    if(length!=backingBytes[s] || !hw.surfaceCleanPhysical(tables.slotL3(unsigned(s)),r.offset,bytes)){result=kPianoDpuFlipClean;return -1;}
++    return s;
++  }
++
+   uint32_t flipSurface(PianoDpuFlipRequest &r, bool producerComplete = false)
+   {
+     const uint64_t t0 = hw.nowUs();
+@@ -672,10 +758,28 @@
+     if (state != State::ready) return refuse(r, kPianoDpuFlipOff);
+     const Need need = checkSurface(r);
+     if (need.result != kPianoDpuFlipShown) return refuse(r, need.result);
++    const uint32_t sw=r.sourceWidth?r.sourceWidth:kPanelWidth, sh=r.sourceHeight?r.sourceHeight:kPanelHeight;
++    const bool scaled = sw!=kPanelWidth || sh!=kPanelHeight || r.sourceX || r.sourceY;
++    if(scaled) {
++      if(!scaleReady) return refuse(r,kPianoDpuFlipSize);
++      for(unsigned i=0;i<path.count;++i)
++        if(!scale::supported(scaling[i],sw,sh,kPanelWidth,kPanelHeight,r.sourceX,r.sourceY)) return refuse(r,kPianoDpuFlipSize);
++    }
++    if (r.cursor && !pianoDpuFlipRequestValid(*r.cursor)) return refuse(r, kPianoDpuFlipVersionMismatch);
++    slots.pinned=cursorSlot<0?0:1u<<cursorSlot;
+     if (cfg.cleanSkip)
+       for (unsigned i = 0; i < smmu::kSlots; ++i)
+         if (slots.slot[i].key == r.surface && slots.slot[i].key2 != r.memory) cleanEpochs[i] = {};
+     int s = slots.find(r.surface, r.memory);
++    const uint64_t length = hw.surfaceLength(r);
++    const bool spanFits = r.offset <= length && need.bytes <= length - r.offset;
++    if (s >= 0 && (length != backingBytes[s] || !spanFits)) {
++      cleanEpochs[s] = {};
++      if (cfg.cleanSkip) ++st.cleanReasons[unsigned(CleanReason::backing)];
++      return refuse(r, kPianoDpuFlipSize);
++    }
++    if (!spanFits || length > uint64_t(smmu::kSlotPages - smmu::kGuardPages) * 4096)
++      return refuse(r, kPianoDpuFlipSize);
+     uint64_t mapUs = 0;
+     bool mapped = false;
+     CleanPages before{};
+@@ -683,9 +787,6 @@
+       s = slots.victim();
+       if (s < 0) return refuse(r, kPianoDpuFlipSlots);
+       if (slots.slot[s].key) evict(unsigned(s));
+-      const uint64_t length = hw.surfaceLength(r);
+-      if (r.offset + need.bytes > length || length > uint64_t(smmu::kSlotPages - smmu::kGuardPages) * 4096)
+-        return refuse(r, kPianoDpuFlipSize);
+       unsigned count = 0;
+       void *cookie = nullptr;
+       const char *why = "?";
+@@ -718,11 +819,6 @@
+     const uint64_t c0 = hw.nowUs();
+     auto action = CleanEpoch::Action::refused;
+     if (cfg.cleanSkip) {
+-      if (hw.surfaceLength(r) != backingBytes[s] || r.offset + need.bytes > backingBytes[s]) {
+-        cleanEpochs[s] = {};
+-        ++st.cleanReasons[unsigned(CleanReason::backing)];
+-        return refuse(r, kPianoDpuFlipSize);
+-      }
+       action = cleanForFlip(unsigned(s), r, need.bytes, producerComplete, mapped ? &before : nullptr);
+       if (action == CleanEpoch::Action::refused) return refuse(r, kPianoDpuFlipClean);
+     } else if (cfg.clean) {
+@@ -735,9 +831,30 @@
+         if (!st.uncleaned++) hw.note("flip: no cacheable alias of a surface to clean the caches with: flipped without (piano-dpu-clean=2 copies instead)");
+       }
+     }
++    int nextCursor = -1;
++    cursor::Target ct;
++    if (r.cursor && r.cursor->surface) {
++      const auto &c = *r.cursor;
++      // Reserve the desktop first. A cursor allocation may only evict another window.
++      const unsigned pinned = slots.pinned;
++      slots.pinned |= 1u << s;
++      uint32_t cr = 0;
++      nextCursor = prepareCursor(*r.cursor, cr);
++      slots.pinned = pinned;
++      if (nextCursor < 0) {
++        const uint64_t count = ++st.cursorRefusals;
++        if ((count & (count - 1)) == 0)
++          hw.note("flip: hardware cursor refused (%s), %llu total", pianoDpuFlipResultName(cr), (unsigned long long)count);
++        if (!scaled) return refuse(r, cr); // native frames can still compose the cursor into the boot buffer
++      } else {
++        slots.pinned |= 1u << nextCursor;
++        ct = {smmu::slotIova(unsigned(nextCursor)) + uint32_t(c.offset), uint32_t(c.rowBytes),
++              c.sourceX, c.sourceY, c.sourceWidth, c.sourceHeight, r.cursorX, r.cursorY};
++      }
++    }
+     const uint64_t cleanUs = hw.nowUs() - c0;
+-    const Target t{smmu::slotIova(unsigned(s)) + uint32_t(r.offset), uint32_t(r.rowBytes), true};
+-    if (s == slots.shown && (!cfg.cleanSkip || sameTarget(current, t))) {
++    const Target t{smmu::slotIova(unsigned(s)) + uint32_t(r.offset), uint32_t(r.rowBytes), true,r.sourceX,r.sourceY,sw,sh,ct};
++    if (s == slots.shown && sameTarget(current, t) && programmedValid && sameTarget(programmed, t)) {
+       ++st.reshows;
+       if (cfg.cleanSkip) st.recordCleanShown(action);
+       if (cfg.cadenceS) ++cad.reshows;
+@@ -770,6 +887,7 @@
+       return refuse(r, kPianoDpuFlipUnderrun);
+     }
+     slots.shown = s;
++    cursorSlot=nextCursor;slots.pinned=cursorSlot<0?0:1u<<cursorSlot;
+     slots.pending = -1;
+     r.latched = 1;
+     const uint64_t work = p0 - t0;   // map + clean: the CPU's part (the latch is a wait)
+@@ -796,7 +914,7 @@
+   {
+     r.result = kPianoDpuFlipShown;
+     r.latchUs = r.workUs = 0;
+-    if (sameTarget(current, Target{}) && slots.pending < 0) return r.result;
++    if (bootConfirmed()) return r.result;
+     if (state != State::ready) return r.result = kPianoDpuFlipOff;
+     const Latch l = flushTo(Target{});
+     r.latchUs = l.us;
+@@ -806,13 +924,17 @@
+       return r.result;
+     }
+     slots.shown = -1;
++    cursorSlot=-1;slots.pinned=0;
+     r.latched = 1;
+     ++st.toBoot;
+     return r.result;
+   }
+   uint32_t request(PianoDpuFlipRequest &r, bool producerComplete = false)
+   {
+-    if (r.size < sizeof(PianoDpuFlipRequest) || r.version != kPianoDpuFlipVersion) return r.result = kPianoDpuFlipVersionMismatch;
++    if (!pianoDpuFlipRequestValid(r)) {
++      if (pianoDpuFlipResultFits(r.size)) r.result = kPianoDpuFlipVersionMismatch;
++      return kPianoDpuFlipVersionMismatch;
++    }
+     r.latched = 0;
+     return r.surface ? flipSurface(r, producerComplete) : toBoot(r);
+   }
+@@ -912,18 +1034,20 @@
+             (unsigned long long)st.refused[kPianoDpuFlipOff], (unsigned long long)(st.flips + st.reshows), (unsigned long long)(saved / 1000),
+             (unsigned long long)(st.flips + st.reshows ? st.copyUs / (st.flips + st.reshows) : 0), (unsigned long long)(st.workUs / 1000),
+             (unsigned long long)hw.irqCount(), hw.irqLive() ? "live" : "polled",
+-            state == State::ready ? "serving" : state == State::failed ? "off for the boot (copies)" : "not serving");
++            state == State::ready ? "serving" : bootConfirmed() ? "not serving (boot framebuffer)" : "not serving (boot latch unconfirmed)");
+     st.formatClean([&](auto... args) { hw.note(args...); });
+     st.windowStartUs = now;
+     st.windowFlips = st.windowRefused = 0;
+   }
+ 
+   // ------------------------------------------------------------------------------------------------------- the safety
+-  // No flip from now on (nothing on the panel to undo).
++  // Stop accepting flips before any attempt to restore the boot framebuffer.
+   void fail(const char *why)
+   {
++    const bool hadScaling = scaleAvailable();
+     if (state != State::failed) hw.note("B1b off for the boot: %s", why);
+     state = State::failed;
++    if (hadScaling) hw.clearScaleCapability();
+     failure = why;
+   }
+   // The boot framebuffer back, then (once latched) the translation as found and the surfaces let go; flips off for the boot.
+@@ -937,6 +1061,7 @@
+       return;
+     }
+     slots.shown = slots.pending = -1;
++    cursorSlot=-1;slots.pinned=0;
+     const bool restored = smmuStop("revert");
+     for (unsigned i = 0; i < smmu::kSlots; ++i) {
+       if (!slots.slot[i].key) continue;
+--- a/package/PianoDpu/DpuFlipKernel.h
++++ b/package/PianoDpu/DpuFlipKernel.h
+@@ -18,6 +18,7 @@
+ // (smmuLevel: piano-dpu-smmu, 3 lets a bank the boot loader translates be walked and taken over). Step 4 does not return while
+ // it serves: the thread then watches the surface on the panel (piano-dpu-watch) and logs the summaries.
+ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t smmuLevel);
++void flipStop(IOService *owner);
+ 
+ // PianoDpu::callPlatformFunction: true when name is "PianoDpuFlip" (PianoDpuFlipClient.h), with *result set.
+ bool flipFunction(const OSSymbol *name, void *request, void *handoff, IOReturn *result);
+--- a/package/PianoDpu/DpuScale.h
++++ b/package/PianoDpu/DpuScale.h
+@@ -0,0 +1,70 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// QSEED register facts: Linux msm/dpu1 at 658c139dd9f3f51acd019545febb65f7a7956be2,
++// dpu_hw_util.c, dpu_hw_sspp.c and catalog/dpu_12_0_sm8750.h. Independent implementation.
++#pragma once
++#include <stdint.h>
++namespace pianodpu { namespace scale {
++constexpr uint32_t kUnit = 1u << 21;
++inline bool roiFits(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
++  return uint64_t(x) + w <= 0xffff && uint64_t(y) + h <= 0xffff;
++}
++struct Axis { uint32_t first=0, count=0, step=0, phase=0; };
++// One global phase progression shared by all source-split pipes: no rounding seam.
++inline bool axis(uint32_t source, uint32_t panel, uint32_t begin, uint32_t count, Axis &a) {
++  if (!source || !panel || !count || begin>=panel || count>panel-begin || source>8192) return false;
++  a.step=uint32_t((uint64_t(source)<<21)/panel);
++  const uint64_t phase=uint64_t(begin)*a.step;
++  a.first=uint32_t(phase>>21); a.phase=uint32_t(phase&(kUnit-1));
++  const uint32_t needed=uint32_t((uint64_t(a.phase)+uint64_t(count-1)*a.step)>>21)+2;
++  a.count=needed<source-a.first ? needed : source-a.first;
++  return a.step && a.step<=0xffffff && a.count;
++}
++// Only these registers are changed. The exact boot state is restored, including
++// previously disabled scaler configuration. Never touch version or coefficient RAM.
++constexpr uint32_t kRegs[]={0x000,0x008,0x038,0x100,0x104,0x108,0x110,0x114,0x118,0x120,0x124,0x128,
++  0xa04,0xa10,0xa14,0xa18,0xa1c,0xa20,0xa40,0xa44,0xa48,0xa90,0xa94,0xa98,0xa9c};
++constexpr unsigned kCount=sizeof(kRegs)/sizeof(kRegs[0]);
++struct Saved { uint32_t value[kCount]={}; uint32_t x=0,y=0,w=0,h=0; bool valid=false; };
++template<class Hw> bool capture(Hw &hw, uint64_t b, Saved &s, uint32_t panelW,uint32_t panelH) {
++  if (hw.rd(b+0xa00)!=0x3004) return false;
++  for(unsigned i=0;i<kCount;++i) s.value[i]=hw.rd(b+kRegs[i]);
++  const uint32_t src=s.value[0], xy=s.value[1], out=hw.rd(b+0xc);
++  s.x=xy&0xffff; s.y=xy>>16; s.w=src&0xffff; s.h=src>>16;
++  s.valid=s.w && s.h && src==out && s.x+s.w<=panelW && s.y+s.h<=panelH && !(s.value[12]&1);
++  return s.valid;
++}
++template<class Hw> void restore(Hw &hw,uint64_t b,const Saved &s) {
++  if(!s.valid) return;
++  for(unsigned i=0;i<kCount;++i) hw.wr(b+kRegs[i],s.value[i]);
++}
++inline bool axes(const Saved &s, uint32_t sw, uint32_t sh, uint32_t pw, uint32_t ph,
++                 uint32_t sx, uint32_t sy, Axis &x, Axis &y) {
++  return s.valid && roiFits(sx, sy, sw, sh) &&
++         axis(sw,pw,s.x,s.w,x) && axis(sh,ph,s.y,s.h,y) &&
++         roiFits(sx, sy, x.first, y.first);
++}
++inline bool supported(const Saved &s,uint32_t sw,uint32_t sh,uint32_t pw,uint32_t ph,uint32_t sx,uint32_t sy) {
++  Axis x,y;
++  return axes(s,sw,sh,pw,ph,sx,sy,x,y);
++}
++template<class Hw> bool program(Hw &hw,uint64_t b,const Saved &s,uint32_t sw,uint32_t sh,
++                               uint32_t pw,uint32_t ph,uint32_t sx,uint32_t sy) {
++  Axis x,y;
++  if(!axes(s,sw,sh,pw,ph,sx,sy,x,y)) return false;
++  const uint32_t size=(y.count<<16)|x.count;
++  hw.wr(b+0x000,size); hw.wr(b+0x008,((sy+y.first)<<16)|(sx+x.first));
++  hw.wr(b+0x038,s.value[2]|(1u<<31)); // explicit pixel-extension region
++  for(unsigned c=0;c<3;++c) {
++    const uint32_t ext=0x100+c*0x10;
++    hw.wr(b+ext,0); hw.wr(b+ext+4,0); hw.wr(b+ext+8,size);
++  }
++  hw.wr(b+0xa10,x.step); hw.wr(b+0xa14,y.step);
++  hw.wr(b+0xa18,x.step); hw.wr(b+0xa1c,y.step);
++  hw.wr(b+0xa20,0x02040204); // QSEED4 preload H=4,V=2
++  hw.wr(b+0xa40,size); hw.wr(b+0xa44,size); hw.wr(b+0xa48,(s.h<<16)|s.w);
++  hw.wr(b+0xa90,x.phase); hw.wr(b+0xa94,y.phase);
++  hw.wr(b+0xa98,x.phase); hw.wr(b+0xa9c,y.phase);
++  hw.wr(b+0xa04,0x80034001); // RGB8, bilinear, blend, scaler enabled; base is opaque
++  return true;
++}
++}} // namespace pianodpu::scale
+--- a/package/PianoDpu/DpuSmmu.h
++++ b/package/PianoDpu/DpuSmmu.h
+@@ -8,8 +8,8 @@
+ // The table (4 KiB granule, 32-bit input, the walk starts at level 1):
+ //   L1[0] -> L2 for 0-1 GiB; L1[1] invalid; L1[2], L1[3] = 1 GiB identity blocks for 0x80000000-0xffffffff, read-write (what the
+ //   bank passed through untranslated before: the boot framebuffer at 0xfc800000 keeps scanning through the switch, and the rest of
+-//   DDR below 4 GiB stays reachable as before); L2[128 + k] -> L3 table k for the surface windows: kSlots slots of 32 MiB at IOVA
+-//   0x10000000 + 32 MiB * n (one 3200x2136 surface is 6675 pages of 4 KiB), mapped read-only (the DPU only reads a surface), each
++//   DDR below 4 GiB stays reachable as before); L2[128 + k] -> L3 table k for the surface windows: kSlots slots of 64 MiB at IOVA
++//   0x10000000 + 64 MiB * n (one 3200x2136 surface is 6675 pages of 4 KiB), mapped read-only (the DPU only reads a surface), each
+ //   followed by a guard of 4 pages on a zeroed scratch page (a fetch burst past the last row reads zeros instead of faulting).
+ // Format: chosen at run time from what the bank is (CBAR type 1: stage 1, stage 2 bypass, AArch64 descriptors with CBA2R VA64 = 1,
+ // MAIR0 attribute 0 = Normal non-cacheable; CBAR type 0: stage 2 only, MemAttr Normal non-cacheable). Nested banks (type 3) and
+@@ -73,13 +73,13 @@
+ constexpr bool descWritable(Stage stage, uint64_t d) { return stage == Stage::s1 ? ((d >> 7) & 1u) == 0 : ((d >> 7) & 1u) == 1; }
+ 
+ // ---------------------------------------------------------------------------------------------------------- the layout
+-constexpr uint32_t kWindowBase = 0x10000000u, kSlotBytes = 32u << 20;
++constexpr uint32_t kWindowBase = 0x10000000u, kSlotBytes = 64u << 20;
+ constexpr unsigned kSlots = 4;
+-constexpr unsigned kSlotPages = kSlotBytes / 4096;               // 8192 PTEs a slot
+-constexpr unsigned kL3PerSlot = kSlotBytes >> 21;                // 16 level-3 tables (2 MiB each) a slot
++constexpr unsigned kSlotPages = kSlotBytes / 4096;               // 16384 PTEs a slot
++constexpr unsigned kL3PerSlot = kSlotBytes >> 21;                // 32 level-3 tables (2 MiB each) a slot
+ constexpr unsigned kGuardPages = 4;                              // one 16 KiB scratch page after every surface
+ constexpr unsigned kL1Page = 0, kL2Page = 1, kL3FirstPage = 2;
+-constexpr unsigned kTablePages = kL3FirstPage + kSlots * kL3PerSlot;   // 66 pages, 264 KiB, physically contiguous
++constexpr unsigned kTablePages = kL3FirstPage + kSlots * kL3PerSlot;   // 130 pages, 520 KiB, physically contiguous
+ constexpr uint64_t kTableBytes = uint64_t(kTablePages) * 4096;
+ constexpr uint64_t kIdentityBase = 0x80000000ull, kIdentityEnd = 0x100000000ull;
+ constexpr uint32_t slotIova(unsigned slot) { return kWindowBase + kSlotBytes * slot; }
+@@ -117,8 +117,8 @@
+ template <class Clean>
+ bool mapSlot(Tables &t, unsigned slot, const uint64_t *pages, unsigned count, uint64_t guardPa, Clean clean, const char **why)
+ {
+-  if (slot >= kSlots || !count || count + kGuardPages > kSlotPages) {
+-    *why = "does not fit a 32 MiB window";
++  if (slot >= kSlots || !count || count > kSlotPages - kGuardPages) {
++    *why = "does not fit a 64 MiB window";
+     return false;
+   }
+   for (unsigned i = 0; i < count; ++i)
+@@ -376,6 +376,8 @@
+   Slot slot[kSlots];
+   uint64_t clock = 0;
+   int shown = -1, pending = -1;
++  uint32_t pinned=0; // current and pending hardware cursor windows
++
+   int find(const void *key, const void *key2)
+   {
+     for (unsigned i = 0; i < kSlots; ++i)
+@@ -390,7 +392,7 @@
+   {
+     int pick = -1;
+     for (unsigned i = 0; i < kSlots; ++i) {
+-      if (int(i) == shown || int(i) == pending) continue;
++      if (int(i) == shown || int(i) == pending || (pinned&(1u<<i))) continue;
+       if (!slot[i].key) return int(i);
+       // Compare elapsed uses so timestamps on either side of clock wrap keep their order.
+       if (pick < 0 || clock - slot[i].used > clock - slot[pick].used) pick = int(i);
+--- a/package/PianoDpu/PianoDpu.cpp
++++ b/package/PianoDpu/PianoDpu.cpp
+@@ -564,6 +564,7 @@
+   using IOService::callPlatformFunction;
+   IOService *probe(IOService *provider, SInt32 *score) override;
+   bool start(IOService *provider) override;
++  void stop(IOService *provider) override;
+   IOReturn callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4) override;
+ };
+ 
+@@ -591,7 +592,9 @@
+   setProperty("piano-dpu", gArgs.level, 32);
+   dpuSlicesReadArgs();   // the survey may consult these options as soon as its thread runs
+   thread_t t = nullptr;
++  retain();
+   if (kernel_thread_start(&PianoDpu::thread, this, &t) != KERN_SUCCESS) {
++    release();
+     stage(-1, "no thread");
+     return true;
+   }
+@@ -601,6 +604,12 @@
+   return true;
+ }
+ 
++void PianoDpu::stop(IOService *provider)
++{
++  flipStop(this);
++  IOService::stop(provider);
++}
++
+ IOReturn PianoDpu::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4)
+ {
+   IOReturn result = kIOReturnUnsupported;
+@@ -614,7 +623,9 @@
+ void PianoDpu::thread(void *self, wait_result_t)
+ {
+   thread_set_thread_name(current_thread(), "piano-dpu");
+-  static_cast<PianoDpu *>(self)->run();
++  auto *owner = static_cast<PianoDpu *>(self);
++  owner->run();
++  owner->release();
+ }
+ 
+ void PianoDpu::run()
+--- a/package/PianoDpu/PianoDpuFlipClient.h
++++ b/package/PianoDpu/PianoDpuFlipClient.h
+@@ -11,17 +11,18 @@
+ //                        framebuffer fallback (the caller copies the frame there and asks for it back with surface = nullptr).
+ //   surface == nullptr   back to the boot framebuffer (the caller has just copied a frame there): returns once latched, at once when it
+ //                        is on the panel already. kPianoDpuFlipShown.
+-// A failure on the hardware side (an SMMU fault, a missed latch, an underrun) puts the boot framebuffer back on the panel and the
+-// translation back as found, and every later request is refused (kPianoDpuFlipOff): the copy for the rest of the boot.
++// A hardware failure disables flips and attempts to restore the boot framebuffer and translation. Until a boot latch is confirmed,
++// the driver retains the scanout mappings and refuses the boot framebuffer request too.
+ // Blocking (a latch wait): call it from a thread, never with a command gate or a spinlock held, never from an interrupt.
+ // NativeGopDisplay calls it from its copy thread, after the GPU's fence wait (native-gop-display-flip=1).
+ #ifndef PIANO_DPU_FLIP_CLIENT_H
+ #define PIANO_DPU_FLIP_CLIENT_H
+ #include <stdint.h>
++#include <stddef.h>
+ 
+ #define kPianoDpuServiceClass "PianoDpu"
+ #define kPianoDpuFlipFunction "PianoDpuFlip"
+-#define kPianoDpuFlipVersion 2u
++#define kPianoDpuFlipVersion 3u
+ 
+ // Kernel-only readout for NativeGopDisplay. The callback runs outside the flip lock while the window's
+ // surface, wiring and CPU map are held. A null surface selects the boot framebuffer. kIOReturnBusy
+@@ -55,8 +56,8 @@
+   kPianoDpuFlipOff,           // not serving: piano-dpu-flip below 4, not ready yet, or off for the boot after a failure
+   kPianoDpuFlipFormat,        // not 'BGRA' (8-bit): 'RGhA' half float, 'b3a8' and the rest are copied
+   kPianoDpuFlipPlanes,        // a planar surface
+-  kPianoDpuFlipSize,          // smaller than the panel, or larger than a 32 MiB window
+-  kPianoDpuFlipStride,        // row bytes above 0xffff, below the panel's 12800, or not a multiple of 64
++  kPianoDpuFlipSize,          // source ROI or backing does not fit the guarded 64 MiB window
++  kPianoDpuFlipStride,        // row bytes above 0xffff, below the surface's pixel width, or not a multiple of 64
+   kPianoDpuFlipAlign,         // the pixels' offset in the memory is not a multiple of 64
+   kPianoDpuFlipMemory,        // the memory could not be prepared, listed (4 KiB pages inside XNU's RAM) or mapped
+   kPianoDpuFlipSlots,         // no window free (all are on screen or pending)
+@@ -80,6 +81,10 @@
+   uint32_t format;            // the IOSurface pixel format, e.g. 'BGRA'
+   uint32_t planes;            // its plane count (0 or 1 for 'BGRA')
+   uint32_t copyUs;            // the caller's mean copy time so far (0: unknown): what a flip saves, for PianoDpu's log
++  // Full-panel source ROI; zero width/height keeps the legacy native request.
++  uint32_t sourceX, sourceY, sourceWidth, sourceHeight;
++  PianoDpuFlipRequest *cursor; // optional BGRA glyph, mapped and latched with the base
++  int32_t cursorX, cursorY; // cursor surface pixel (0,0) in native panel coordinates
+   // out
+   uint32_t result;            // PianoDpuFlipResult
+   uint32_t latchUs;           // flush to latch
+@@ -87,6 +92,17 @@
+   uint32_t latched;           // 1 only after a new target latched; 0 for a reshow
+ };
+ 
++// Both the top-level and optional cursor requests start with the size and version words.
++inline bool pianoDpuFlipRequestValid(const PianoDpuFlipRequest &r)
++{
++  return r.size >= sizeof(PianoDpuFlipRequest) && r.version == kPianoDpuFlipVersion;
++}
++
++inline bool pianoDpuFlipResultFits(uint32_t bytes)
++{
++  return bytes >= offsetof(PianoDpuFlipRequest, result) + sizeof(uint32_t);
++}
++
+ inline const char *pianoDpuFlipResultName(uint32_t r)
+ {
+   static const char *const names[kPianoDpuFlipResults] = {"shown", "off", "format", "planes", "size", "stride", "align", "memory",
+--- a/package/PianoDpu/tests/dpu_flip_host.cpp
++++ b/package/PianoDpu/tests/dpu_flip_host.cpp
+@@ -19,7 +19,6 @@
+ #include <cstring>
+ #include <map>
+ #include <algorithm>
+-#include <algorithm>
+ #include <set>
+ #include <string>
+ #include <vector>
+@@ -290,7 +289,7 @@
+ 
+ // The modelled boot-loader state (dpu_host.cpp's): VIG0 left half, VIG1 right half by SRC_XY, 'BGRA' with alpha, CTL0 video on
+ // INTF1+INTF2, LM0/LM1, DSC, 120 Hz; the clocks on. variant 1: VIG1 by its address (+6784) instead of SRC_XY; 2: one DMA0 pipe,
+-// multirect, rect 1 at +6784.
++// multirect, rect 1 at +6784; 3: four QSEED4 pipes with DMA4 occupied by another CTL.
+ static void bootState(DpuModel &d, int variant = 0)
+ {
+   auto set = [&](uint64_t pa, uint32_t v) { d.regs[pa] = v; };
+@@ -324,20 +323,24 @@
+     set(kMdp + kLmBase + lmStage(0) + kLmFgSrcSel, 0xc000);                 // DMA0 rect 0
+     set(kMdp + kLmBase + kLmStride + lmStage(0) + kLmFgSrcSel, 0xc010);     // DMA0 rect 1
+   } else {
+-    for (unsigned v = 0; v < 2; ++v) {
++    const unsigned pipes = variant == 3 ? 4 : 2;
++    const unsigned width = kPanelWidth / pipes;
++    for (unsigned v = 0; v < pipes; ++v) {
+       const uint64_t b = kMdp + kPipes[v].base;
+-      set(b + kSrcSize, 2400u << 16 | 1696);
+-      set(b + kOutSize, 2400u << 16 | 1696);
+-      set(b + kSrcXy, v && variant == 0 ? 1696 : 0);
++      set(b + kSrcSize, kPanelHeight << 16 | width);
++      set(b + kOutSize, kPanelHeight << 16 | width);
++      set(b + kSrcXy, variant == 1 ? 0 : v * width);
+       set(b + kSrc0Addr, uint32_t(kSplash) + (v && variant == 1 ? 6784 : 0));
+       set(b + kYStride0, kSplashStride);
+       set(b + kSrcFormat, 0x000237ff);
+       set(b + kUnpack, 0x03020001);
++      if (variant == 3) set(b + 0xa00, 0x3004);
++      set(kMdp + kLmBase + kLmStride * v + lmStage(0) + kLmFgSrcSel, 0xc040 | v);
+     }
+-    set(c + kCtlPipeActive, 1u << 16 | 1u << 17);
+-    set(c + kCtlFetchActive, 1u << 16 | 1u << 17);
+-    set(kMdp + kLmBase + lmStage(0) + kLmFgSrcSel, 0xc040);
+-    set(kMdp + kLmBase + kLmStride + lmStage(0) + kLmFgSrcSel, 0xc041);
++    set(c + kCtlPipeActive, ((1u << pipes) - 1) << 16);
++    set(c + kCtlFetchActive, ((1u << pipes) - 1) << 16);
++    set(c + kCtlLayerActive, (1u << pipes) - 1);
++    if (variant == 3) set(c + kCtlStride + kCtlPipeActive, 1u << 4);
+   }
+   set(kMdp + kLmBase + kLmOutSize, 2400u << 16 | 1696);
+   set(kMdp + kLmBase + kLmStride + kLmOutSize, 2400u << 16 | 1696);
+@@ -401,6 +404,7 @@
+   uint64_t nonWcPage = 0, failCleanBytes = 0;
+   std::vector<std::string> cleanEvents;
+   bool traceClean = false;
++  unsigned scaleCapabilityClears = 0;
+   HostHw(DpuModel &d, SmmuModel &s, Ram &r) : dpu(d), smmu(s), ram(r) {}
+ 
+   uint32_t rd(uint64_t pa) { return dpu.rd(pa); }
+@@ -410,6 +414,7 @@
+     dpu.wr(pa, v);
+   }
+   void barrier() { if (traceClean) cleanEvents.emplace_back("barrier"); }
++  void clearScaleCapability() { ++scaleCapabilityClears; }
+   uint32_t smmuRd(uint32_t off) { return smmu.rd(off); }
+   void smmuWr(uint32_t off, uint32_t v) { smmu.wr(off, v); }
+   uint64_t nowUs() { return now; }
+@@ -660,11 +665,12 @@
+     CHECK(!sm::mapSlot(t, 0, bad, 2, 0x8c2000000ull, [&](const void *, size_t) {}, &why));
+     std::vector<uint64_t> many(sm::kSlotPages, 0x8d0000000ull);
+     CHECK(!sm::mapSlot(t, 0, many.data(), sm::kSlotPages - sm::kGuardPages + 1, 0x8c2000000ull, [&](const void *, size_t) {}, &why));
++    CHECK(!sm::mapSlot(t, 0, many.data(), UINT32_MAX, 0x8c2000000ull, [&](const void *, size_t) {}, &why));
+     CHECK(sm::mapSlot(t, 0, many.data(), sm::kSlotPages - sm::kGuardPages, 0x8c2000000ull, [&](const void *, size_t) {}, &why));
+     CHECK(!sm::mapSlot(t, 0, many.data(), 4, 0x8c2001000ull, [&](const void *, size_t) {}, &why));
+     CHECK(!sm::mapSlot(t, sm::kSlots, many.data(), 4, 0x8c2000000ull, [&](const void *, size_t) {}, &why));
+   }
+-  CHECK(sm::kTablePages == 66 && sm::slotIova(3) == 0x16000000u && sm::kSlotPages == 8192);
++  CHECK(sm::kTablePages == 130 && sm::slotIova(3) == 0x1c000000u && sm::kSlotPages == 16384);
+   CHECK(sm::kTcrS1 == 0x00800020u && sm::tcr2S1(5) == 0x00038005u && sm::tcrS2(5) == 0x00050060u);
+ }
+ 
+@@ -1047,7 +1053,7 @@
+   FakeSurface small(0x920000000ull, 2399ull * 13568);
+   q = req(&small);
+   CHECK(r.f.request(q) == kPianoDpuFlipSize);
+-  FakeSurface huge(0x930000000ull, 33ull << 20);
++  FakeSurface huge(0x930000000ull, 65ull << 20);
+   q = req(&huge);
+   CHECK(r.f.request(q) == kPianoDpuFlipSize && huge.refs == 0);
+   FakeSurface broken(0x940000000ull, 2400ull * 13568);
+@@ -1244,12 +1250,14 @@
+ static void testSafety()
+ {
+   {   // a flip that never latches: reverted (the revert does not latch either: windows and translation stay), off for the boot
+-    Rig r;
++    Rig r(3);
+     CHECK(r.ready());
++    CHECK(r.f.scaleAvailable());
+     FakeSurface a(0x8d0000000ull, 2400ull * 13568);
+     PianoDpuFlipRequest q = req(&a);
+     r.dpu.latchNever = true;
+     CHECK(r.f.request(q) == kPianoDpuFlipLatch && r.f.state == State::failed);
++    CHECK(!r.f.scaleAvailable() && r.hw.scaleCapabilityClears == 1 && !r.f.bootConfirmed());
+     CHECK(r.hw.said("did NOT latch") && r.f.smmuOn && a.refs == 1);   // the pipe may fetch window 0: nothing let go
+     CHECK(r.hw.said("revert: the boot framebuffer did NOT latch"));
+     q = req(&a);
+@@ -1518,6 +1526,89 @@
+   CHECK(off.f.cad.flips == 0 && !off.hw.said("cadence "));
+ }
+ 
++static void testHiDPIValidation()
++{
++  Rig r;
++  CHECK(r.ready());
++  FakeSurface surface(0x8d0000000ull, 2400ull * 13568);
++  auto q = req(&surface);
++  CHECK(r.f.request(q) == kPianoDpuFlipShown);
++  const auto before = r.f.current;
++  const uint64_t length = surface.length;
++  q.size = 16; // legacy/short ABI: result lies outside the caller's advertised buffer
++  q.result = 0xdecaf;
++  CHECK(r.f.request(q) == kPianoDpuFlipVersionMismatch && q.result == 0xdecaf);
++  q.size = offsetof(PianoDpuFlipRequest, result) + sizeof(q.result);
++  CHECK(r.f.request(q) == kPianoDpuFlipVersionMismatch && q.result == kPianoDpuFlipVersionMismatch);
++  q = req(&surface);
++  surface.length -= 4096; // cached backing changed, even with the legacy clean policy
++  CHECK(r.f.request(q) == kPianoDpuFlipSize && sameTarget(before, r.f.current));
++  surface.length = length;
++  q.offset = 4096; // same buffer and geometry; rows no longer fit its backing
++  CHECK(r.f.request(q) == kPianoDpuFlipSize && sameTarget(before, r.f.current));
++
++  r.f.cursorState.ready = true;
++  q = req(&surface, 512);
++  q.width = q.sourceWidth = 128;
++  q.height = q.sourceHeight = 64;
++  q.version = kPianoDpuFlipVersion - 1;
++  uint32_t result = 0;
++  CHECK(r.f.prepareCursor(q, result) == -1 && result == kPianoDpuFlipVersionMismatch);
++  q.version = kPianoDpuFlipVersion;
++  q.width = uint64_t(1) << 62;
++  CHECK(r.f.prepareCursor(q, result) == -1 && result == kPianoDpuFlipStride);
++  r.f.cursorState.ready = false;
++  CHECK(r.f.toBoot(q) == kPianoDpuFlipShown);
++  r.f.revert("validation test cleanup");
++  CHECK(r.hw.liveCookies == 0);
++
++  sm::Slots slots;
++  int keys[4];
++  for (unsigned i = 0; i < 4; ++i) slots.take(i, &keys[i], &keys[i], nullptr, 1);
++  slots.shown = 0;
++  slots.pending = 1;
++  slots.pinned = (1u << 2) | (1u << 3); // old and pending cursor buffers
++  CHECK(slots.victim() == -1);
++  slots.pending = -1;
++  CHECK(slots.victim() == 1);
++}
++
++static void testScaledCursorRefusal()
++{
++  Rig r(3);
++  CHECK(r.ready() && r.f.scaleAvailable() && !r.f.cursorState.ready);
++  FakeSurface desktop(0x8d0000000ull, 2742ull * 15552);
++  FakeSurface glyph(0x8e0000000ull, 64ull * 512);
++  auto cursor = req(&glyph, 512);
++  cursor.width = cursor.sourceWidth = 128;
++  cursor.height = cursor.sourceHeight = 64;
++  auto frame = req(&desktop, 15552);
++  frame.width = frame.sourceWidth = 3876;
++  frame.height = frame.sourceHeight = 2742;
++
++  alignas(PianoDpuFlipRequest) uint32_t shortCursor[2] = {sizeof shortCursor, kPianoDpuFlipVersion};
++  frame.cursor = reinterpret_cast<PianoDpuFlipRequest *>(shortCursor);
++  const unsigned flushes = r.dpu.flushWrites;
++  CHECK(r.f.request(frame) == kPianoDpuFlipVersionMismatch && r.f.bootConfirmed());
++  CHECK(r.dpu.flushWrites == flushes && desktop.refs == 0);
++  frame.cursor = &cursor;
++  cursor.version = kPianoDpuFlipVersion - 1;
++  CHECK(r.f.request(frame) == kPianoDpuFlipVersionMismatch && r.f.bootConfirmed());
++
++  cursor.version = kPianoDpuFlipVersion;
++  CHECK(r.f.request(frame) == kPianoDpuFlipShown && frame.latched == 1);
++  CHECK(r.f.current.surface && r.f.current.sourceWidth == 3876 && !r.f.current.cursor.base);
++  CHECK(r.f.st.cursorRefusals == 1 && glyph.refs == 0 && r.f.scaleAvailable());
++  CHECK(r.dpu.lastFetch.size() == 8 && desktop.refs == 1);
++
++  frame.sourceWidth = kPanelWidth;
++  frame.sourceHeight = kPanelHeight;
++  CHECK(r.f.request(frame) == kPianoDpuFlipSize); // native caller can compose the glyph on the CPU
++  CHECK(r.f.current.sourceWidth == 3876);
++  r.f.revert("scaled cursor test cleanup");
++  CHECK(r.f.bootConfirmed() && !r.f.scaleAvailable() && r.hw.scaleCapabilityClears == 1 && desktop.refs == 0);
++}
++
+ int main(int argc, char **argv)
+ {
+   if (argc > 1) {   // dpu_flip_host N: step N against the model, its log lines as the kernel prints them (docs/drivers/dpu.md §8)
+@@ -1554,6 +1645,8 @@
+   testIrq();
+   testSharedPrepare();
+   testCheckSurface();
++  testHiDPIValidation();
++  testScaledCursorRefusal();
+   testCadence();
+   if (failures) {
+     std::printf("%d failures\n", failures);
