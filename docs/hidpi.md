@@ -19,7 +19,7 @@ GPU 以 2× 分辨率绘制桌面。DPU 的四条 VIG/QSEED 管线将该画布�
 
 修正 `get_dot_pitch` 的英寸换算为精确的 25.4 mm。此前误用 25.46 mm，使这块 274 mm 宽面板上报 315 DPI；正确取整结果为 314 DPI。macOS 27 的原生推荐组件会过滤有效密度达到 180 DPI 的档位，旧值使 175% 刚好被过滤。修复保留 1938×1371 的逻辑桌面和 3876×2742 的 GPU 画布，不修改面板物理尺寸，也不修改系统组件。
 
-验证边界：五档 QSEED 缩放已在修复前的临时启动中逐档验证。修复后的 DPI 换算通过 ASan/UBSan 单元检查；在 macOS 27 原生推荐组件的离线模型中，旧值重现三档按钮，新值返回上述四档并保持 200% 为默认。修复后的驱动尚未在平板启动，四档按钮的真机验证仍待完成。
+验证边界：五档 QSEED 缩放已在修复前的临时启动中逐档验证。修复后的 DPI 换算通过 ASan/UBSan 单元检查；在 macOS 27 原生推荐组件的离线模型中，旧值重现三档按钮，新值返回上述四档并保持 200% 为默认。2026-12-03 已将修复后的驱动安装到平板并从正常启动路径启动：真机原生推荐目录返回上述四档，全部为 2× HiDPI，175% 尺寸未变，200% 同时是默认档和当前档；默认档密度读回 314 DPI。内置屏幕标记、亮度读写和原生图标视图偏好也已验证。本次通过原生组件 API 读取目录，未进行设置界面的可视点击遍历或长时间压力测试。
 
 ## 安装显示配置
 
@@ -72,4 +72,12 @@ xcrun clang++ -std=c++20 -O2 -framework Foundation \
   -I "$STAGED_PACKAGE/NativeGopDisplay" \
   drivers/soc/display/tests/native-picker.mm -o /tmp/erhai-display-tests/native-picker
 /tmp/erhai-display-tests/native-picker
+```
+
+`tests/native-catalog.m` 则读取实际显示器的原生推荐目录，输出默认档、当前档和每档的逻辑／渲染尺寸、DPI、2× 标记。它不创建合成显示器，不修改分辨率或偏好。用相同 SDK 编译后，在平板的图形会话中运行：
+
+```sh
+xcrun clang -O2 -arch arm64 -framework Foundation \
+  drivers/soc/display/tests/native-catalog.m -o /tmp/erhai-display-tests/native-catalog
+/tmp/erhai-display-tests/native-catalog
 ```
