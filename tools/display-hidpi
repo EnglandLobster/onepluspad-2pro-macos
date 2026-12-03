@@ -20,6 +20,10 @@ case "$registry" in
   *'"ProductName"="OnePlus Pad 2 Pro"'*) ;;
   *) echo 'Refusing: OnePlus Pad 2 Pro NativeGopDisplay was not found.' >&2; exit 1 ;;
 esac
+if ! printf '%s\n' "$registry" | /usr/bin/grep -Eq '"hardware-scale-api"[[:space:]]*=[[:space:]]*3[[:space:]]*$'; then
+  echo 'Refusing: install the matching hardware-scaling driver before applying this profile.' >&2
+  exit 1
+fi
 if [ "${1:-}" = --check ]; then
   echo 'OnePlus Pad 2 Pro display found; profile is valid.'
   exit 0
