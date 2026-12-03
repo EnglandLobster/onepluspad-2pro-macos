@@ -15,7 +15,11 @@ GPU 以 2× 分辨率绘制桌面。DPU 的四条 VIG/QSEED 管线将该画布�
 | 225% | 1508×1067 | 3016×2134 |
 | 250% | 1357×960 | 2714×1920 |
 
-面板分辨率与 DSI 时序不随缩放改变。非整数比例需要重采样；200% 是逐像素对应的 2× 模式。目前 macOS 27 的原生图标界面仅推荐 200%、225%、250%；150%、175% 已通过硬件切换验证，但仍需从分辨率列表选择。五档全部出现在原生图标中这一界面问题尚未解决。系统在「显示所有分辨率」中另外生成的 1× 模式也不属于上表的 HiDPI 档位。
+面板分辨率与 DSI 时序不随缩放改变。非整数比例需要重采样；200% 是逐像素对应的 2× 模式。原生按钮的目标顺序为「更大字体 250% → 225% → 默认 200% → 更多空间 175%」；150% 保留在分辨率列表。系统在「显示所有分辨率」中另外生成的 1× 模式也不属于上表的 HiDPI 档位。
+
+修正 `get_dot_pitch` 的英寸换算为精确的 25.4 mm。此前误用 25.46 mm，使这块 274 mm 宽面板上报 315 DPI；正确取整结果为 314 DPI。macOS 27 的原生推荐组件会过滤有效密度达到 180 DPI 的档位，旧值使 175% 刚好被过滤。修复保留 1938×1371 的逻辑桌面和 3876×2742 的 GPU 画布，不修改面板物理尺寸，也不修改系统组件。
+
+验证边界：五档 QSEED 缩放已在修复前的临时启动中逐档验证。修复后的 DPI 换算通过 ASan/UBSan 单元检查；在 macOS 27 原生推荐组件的离线模型中，旧值重现三档按钮，新值返回上述四档并保持 200% 为默认。修复后的驱动尚未在平板启动，四档按钮的真机验证仍待完成。
 
 ## 安装显示配置
 
@@ -43,6 +47,10 @@ sudo tools/display-hidpi
 
 ```sh
 mkdir -p /tmp/erhai-display-tests
+c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined \
+  -I "$STAGED_PACKAGE/NativeGopDisplay" \
+  drivers/soc/display/tests/density.cpp -o /tmp/erhai-display-tests/density
+/tmp/erhai-display-tests/density
 python3 drivers/soc/display/dpu/board-header.py boards/erhai/board.toml \
   /tmp/erhai-display-tests/ErhaiDpuBoard.h
 c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined \
@@ -56,3 +64,12 @@ c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined \
 ```
 
 缩放测试检查五档源范围、分割相位连续性、寄存器还原与硬件版本拒绝；光标测试检查半屏分割、裁剪、混合、寄存器还原与管线占用拒绝。原有 `PianoDpu/tests/dpu_flip_host.cpp` 和 `NativeGopDisplay/tests/gop_host.cpp` 继续检查映射、翻页故障恢复与呈现时序。主机模型不能代替真机面板观察。
+
+macOS 27 上还可运行原生推荐组件的离线回归测试。它仅创建进程内的合成显示对象，不设置实际分辨率，不修改偏好，也不访问平板；私有组件的 ABI 不匹配时拒绝运行。此组件不是驱动的运行依赖。
+
+```sh
+xcrun clang++ -std=c++20 -O2 -framework Foundation \
+  -I "$STAGED_PACKAGE/NativeGopDisplay" \
+  drivers/soc/display/tests/native-picker.mm -o /tmp/erhai-display-tests/native-picker
+/tmp/erhai-display-tests/native-picker
+```

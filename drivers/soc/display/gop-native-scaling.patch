@@ -51,6 +51,22 @@
      job.base = layers.surface[0];
      job.overlay = layers.surface[1];
      job.x1 = layers.x1;
+--- a/package/NativeGopDisplay/GopDensity.h
++++ b/package/NativeGopDisplay/GopDensity.h
+@@ -0,0 +1,13 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Integer DPI for IOMFB's dot-pitch contract. One inch is exactly 25.4 mm.
++#pragma once
++#include <stdint.h>
++namespace gopdisplay {
++inline uint32_t dotsPerInch(uint32_t pixelsWide, uint32_t widthMM)
++{
++    if (!widthMM)
++        return 0;
++    return static_cast<uint32_t>((uint64_t(pixelsWide) * 254 + uint64_t(widthMM) * 5) /
++                                 (uint64_t(widthMM) * 10));
++}
++} // namespace gopdisplay
 --- a/package/NativeGopDisplay/GopScale.h
 +++ b/package/NativeGopDisplay/GopScale.h
 @@ -0,0 +1,20 @@
@@ -76,17 +92,18 @@
 +} // namespace gopscale
 --- a/package/NativeGopDisplay/NativeGopDisplay.cpp
 +++ b/package/NativeGopDisplay/NativeGopDisplay.cpp
-@@ -51,7 +51,8 @@
+@@ -51,7 +51,9 @@
  #include "../PianoDpu/PianoDpuFlipClient.h"   // the zero-copy flip's request (native-gop-display-flip=1)
  #include "../PianoDpu/DpuModes.h"
  #include "../PianoDp/DpFake.h"                 // D6: the second, RAM-backed test display (piano-dp-fake)
 -#include "GopCompose.h"                        // the composition and the swap pipeline (portable, tests/gop_host.cpp)
 +#include "GopCompose.h"
 +#include "GopScale.h"                        // the composition and the swap pipeline (portable, tests/gop_host.cpp)
++#include "GopDensity.h"
  #include "GopFence.h"
  #include "GopPanelPower.h"
  #include "../PianoBacklight/PianoBacklightClient.h"
-@@ -361,6 +362,7 @@
+@@ -361,6 +363,7 @@
      };
      bool openSource(IOSurface *, gopcompose::RowSource *, Mapped *, bool base);
      bool ensureBuffers();
@@ -94,7 +111,7 @@
      void runJob(const Job &, bool retired, bool covered, bool *flipped);
      bool overlayOf(IOSurface *, int32_t x, int32_t y, gopcompose::Overlay *);
      bool compose(const gopcompose::Plan &, const Job &, IOSurface *base, IOSurface *cursor, const gopcompose::Overlay &, const Rect &onPanel, bool *copied);
-@@ -580,7 +582,7 @@
+@@ -580,7 +583,7 @@
      // The switch is also machdep.native_gop_flip_lossless (root writes 0/1, flip mode only): one boot compares copied and flipped frames.
      bool fLosslessLayoutLogged;
      uint64_t fLosslessFlips;
@@ -103,7 +120,7 @@
      // The PianoDpu callouts (docs/drivers/dpu.md §4.3-4.5), each off without its boot argument (and then nothing of this runs):
      //   piano-dpu-pcc=1|2       swap_set_color_matrix / set_gamma_table: logged (their raw bytes, B1d-0) and handed to PianoDpu's
      //                           PCC (PianoDpuColorMatrix / PianoDpuGammaTable); 2 also lets PianoDpu read a whole 0xc0c-byte table
-@@ -1833,6 +1835,12 @@
+@@ -1833,6 +1836,12 @@
          memcpy(&layers.x1, reinterpret_cast<const uint8_t *>(swap) + kSwapLayer1X, sizeof(layers.x1));
          memcpy(&layers.y1, reinterpret_cast<const uint8_t *>(swap) + kSwapLayer1Y, sizeof(layers.y1));
      }
@@ -116,7 +133,7 @@
      fSequence.next(swapID);
      if ((layers.mask & 1) && layers.surface[0]) {   // a new frame: what of it changed, if the swap says (unaligned words)
          uint32_t dirty[4];
-@@ -1952,7 +1960,7 @@
+@@ -1952,7 +1961,7 @@
  
  // PianoDpu's "PianoDpuFlip" (the copy thread only): surface on the panel, or with nullptr the boot framebuffer back. True once the
  // hardware latched it. PianoDpu's service is looked up once a second until found (it registers only with piano-dpu=2).
@@ -125,7 +142,7 @@
  {
      if (!fDpu) {
          const uint64_t now = mach_absolute_time();
-@@ -1988,6 +1996,10 @@
+@@ -1988,6 +1997,10 @@
          request->rowBytes = layout.rowBytes;
          request->width = ioSurfaceWidth(surface);
          request->height = ioSurfaceHeight(surface);
@@ -136,7 +153,7 @@
          request->format = layout.format;
          request->planes = planes;
          request->copyUs = fCopies ? static_cast<uint32_t>(fCopyNs / fCopies / 1000) : 0;
-@@ -1996,6 +2008,17 @@
+@@ -1996,6 +2009,17 @@
              GOPLOG("flip '&BGA': plane 0 offset %llu row %llu, 4-byte pixels -> 'BGRA' request (linear; no decode, no copy)\n",
                    request->offset, request->rowBytes);
          }
@@ -154,7 +171,7 @@
      }
      void *handoff = producerComplete ? reinterpret_cast<void *>(kPianoDpuFlipProducerComplete) : nullptr;
      if (fDpu->callPlatformFunction(fDpuFlipSymbol, false, request, handoff, nullptr, nullptr) != kIOReturnSuccess)
-@@ -2210,6 +2233,10 @@
+@@ -2210,6 +2234,10 @@
      overlayOf(cursor, job.x1, job.y1, &o);
      const uint32_t width = static_cast<uint32_t>(fVideo.v_width), height = static_cast<uint32_t>(fVideo.v_height);
      const Rect onPanel = gopcompose::overlayOnPanel(o, width, height), whole = gopcompose::panelRect(width, height);
@@ -165,7 +182,7 @@
      // Damage (§5c): only for a frame the GPU's fence covered (a refresh: the frame on screen was), never once an audit failed, and not
      // when the periodic whole composition is due.
      const uint64_t jobStart = mach_absolute_time();
-@@ -2221,14 +2248,23 @@
+@@ -2221,14 +2249,23 @@
      }
      const bool frameCovered = job.refresh ? fFrameCovered : covered;
      gopcompose::Plan plan = gopcompose::planJob(fPanel, job, onPanel, whole,
@@ -191,7 +208,7 @@
      if (fDamageMode && !*flipped && job.kind == Job::kFull && !job.refresh) {   // why a frame was composed whole, or that none of it was
          if (plan.full)
              ++*(job.frameAll ? &fWholeNoRegion : !frameCovered ? &fWholeUncovered : fullDue ? &fWholePeriodic : &fWholeOther);
-@@ -3323,8 +3359,12 @@
+@@ -3323,8 +3360,12 @@
          // The serial number is the size: WindowServer keeps the chosen mode per display identity. LegacyManufacturerID is the EDID
          // vendor code of the three letters ("XMI": 24 << 10 | 13 << 5 | 9 = 0x61a9), what a panel's EDID gives IOMFB and what
          // CGDisplayVendorNumber returns (0 without it).
@@ -205,7 +222,7 @@
                appendNumber(product, "SerialNumber", width << 16 | height) &&
                appendString(product, "ProductName", fExternal ? pianodp::kFakeProductName : "OnePlus Pad 2 Pro") &&
                appendNumber(product, "WeekOfManufacture", 1) && appendNumber(product, "YearOfManufacture", 2025)))
-@@ -3346,12 +3386,25 @@
+@@ -3346,12 +3387,25 @@
          if (!(appendString(transport, "Upstream", "Other") && appendString(transport, "Downstream", "Other")))
              break;
          if (!(appendNumber(sourceLimits, "MaxSrcBufferWidth", 16384) && appendNumber(sourceLimits, "MaxSrcBufferHeight", 16384) &&
@@ -233,6 +250,15 @@
          // desktop/video onto slots reserved here for the cursor or ignored. start_hardware runs before the family registers us;
          // failing this contract must fail start, never expose the permissive default. Cursor capability inputs stay unchanged.
          if (!appendNumber(numLayers, "MaxNumLayers", 1, 32) || !setProperty("IOMFBNumLayers", numLayers))
+@@ -3425,7 +3479,7 @@
+ // which this provider is not), in integer arithmetic.
+ IOReturn NativeGopDisplay::get_dot_pitch(unsigned int *pitch)
+ {
+-    *pitch = static_cast<unsigned int>((fVideo.v_width * 2546 + fWidthMM * 50) / (fWidthMM * 100));
++    *pitch = gopdisplay::dotsPerInch(static_cast<uint32_t>(fVideo.v_width), fWidthMM);
+     return kIOReturnSuccess;
+ }
+ 
 --- a/package/PianoDpu/DpuCursor.h
 +++ b/package/PianoDpu/DpuCursor.h
 @@ -0,0 +1,74 @@
