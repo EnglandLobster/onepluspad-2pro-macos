@@ -41,6 +41,17 @@ int main()
   request.height = request.sourceWidth = request.sourceHeight = 1;
   request.rowBytes = 64;
   CHECK(flip::checkSurface(request).result == kPianoDpuFlipStride);
+  request.width = 16;
+  request.height = 65537;
+  request.sourceY = 65536;
+  CHECK(flip::checkSurface(request).result == kPianoDpuFlipSize);
+  request.sourceY = 65535; // origin fits, exclusive end does not
+  CHECK(flip::checkSurface(request).result == kPianoDpuFlipSize);
+  request.sourceY = 65534;
+  CHECK(flip::checkSurface(request).result == kPianoDpuFlipShown);
+  request.sourceX = 65536;
+  request.width = 65537;
+  CHECK(flip::checkSurface(request).result == kPianoDpuFlipSize);
   CHECK(!pianoDpuFlipResultFits(16));
   CHECK(!pianoDpuFlipResultFits(offsetof(PianoDpuFlipRequest, result)));
   CHECK(pianoDpuFlipResultFits(offsetof(PianoDpuFlipRequest, result) + sizeof(uint32_t)));

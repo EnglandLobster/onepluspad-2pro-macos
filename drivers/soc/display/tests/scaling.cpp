@@ -14,8 +14,13 @@ int main(){
  }
  Hw h;const unsigned long long b=0x1000;h.r[b+0xa00]=0x3004;h.r[b]=(2400u<<16)|848;h.r[b+8]=1696;h.r[b+12]=h.r[b];
  for(auto r:kRegs) if(!h.r.count(b+r))h.r[b+r]=0;
- auto original=h.r;Saved s;assert(capture(h,b,s,3392,2400));assert(supported(s,4522,3200,3392,2400));
- program(h,b,s,4522,3200,3392,2400,0,0);assert(h.rd(b+0xa04)==0x80034001);assert(h.rd(b+0xc)==original[b+0xc]);restore(h,b,s);assert(h.r==original);
+ auto original=h.r;Saved s;assert(capture(h,b,s,3392,2400));assert(supported(s,4522,3200,3392,2400,0,0));
+ assert(!supported(s,4522,3200,3392,2400,0,65536));
+ assert(!program(h,b,s,4522,3200,3392,2400,0,65536) && h.r==original);
+ assert(!program(h,b,s,4522,3200,3392,2400,65530,0) && h.r==original);
+ assert(program(h,b,s,4522,3200,3392,2400,65535-4522,65535-3200));
+ assert((h.rd(b+8)>>16)==65535-3200);restore(h,b,s);assert(h.r==original);
+ assert(program(h,b,s,4522,3200,3392,2400,0,0));assert(h.rd(b+0xa04)==0x80034001);assert(h.rd(b+0xc)==original[b+0xc]);restore(h,b,s);assert(h.r==original);
  Axis bad;assert(!axis(0,3392,0,848,bad));assert(!axis(4522,3392,3000,848,bad));h.r[b+0xa00]=0x1002;assert(!capture(h,b,s,3392,2400));
  puts("five scales: source bounds, shared split-pipe phases, register restoration and unsupported hardware guards passed");
 }

@@ -44,6 +44,26 @@ int main()
   crop.x = 16;
   CHECK(!gopscale::identity({crop, whole}, 3424, 2416, 3392, 2400)); // CPU fallback cannot ignore a source offset
   CHECK(!gopscale::identity(geometry, 3876, 2742, 3392, 2400));
+  const PianoDpuFlipResult permanent[] = {
+    kPianoDpuFlipOff, kPianoDpuFlipVersionMismatch, kPianoDpuFlipFormat, kPianoDpuFlipPlanes,
+    kPianoDpuFlipSize, kPianoDpuFlipStride, kPianoDpuFlipAlign, kPianoDpuFlipMemory,
+    kPianoDpuFlipClean, kPianoDpuFlipLatch, kPianoDpuFlipFault, kPianoDpuFlipUnderrun
+  };
+  for (auto refusal : permanent) {
+    const bool unfinished = gopscale::retryScaledRefusal(refusal);
+    CHECK(!pipe.retryJob(unfinished, &retry));
+    CHECK(vblIdleStops(true, 0, unfinished, false, false));
+  }
+  CHECK(gopscale::retryScaledRefusal(kPianoDpuFlipPaused));
+  CHECK(gopscale::retryScaledRefusal(kPianoDpuFlipSlots));
+  CHECK(gopscale::skipRejectedRefresh(retry, frame.content));
+  CHECK(!gopscale::skipRejectedRefresh(frame, frame.content));
+  swap.geometry = {whole, whole};
+  auto nativeSwap = pipe.swapJob(swap, false, 0, true, &change);
+  CHECK(nativeSwap.content != frame.content);
+  pipe.swapDone(false);
+  CHECK(pipe.forcedRefreshJob(&retry) && !gopscale::skipRejectedRefresh(retry, frame.content));
+  CHECK(gopscale::publishCounter(1) && !gopscale::publishCounter(2) && gopscale::publishCounter(1024));
   std::printf("scaled retry, idle and fence policy: %u failure(s)\n", failures);
   return failures ? 1 : 0;
 }
