@@ -1,0 +1,177 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Install the board's display policy into the writable macOS Data volume.
+set -eu
+export LC_ALL=C
+
+die() { echo "$*" >&2; exit 1; }
+
+[ "$#" -le 1 ] || die 'Usage: sudo tools/display-hidpi [--check|--uninstall]'
+mode=${1:-install}
+case "$mode" in
+  -h|--help)
+    echo 'Usage: sudo tools/display-hidpi [--check|--uninstall]'
+    echo 'Installation requires the live Erhai display and scaling services.'
+    echo 'Restart macOS after installing or uninstalling.'
+    exit 0 ;;
+  install|--check|--uninstall) ;;
+  *) die 'Unsupported argument; use --help.' ;;
+esac
+
+# Read only each matching service's own properties. A child, external display,
+# or different matching registry entry cannot supply part of the capability.
+registry_value() {
+  printf '%s\n' "$registry" | /usr/bin/plutil -extract "$index.$1" raw -expect "$2" - 2>/dev/null
+}
+
+service_ready() {
+  class=$1
+  registry=$(/usr/sbin/ioreg -a -r -d 1 -c "$class") || return 1
+  index=0
+  while registry_value IOObjectClass string >/dev/null; do
+    if [ "$(registry_value IOObjectClass string)" = "$class" ] &&
+       [ "$(registry_value hardware-scale-api integer)" = 3 ]; then
+      if [ "$class" = PianoDpu ] ||
+         { [ "$(registry_value external bool)" = false ] &&
+           [ "$(registry_value DisplayAttributes.ProductAttributes.ProductName string)" = 'OnePlus Pad 2 Pro' ]; }; then
+        return 0
+      fi
+    fi
+    index=$((index + 1))
+  done
+  return 1
+}
+
+if [ "$mode" != --uninstall ]; then
+  source_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+  profile="$source_dir/boards/erhai/display-hidpi.plist"
+  /usr/bin/plutil -lint "$profile" >/dev/null
+  service_ready NativeGopDisplay || die 'Refusing: the built-in OnePlus Pad 2 Pro display with flip API 3 was not found.'
+  service_ready PianoDpu || die 'Refusing: the live PianoDpu service does not report hardware scaling API 3.'
+  if [ "$mode" = --check ]; then
+    echo 'OnePlus Pad 2 Pro display and runtime DPU scaling found; profile is valid.'
+    exit 0
+  fi
+fi
+[ "$(/usr/bin/id -u)" = 0 ] || die 'Run this command with sudo.'
+
+target=/Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610
+override="$target/DisplayProductID-8750"
+state="$target/.display-hidpi-state"
+lock="$target/.display-hidpi-lock"
+system_domain=/Library/Preferences/com.apple.windowserver
+user_domain=com.apple.Displays-Settings.extension
+
+if [ "$mode" = install ] && [ ! -d "$target" ]; then
+  /usr/bin/install -d -o root -g wheel -m 755 "$target"
+elif [ ! -d "$target" ]; then
+  echo 'No managed HiDPI override is installed.'
+  exit 0
+fi
+(umask 077 && /bin/mkdir "$lock") || die "Cannot acquire the installer lock at $lock."
+tmp=
+cleanup() {
+  if [ -n "$tmp" ]; then /bin/rm -rf "$tmp"; fi
+  /bin/rmdir "$lock"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+[ ! -L "$override" ] && { [ ! -e "$override" ] || [ -f "$override" ]; } ||
+  die 'Refusing to replace a symbolic link or non-regular display override.'
+[ ! -L "$state" ] && { [ ! -e "$state" ] || [ -d "$state" ]; } ||
+  die 'Invalid display override backup directory.'
+
+system_defaults() { /usr/bin/defaults "$@"; }
+user_defaults() {
+  if /bin/launchctl print "gui/$console_uid" >/dev/null 2>&1; then
+    /bin/launchctl asuser "$console_uid" /usr/bin/sudo -H -u "#$console_uid" /usr/bin/defaults "$@"
+  else
+    /usr/bin/sudo -H -u "#$console_uid" /usr/bin/defaults "$@"
+  fi
+}
+
+read_bool() {
+  command=$1 domain=$2 key=$3
+  if kind=$("$command" read-type "$domain" "$key" 2>&1); then
+    [ "$kind" = 'Type is boolean' ] || die "Expected a boolean preference for $key."
+    case $("$command" read "$domain" "$key") in
+      1) echo true ;;
+      0) echo false ;;
+      *) die "Failed to read boolean preference $key." ;;
+    esac
+  else
+    case "$kind" in
+      *"The domain/default pair of ($domain, $key) does not exist") echo absent ;;
+      *) die "$kind" ;;
+    esac
+  fi
+}
+
+restore_bool() {
+  case "$4" in
+    true|false) "$1" write "$2" "$3" -bool "$4" ;;
+    absent)
+      current=$(read_bool "$1" "$2" "$3")
+      if [ "$current" != absent ]; then "$1" delete "$2" "$3"; fi ;;
+    *) die "Invalid saved preference for $3." ;;
+  esac
+}
+
+replace_override() {
+  tmp=$(/usr/bin/mktemp "$target/.display-hidpi-plist.XXXXXX")
+  /bin/cp -p "$1" "$tmp"
+  /bin/mv -f "$tmp" "$override"
+  tmp=
+}
+
+if [ ! -d "$state" ]; then
+  if [ "$mode" = --uninstall ]; then
+    echo 'No managed HiDPI override is installed.'
+    exit 0
+  fi
+  # Commit the undo state before changing either preferences or the override.
+  tmp=$(/usr/bin/mktemp -d "$target/.display-hidpi-state.XXXXXX")
+  if [ -f "$override" ]; then /bin/cp -p "$override" "$tmp/original"; fi
+  /usr/bin/install -o root -g wheel -m 644 "$profile" "$tmp/profile"
+  read_bool system_defaults "$system_domain" DisplayResolutionEnabled >"$tmp/system-pref"
+  console_user=$(/usr/bin/stat -f %Su /dev/console)
+  case "$console_user" in
+    root|loginwindow|_mbsetupuser|nobody) ;;
+    *) console_uid=$(/usr/bin/id -u "$console_user")
+       printf '%s\n' "$console_uid" >"$tmp/console-uid"
+       read_bool user_defaults "$user_domain" showListByDefault >"$tmp/user-pref" ;;
+  esac
+  /bin/mv "$tmp" "$state"
+  tmp=
+fi
+
+# Preserve overrides changed independently after install or a partial operation.
+if [ -f "$override" ]; then
+  /usr/bin/cmp -s "$override" "$state/profile" ||
+    /usr/bin/cmp -s "$override" "$state/original" ||
+    die 'The override changed outside this installer. The saved files are in .display-hidpi-state.'
+fi
+console_uid=
+if [ -f "$state/console-uid" ]; then console_uid=$(/bin/cat "$state/console-uid"); fi
+
+if [ "$mode" = --uninstall ]; then
+  restore_bool system_defaults "$system_domain" DisplayResolutionEnabled "$(/bin/cat "$state/system-pref")"
+  if [ -n "$console_uid" ]; then
+    restore_bool user_defaults "$user_domain" showListByDefault "$(/bin/cat "$state/user-pref")"
+  fi
+  if [ -f "$state/original" ]; then
+    replace_override "$state/original"
+  else
+    /bin/rm -f "$override"
+  fi
+  tmp=$(/usr/bin/mktemp -d "$target/.display-hidpi-removed.XXXXXX")
+  /bin/mv "$state" "$tmp/"
+  echo 'Restored the previous display override and preferences. Restart macOS to reload the display policy.'
+else
+  /usr/bin/cmp -s "$profile" "$state/profile" || die 'Uninstall the current HiDPI profile before installing a different version.'
+  system_defaults write "$system_domain" DisplayResolutionEnabled -bool true
+  if [ -n "$console_uid" ]; then user_defaults write "$user_domain" showListByDefault -bool false; fi
+  replace_override "$state/profile"
+  echo 'Installed five 2x HiDPI choices (150%, 175%, 200%, 225%, 250%). Restart macOS to reload the display policy.'
+fi
