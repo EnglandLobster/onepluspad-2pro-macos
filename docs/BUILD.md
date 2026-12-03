@@ -1,11 +1,13 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
-# 在 x86_64 Linux 上构建
+# 在 Linux 或 Apple Silicon Mac 上构建
 
 [English](BUILD.en.md)
 
 安装、升级和恢复见[安装说明](INSTALL.md)。SDK 的 `settings_sha256` 仅校验 `SDKSettings.json`，不校验整个 SDK；获取来源为锁文件所列 Apple Developer Downloads。
 
 在 x86_64 Linux 上于本仓目录运行 `tools/build`。主机需要 Python 3.12 以上、Git、GNU patch、GNU tar、cpio、dpkg-deb、make、C 编译器和 gcc-13、静态 busybox、x86_64 QEMU 及可读写的 `/dev/kvm`、mtools、libelf 运行库，以及本用户可用的 Docker 守护进程，且它能以 SYS_ADMIN、SYS_PTRACE 和 `seccomp=unconfined` 启动容器（Apple 链接器容器；rootless Docker 和 Podman 可能拒绝）。Docker 拒绝超过主机核数的 CPU 配额，而有几个构建容器要 8 个，所以主机至少需要 8 个 CPU。Ubuntu 24.04 上：`sudo apt install git patch tar cpio dpkg make gcc gcc-13 busybox-static qemu-system-x86 mtools libelf1t64 python3-cryptography liblzfse1 docker.io fastboot`。`tools/build bundle` 在第一步之前查完这些、磁盘空间和 Apple 输入，一次列出全部问题。输入和输出目录均放在仓外。内核、驱动、板级固件在固定 Ubuntu 快照的本地 x86_64 容器里编译。复用上游源码缓存时，构建启动镜像预留约 8 GiB 工作空间。系统卷另外需要 Apple 输入和根镜像的空间。下载 IPSW 成员需要 Python cryptography 包，解密 AEA 成员还需要 liblzfse。更换源码或锁文件后使用新的输出目录。
+
+Apple Silicon Mac 需要 Python 3.12 以上、含 `ld-classic` 的 Xcode 命令行工具，以及能运行 `linux/amd64` 镜像的 Docker。为 Docker 虚拟机分配至少 8 个 CPU 和 14 GiB 内存。macOS 原生工具负责 APFS 卷，设置卷内文件所有权时会用到 `sudo`；首次构建请在仓外支持稀疏文件的卷上预留 75 GiB。
 
 ## 目标平板的内存表
 
@@ -20,7 +22,7 @@ ssh user@tablet 'sudo -n cat /sys/firmware/fdt' | \
 
 ## 完整桌面构建
 
-要生成安装包，直接运行[`tools/build bundle`](#独立安装器与安装包)，它包含这一步。按下表准备输入后，在本仓运行一条命令。使用新的输出目录和支持稀疏文件的 Linux 文件系统。源码、工具链、固件、图形库、APFS 系统卷和启动镜像全部在本地构建。除输入归档和 Docker 镜像外，建议预留约 70 GiB 工作空间。
+要生成安装包，直接运行[`tools/build bundle`](#独立安装器与安装包)，它包含这一步。按下表准备输入后，在本仓运行一条命令。使用新的输出目录和支持稀疏文件的本地文件系统。源码、工具链、固件、图形库、APFS 系统卷和启动镜像全部在本地构建。除输入归档和 Docker 镜像外，建议预留约 70 GiB 工作空间。
 
 ```sh
 tools/build desktop --inputs /path/to/inputs --output /path/to/build --persistent-data

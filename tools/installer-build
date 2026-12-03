@@ -59,8 +59,9 @@ def native(work):
     root = work / 'root'
     for directory in ('bin', 'lib/aarch64-linux-gnu', 'proc', 'sys', 'dev', 'run', 'etc', 'usr/share/doc'):
         (root / directory).mkdir(parents=True, exist_ok=True)
+    extract = runpy.run_path(str(REPO / 'tools/build-support/deb_extract.py'))['extract']
     for deb in lock['deb']:
-        subprocess.run(['dpkg-deb', '-x', work / 'inputs' / deb['filename'], sysroot], check=True)
+        extract(work / 'inputs' / deb['filename'], sysroot)
     shutil.copy2(sysroot / 'usr/bin/busybox', root / 'bin/busybox')
     shutil.copy2(sysroot / 'sbin/sgdisk', root / 'bin/sgdisk')
     applets = 'sh mount umount mkdir ln cat sed head tr awk sleep sync stty watchdog blockdev dd base64 gzip gunzip sha256sum stat cp mv rm printf reboot insmod tar'.split()

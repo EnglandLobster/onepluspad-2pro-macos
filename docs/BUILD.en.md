@@ -1,11 +1,13 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
-# Building on x86_64 Linux
+# Building on Linux or Apple Silicon Macs
 
 [中文](BUILD.md)
 
 Installation, upgrades and recovery are in [installation](INSTALL.en.md). SDK `settings_sha256` checks only `SDKSettings.json`, not the entire SDK; acquisition sources are the Apple Developer Downloads pages in the lockfile.
 
 Run `tools/build` from the clone on x86_64 Linux. The host needs Python 3.12+, Git, GNU patch, GNU tar, cpio, dpkg-deb, make, a C compiler and gcc-13, a static busybox, x86_64 QEMU with read and write access to `/dev/kvm`, mtools, the libelf runtime, and a Docker daemon this user can reach that starts containers with SYS_ADMIN, SYS_PTRACE and `seccomp=unconfined` (the Apple linker container; rootless Docker and Podman may refuse). Docker refuses more CPUs than the host has, and several build containers request 8, so the host needs at least 8 CPUs. On Ubuntu 24.04: `sudo apt install git patch tar cpio dpkg make gcc gcc-13 busybox-static qemu-system-x86 mtools libelf1t64 python3-cryptography liblzfse1 docker.io fastboot`. `tools/build bundle` checks all of this, the disk space and the Apple inputs before its first step and lists every problem at once. Keep the input and output directories outside the repository. The kernel, drivers and board firmware compile in a local x86_64 container built from a fixed Ubuntu snapshot. Allow about 8 GiB of working space for a boot image with cached sources. System volumes require additional space for the Apple inputs and root image. Install the Python cryptography package for IPSW downloads and liblzfse when decrypting AEA members. Use a fresh output directory after changing a source or pin.
+
+On an Apple Silicon Mac, install Python 3.12 or newer, Xcode Command Line Tools with `ld-classic`, and Docker with support for `linux/amd64` images. Allocate at least 8 CPUs and 14 GiB of RAM to the Docker VM. Native macOS tools manage APFS volumes and use `sudo` to preserve ownership. For a fresh build, reserve 75 GiB on a local volume outside the repository that supports sparse files.
 
 ## Target memory map
 
@@ -20,7 +22,7 @@ Without Ubuntu on the tablet, `tools/build bundle --serial DEVICE_SERIAL` reads 
 
 ## Complete desktop build
 
-To produce an install bundle, run [`tools/build bundle`](#standalone-installer-and-bundle) instead; it includes this step. After placing the inputs below, run one command from this clone. Use a fresh output directory and a Linux filesystem that supports sparse files. The build stages sources, compilers, firmware, graphics libraries, APFS volumes and the boot image locally. Allow about 70 GiB of free working space in addition to input archives and Docker images.
+To produce an install bundle, run [`tools/build bundle`](#standalone-installer-and-bundle) instead; it includes this step. After placing the inputs below, run one command from this clone. Use a fresh output directory and a local filesystem that supports sparse files. The build stages sources, compilers, firmware, graphics libraries, APFS volumes and the boot image locally. Allow about 70 GiB of free working space in addition to input archives and Docker images.
 
 ```sh
 tools/build desktop --inputs /path/to/inputs --output /path/to/build --persistent-data

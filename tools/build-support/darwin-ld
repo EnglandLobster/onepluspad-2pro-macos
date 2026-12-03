@@ -3,13 +3,22 @@
 """Pass one Linux compiler-driver link invocation to the Darwin linker."""
 import json
 import os
+from pathlib import Path
 import socket
 import sys
 
-with socket.socket(socket.AF_UNIX) as conn:
-    conn.connect('/link-service/ld.sock')
-    conn.sendall((json.dumps([os.getcwd(), sys.argv[1:]]) + '\n').encode())
-    with conn.makefile('rb') as stream:
-        status, report = json.load(stream)
+tcp_config = Path('/link-service/tcp.json')
+if tcp_config.is_file():
+    cfg = json.loads(tcp_config.read_text(encoding='utf-8'))
+    with socket.create_connection(('host.docker.internal', int(cfg['port']))) as conn:
+        conn.sendall((json.dumps([cfg['token'], os.getcwd(), sys.argv[1:]]) + '\n').encode())
+        with conn.makefile('rb') as stream:
+            status, report = json.load(stream)
+else:
+    with socket.socket(socket.AF_UNIX) as conn:
+        conn.connect('/link-service/ld.sock')
+        conn.sendall((json.dumps([os.getcwd(), sys.argv[1:]]) + '\n').encode())
+        with conn.makefile('rb') as stream:
+            status, report = json.load(stream)
 sys.stderr.write(report)
 sys.exit(status)
