@@ -21,6 +21,8 @@ GPU 以 2× 分辨率绘制桌面。DPU 的四条 VIG/QSEED 管线将该画布�
 
 验证边界：五档 QSEED 缩放已在修复前的临时启动中逐档验证。修复后的 DPI 换算通过 ASan/UBSan 单元检查；在 macOS 27 原生推荐组件的离线模型中，旧值重现三档按钮，新值返回上述四档并保持 200% 为默认。2026-12-03 已将修复后的驱动安装到平板并从正常启动路径启动：真机原生推荐目录返回上述四档，全部为 2× HiDPI，175% 尺寸未变，200% 同时是默认档和当前档；默认档密度读回 314 DPI。内置屏幕标记、亮度读写和原生图标视图偏好也已验证。本次通过原生组件 API 读取目录，未进行设置界面的可视点击遍历或长时间压力测试。
 
+上述真机记录对应此前安装的 DPI 修复版。后续 review 修复了 GPU 超时后的缩放帧重试、请求版本和图像范围校验，并缓存同档位的寄存器设置。原生 ROI 后方的内存对齐余量不再误判为缩放，带源偏移的裁剪仍必须走硬件。这些追加修改通过主机回归与 ARM 原生完整构建，尚未安装到平板。
+
 ## 安装显示配置
 
 先构建并安装包含此显示驱动的启动文件，再在平板 macOS 的仓库根目录运行：
@@ -29,7 +31,7 @@ GPU 以 2× 分辨率绘制桌面。DPU 的四条 VIG/QSEED 管线将该画布�
 sudo tools/display-hidpi
 ```
 
-安装器检查 OnePlus Pad 2 Pro 的 NativeGopDisplay，然后仅写 macOS Data 卷上的显示配置。重启后生效。`tools/display-hidpi --check` 只检查设备和配置，不执行安装。
+安装器检查 OnePlus Pad 2 Pro 的 NativeGopDisplay 及其 `hardware-scale-api=3` 支持标记，然后仅写 macOS Data 卷上的显示配置。旧驱动没有该标记时拒绝安装。重启后生效。`tools/display-hidpi --check` 只检查设备、驱动支持和配置，不执行安装。
 
 配置路径为 `/Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610/DisplayProductID-8750`。删除该文件并重启可恢复系统自动生成的尺寸。
 
@@ -40,6 +42,10 @@ sudo tools/display-hidpi
 只有 DMA4/DMA5 未被任一 CTL 使用、四个混合器几何匹配且目标混合层空闲时，才启用硬件光标。光标支持预乘透明度、屏幕边缘裁剪及左右半屏交界。源几何、缩放寄存器、光标管线、混合器与活动管线掩码均保存原值，回到启动帧缓冲及错误恢复时还原。
 
 此处的单条逻辑显示管线容量表示提交给 IOMFB 的完整桌面画布；物理扫描仍由四条 VIG 分担。渲染容量包括 150% 画布及行对齐余量，不改变面板时序。
+
+同档位换缓冲不再重复写 QSEED 和未改变的光标寄存器；地址、步长及提交同步照常更新。缓存记录已写入的影子寄存器状态，切档、时序变更与唤醒会使其失效，失败回滚也会恢复尚未成功锁存的设置。主机模型中，同几何翻页的 QSEED 写入从 100 次降为 0 次；这不是实际帧率提升的测量。
+
+GPU 未完成的缩放帧保持等待；完成后的重试仍走硬件缩放。已经由 DPU 扫描的刷新请求直接保留当前画面，不误报为硬件拒绝。内核原始扫描诊断接口暂不重建 QSEED 缩放或独立光标的合成结果；这些目标返回 `ENOTSUP`，不会将未经变换的裁剪画布冒充完整屏幕。
 
 ## 主机测试
 
@@ -61,9 +67,19 @@ c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined \
   -I /tmp/erhai-display-tests -I "$STAGED_PACKAGE/PianoDpu" \
   drivers/soc/display/tests/hardware-cursor.cpp -o /tmp/erhai-display-tests/cursor
 /tmp/erhai-display-tests/cursor
+c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined \
+  -I "$STAGED_PACKAGE/NativeGopDisplay" \
+  drivers/soc/display/tests/scale-policy.cpp -o /tmp/erhai-display-tests/scale-policy
+/tmp/erhai-display-tests/scale-policy
+c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined \
+  -I /tmp/erhai-display-tests -I "$STAGED_PACKAGE/PianoDpu" \
+  drivers/soc/display/tests/scanout-state.cpp -o /tmp/erhai-display-tests/scanout-state
+/tmp/erhai-display-tests/scanout-state
 ```
 
 缩放测试检查五档源范围、分割相位连续性、寄存器还原与硬件版本拒绝；光标测试检查半屏分割、裁剪、混合、寄存器还原与管线占用拒绝。原有 `PianoDpu/tests/dpu_flip_host.cpp` 和 `NativeGopDisplay/tests/gop_host.cpp` 继续检查映射、翻页故障恢复与呈现时序。主机模型不能代替真机面板观察。
+
+`scale-policy` 复现 GPU 超时后的刷新式重试，并检查未完成的 fence、旧扫描画面、待重试的新帧、原生 ROI 的内存余量及源偏移。`scanout-state` 检查宽度溢出、短请求结果字段边界、原始快照限制、寄存器缓存失效和未锁存设置的回滚。DPU 主机测试另覆盖缓存图像大小变化、光标请求版本、页数溢出及光标窗口固定保护。
 
 macOS 27 上还可运行原生推荐组件的离线回归测试。它仅创建进程内的合成显示对象，不设置实际分辨率，不修改偏好，也不访问平板；私有组件的 ABI 不匹配时拒绝运行。此组件不是驱动的运行依赖。
 
