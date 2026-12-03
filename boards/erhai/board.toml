@@ -63,12 +63,6 @@ size_mm = [274, 193]
 # Linux panel-novatek-nt36536.c, csot_xn242_modes: 1696 pixels a DSI link, two links, by 2400.
 active = [3392, 2400]
 
-[display.render]
-# Software canvas budget, not the panel timing. Includes 4524x3201 (225% at 3x)
-# and row-alignment headroom within the existing 64 MiB packed-RGB window.
-# This capacity does not by itself enable 3x application rendering in macOS.
-max_source = [4608, 3232]
-
 [[display.panel.modes]]
 hz = 120
 horizontal_per_link = [50, 32, 64]

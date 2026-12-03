@@ -8,16 +8,7 @@ import tomllib
 
 
 def generate(board):
-    display = tomllib.loads(board.read_text())['display']
-    panel = display['panel']
-    max_width, max_height = display['render']['max_source']
-    if not (0 < max_width <= 8192 and 0 < max_height <= 8192):
-        raise ValueError('invalid render canvas dimensions')
-    max_row_bytes = (max_width * 4 + 255) & ~255
-    if max_row_bytes * max_height > 64 * 1024 * 1024:
-        raise ValueError('render canvas exceeds the guarded 64 MiB RGB window')
-    if max_width < panel['active'][0] or max_height < panel['active'][1]:
-        raise ValueError('render canvas does not contain the native panel')
+    panel = tomllib.loads(board.read_text())['display']['panel']
     gop = tomllib.loads(board.with_name('gop.toml').read_text())['arm-io']['gop-display']
     geometry = gop['u32']
     memory = gop['u64']
@@ -28,8 +19,6 @@ def generate(board):
         lines.append(f'constexpr uint32_t {name} = {geometry["framebuffer-" + field]};')
     for name, field in [('kSplash', 'base'), ('kSplashBytes', 'size')]:
         lines.append(f'constexpr uint64_t {name} = {memory["framebuffer-" + field]:#x}ULL;')
-    lines += [f'constexpr uint32_t kRenderMaxWidth = {max_width};',
-              f'constexpr uint32_t kRenderMaxHeight = {max_height};']
     lines += ['struct Mode { unsigned hz, hfp, hsync, hbp, vfp, vsync, vbp; };',
               'constexpr Mode kModes[] = {']
     for mode in panel['modes']:

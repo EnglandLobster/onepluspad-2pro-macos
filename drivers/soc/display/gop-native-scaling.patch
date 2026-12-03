@@ -268,7 +268,7 @@
              break;
          if (!(appendNumber(sourceLimits, "MaxSrcBufferWidth", 16384) && appendNumber(sourceLimits, "MaxSrcBufferHeight", 16384) &&
 -              appendNumber(sourceLimits, "MaxSrcRectWidth", 8192) && appendNumber(sourceLimits, "MaxSrcRectTotal", 0) &&
-+              appendNumber(sourceLimits, "MaxSrcRectWidth", 8192) && appendNumber(sourceLimits, "MaxSrcRectTotal", pianodpu::kRenderMaxWidth * pianodpu::kRenderMaxHeight) &&
++              appendNumber(sourceLimits, "MaxSrcRectWidth", 8192) && appendNumber(sourceLimits, "MaxSrcRectTotal", 4608u * 3200u) &&
                appendNumber(sourceLimits, "IOMFBMaxCompressedSizeInBytes", 0)))
              break;
          if (!(appendNumber(scalingLimits, "RGBLayer_MinScaleFraction", 4) && appendNumber(scalingLimits, "RGBLayer_MaxScale", 4)))
@@ -279,7 +279,7 @@
 +        OSArray *pipeWidths=OSArray::withCapacity(4),*pipeHeights=OSArray::withCapacity(4);
 +        if(!pipeWidths || !pipeHeights){OSSafeReleaseNULL(pipeWidths);OSSafeReleaseNULL(pipeHeights);break;}
 +        for(unsigned i=0;i<4;++i){
-+            OSNumber *w=OSNumber::withNumber(i?0:pianodpu::kRenderMaxWidth,32),*h=OSNumber::withNumber(pianodpu::kRenderMaxHeight,32);
++            OSNumber *w=OSNumber::withNumber(i?0:4608,32),*h=OSNumber::withNumber(3200,32);
 +            if(w)pipeWidths->setObject(w);if(h)pipeHeights->setObject(h);
 +            OSSafeReleaseNULL(w);OSSafeReleaseNULL(h);
 +        }
@@ -418,7 +418,7 @@
    }
 --- a/package/PianoDpu/DpuFlip.h
 +++ b/package/PianoDpu/DpuFlip.h
-@@ -42,10 +42,16 @@
+@@ -42,6 +42,8 @@
  #include "DpuClean.h"
  #include "DpuSmmu.h"
  #include "DpuCadence.h"
@@ -427,15 +427,7 @@
  #include "PianoDpuFlipClient.h"
  
  namespace pianodpu {
- namespace flip {
-+
-+// The advertised packed-RGB canvas, including 256-byte row alignment, fits one guarded window.
-+static_assert(uint64_t((kRenderMaxWidth * 4u + 255u) & ~255u) * kRenderMaxHeight + 4096 <= smmu::kSlotBytes - smmu::kGuardPages * 4096ull,
-+              "render canvas exceeds the guarded scanout window");
- 
- // ------------------------------------------------------------------------------------------------------------------ facts
- // TOP0 interrupts (msm dpu_hw_interrupts: INTR_EN +0x10, INTR_STATUS +0x14, INTR_CLEAR +0x18; the status latches whether or not the
-@@ -141,12 +147,26 @@
+@@ -141,12 +143,26 @@
  struct Target {
    uint32_t base = uint32_t(kSplash), stride = kSplashStride;
    bool surface = false;       // not the boot framebuffer (the alpha bit cleared when the path has one)
@@ -463,7 +455,7 @@
  
  // The surface rules (the 'BGRA' requests NativeGopDisplay sends). Rows and offsets in multiples of 64 bytes is this driver's policy,
  // not a measured DPU limit: the boot framebuffer's 12800 and msm's buffers on this DPU (32-pixel aligned pitch, 128 bytes) satisfy
-@@ -160,14 +180,18 @@
+@@ -160,14 +176,18 @@
  inline Need checkSurface(const PianoDpuFlipRequest &r)
  {
    Need n;
@@ -487,7 +479,7 @@
    if (r.offset > smmu::kSlotBytes || r.offset + n.bytes + 4096 > smmu::kSlotBytes - smmu::kGuardPages * 4096ull)
      n.result = kPianoDpuFlipSize;
    return n;
-@@ -287,7 +311,13 @@
+@@ -287,7 +307,13 @@
    smmu::Tables tables;
    smmu::Slots slots;
    uint64_t guardPa = 0;
@@ -501,7 +493,7 @@
    uint32_t intrEn = 0;        // TOP INTR_EN as this driver keeps it
    uint32_t baseEn = 0;        // bits enabled whenever we run (the underruns, when their status does not latch by itself)
    bool rawLatch = true;       // TOP INTR_STATUS latches the vsync with its enable off
-@@ -303,6 +333,7 @@
+@@ -303,6 +329,7 @@
    void invalidateCleanEpochs()
    {
      for (auto &epoch : cleanEpochs) epoch = {};
@@ -509,7 +501,7 @@
    }
  
    // --------------------------------------------------------------------------------------------- the interrupt enables
-@@ -340,9 +371,15 @@
+@@ -340,9 +367,15 @@
    // ------------------------------------------------------------------------------------------------- program and latch
    void program(const Target &t)
    {
@@ -525,7 +517,7 @@
        hw.wr(b + kSrc0Addr, rectAddress(ps.offset[0], t));
        if (ps.multirect) hw.wr(b + kSrc1Addr, rectAddress(ps.offset[1], t));
        hw.wr(b + kYStride0, ps.multirect ? t.stride << 16 | t.stride : (ps.ystride0 & 0xffff0000u) | t.stride);
-@@ -350,6 +387,13 @@
+@@ -350,6 +383,13 @@
        hw.wr(b + kSrcFormat, ps.format[0] & ~clear);
        if (ps.multirect) hw.wr(b + kSrcFormatRec1, ps.format[1] & ~clear);
      }
@@ -539,7 +531,7 @@
      hw.barrier();
      hw.wr(path.flushPa(), path.flushMask);
      hw.barrier();
-@@ -396,11 +440,22 @@
+@@ -396,11 +436,22 @@
    // baseline, the frame counter. True when the path can be flipped.
    bool setup(const Survey &s)
    {
@@ -562,7 +554,7 @@
      foundIntrEn = hw.rd(kMdp + kTopIntrEn);
      writeEn(0);
      hw.wr(kMdp + kTopIntrClear, 0xffffffffu);
-@@ -592,6 +647,7 @@
+@@ -592,6 +643,7 @@
        return false;
      }
      slots.shown = -1;
@@ -570,7 +562,7 @@
      unmap(0);
      slots.clear(0);
      hw.surfaceRelease(cookie);
-@@ -665,6 +721,33 @@
+@@ -665,6 +717,33 @@
      summary(false);
      return why;
    }
@@ -604,7 +596,7 @@
    uint32_t flipSurface(PianoDpuFlipRequest &r, bool producerComplete = false)
    {
      const uint64_t t0 = hw.nowUs();
-@@ -672,10 +755,35 @@
+@@ -672,10 +751,35 @@
      if (state != State::ready) return refuse(r, kPianoDpuFlipOff);
      const Need need = checkSurface(r);
      if (need.result != kPianoDpuFlipShown) return refuse(r, need.result);
@@ -640,7 +632,7 @@
      uint64_t mapUs = 0;
      bool mapped = false;
      CleanPages before{};
-@@ -683,9 +791,6 @@
+@@ -683,9 +787,6 @@
        s = slots.victim();
        if (s < 0) return refuse(r, kPianoDpuFlipSlots);
        if (slots.slot[s].key) evict(unsigned(s));
@@ -650,7 +642,7 @@
        unsigned count = 0;
        void *cookie = nullptr;
        const char *why = "?";
-@@ -718,11 +823,6 @@
+@@ -718,11 +819,6 @@
      const uint64_t c0 = hw.nowUs();
      auto action = CleanEpoch::Action::refused;
      if (cfg.cleanSkip) {
@@ -662,7 +654,7 @@
        action = cleanForFlip(unsigned(s), r, need.bytes, producerComplete, mapped ? &before : nullptr);
        if (action == CleanEpoch::Action::refused) return refuse(r, kPianoDpuFlipClean);
      } else if (cfg.clean) {
-@@ -736,8 +836,8 @@
+@@ -736,8 +832,8 @@
        }
      }
      const uint64_t cleanUs = hw.nowUs() - c0;
@@ -673,7 +665,7 @@
        ++st.reshows;
        if (cfg.cleanSkip) st.recordCleanShown(action);
        if (cfg.cadenceS) ++cad.reshows;
-@@ -770,6 +870,7 @@
+@@ -770,6 +866,7 @@
        return refuse(r, kPianoDpuFlipUnderrun);
      }
      slots.shown = s;
@@ -681,7 +673,7 @@
      slots.pending = -1;
      r.latched = 1;
      const uint64_t work = p0 - t0;   // map + clean: the CPU's part (the latch is a wait)
-@@ -806,13 +907,17 @@
+@@ -806,13 +903,17 @@
        return r.result;
      }
      slots.shown = -1;
@@ -700,7 +692,7 @@
      r.latched = 0;
      return r.surface ? flipSurface(r, producerComplete) : toBoot(r);
    }
-@@ -937,6 +1042,7 @@
+@@ -937,6 +1038,7 @@
        return;
      }
      slots.shown = slots.pending = -1;

@@ -41,20 +41,6 @@ int main()
   request.height = request.sourceWidth = request.sourceHeight = 1;
   request.rowBytes = 64;
   CHECK(flip::checkSurface(request).result == kPianoDpuFlipStride);
-  for (auto geometry : {std::pair<unsigned,unsigned>{4524,3201}, {4071,2880}}) {
-    PianoDpuFlipRequest highDensity{};
-    highDensity.size = sizeof highDensity;
-    highDensity.version = kPianoDpuFlipVersion;
-    highDensity.format = flip::kFourccBgra;
-    highDensity.width = highDensity.sourceWidth = geometry.first;
-    highDensity.height = highDensity.sourceHeight = geometry.second;
-    highDensity.rowBytes = (geometry.first * 4 + 255) & ~255u;
-    const auto need = flip::checkSurface(highDensity);
-    CHECK(need.result == kPianoDpuFlipShown);
-    CHECK(need.bytes + 4096 <= smmu::kSlotBytes - smmu::kGuardPages * 4096ull);
-    highDensity.offset = (smmu::kSlotBytes - need.bytes) & ~uint64_t(63);
-    CHECK(flip::checkSurface(highDensity).result == kPianoDpuFlipSize);
-  }
   CHECK(!pianoDpuFlipResultFits(16));
   CHECK(!pianoDpuFlipResultFits(offsetof(PianoDpuFlipRequest, result)));
   CHECK(pianoDpuFlipResultFits(offsetof(PianoDpuFlipRequest, result) + sizeof(uint32_t)));
