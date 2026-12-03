@@ -1,0 +1,289 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: EnglandLobster <93986837+EnglandLobster@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 00:59:55 +0800
+Subject: [PATCH] work_interval: match macOS CREATE2 privilege selection
+
+Open XNU checks PRIV_WORK_INTERVAL on every CREATE2. With 0104 applied,
+this differs from the 25F84 and 26C5035r release kernels and fits the
+reported AppKit scroll abort. The incident errno was not recorded.
+
+Match the release type and flag checks. Restore the task's one-time
+CA_CLIENT reservation, and honor the object's flags when notifying.
+Check auto-join and deferred-finish flag combinations even on boards
+without scheduler auto-join, before claiming the task reservation.
+Preserve the creation reply observed on macOS: GET_FLAGS reports the
+effective flags, including IGNORED for a non-app.
+
+Hold a send right through delivery of a joinable result. On failure,
+drop the exported user reference only if the entry still names that
+port, as in mach_kernelrpc.c. Tie a failed client's reservation to the
+last object reference so an ordinary caller can retry and a surviving
+holder retains exclusivity. Delivered reservations last for the task.
+
+Release the interval-owned thread group at final disposal for both
+ordinary and failed creates. A deferred group may not yet exist.
+
+Co-Authored-By: Codex (GPT-6 Astra) <codex@openai.com>
+Co-Authored-By: Gemini 4 Neon <noreply@google.com>
+
+diff --git a/bsd/kern/sys_work_interval.c b/bsd/kern/sys_work_interval.c
+index 662bb00..c0290b9 100644
+--- a/bsd/kern/sys_work_interval.c
++++ b/bsd/kern/sys_work_interval.c
+@@ -84,15 +84,27 @@ work_interval_ctl(__unused proc_t p, struct work_interval_ctl_args *uap,
+ 			return error;
+ 		}
+ 
+-		if ((error = priv_check_cred(kauth_cred_get(), PRIV_WORK_INTERVAL, 0)) != 0) {
+-			native_wi_note("priv", error, 0, create_params.wicp_create_flags);
+-			return error;
++		uint32_t flags = create_params.wicp_create_flags;
++		uint32_t type = flags & WORK_INTERVAL_TYPE_MASK;
++
++		if (flags & WORK_INTERVAL_FLAG_UNRESTRICTED) {
++			if (!(flags & WORK_INTERVAL_FLAG_GROUP) ||
++			    (type != WORK_INTERVAL_TYPE_DEFAULT && type != WORK_INTERVAL_TYPE_COREAUDIO &&
++			    type != WORK_INTERVAL_TYPE_CA_CLIENT)) {
++				return EINVAL;
++			}
++		} else if (type != WORK_INTERVAL_TYPE_CA_CLIENT) {
++			error = priv_check_cred(kauth_cred_get(), PRIV_WORK_INTERVAL, 0);
++			if (error) {
++				native_wi_note("priv", error, 0, flags);
++				return error;
++			}
+ 		}
+ 
+ 		create_args = (struct kern_work_interval_create_args) {
+ 			.wica_id            = create_params.wicp_id,
+ 			.wica_port          = create_params.wicp_port,
+-			.wica_create_flags  = create_params.wicp_create_flags,
++			.wica_create_flags  = flags,
+ 		};
+ 
+ 		kret = kern_work_interval_create(current_thread(), &create_args);
+@@ -119,11 +131,9 @@ work_interval_ctl(__unused proc_t p, struct work_interval_ctl_args *uap,
+ 			.wicp_create_flags = create_args.wica_create_flags,
+ 		};
+ 
+-		if ((error = copyout(&create_params, uap->arg, sizeof(create_params)))) {
+-			kern_work_interval_destroy(current_thread(), create_args.wica_id);
+-			return error;
+-		}
+-		break;
++		error = copyout(&create_params, uap->arg, sizeof(create_params));
++		kern_work_interval_create_complete(&create_args, error == 0);
++		return error;
+ 	case WORK_INTERVAL_OPERATION_GET_FLAGS:
+ 		if (uap->arg == USER_ADDR_NULL || uap->len < sizeof(create_params)) {
+ 			return EINVAL;
+@@ -257,7 +267,6 @@ work_interval_ctl(__unused proc_t p, struct work_interval_ctl_args *uap,
+ 			.deadline           = notification.deadline,
+ 			.next_start         = notification.next_start,
+ 			.notify_flags       = notification.notify_flags,
+-			.create_flags       = notification.create_flags,
+ 		};
+ 
+ 		kret = kern_work_interval_notify(current_thread(), &kwi_args);
+diff --git a/osfmk/kern/work_interval.c b/osfmk/kern/work_interval.c
+index 8e22ab1..ee5c5ea 100644
+--- a/osfmk/kern/work_interval.c
++++ b/osfmk/kern/work_interval.c
+@@ -36,6 +36,7 @@
+ #include <kern/machine.h>
+ #include <kern/thread_group.h>
+ #include <kern/ipc_kobject.h>
++#include <ipc/ipc_right.h>
+ #include <kern/task.h>
+ #include <kern/coalition.h>
+ #include <kern/policy_internal.h>
+@@ -154,7 +155,7 @@ struct work_interval {
+ 	struct os_refcnt wi_ref_count;
+ 	uint32_t wi_create_flags;
+ 
+-	/* for debugging purposes only, does not hold a ref on port */
++	/* Valid while the caller holds a send right; cleared by no-senders. */
+ 	ipc_port_t wi_port;
+ 
+ 	/*
+@@ -165,6 +166,8 @@ struct work_interval {
+ 	uint64_t wi_creator_uniqueid;
+ 	uint32_t wi_creator_pid;
+ 	int wi_creator_pidversion;
++	/* A failed create releases its task reservation with the last holder. */
++	task_t wi_rollback_task;
+ 
+ 	/* flags set by work_interval_set_workload_id and reflected onto
+ 	 *  thread->th_work_interval_flags upon join */
+@@ -349,6 +352,15 @@ work_interval_deallocate(struct work_interval *work_interval)
+ 	if (work_interval_telemetry_data_enabled(work_interval)) {
+ 		recount_work_interval_deinit(&work_interval->wi_recount);
+ 	}
++#if CONFIG_THREAD_GROUPS
++	if (work_interval->wi_group != NULL) {
++		thread_group_release(work_interval->wi_group);
++	}
++#endif
++	if (work_interval->wi_rollback_task != TASK_NULL) {
++		task_set_ca_client_wi(work_interval->wi_rollback_task, false);
++		task_deallocate(work_interval->wi_rollback_task);
++	}
+ 	kfree_type(struct work_interval, work_interval);
+ }
+ 
+@@ -1071,6 +1083,11 @@ kern_work_interval_notify(thread_t thread, struct kern_work_interval_args* kwi_a
+ 		return KERN_INVALID_ARGUMENT;
+ 	}
+ 
++	kwi_args->create_flags = work_interval->wi_create_flags;
++	if (kwi_args->create_flags & WORK_INTERVAL_FLAG_IGNORED) {
++		return KERN_SUCCESS;
++	}
++
+ 	spl_t s = splsched();
+ 
+ #if CONFIG_THREAD_GROUPS
+@@ -1115,7 +1132,8 @@ kern_work_interval_create(thread_t thread,
+ 	 * interval.
+ 	 */
+ 	task_t creating_task = current_task();
+-	if ((create_flags & WORK_INTERVAL_TYPE_MASK) == WORK_INTERVAL_TYPE_CA_CLIENT) {
++	bool ca_client = (create_flags & WORK_INTERVAL_TYPE_MASK) == WORK_INTERVAL_TYPE_CA_CLIENT;
++	if (ca_client) {
+ 		/*
+ 		 * CA_CLIENT work intervals do not create new thread groups.
+ 		 * There can only be one CA_CLIENT work interval (created by UIKit or AppKit)
+@@ -1125,7 +1143,7 @@ kern_work_interval_create(thread_t thread,
+ 			return KERN_FAILURE;
+ 		}
+ 		if (!task_is_app(creating_task)) {
+-#if XNU_TARGET_OS_OSX || 1  /* sheng: UIKit aborts on a refused CA_CLIENT interval; soft-fail it as macOS does */
++#if XNU_TARGET_OS_OSX
+ 			/*
+ 			 * Soft-fail the case of a non-app pretending to be an
+ 			 * app, by allowing it to press the buttons, but they're
+@@ -1140,13 +1158,8 @@ kern_work_interval_create(thread_t thread,
+ 			return KERN_NOT_SUPPORTED;
+ #endif /* XNU_TARGET_OS_OSX */
+ 		}
+-		if (task_set_ca_client_wi(creating_task, true) == false) {
+-			/* sheng: a second CA_CLIENT interval in a task is accepted but not connected, instead of aborting the app */
+-			create_flags |= WORK_INTERVAL_FLAG_IGNORED;
+-		}
+ 	}
+ 
+-#if CONFIG_SCHED_AUTO_JOIN
+ 	if (create_flags & WORK_INTERVAL_FLAG_ENABLE_AUTO_JOIN) {
+ 		uint32_t type = (create_flags & WORK_INTERVAL_TYPE_MASK);
+ 		if (type != WORK_INTERVAL_TYPE_COREAUDIO) {
+@@ -1162,7 +1175,10 @@ kern_work_interval_create(thread_t thread,
+ 			return KERN_NOT_SUPPORTED;
+ 		}
+ 	}
+-#endif /* CONFIG_SCHED_AUTO_JOIN */
++
++	if (ca_client && !task_set_ca_client_wi(creating_task, true)) {
++		return KERN_FAILURE;
++	}
+ 
+ 	struct work_interval *work_interval = kalloc_type(struct work_interval,
+ 	    Z_WAITOK | Z_ZERO | Z_NOFAIL);
+@@ -1226,14 +1242,16 @@ kern_work_interval_create(thread_t thread,
+ 		    IKOT_WORK_INTERVAL, IPC_KOBJECT_ALLOC_MAKE_SEND);
+ 
+ 
+-		name = ipc_port_copyout_send(work_interval->wi_port, current_space());
++		/* Keep the original send right until the create reply is delivered. */
++		ipc_port_t send = ipc_kobject_copy_send(work_interval->wi_port, work_interval,
++		    IKOT_WORK_INTERVAL);
++		name = ipc_port_copyout_send(send, current_space());
+ 
+ 		if (!MACH_PORT_VALID(name)) {
+-			/*
+-			 * copyout failed (port is already deallocated)
+-			 * Because of the port-destroyed magic,
+-			 * the work interval is already deallocated too.
+-			 */
++			ipc_port_release_send(work_interval->wi_port);
++			if (ca_client) {
++				task_set_ca_client_wi(creating_task, false);
++			}
+ 			return KERN_RESOURCE_SHORTAGE;
+ 		}
+ 
+@@ -1245,6 +1263,9 @@ kern_work_interval_create(thread_t thread,
+ 			/* No other thread can join this work interval since it isn't
+ 			 * JOINABLE so release the reference on work interval */
+ 			work_interval_release(work_interval, THREAD_WI_THREAD_LOCK_NEEDED);
++			if (ca_client) {
++				task_set_ca_client_wi(creating_task, false);
++			}
+ 			return kr;
+ 		}
+ 
+@@ -1252,6 +1273,7 @@ kern_work_interval_create(thread_t thread,
+ 	}
+ 
+ 	create_params->wica_id = work_interval_id;
++	create_params->wica_interval = work_interval;
+ 
+ 	if (tg_id != ~0) {
+ 		KDBG_RELEASE(MACHDBG_CODE(DBG_MACH_WORKGROUP, WORKGROUP_INTERVAL_CREATE),
+@@ -1260,6 +1282,34 @@ kern_work_interval_create(thread_t thread,
+ 	return KERN_SUCCESS;
+ }
+ 
++void
++kern_work_interval_create_complete(const struct kern_work_interval_create_args *args, bool delivered)
++{
++	struct work_interval *wi = args->wica_interval;
++
++	if (!delivered && (wi->wi_create_flags & WORK_INTERVAL_TYPE_MASK) == WORK_INTERVAL_TYPE_CA_CLIENT) {
++		task_reference(current_task());
++		wi->wi_rollback_task = current_task();
++	}
++	if (wi->wi_create_flags & WORK_INTERVAL_FLAG_JOINABLE) {
++		ipc_space_t space = current_space();
++		ipc_entry_t entry;
++		ipc_port_t port = wi->wi_port;
++
++		/* A concurrent move or deallocation may have consumed the exported name. */
++		if (!delivered && ipc_right_lookup_write(space, args->wica_port, &entry) == KERN_SUCCESS) {
++			if (entry->ie_port == port) {
++				(void)ipc_right_dealloc(space, args->wica_port, entry); /* unlocks space */
++			} else {
++				is_write_unlock(space);
++			}
++		}
++		ipc_port_release_send(port);
++	} else if (!delivered) {
++		kern_work_interval_destroy(current_thread(), args->wica_id);
++	}
++}
++
+ kern_return_t
+ kern_work_interval_get_flags_from_port(mach_port_name_t port_name, uint32_t *flags)
+ {
+diff --git a/osfmk/kern/work_interval.h b/osfmk/kern/work_interval.h
+index 21adaca..5acd6d5 100644
+--- a/osfmk/kern/work_interval.h
++++ b/osfmk/kern/work_interval.h
+@@ -55,6 +55,7 @@ struct kern_work_interval_create_args {
+ 	uint64_t        wica_id;          /* out param */
+ 	mach_port_name_t wica_port;        /* out param */
+ 	uint32_t        wica_create_flags;
++	struct work_interval *wica_interval; /* valid until create_complete */
+ };
+ 
+ struct kern_work_interval_workload_id_args {
+@@ -71,6 +72,10 @@ struct kern_work_interval_workload_id_args {
+ extern kern_return_t
+ kern_work_interval_create(thread_t thread, struct kern_work_interval_create_args *create_params);
+ 
++/* Finish every successful create after copying its result to userspace. */
++extern void
++kern_work_interval_create_complete(const struct kern_work_interval_create_args *args, bool delivered);
++
+ extern kern_return_t
+ kern_work_interval_get_flags_from_port(mach_port_name_t port_name, uint32_t*flags);
+ 

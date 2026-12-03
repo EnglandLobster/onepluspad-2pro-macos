@@ -103,3 +103,4 @@ local/0101-arm64-keep-a-time-set-in-the-PMIC-RTC-s-offset-cell.patch
 local/0102-arm64-end-a-restart-or-power-off-that-hangs-after-reboot-2.patch
 local/0103-config-take-the-code-signing-and-security-options-of-MacOSX.patch
 local/0104-priv-let-the-MAC-policies-decide-the-work-interval-privilege.patch
+local/0105-work-interval-match-macOS-CREATE2-privilege-selection.patch
