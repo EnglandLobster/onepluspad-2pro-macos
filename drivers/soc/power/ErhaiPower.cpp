@@ -278,64 +278,6 @@ static void pump(uint64_t now) {
         else if (pagani_bm_busy(&b)) pagani_bm_timeout(&b);
     }
     if (b.cycles_done != s.completed) { s.completed = b.cycles_done; sample(now); }
-    if (!pagani_bm_busy(&b) && !b.queued && !s.readingPdos) {
-        ChargeInput input;
-        input.hardwareUA = ERHAI_PD_INPUT_MAX_UA;
-        input.known = piano_contract_status_fresh(&c, now) &&
-            pagani_bm_has(&b, PbmUsbOnline) && pagani_bm_has(&b, PbmUsbType) &&
-            pagani_bm_has(&b, PbmUsbInputLimit) && pagani_bm_has(&b, PbmCapacity);
-        input.online = c.connected && c.sink && b.value[PbmUsbOnline];
-        input.contractKnown = piano_contract_fresh(&c, now);
-        if (input.contractKnown) { input.contractMV = c.mv; input.contractUA = c.ma * 1000; }
-        input.contractSample = c.seq;
-        input.currentMaxUA = pagani_bm_has(&b, PbmUsbCurrentMax) ? (uint32_t)b.value[PbmUsbCurrentMax] : 0;
-        if (piano_contract_fresh(&c, now)) for (unsigned j = 0; j < c.pdos; ++j) {
-            uint32_t pdo = c.source_pdo[j];
-            if (!(pdo >> 30) && ((pdo >> 10) & 1023) == 180 && (pdo & 1023)) {
-                input.fixed9 = true; input.sourceUA = (pdo & 1023) * 10000;
-            }
-        }
-        /* The ADSP's own "PD" flag reads No on a 5 V contract, even when the port negotiated one:
-         * with it false the policy never left Idle and the tablet stayed on PDO1 (5 V/3 A) while the
-         * charger advertised 9-20 V. A source that advertises a fixed 9 V PDO is a PD source. */
-        input.pd = c.pd || input.fixed9;
-        /* The ADSP also reports the port as SDP (PbmUsbType 1) while a PD source sits at 5 V.
-         * With sdp set, budget() is 0 and the policy returns before its state machine, so the
-         * 9 V request never happens however good the PD flags look. A port with a PD contract
-         * (here: a fixed 9 V PDO) is not a standard downstream port. */
-        input.sdp = (b.value[PbmUsbType] == 1) && !input.pd;
-        input.inputKnown = pagani_bm_has(&b, PbmUsbInputLimit);
-        input.inputUA = (uint32_t)b.value[PbmUsbInputLimit];
-        input.inputSample = s.inputSample;
-        input.enableKnown = pagani_bm_has(&b, PbmChargeEnable);
-        input.enabled = b.value[PbmChargeEnable] != 0;
-        input.enableSample = s.enableSample;
-        input.capacity = (uint32_t)b.value[PbmCapacity];
-        input.voltageKnown = pagani_bm_has(&b, PbmUsbVoltage);
-        input.voltageUV = (uint32_t)b.value[PbmUsbVoltage];
-        input.voltageSample = s.voltageSample;
-        s.policy.limit = __atomic_load_n(&chargeLimit, __ATOMIC_RELAXED);
-        s.policy.stop = __atomic_load_n(&pdStop, __ATOMIC_RELAXED);
-        /* One pass of diagnosis: which early return keeps the policy out of its state machine. */
-        flag("InSdp", input.sdp);
-        flag("InKnown", input.known);
-        flag("InOnline", input.online);
-        number("InBudget", ChargePolicy::budget(input));
-        number("InSourceUA", input.sourceUA);
-        number("InInputUA", input.inputUA);
-        flag("InReadingPdos", s.readingPdos);
-        s.policy.tick(b, input, now);
-        number("PDPolicyStage", s.policy.stage);
-        flag("ContractPD", c.pd);
-        flag("ContractFixed9", input.fixed9);
-        flag("PDRestoreFailed", s.policy.restoreFailed);
-        number("PDPendingSetter", s.policy.pending);
-        number("PDRequestedInputUA", s.policy.requestedUA);
-        flag("PDInputOwned", s.policy.ownsInput);
-        flag("PDVoltageOwned", s.policy.ownsVoltage);
-        flag("PDChargeHoldOwned", s.policy.ownsCharge);
-        flag("PDTransitionFailed", s.policy.failed);
-    }
     /* If UCSI lacks GET_PDOS, read the board's source objects between two
      * agreeing connector-status replies. Keep the battery owner serialized. */
     bool verify = c.stage == PianoContractVerify && !c.wire && !c.in_flight && !(c.features & 16u);
@@ -348,11 +290,47 @@ static void pump(uint64_t now) {
             s.readingPdos = true; s.deadline = now + 1000;
         }
     }
-    if (!s.readingPdos && (!verify || s.attemptedPdos)) {
+    const bool batteryReady = !s.readingPdos && (!verify || s.attemptedPdos);
+    if (batteryReady) {
         unsigned n = piano_contract_next(&c, now, bytes);
         if (n && piano_adsp_send(runtime.channel, bytes, n)) piano_contract_timeout(&c, now);
     }
-    if (!s.readingPdos && (!verify || s.attemptedPdos)) {
+    // Queue setters only once the battery wire can send them in this pump.
+    if (batteryReady && !pagani_bm_busy(&b) && !b.queued) {
+        ChargeInput input;
+        input.hardwareUA = ERHAI_PD_INPUT_MAX_UA;
+        input.known = piano_contract_status_fresh(&c, now) &&
+            pagani_bm_has(&b, PbmUsbOnline) && pagani_bm_has(&b, PbmUsbType) &&
+            pagani_bm_has(&b, PbmUsbInputLimit) && pagani_bm_has(&b, PbmCapacity);
+        input.online = c.connected && c.sink && b.value[PbmUsbOnline];
+        input.contractKnown = piano_contract_fresh(&c, now);
+        if (input.contractKnown) { input.contractMV = c.mv; input.contractUA = c.ma * 1000; }
+        input.contractSample = c.seq;
+        input.currentMaxUA = pagani_bm_has(&b, PbmUsbCurrentMax) ? (uint32_t)b.value[PbmUsbCurrentMax] : 0;
+        input.classifySource(b.value[PbmUsbType], c.pd, c.source_pdo, c.pdos);
+        input.inputKnown = pagani_bm_has(&b, PbmUsbInputLimit);
+        input.inputUA = (uint32_t)b.value[PbmUsbInputLimit];
+        input.inputSample = s.inputSample;
+        input.enableKnown = pagani_bm_has(&b, PbmChargeEnable);
+        input.enabled = b.value[PbmChargeEnable] != 0;
+        input.enableSample = s.enableSample;
+        input.capacity = (uint32_t)b.value[PbmCapacity];
+        input.voltageKnown = pagani_bm_has(&b, PbmUsbVoltage);
+        input.voltageUV = (uint32_t)b.value[PbmUsbVoltage];
+        input.voltageSample = s.voltageSample;
+        s.policy.limit = __atomic_load_n(&chargeLimit, __ATOMIC_RELAXED);
+        s.policy.stop = __atomic_load_n(&pdStop, __ATOMIC_RELAXED);
+        s.policy.tick(b, input, now);
+        number("PDPolicyStage", s.policy.stage);
+        flag("PDRestoreFailed", s.policy.restoreFailed);
+        number("PDPendingSetter", s.policy.pending);
+        number("PDRequestedInputUA", s.policy.requestedUA);
+        flag("PDInputOwned", s.policy.ownsInput);
+        flag("PDVoltageOwned", s.policy.ownsVoltage);
+        flag("PDChargeHoldOwned", s.policy.ownsCharge);
+        flag("PDTransitionFailed", s.policy.failed);
+    }
+    if (batteryReady) {
         unsigned n = pagani_bm_next(&b, bytes);
         if (n) {
             if (piano_adsp_send(runtime.channel, bytes, n)) pagani_bm_timeout(&b);

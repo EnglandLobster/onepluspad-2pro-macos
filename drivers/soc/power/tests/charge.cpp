@@ -2,6 +2,7 @@
 #include "ChargePolicy.h"
 #include "UsbcPan.h"
 #include <assert.h>
+#include <initializer_list>
 #include <stdio.h>
 using namespace erhaipower;
 struct Test {
@@ -18,6 +19,30 @@ struct Test {
     void voltage(uint32_t uv){i.voltageUV=uv;++i.voltageSample;}
     void contract(uint32_t mv,uint32_t ua){i.contractMV=mv;i.contractUA=ua;++i.contractSample;}
     void enabled(bool value){i.enabled=value;++i.enableSample;}
+    void source(int32_t usbType,bool pd,bool fresh) {
+        const uint32_t pdos[]={(100u<<10)|300u,(180u<<10)|500u};
+        i.contractKnown=fresh;
+        i.classifySource(usbType,pd,pdos,2);
+    }
+    void readInput(uint32_t ua) {
+        // Walk the codec's post-SET refresh through its ICL GET.
+        for (unsigned j=0; j<PbmFields; ++j) {
+            const unsigned field=b.cursor;
+            uint8_t reply[24];
+            assert(pagani_bm_next(&b,reply)==24);
+            assert(pbat_le32(reply+8)==PBM_OP_BATTERY_GET || pbat_le32(reply+8)==PBM_OP_USB_GET);
+            pbat_put32(reply+12,pbat_le32(reply+16));
+            pbat_put32(reply+16,field==PbmUsbInputLimit?ua:0);
+            const int result=erhai_battery_receive(&b,reply,24);
+            assert(result==PbmAnswer || result==PbmCycleDone);
+            if (field==PbmUsbInputLimit) {
+                assert(pagani_bm_has(&b,field));
+                input(b.value[field]);
+                return;
+            }
+        }
+        assert(false);
+    }
     void ack(unsigned op,unsigned property,uint32_t value,int error=0) {
         uint8_t wire[24],reply[24]={};
         assert(pagani_bm_next(&b,wire)==24);
@@ -27,37 +52,85 @@ struct Test {
         assert(erhai_battery_receive(&b,reply,24)==PbmSetDone);
         tick();
     }
-    void nine() {
+    void limit9() {
         tick(); assert(p.pending==ChargePolicy::InputFor9);
         ack(PBM_OP_USB_SET,5,500000); assert(p.stage==ChargePolicy::CheckLimit9);
+    }
+    void wait9() {
+        limit9();
         tick(); assert(!b.queued); // ACK alone is not the input limit readback.
-        input(500000);tick();tick();
+        readInput(500000);tick();tick();
         ack(PBM_OP_BATTERY_SET,25,9000); assert(p.stage==ChargePolicy::Wait9);
+    }
+    void nine() {
+        wait9();
         voltage(9000000);tick();assert(!b.queued); // 9V without its matching RDO is insufficient.
         contract(9000,2000000);tick();tick();
         ack(PBM_OP_USB_SET,5,2000000);input(2000000);tick();assert(p.stage==ChargePolicy::Active);
     }
-    void recover(uint32_t restore=1500000,bool ack5Error=false) {
+    void limit5() {
         tick(); // Recover selects Limit5.
         if(p.stage==ChargePolicy::Limit5)tick();
         assert(p.pending==ChargePolicy::InputFor5);
         ack(PBM_OP_USB_SET,5,500000); assert(p.stage==ChargePolicy::CheckLimit5);
+    }
+    void wait5(int error=0) {
+        limit5();
         tick();assert(!b.queued);
-        input(500000);tick();tick();
-        ack(PBM_OP_BATTERY_SET,25,5000,ack5Error?-60:0);
+        readInput(500000);tick();tick();
+        ack(PBM_OP_BATTERY_SET,25,5000,error);
         assert(p.stage==ChargePolicy::Wait5);tick();assert(!b.queued);
+    }
+    void recover(uint32_t restore=1500000,bool ack5Error=false) {
+        wait5(ack5Error?-60:0);
         voltage(5000000);tick();assert(!b.queued); // Still the old 9V RDO.
         contract(5000,1000000);tick();tick();
         ack(PBM_OP_USB_SET,5,restore<1000000?restore:1000000);
         assert(p.stage==ChargePolicy::CheckRestore);
-        input(restore<1000000?restore:1000000);tick();
+        readInput(restore<1000000?restore:1000000);tick();
         assert(!p.ownsInput && !p.ownsVoltage && !p.restoreFailed);
     }
 };
 int main() {
-    { Test t;t.i.sdp=true;t.p.limit=80;t.i.capacity=9000;
-      for(unsigned j=0;j<20;++j) { t.tick(); }
-      assert(!t.b.queued && !t.p.ownsInput); }
+    { Test t;t.source(1,true,true);assert(!t.i.sdp && t.i.fixed9);t.nine(); }
+    for (bool fresh : {false,true}) {
+        Test t;
+        // Advertised PDOs alone cannot override SDP, including during PD refresh.
+        for (bool pd : {false,true}) {
+            if (fresh && pd) continue;
+            t.source(1,pd,fresh);t.p.limit=80;t.i.capacity=9000;
+            assert(t.i.sdp && !t.i.fixed9 && ChargePolicy::budget(t.i)==0);
+            for(unsigned j=0;j<20;++j) t.tick();
+            assert(!t.b.queued && !t.b.sets_sent && !t.p.ownsInput && !t.p.ownsVoltage);
+        }
+    }
+    { Test t;t.input(500000);t.limit9();
+      t.tick();assert(t.p.stage==ChargePolicy::CheckLimit9 && !t.b.queued);
+      t.readInput(500000);t.tick();assert(t.p.stage==ChargePolicy::Request9 && !t.b.queued);
+      t.tick();assert(t.p.pending==ChargePolicy::Select9); } // An unchanged value still needs a new GET.
+    enum Loss { Budget, Contract, Status };
+    for (bool waitingFor9 : {false,true}) {
+        for (auto loss : {Budget,Contract,Status}) {
+            Test t;t.source(1,true,true);
+            if (waitingFor9) t.wait9(); else t.limit9();
+            const auto waiting=t.p.stage;
+            if (loss==Budget) t.i.contractUA=0;
+            else t.source(1,true,false);
+            t.i.known=loss!=Status;
+            t.now=t.p.voltageDeadline-1;t.tick();
+            assert(t.p.stage==waiting && !t.b.queued);
+            t.tick();assert(t.p.stage==ChargePolicy::Recover && t.p.failed && !t.b.queued);
+            t.tick();assert(t.p.ownsInput && t.p.ownsVoltage==waitingFor9 && !t.b.queued);
+            t.i.known=true;t.source(1,true,true);t.contract(5000,1000000);t.voltage(5000000);
+            t.tick();assert(t.p.stage==ChargePolicy::RestoreInput && !t.p.ownsVoltage);
+            t.tick();t.ack(PBM_OP_USB_SET,5,1000000);t.readInput(1000000);t.tick();
+            assert(t.p.stage==ChargePolicy::Idle && !t.p.ownsInput && t.p.failed);
+        }
+    }
+    { Test t;t.source(1,true,true);t.wait9();
+      t.source(1,true,false);t.i.known=false;t.tick();assert(t.p.stage==ChargePolicy::Wait9 && !t.b.queued);
+      t.i.known=true;t.source(1,true,true);t.contract(9000,2000000);t.voltage(9000000);
+      t.tick();t.tick();t.ack(PBM_OP_USB_SET,5,2000000);assert(t.p.stage==ChargePolicy::Active); }
     { Test t;t.i.fixed9=false;t.tick();assert(!t.b.queued); }
     { Test t;t.i.hardwareUA=0;t.tick();assert(!t.b.queued); }
     { Test t;t.nine();t.p.stop=true;t.tick();t.recover(); }
@@ -91,10 +164,29 @@ int main() {
       t.p.transportReset();erhai_battery_init(&t.b);t.p.limit=0;t.i.sdp=true;t.i.pd=false;t.i.inputSample=t.i.enableSample=t.i.voltageSample=1;
       t.i.voltageUV=5000000;t.tick();assert(t.p.pending==ChargePolicy::ResumeCharge);
       t.ack(PBM_OP_BATTERY_SET,24,1);assert(t.p.ownsCharge);t.enabled(true);t.tick();assert(!t.b.queued && !t.p.held && !t.p.ownsCharge); } // Stop hold survives transport loss, no SDP ICL/PDO.
-    { Test t;t.nine();t.p.stop=true;t.tick();t.tick();t.tick();t.ack(PBM_OP_USB_SET,5,500000);
-      t.input(500000);t.tick();t.tick();t.ack(PBM_OP_BATTERY_SET,25,5000,9);
-      t.now+=15000;t.tick();assert(t.p.stage==ChargePolicy::Fault && t.p.restoreFailed);
-      t.tick();assert(!t.b.queued && t.p.ownsInput); } // No claimed restore on failed 5V and no voltage change.
+    for (auto waiting : {ChargePolicy::CheckLimit5,ChargePolicy::Wait5,ChargePolicy::CheckRestore}) {
+        Test t;t.nine();t.p.stop=true;t.tick();
+        if (waiting==ChargePolicy::CheckLimit5) t.limit5();
+        else {
+            t.wait5(9);
+            if (waiting==ChargePolicy::CheckRestore) {
+                t.contract(5000,1000000);t.voltage(5000000);t.tick();t.tick();
+                t.ack(PBM_OP_USB_SET,5,1000000);
+            }
+        }
+        assert(t.p.stage==waiting);
+        t.source(1,true,false);t.i.known=false;
+        t.now=t.p.voltageDeadline;t.tick();
+        assert(t.p.stage==ChargePolicy::Fault && t.p.restoreFailed && t.p.ownsInput);
+        assert(t.p.ownsVoltage==(waiting!=ChargePolicy::CheckRestore) && !t.b.queued);
+        t.i.known=true;t.source(1,true,true);t.tick();assert(!t.b.queued); // No blind retry.
+    }
+    { Test t;t.nine();t.p.stop=true;t.tick();t.wait5();
+      t.source(1,false,false);t.voltage(5000000);t.tick();
+      assert(t.p.stage==ChargePolicy::RestoreInput && !t.p.ownsVoltage && t.p.ownsInput);
+      t.tick();assert(!t.b.queued);
+      t.source(1,true,true);t.contract(5000,1000000);t.tick();
+      t.ack(PBM_OP_USB_SET,5,1000000);t.readInput(1000000);t.tick();assert(!t.p.ownsInput); }
     { Test t;t.tick();t.ack(PBM_OP_USB_SET,5,500000);t.input(500000);t.tick();t.tick();
       t.ack(PBM_OP_BATTERY_SET,25,9000,7);
       assert(t.p.stage==ChargePolicy::Limit5 && t.p.ownsVoltage && !t.b.queued);
