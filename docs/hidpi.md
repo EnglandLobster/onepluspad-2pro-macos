@@ -43,9 +43,9 @@
 sudo tools/display-hidpi
 ```
 
-安装器检查 OnePlus Pad 2 Pro 的 NativeGopDisplay 及其 `hardware-scale-api=3` 支持标记，然后仅写 macOS Data 卷上的显示配置。旧驱动没有该标记时拒绝安装。重启后生效。`tools/display-hidpi --check` 只检查设备、驱动支持和配置，不执行安装。
+安装器要求内置 OnePlus Pad 2 Pro 的 NativeGopDisplay 与运行中的 PianoDpu 同时报告 `hardware-scale-api=3`。PianoDpu 仅在四条 VIG 的 QSEED4 探测和翻页初始化都成功时发布该标记，退出服务时撤销。`tools/display-hidpi --check` 只检查驱动和配置。
 
-配置路径为 `/Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610/DisplayProductID-8750`。删除该文件并重启可恢复系统自动生成的尺寸。
+安装器原子替换 `/Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610/DisplayProductID-8750`，首次安装时保存已有覆盖文件和两项显示偏好。运行 `sudo tools/display-hidpi --uninstall` 可恢复原覆盖文件和原偏好，首次安装前没有对应项时则删除它。卸载可在缩放驱动停止服务后运行。每次安装或卸载后重启 macOS。
 
 ## 硬件边界与恢复
 
@@ -57,7 +57,7 @@ sudo tools/display-hidpi
 
 同档位换缓冲不再重复写 QSEED 和未改变的光标寄存器；地址、步长及提交同步照常更新。缓存记录已写入的影子寄存器状态，切档、时序变更与唤醒会使其失效，失败回滚也会恢复尚未成功锁存的设置。主机模型中，同几何翻页的 QSEED 写入从 100 次降为 0 次；这不是实际帧率提升的测量。
 
-GPU 未完成的缩放帧保持等待；完成后的重试仍走硬件缩放。已经由 DPU 扫描的刷新请求直接保留当前画面，不误报为硬件拒绝。内核原始扫描诊断接口暂不重建 QSEED 缩放或独立光标的合成结果；这些目标返回 `ENOTSUP`，不会将未经变换的裁剪画布冒充完整屏幕。
+GPU 未完成的缩放帧保留重试，完成后仍走硬件缩放。永久拒绝终止这个画面的 VBL 重试，下一次交换仍可呈现，包括切回 200%。`frames-dpu-scaled` 和 `hardware-scale-refusals` 在首次和每累计 1024 次发布。DMA 光标准备失败时，缩放桌面仍可独立扫描，原生 200% 保留 CPU 光标合成。翻页和恢复启动帧缓冲都锁存失败时，驱动保留硬件可能仍在使用的映射，并报告启动画面未确认。内核原始扫描诊断接口对 QSEED 缩放或独立光标合成返回 `ENOTSUP`。
 
 ## 主机测试
 
@@ -91,7 +91,7 @@ c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined \
 
 缩放测试检查五档源范围、分割相位连续性、寄存器还原与硬件版本拒绝；光标测试检查半屏分割、裁剪、混合、寄存器还原与管线占用拒绝。原有 `PianoDpu/tests/dpu_flip_host.cpp` 和 `NativeGopDisplay/tests/gop_host.cpp` 继续检查映射、翻页故障恢复与呈现时序。主机模型不能代替真机面板观察。
 
-`scale-policy` 复现 GPU 超时后的刷新式重试，并检查未完成的 fence、旧扫描画面、待重试的新帧、原生 ROI 的内存余量及源偏移。`scanout-state` 检查宽度溢出、短请求结果字段边界、原始快照限制、寄存器缓存失效和未锁存设置的回滚。DPU 主机测试另覆盖缓存图像大小变化、光标请求版本、页数溢出及光标窗口固定保护。
+`scale-policy` 检查 GPU fence 重试、永久拒绝后的 VBL 空闲与新交换恢复。缩放和扫描测试覆盖 16 位 ROI 边界，包括 `sourceY=65536`。DPU 主机测试还覆盖 DMA4 被占用时独立锁存缩放桌面、拒绝短光标请求，以及双重锁存失败后撤销能力标记并保留映射。
 
 macOS 27 上还可运行原生推荐组件的离线回归测试。它仅创建进程内的合成显示对象，不设置实际分辨率，不修改偏好，也不访问平板；私有组件的 ABI 不匹配时拒绝运行。此组件不是驱动的运行依赖。
 
