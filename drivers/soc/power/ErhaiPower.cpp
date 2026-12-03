@@ -278,25 +278,36 @@ static void pump(uint64_t now) {
         else if (pagani_bm_busy(&b)) pagani_bm_timeout(&b);
     }
     if (b.cycles_done != s.completed) { s.completed = b.cycles_done; sample(now); }
-    if (!pagani_bm_busy(&b) && !b.queued && !s.readingPdos) {
+    /* If UCSI lacks GET_PDOS, read the board's source objects between two
+     * agreeing connector-status replies. Keep the battery owner serialized. */
+    bool verify = c.stage == PianoContractVerify && !c.wire && !c.in_flight && !(c.features & 16u);
+    if (!verify) s.attemptedPdos = false;
+    if (verify && !s.attemptedPdos && !pagani_bm_busy(&b)) {
+        pbat_put32(bytes, PBM_OWNER); pbat_put32(bytes+4, PBM_TYPE_REQUEST);
+        pbat_put32(bytes+8, ERHAI_READ_PDOS); pbat_put32(bytes+12, 512);
+        s.attemptedPdos = true;
+        if (!piano_adsp_send(runtime.channel, bytes, 16)) {
+            s.readingPdos = true; s.deadline = now + 1000;
+        }
+    }
+    const bool batteryReady = !s.readingPdos && (!verify || s.attemptedPdos);
+    if (batteryReady) {
+        unsigned n = piano_contract_next(&c, now, bytes);
+        if (n && piano_adsp_send(runtime.channel, bytes, n)) piano_contract_timeout(&c, now);
+    }
+    // Queue setters only once the battery wire can send them in this pump.
+    if (batteryReady && !pagani_bm_busy(&b) && !b.queued) {
         ChargeInput input;
         input.hardwareUA = ERHAI_PD_INPUT_MAX_UA;
         input.known = piano_contract_status_fresh(&c, now) &&
             pagani_bm_has(&b, PbmUsbOnline) && pagani_bm_has(&b, PbmUsbType) &&
             pagani_bm_has(&b, PbmUsbInputLimit) && pagani_bm_has(&b, PbmCapacity);
         input.online = c.connected && c.sink && b.value[PbmUsbOnline];
-        input.sdp = b.value[PbmUsbType] == 1;
-        input.pd = c.pd;
         input.contractKnown = piano_contract_fresh(&c, now);
         if (input.contractKnown) { input.contractMV = c.mv; input.contractUA = c.ma * 1000; }
         input.contractSample = c.seq;
         input.currentMaxUA = pagani_bm_has(&b, PbmUsbCurrentMax) ? (uint32_t)b.value[PbmUsbCurrentMax] : 0;
-        if (piano_contract_fresh(&c, now)) for (unsigned j = 0; j < c.pdos; ++j) {
-            uint32_t pdo = c.source_pdo[j];
-            if (!(pdo >> 30) && ((pdo >> 10) & 1023) == 180 && (pdo & 1023)) {
-                input.fixed9 = true; input.sourceUA = (pdo & 1023) * 10000;
-            }
-        }
+        input.classifySource(b.value[PbmUsbType], c.pd, c.source_pdo, c.pdos);
         input.inputKnown = pagani_bm_has(&b, PbmUsbInputLimit);
         input.inputUA = (uint32_t)b.value[PbmUsbInputLimit];
         input.inputSample = s.inputSample;
@@ -319,23 +330,7 @@ static void pump(uint64_t now) {
         flag("PDChargeHoldOwned", s.policy.ownsCharge);
         flag("PDTransitionFailed", s.policy.failed);
     }
-    /* If UCSI lacks GET_PDOS, read the board's source objects between two
-     * agreeing connector-status replies. Keep the battery owner serialized. */
-    bool verify = c.stage == PianoContractVerify && !c.wire && !c.in_flight && !(c.features & 16u);
-    if (!verify) s.attemptedPdos = false;
-    if (verify && !s.attemptedPdos && !pagani_bm_busy(&b)) {
-        pbat_put32(bytes, PBM_OWNER); pbat_put32(bytes+4, PBM_TYPE_REQUEST);
-        pbat_put32(bytes+8, ERHAI_READ_PDOS); pbat_put32(bytes+12, 512);
-        s.attemptedPdos = true;
-        if (!piano_adsp_send(runtime.channel, bytes, 16)) {
-            s.readingPdos = true; s.deadline = now + 1000;
-        }
-    }
-    if (!s.readingPdos && (!verify || s.attemptedPdos)) {
-        unsigned n = piano_contract_next(&c, now, bytes);
-        if (n && piano_adsp_send(runtime.channel, bytes, n)) piano_contract_timeout(&c, now);
-    }
-    if (!s.readingPdos && (!verify || s.attemptedPdos)) {
+    if (batteryReady) {
         unsigned n = pagani_bm_next(&b, bytes);
         if (n) {
             if (piano_adsp_send(runtime.channel, bytes, n)) pagani_bm_timeout(&b);

@@ -10,6 +10,19 @@ struct ChargeInput {
     uint32_t sourceUA=0, contractUA=0, contractMV=0, currentMaxUA=0, inputUA=0, capacity=0, voltageUV=0;
     uint32_t hardwareUA=0; // Board HAL input-current ceiling, supplied by board.toml.
     uint32_t voltageSample=0, inputSample=0, enableSample=0, contractSample=0;
+    void classifySource(int32_t usbType,bool pdMode,const uint32_t *pdos,unsigned count) {
+        pd=pdMode;
+        // Only a verified PD contract can override the battmgr's SDP report.
+        sdp=usbType==1 && !(contractKnown && pd);
+        fixed9=false; sourceUA=0;
+        if (!contractKnown || !pd) return;
+        for (unsigned j=0; j<count; ++j) {
+            uint32_t pdo=pdos[j];
+            if (!(pdo >> 30) && ((pdo >> 10) & 1023)==180 && (pdo & 1023)) {
+                fixed9=true; sourceUA=(pdo & 1023)*10000;
+            }
+        }
+    }
 };
 struct ChargePolicy {
     enum Stage { Idle, Request9, Wait9, RaiseInput, Active, Return5, RestoreInput,
@@ -91,20 +104,20 @@ struct ChargePolicy {
     void tick(PbmState &b,const ChargeInput &i,uint64_t now) {
         if (pending!=None) { if (b.last_set_done==done) return; consume(b); }
         if (limit!=previousLimit) { chargeFailed=false; previousLimit=limit; }
-        if (!i.known) return;
-        if (wasOnline && !i.online) {
+        if (i.known && wasOnline && !i.online) {
             // Removal cancels the old voltage contract. An ICL/charge vote may
             // persist in firmware and must be observed on the next attachment.
             ownsVoltage=false; recheckInput=ownsInput; recheckEnable=ownsCharge;
             inputMark=i.inputSample; enableMark=i.enableSample;
             failed=false; chargeFailed=false; stage=ownsInput?Recover:Idle;
         }
-        wasOnline=i.online;
-        if (recheckInput && i.online && i.inputKnown && i.inputSample!=inputMark) {
+        if (i.known) wasOnline=i.online;
+        const bool online=i.known && i.online;
+        if (recheckInput && online && i.inputKnown && i.inputSample!=inputMark) {
             if (i.inputUA!=lastInput && i.inputUA!=appliedInput) ownsInput=false;
             recheckInput=false;
         }
-        if (ownsCharge && i.enableKnown && i.enableSample!=enableMark) {
+        if (i.known && ownsCharge && i.enableKnown && i.enableSample!=enableMark) {
             held=!i.enabled;
             if (expectedEnable>=0 && i.enabled!=(expectedEnable!=0)) {
                 chargeFailed=true; failedChargeValue=unsigned(expectedEnable);
@@ -113,25 +126,26 @@ struct ChargePolicy {
             if (i.enabled) ownsCharge=false;
             recheckEnable=false;
         }
-        const bool wantHold=limit==80 && i.online && i.pd && !i.sdp && !stop &&
+        const bool wantHold=limit==80 && online && i.pd && !i.sdp && !stop &&
             (held?i.capacity>7500:i.capacity>=8000);
         // Restoring our own disabled charger is allowed on an SDP. No PDO or
         // input-current write is ever allowed there, even during recovery.
-        if (ownsCharge && !wantHold && i.enableKnown && !recheckEnable && !(chargeFailed && failedChargeValue==1)) {
+        if (i.known && ownsCharge && !wantHold && i.enableKnown && !recheckEnable && !(chargeFailed && failedChargeValue==1)) {
             if (i.enabled && i.enableSample!=enableMark) { ownsCharge=false; held=false; }
-            else if (!i.enabled && i.enableSample!=enableMark) { issue(b,ResumeCharge,1,i,now); return; }
+            else if (!i.enabled && i.enableSample!=enableMark && issue(b,ResumeCharge,1,i,now)) return;
         }
-        if (stage==Recover && ownsVoltage && i.voltageSample!=voltageMark && voltage5(i) &&
-            (!i.pd || (i.contractKnown && i.contractSample!=contractMark && i.contractMV==5000))) ownsVoltage=false;
-        if (stage==Recover && !ownsInput && !ownsVoltage) { stage=Idle; restoreFailed=false; }
-        if (!i.online || i.sdp) return;
         const uint32_t available=budget(i);
+        const bool ready=available && i.voltageKnown && i.inputKnown && !recheckInput;
+        const bool at5=online && voltage5(i) && (!i.pd || (i.contractKnown && i.contractMV==5000));
+        const bool read5=at5 && i.voltageSample!=voltageMark && (!i.pd || i.contractSample!=contractMark);
+        const bool expired=now>=voltageDeadline;
+        // Stale observations block writes, while in-progress transitions still have a deadline.
         if ((stage==Active || stage==Limit9 || stage==CheckLimit9 || stage==Request9 || stage==Wait9 || stage==RaiseInput) &&
-            (stop || !i.pd || !i.fixed9 || (stage==Active &&
-                (!contract9(i) || !voltage9(i))))) stage=Recover;
-        if (!available || !i.voltageKnown || !i.inputKnown || recheckInput) return;
+            (stop || (i.known && (!i.pd || (i.contractKnown && !i.fixed9) ||
+                (stage==Active && (!contract9(i) || !voltage9(i))))))) stage=Recover;
         switch (stage) {
         case Idle:
+            if (!ready) break;
             if (ownsInput || ownsVoltage) { stage=Recover; break; }
             if (!stop && !failed && i.pd && i.contractKnown && i.fixed9 && i.sourceUA && i.inputUA) {
                 savedInput=i.inputUA; appliedInput=0;
@@ -139,57 +153,70 @@ struct ChargePolicy {
                 issue(b,InputFor9,lower(available,transitionUA),i,now);
             }
             break;
-        case Limit9: issue(b,InputFor9,lower(available,transitionUA),i,now); break;
-        case CheckLimit9:
-            if (i.inputSample!=inputMark && i.inputUA==lastInput) stage=Request9;
-            else if (now>=voltageDeadline) { failed=true; stage=Recover; }
+        case Limit9:
+            if (ready) issue(b,InputFor9,lower(available,transitionUA),i,now);
             break;
-        case Request9: issue(b,Select9,9000,i,now); break;
+        case CheckLimit9:
+            if (ready && i.inputSample!=inputMark && i.inputUA==lastInput) stage=Request9;
+            else if (expired) { failed=true; stage=Recover; }
+            break;
+        case Request9:
+            if (ready && i.inputUA==lastInput && lastInput<=available && issue(b,Select9,9000,i,now)) break;
+            if (expired) { failed=true; stage=Recover; }
+            break;
         case Wait9:
-            if (i.voltageSample!=voltageMark && i.contractSample!=contractMark && contract9(i) && voltage9(i)) {
+            if (ready && i.voltageSample!=voltageMark && i.contractSample!=contractMark && contract9(i) && voltage9(i)) {
                 requestedUA=lower(i.sourceUA,available); stage=RaiseInput;
-            } else if (now>=voltageDeadline) { failed=true; stage=Recover; }
+            } else if (expired) { failed=true; stage=Recover; }
             break;
         case RaiseInput:
-            if (contract9(i) && voltage9(i)) issue(b,InputActive,lower(i.sourceUA,available),i,now);
-            else stage=Recover;
+            if (ready && contract9(i) && voltage9(i)) issue(b,InputActive,lower(i.sourceUA,available),i,now);
+            else if (ready || expired) { failed=true; stage=Recover; }
             break;
         case Active:
-            if (requestedUA!=lower(i.sourceUA,available)) issue(b,InputActive,lower(i.sourceUA,available),i,now);
+            if (ready && requestedUA!=lower(i.sourceUA,available)) issue(b,InputActive,lower(i.sourceUA,available),i,now);
             break;
         case Recover:
+            if (read5) ownsVoltage=false;
             if (!ownsInput && !ownsVoltage) { stage=Idle; restoreFailed=false; break; }
-            if (!ownsVoltage && voltage5(i) && (!i.pd || (i.contractKnown && i.contractMV==5000))) {
-                ownsVoltage=false; stage=ownsInput?RestoreInput:Idle;
+            if (!ready) break;
+            if (!ownsVoltage && at5) {
+                stage=RestoreInput;
             } else if (i.pd) {
                 if (!ownsInput) { savedInput=i.inputUA; appliedInput=0; }
                 stage=Limit5;
             }
             break;
-        case Limit5: issue(b,InputFor5,lower(available,transitionUA),i,now); break;
+        case Limit5:
+            if (ready && i.pd) issue(b,InputFor5,lower(available,transitionUA),i,now);
+            else if (read5) { ownsVoltage=false; stage=RestoreInput; }
+            break;
         case CheckLimit5:
-            if (i.inputSample!=inputMark && i.inputUA==lastInput) stage=Return5;
-            else if (now>=voltageDeadline) { restoreFailed=true; stage=Fault; }
+            if (online && i.inputKnown && i.inputSample!=inputMark && i.inputUA==lastInput) stage=Return5;
+            else if (expired) { restoreFailed=true; stage=Fault; }
             break;
         case Return5:
-            if (i.pd) issue(b,Select5,5000,i,now);
-            else if (voltage5(i)) { ownsVoltage=false; stage=RestoreInput; }
+            if (ready && i.pd && i.inputUA==lastInput && lastInput<=available && issue(b,Select5,5000,i,now)) break;
+            if (!i.pd && read5) { ownsVoltage=false; stage=RestoreInput; }
+            else if (expired) { restoreFailed=true; stage=Fault; }
             break;
         case Wait5:
-            if (i.voltageSample!=voltageMark && voltage5(i) &&
-                (!i.pd || (i.contractKnown && i.contractSample!=contractMark && i.contractMV==5000))) {
+            if (read5) {
                 ownsVoltage=false; stage=RestoreInput;
-            } else if (now>=voltageDeadline) { restoreFailed=true; stage=Fault; }
+            } else if (expired) { restoreFailed=true; stage=Fault; }
             break;
-        case RestoreInput: issue(b,InputRestore,lower(savedInput,available),i,now); break;
+        case RestoreInput:
+            if (ready && at5) issue(b,InputRestore,lower(savedInput,available),i,now);
+            else if (ready) stage=Recover;
+            break;
         case CheckRestore:
-            if (i.inputSample!=inputMark && i.inputUA==lastInput) {
+            if (online && i.inputKnown && i.inputSample!=inputMark && i.inputUA==lastInput) {
                 ownsInput=false; appliedInput=0; stage=Idle; restoreFailed=false;
-            } else if (now>=voltageDeadline) { restoreFailed=true; stage=Fault; }
+            } else if (expired) { restoreFailed=true; stage=Fault; }
             break;
         case Fault: break; // New transport/attachment observations can reconcile; no blind retry.
         }
-        if (pending==None && wantHold && !ownsCharge && i.enableKnown && i.enabled && !(chargeFailed && failedChargeValue==0))
+        if (ready && pending==None && wantHold && !ownsCharge && i.enableKnown && i.enabled && !(chargeFailed && failedChargeValue==0))
             issue(b,PauseCharge,0,i,now);
     }
 };
