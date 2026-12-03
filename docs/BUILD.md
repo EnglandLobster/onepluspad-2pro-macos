@@ -208,9 +208,26 @@ tools/build bluetooth --persistent-data --inputs /path/to/inputs --output /path/
 桌面启动配方默认启用以下四项原生子系统（当命令行超过 1023 字节时，`tools/boot-build-kc.py` 自动将溢出参数写入 ADT `/chosen/piano-boot-args`，由 XNU `PE_boot_args_extend()` 合并至 4096 字节缓冲区）：
 
 - **原生显示链（`PianoDpu` + `NativeGopDisplay`）**：启用 4 条 VIG 管线零拷贝 `'&BGA'` 帧翻转（`piano-dpu=2 piano-dpu-flip=4 native-gop-display-flip-lossless=1`）与 DSPP 色彩矩阵（`piano-dpu-pcc=1`，适配 macOS 27.3 120 字节 `IOMFBColorFixedMatrix`），ADT `gop.toml` 声明面板物理尺寸 `274x193 mm`。
-- **硬件视频解码（`PianoVideo` SM8750 Iris VPU 3.5 + VideoToolbox）**：启用 `piano-video=6`；硬件解码器默认不接入 VideoToolbox（`piano-video-vt=0`），逐帧对照软件参考验证通过后，在启动参数里设 `piano-video-vt=1` 打开（运行时的 `kern.piano_video_vt` 和解码器的 256 MiB 缓冲都只在这时才有）。从本机原厂镜像或 Linux `/lib/firmware/qcom/sm8750/erhai/vpu35_4v.mbn` 提取对应哈希的 `vpu35_4v.mbn`（见 `boards/erhai/board.toml` `[video]` 与 `pins/video.lock.toml`），放入 `macos_esp` 的 `/EFI/DARWIN/FIRMWARE/PianoVideo/vpu35_4v.mbn`。
+- **硬件视频解码（`PianoVideo` SM8750 Iris VPU 3.5 + VideoToolbox）**：桌面构建默认设 `piano-video=6 piano-video-vt=0`。资格构建和私有固件暂存见 [PianoVideo 逐帧验证](#pianovideo-逐帧验证)。
 - **传感器、自动亮度与自动旋屏（`PianoSensors` + `PianoBacklight` + `PianoAuto`）**：启用 `piano-sensors=4 piano-backlight-auto=1 piano-rotate=3`。安装器和 `update` 会自动读取本机校准、生成私有 `erhai-sensors.pack` 并写入 `macos_esp` 的 `/EFI/DARWIN/erhai-sensors.pack`；手动生成用 `python3 drivers/soc/sensors/make-erhai-sensor-pack.py`（**切勿提交到公开仓**）。自动旋屏守护进程 `piano-rotated` 与 `ErhaiTouchHID` 四角度触控旋转默认随 `desktop` 构建；为已有持久 Data 单独生成旋屏安装包与信任缓存可执行 `tools/build rotate --persistent-data --inputs /path/to/inputs --output /path/to/build --trust-cache /path/to/current.trustcache` 并以 root 解包 `rotate/install.tar` 到 `/`。
 - **USB-C 主机角色与 Apple xHCI（`PianoUsbHost` + `PianoXhciHost`）**：启用 `piano-usb-handoff=1 piano-usb-smmu=2 piano-usbhost=4 piano-usbhost-handoff=6 piano-usbhost-a2=1`，通过 `ErhaiPower` 共享 UCSI 与端口事件在设备模式（NCM/HID）与主机模式（`AppleUSBXHCI` A2 子类）间切换。
+
+## PianoVideo 逐帧验证
+
+`--video-vt` 启用 `piano-video=6 piano-video-vt=1 piano-sleep=0`，并关闭合盖待机。健康会话结束后 Iris 固件、时钟投票和 SMMU context bank 仍常驻，驱动会拒绝在启用 s2idle 的启动中发布解码器。日常启用前还需完成独立的挂起与恢复验证。缺失或校验失败的固件会释放预分配的 DMA 缓冲，系统继续使用软件解码。
+
+在主机上从 OPD2413 C.34 或 C.35 提取固件。板级白名单为这两个版本各记录一个精确摘要。需要 `payload-dumper-go`，以及读取 EROFS 的 `fsck.erofs` 或读取 ext4 的 `debugfs`。已有原始 `vendor_a` 镜像可用 `--vendor`，已有固件文件可用 `--firmware`。工具按板级配置验证大小和 SHA-256。
+
+```sh
+python3 tools/installer/video_firmware.py --ota "$OTA" --esp-files "$ESP_FILES"
+tools/build bundle --layout "$LAYOUT" --inputs "$INPUTS" --output "$OUT" --video-vt --esp-files "$ESP_FILES"
+python3 tools/install update --serial "$SERIAL" --bundle "$OUT/bundle-$LAYOUT" --work "$PRIVATE_WORK"
+python3 tools/install update --serial "$SERIAL" --bundle "$OUT/bundle-$LAYOUT" --work "$PRIVATE_WORK" --execute
+```
+
+选择已安装的布局（`macos` 或 `dual`），在输入目录里放该平板已保存的内存表。第一条 `update` 只读预览条件计划，执行时才检查已安装系统的兼容性和固件，第二条先把固件写入 `macos_esp` 并读回校验，再切换启动载荷。更新备份的 `video-firmware.json` 记录旧固件是否存在，替换内容不同的固件时也保存旧文件。OTA、固件和安装包都放在仓库外。已有 ESP 固件时，也可用 `desktop --video-vt`，或给 `boot --video-vt` 提供匹配的 Data seed 与信任缓存。
+
+在 Mac 上按英文版同节命令编译 `tools/video-qualify.mm`、导出四条固定码流并运行软件自测。将 arm64 工具和码流目录复制到平板，在资格启动中确认 `sysctl kern.piano_video_vt` 为 2。PianoVideo 注册表属性 `piano-video-vt-available`、`piano-video-vt-quarantine`、`piano-video-vt-last-error` 和 `piano-video-vt-leased` 分别报告可用性、隔离原因、最近错误和租用状态。然后从复制的目录运行 `./video-qualify . > qualification.log 2>&1`。保留退出码和内核日志。验证器会核对主会话的硬件标志和 PianoVideo 实现 ID，检查第二个独占会话返回 -12913、首会话拒绝切换到 4K AVC 后仍可解码、允许回退的客户端使用软件解码，以及四种格式各三轮 60 帧的有效区逐像素一致。内核默认记录会话计数及错误，`piano-video-vt-trace=1` 可额外记录每条消息和每帧耗时。每条片的总时限为 120 秒，超时退出码为 124。真实应用回退和系统待机另行验收。
 
 ## 背光标定
 

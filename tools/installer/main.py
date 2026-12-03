@@ -22,6 +22,7 @@ from dataclasses import asdict, replace
 from layout import CFG, GIB, SECTOR, TYPES, Partition, Table, commands, need, parse, plan, show, validate
 import identity
 import sensors
+import video_firmware
 from sparse import encode, empty_overlay, logical_size
 from transport import Fastboot, Serial, preflight, quote
 
@@ -448,7 +449,12 @@ class Installer:
         try:
             for local, target in files:
                 path = '/run/esp/' + target
-                self.channel.run(f'cp /run/{PurePosixPath(target).name} {path}.NEW && sync && mv {path}.NEW {path} && sync')
+                if PurePosixPath(target).parent != PurePosixPath('EFI/DARWIN'):
+                    self.channel.run(f'mkdir -p {PurePosixPath(path).parent}')
+                self.channel.run(f'cp /run/{PurePosixPath(target).name} {path}.NEW && sync')
+                need(self.channel.run('sha256sum ' + path + '.NEW').split()[0] == digest(local),
+                     f'{target}.NEW readback mismatch')
+                self.channel.run(f'mv {path}.NEW {path} && sync')
                 need(self.channel.run('sha256sum ' + path).split()[0] == digest(local), f'{target} readback mismatch')
         finally:
             self.channel.run('if grep -q " /run/esp " /proc/mounts; then umount /run/esp; fi')
@@ -535,6 +541,9 @@ class Installer:
         for name in ('BOOT.BIN', 'VERSION'):
             self.preview('download /run/esp/EFI/DARWIN/' + name + ' -> ' + str(backup / name) +
                          ' (when either differs from the bundle)')
+        if video_firmware.ROLE in self.manifest['files']:
+            self.preview(f'record prior presence of /run/esp/{video_firmware.ESP_PATH}; back up and verify old '
+                         'firmware when its digest differs')
         self.preview(f'test -f /run/esp/{sensors.PACK}')
         self.preview(f'test -f /run/esp/{identity.FILE}')
         if boot_changes or dual:
@@ -543,6 +552,9 @@ class Installer:
         self.preview('when the ESP has no sensor pack:')
         self.preview_sensor_read()
         self.preview('when the ESP has no identity: generate ' + str(backup / 'IDENTITY.BIN'))
+        if video_firmware.ROLE in self.manifest['files']:
+            self.preview(f'if missing or different, install pinned firmware at /run/esp/{video_firmware.ESP_PATH}; '
+                         'verify .NEW before rename and verify the final file before updating BOOT.BIN')
         for role, name in [('payload', 'BOOT.NEW'), ('version', 'VERSION.NEW')]:
             self.preview('upload ' + str(self.file(role)) + ' -> /run/' + name)
             self.preview('sha256sum /run/' + name)
@@ -560,7 +572,7 @@ class Installer:
             self.preview(shlex.join([*self.fb.base, '-S', '256M', 'flash', 'boot_a', str(self.file('boot_macos'))]))
             self.preview('fastboot boot installer.img; sha256sum /dev/disk/by-partlabel/boot_a; reboot-bootloader')
         if not self.apply:
-            print('Read-only update plan. Add --execute to write it; update never erases Android or Data.')
+            print('Conditional read-only update plan, pending installed-system compatibility and firmware checks. Add --execute to write it; update never erases Android or Data.')
             return
         need(isinstance(installed, dict), 'The ESP has no readable VERSION; a boot-only update cannot check compatibility')
         # A boot payload fits the installed system volume when its trust cache covers the same Mach-O code; the
@@ -581,6 +593,10 @@ class Installer:
         need(installed['data_bytes'] == self.manifest['data_bytes'], 'The logical Data size differs from this bundle\'s')
         self.verify_files(['payload', 'version', 'entry' if dual else 'boot_macos'])
         need(dual or self.file('boot_macos').stat().st_size == info['boot_a']['bytes'], 'boot_a image capacity differs')
+        video = None
+        if video_firmware.ROLE in self.manifest['files']:
+            self.verify_files([video_firmware.ROLE])
+            video = video_firmware.validate(self.file(video_firmware.ROLE))
         backup.mkdir(parents=True)
         self.channel.run(f'mkdir -p /run/esp; mount -t vfat -o ro {esp_device} /run/esp')
         try:
@@ -590,6 +606,20 @@ class Installer:
                                                                   self.manifest['files']['version']['sha256'])
             present = lambda name: self.channel.run(f'if [ -f /run/esp/{name} ]; then echo present; fi') == 'present'
             has_pack, has_identity = present(sensors.PACK), present(identity.FILE)
+            if video:
+                target = video_firmware.ESP_PATH
+                previous = dict(path=target, present=present(target))
+                if previous['present']:
+                    path = '/run/esp/' + target
+                    previous['sha256'] = self.channel.run('sha256sum ' + path).split()[0]
+                    if previous['sha256'] == self.manifest['files'][video_firmware.ROLE]['sha256']:
+                        video = None
+                    else:
+                        previous['file'] = PurePosixPath(target).name
+                        saved = backup / previous['file']
+                        self.channel.download(path, saved)
+                        need(digest(saved) == previous['sha256'], 'Video firmware backup transfer mismatch')
+                save_json(backup / 'video-firmware.json', previous)
             if esp_changes:
                 for name in ('BOOT.BIN', 'VERSION'):
                     self.channel.download('/run/esp/EFI/DARWIN/' + name, backup / name)
@@ -600,6 +630,9 @@ class Installer:
             self.channel.run('umount /run/esp')
             # An installation that could not build the sensor pack gets it now; the read is read-only.
             pack = None if has_pack else self.sensor_pack()
+            if video:
+                # Install and verify firmware before publishing the boot payload that can use it.
+                self.install_files([(video, video_firmware.ESP_PATH)], esp_device)
             if esp_changes:
                 # Both new files are staged in RAM and checked before ESP becomes writable.
                 for role, name in [('payload', 'BOOT.NEW'), ('version', 'VERSION.NEW')]:
@@ -714,7 +747,7 @@ def cli(argv=None):
     app = Installer(args)
     if app.apply and app.manifest and args.action in ('install', 'resume', 'update'):
         # Hash the bundle (the root image alone is tens of GB) before the RAM installer's session timer starts.
-        app.verify_files([role for role in ('root', 'esp', 'payload', 'version', 'boot_macos', 'entry')
+        app.verify_files([role for role in ('root', 'esp', 'payload', 'version', 'boot_macos', 'entry', video_firmware.ROLE)
                           if role in app.manifest['files']])
     try:
         app.connect()

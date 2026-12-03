@@ -208,9 +208,40 @@ This produces `kernelcollection-persistent.bin`, `bluetooth/install.tar` and `bl
 Desktop builds enable four additional native subsystems by default (when `boot-args` exceeds 1023 bytes, `tools/boot-build-kc.py` automatically spills the tail into ADT `/chosen/piano-boot-args`, merged by XNU's `PE_boot_args_extend()` up to 4096 bytes):
 
 - **Native display (`PianoDpu` + `NativeGopDisplay`)**: Enables 4-pipe VIG zero-copy `'&BGA'` flips (`piano-dpu=2 piano-dpu-flip=4 native-gop-display-flip-lossless=1`) and DSPP color matrix (`piano-dpu-pcc=1`, adapted to macOS 27.3's 120-byte `IOMFBColorFixedMatrix`), with physical panel dimensions (`274x193 mm`) in `boards/erhai/gop.toml`.
-- **Hardware video decode (`PianoVideo` SM8750 Iris VPU 3.5 + VideoToolbox)**: Enables `piano-video=6`; the hardware decoder stays out of VideoToolbox by default (`piano-video-vt=0`) and, once its output matches a software reference frame by frame, is enabled with the boot argument `piano-video-vt=1` (the run-time `kern.piano_video_vt` and the decoder's 256 MiB buffer exist only then). Stage the pinned `vpu35_4v.mbn` from stock device firmware (digest in `boards/erhai/board.toml` `[video]` and `pins/video.lock.toml`) at `/EFI/DARWIN/FIRMWARE/PianoVideo/vpu35_4v.mbn` on `macos_esp`.
+- **Hardware video decode (`PianoVideo` SM8750 Iris VPU 3.5 + VideoToolbox)**: Desktop builds set `piano-video=6 piano-video-vt=0`. See [PianoVideo qualification](#pianovideo-qualification) for the opt-in boot and private firmware staging.
 - **Sensors, auto-brightness, and auto-rotation (`PianoSensors` + `PianoBacklight` + `PianoAuto`)**: Enables `piano-sensors=4 piano-backlight-auto=1 piano-rotate=3`. The installer and `update` read this tablet's calibration, build the private `erhai-sensors.pack` and write it to `/EFI/DARWIN/erhai-sensors.pack` on `macos_esp`; to build it by hand, use `python3 drivers/soc/sensors/make-erhai-sensor-pack.py` (**never commit it to a public repository**). The `piano-rotated` LaunchAgent and `ErhaiTouchHID` 4-way touch rotation are bundled in `desktop` builds; for an existing persistent Data volume, run `tools/build rotate --persistent-data --inputs /path/to/inputs --output /path/to/build --trust-cache /path/to/current.trustcache` and unpack `rotate/install.tar` as root at `/`.
 - **USB-C host role and Apple xHCI (`PianoUsbHost` + `PianoXhciHost`)**: Enables `piano-usb-handoff=1 piano-usb-smmu=2 piano-usbhost=4 piano-usbhost-handoff=6 piano-usbhost-a2=1`, sharing UCSI/port notifications via `ErhaiPower` to switch cleanly between USB device mode (NCM/HID) and Apple xHCI host mode (`PianoXhciHost` A2 subclass).
+
+## PianoVideo qualification
+
+`--video-vt` selects a qualification build with `piano-video=6 piano-video-vt=1 piano-sleep=0` and lid-triggered sleep disabled. The driver declines to publish the decoder if s2idle is requested. The firmware, clock votes and SMMU bank remain resident after a healthy session close. System sleep needs a separately qualified driver suspend/resume path before enabling this configuration for daily use. The driver publishes the VT service after verifying the firmware. A missing or rejected image leaves software decoders available and releases the boot DMA reservation.
+
+Extract the firmware privately from OPD2413 C.34 or C.35. The board pins one exact digest for each release. The extractor runs `payload-dumper-go` for `vendor` and reads only the pinned member with `fsck.erofs` (or `debugfs` for ext4). You can supply an existing raw `vendor_a` image with `--vendor` or an extracted file with `--firmware`. The board pin covers the size and SHA-256.
+
+```sh
+python3 tools/installer/video_firmware.py --ota "$OTA" --esp-files "$ESP_FILES"
+tools/build bundle --layout "$LAYOUT" --inputs "$INPUTS" --output "$OUT" --video-vt --esp-files "$ESP_FILES"
+python3 tools/install update --serial "$SERIAL" --bundle "$OUT/bundle-$LAYOUT" --work "$PRIVATE_WORK"
+python3 tools/install update --serial "$SERIAL" --bundle "$OUT/bundle-$LAYOUT" --work "$PRIVATE_WORK" --execute
+```
+
+Use the installed layout (`macos` or `dual`) and that tablet's saved memory map in `$INPUTS`. The first `update` shows a conditional read-only plan. Execution checks the installed system and firmware before writing. The update backup records firmware presence in `video-firmware.json` and saves the old bytes when replacing a different file. The second command verifies the firmware on `macos_esp` before replacing the boot payload. Keep the OTA, ESP staging tree and bundle outside the repository. `desktop` and `boot` with a matching Data seed and trust cache also accept `--video-vt` and read from an already staged ESP.
+
+On a Mac, compile the arm64 runner and export the deterministic fixtures from a local checkout of the commit named in `pins/video.lock.toml`. Run these commands from the repository root with `$QUAL` pointing at an empty private directory and `$VIDEO_SOURCE` pointing at the upstream checkout.
+
+```sh
+mkdir -p "$QUAL"
+xcrun clang++ -arch arm64 -std=c++20 -O2 -Wall -Wextra -Werror -Wno-deprecated-declarations -fobjc-arc \
+  tools/video-qualify.mm -framework Foundation -framework AVFoundation -framework CoreMedia \
+  -framework CoreVideo -framework VideoToolbox -o "$QUAL/video-qualify"
+git -C "$VIDEO_SOURCE" archive 3365412ecd7bfe63fd7a7c83e309a25c8bec6119 \
+  package/PianoVideo/tests/fixtures/v6/ibp.mp4 package/PianoVideo/tests/fixtures/v8/high1080.mp4 \
+  package/PianoVideo/tests/fixtures/v9/main8-1080.mp4 package/PianoVideo/tests/fixtures/v9/main10-1080.mp4 \
+  | tar -x -C "$QUAL" --strip-components=4
+"$QUAL/video-qualify" --software-only "$QUAL"
+```
+
+Copy the runner and its four fixtures to the tablet. In the qualification boot, `sysctl kern.piano_video_vt` should return 2 after registration. Check the PianoVideo registry properties `piano-video-vt-available`, `piano-video-vt-quarantine`, `piano-video-vt-last-error` and `piano-video-vt-leased` for live status. From the copied directory run `./video-qualify . > qualification.log 2>&1` and retain the exit status and kernel logs. The runner checks the primary session’s hardware flag and PianoVideo implementation ID, checks a second required PV session returns -12913, verifies the active session rejects a 4K AVC format change, and tests a hardware-preferred session's software fallback while the primary holds the lease. For each format it requires three complete 60-picture cycles and exact active Y/UV samples at matching presentation times. It logs both SHA-256 hashes, the mismatched sample count, maximum code difference and PSNR. The kernel reports session counts and errors by default. The optional `piano-video-vt-trace=1` adds per-message and per-frame timings. Each clip has a 120-second deadline (exit 124). Real application fallback and system sleep need separate device checks.
 
 ## Backlight calibration
 

@@ -15,6 +15,7 @@ import sys
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / 'tools/installer'))
 from main import digest, memory_identity
+import video_firmware
 from sparse import encode, logical_size, MAGIC
 from layout import GIB, SECTOR, need, data_capacity_mib
 sys.path.insert(0, str(REPO / 'image'))
@@ -91,6 +92,11 @@ def main():
     need(args.root.is_file() and args.root.stat().st_size % SECTOR == 0, 'Invalid root.img')
     with args.root.open('rb') as stream:
         need(struct.unpack('<I', stream.read(4))[0] != MAGIC, 'Supply the complete raw root.img')
+    video = args.esp_files / video_firmware.ESP_PATH if args.esp_files else None
+    if video and video.exists():
+        video_firmware.validate(video)
+    else:
+        video = None
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=args.native)
     if not args.native:
@@ -154,6 +160,9 @@ def main():
     if args.esp_files:
         for entry in sorted(args.esp_files.iterdir()):
             subprocess.run(['mcopy', '-i', image, '-s', '-o', entry, '::/'], check=True)
+        if video:
+            add(video_firmware.ROLE, video, 'vpu35_4v.mbn')
+            video_firmware.validate(out / files[video_firmware.ROLE]['name'])
     for name in ('BOOT.BIN', 'VERSION'):
         subprocess.run(['mcopy', '-i', image, '-o', out / name, '::/EFI/DARWIN/' + name], check=True)
     add('esp', image, 'esp.fat')

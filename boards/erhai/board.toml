@@ -369,6 +369,10 @@ firmware_name = "qcom/sm8750/erhai/vpu35_4v.mbn"
 firmware_path = "PianoVideo/vpu35_4v.mbn"
 firmware_size = 2417352
 firmware_sha256 = "4fbe0a9709449bbb714a20acad9503b5e4e8feff51e0b76988370d1e753f9c65"
+# Stock OPD2413 C.35 vendor_a/firmware/vpu35_4v.mbn (same 2,417,352-byte ELF32, OPLUS SM8750 Attestation).
+firmware_sha256_extra = [
+    "47592a85506d64b77c86c308b801e555a11c33439fd76685fd6353affddf4550",
+]
 
 # ABL device tree, reserved-memory and ADSP compute-cb@3. The Linux mount
 # matrix describes bmi3x0. Light/proximity uses stk3b6x and magnetism mxg4300.

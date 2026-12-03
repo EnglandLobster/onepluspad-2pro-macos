@@ -216,9 +216,12 @@ class FakeSerial:
         test = re.fullmatch(r'if \[ -f (\S+) \]; then echo present; fi', command)
         if test:
             return 'present' if test[1] in self.files else ''
-        copy = re.fullmatch(r'cp (/run/[^/\s]+) (/run/esp/\S+)\.NEW && sync && mv \2\.NEW \2 && sync', command)
+        copy = re.fullmatch(r'cp (/run/[^/\s]+) (/run/esp/\S+\.NEW) && sync', command)
         if copy:
             self.files[copy[2]] = self.files[copy[1]]
+        rename = re.fullmatch(r'mv (/run/esp/\S+)\.NEW \1 && sync', command)
+        if rename:
+            self.files[rename[1]] = self.files.pop(rename[1] + '.NEW')
         if command.startswith('sgdisk --backup='):
             self.files['/run/gpt.bin'] = b'fixture-gpt-backup'
         elif command.startswith('sgdisk --load-backup='):
@@ -643,6 +646,56 @@ class Acceptance(unittest.TestCase):
         self.assertNotIn('macos_root', str(writes))
         self.assertNotIn('macos_data', str(writes))
         self.assertNotIn('erase', str(app.fb.commands))
+
+    def video_update(self):
+        video = main.video_firmware
+        app = self.app(action='update', apply=True, layout='dual')
+        app.channel.live['boot_a'] = entry_boot(app.file('entry'))
+        source = self.bundle / 'vpu35_4v.mbn'
+        source.write_bytes(b'pinned video fixture')
+        digest = main.digest(source)
+        app.manifest['files'][video.ROLE] = dict(name=source.name, bytes=source.stat().st_size, sha256=digest)
+        return app, source, digest
+
+    def test_update_stages_pinned_video_before_boot_payload(self):
+        video = main.video_firmware
+        app, source, digest = self.video_update()
+        with patch.dict(video.BOARD, firmware_size=source.stat().st_size, firmware_sha256=digest):
+            self.run_app(app)
+        dest = '/run/esp/' + video.ESP_PATH
+        self.assertEqual(app.channel.files[dest], source.read_bytes())
+        self.assertFalse(any('flash' in cmd for cmd in app.fb.commands))
+        self.assertEqual(app.channel.live['boot_a'], entry_boot(app.file('entry')))
+        commands = app.channel.commands
+        rename = commands.index(f'mv {dest}.NEW {dest} && sync')
+        self.assertLess(commands.index('sha256sum ' + dest + '.NEW'), rename)
+        self.assertLess(rename, commands.index('sha256sum ' + dest))
+        self.assertLess(commands.index('sha256sum ' + dest), commands.index('UPLOAD /run/BOOT.NEW'))
+        record = next(app.work.glob('update-backup/*/video-firmware.json'))
+        self.assertFalse(json.loads(record.read_text())['present'])
+
+    def test_update_corrupt_new_preserves_old_firmware_and_payload(self):
+        video = main.video_firmware
+        app, source, digest = self.video_update()
+        dest = '/run/esp/' + video.ESP_PATH
+        old = app.channel.files[dest] = b'previous firmware fixture'
+        run = app.channel.run
+
+        def corrupt(command, **kwargs):
+            if command == 'sha256sum ' + dest + '.NEW':
+                app.channel.files[dest + '.NEW'] = b'partial'
+            return run(command, **kwargs)
+
+        with patch.dict(video.BOARD, firmware_size=source.stat().st_size, firmware_sha256=digest), \
+             patch.object(app.channel, 'run', corrupt), self.assertRaisesRegex(ValueError, 'NEW readback mismatch'):
+            self.run_app(app)
+        self.assertEqual(app.channel.files[dest], old)
+        self.assertNotIn('UPLOAD /run/BOOT.NEW', app.channel.commands)
+        record = next(app.work.glob('update-backup/*/video-firmware.json'))
+        metadata = json.loads(record.read_text())
+        self.assertTrue(metadata['present'])
+        self.assertEqual(metadata['sha256'], sha(old))
+        self.assertEqual((record.parent / metadata['file']).read_bytes(), old)
 
     def test_update_changes_the_project_image_and_keeps_data(self):
         # The project's components are part of BOOT.BIN: a new image arrives with the payload alone, whether the

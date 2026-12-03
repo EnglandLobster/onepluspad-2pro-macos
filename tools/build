@@ -741,7 +741,7 @@ def volatile_data_mib(memory_map):
 
 
 def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_after=300, memory_map=None, development=False, root_image=None,
-              project=None):
+              project=None, video_vt=False):
     directory = output / 'boot-inputs'
     directory.mkdir(exist_ok=True)
     deb_extract = runpy.run_path(str(REPO / 'tools/build-support/deb_extract.py'))['extract']
@@ -825,15 +825,14 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
         args += f' piano-rtc=1 piano-rtc-sdam-offset={rtc_off:#x}'
         # piano-gpu-cohtest=1: the GPU self-test proves cached IO coherence (the Adreno SMMU is dma-coherent in Linux's
         # sm8750.dtsi) and then maps GPU-writable shared buffers cached and coherent instead of uncached.
-        args += (f' piano-policy=2 piano-policy-gpu-mhz=0 piano-sleep=1 piano-sleep-wake=0x3'
-                 f' piano-policy-lid={int(sleep_cfg["lid_enabled"])} piano-policy-lid-sleep-ac=1'
+        args += (f' piano-policy=2 piano-policy-gpu-mhz=0 piano-sleep={int(not video_vt)} piano-sleep-wake=0x3'
+                 f' piano-policy-lid={int(sleep_cfg["lid_enabled"] and not video_vt)} piano-policy-lid-sleep-ac=1'
                  f' piano-sleep-hall-gpio={sleep_cfg["hall_gpio"]} piano-sleep-kbd-gpio={sleep_cfg["kbd_gpio"]}'
                  f' piano-gpu-suspend=1 piano-gpu-cohtest=1 native-ufs-suspend=1 piano-wifi-sleepoff=2 piano-bt=5')
         args += ' piano-dpu=2 piano-dpu-flip=4 native-gop-display-flip=1 native-gop-display-flip-lossless=1 native-gop-display-120=1 piano-dpu-pcc=1 piano-dpu-ahb-vote=1 piano-dpu-clean-skip=1 native-gop-display-night-shift=1 native-gop-display-shot=1 erhai-port-events=1 piano-torch=2 piano-dp=1'
-        # The hardware decoder stays out of VideoToolbox until its output is checked frame by frame against a
-        # software reference on this tablet. piano-video-vt=1 at boot enables it (its sysctl and the decoder's 256 MiB
-        # arena exist only then).
-        args += ' piano-video=6 piano-video-vt=0 piano-sensors=4'
+        # Qualification opts in to VideoToolbox and keeps system/lid suspend
+        # disabled while the VPU firmware and SMMU mappings are resident.
+        args += f' piano-video=6 piano-video-vt={int(video_vt)} piano-sensors=4'
         args += ' piano-usb-handoff=1 piano-usb-smmu=2 piano-usbhost=4 piano-usbhost-handoff=6 piano-usbhost-a2=1'
     else:
         config = firmware_lock['erhai']
@@ -1019,7 +1018,7 @@ def data_capacity(layout):
     return lambda root: capacity(layout, root.stat().st_size)
 
 
-def bundle(output, inputs, layout, memory_map, serial=None, recipe=None, esp_files=None, dry_run=False, development=False):
+def bundle(output, inputs, layout, memory_map, serial=None, recipe=None, esp_files=None, dry_run=False, development=False, video_vt=False):
     """Build everything tools/install takes for one layout. The desktop step reuses the products the
     output directory already holds; the steps after it take minutes and are always redone."""
     work = output / 'bundle-work'
@@ -1067,7 +1066,7 @@ def bundle(output, inputs, layout, memory_map, serial=None, recipe=None, esp_fil
     step(f'Desktop with Data sized for the {layout} layout; up-to-date products are reused',
          python, __file__, 'desktop', '--inputs', inputs, '--output', output, '--esp', '--persistent-data',
          '--reset-after', 0, '--layout', layout, '--memory-map', memory_map, *(['--recipe', recipe] if recipe else []),
-         *(['--development'] if development else []))
+         *(['--development'] if development else []), *(['--video-vt'] if video_vt else []))
     root = volumes / 'root.img'
     size = data_capacity(layout)(root) if root.is_file() else 'MIB'
     if dry_run and root.is_file():
@@ -1106,6 +1105,8 @@ def main():
     parser.add_argument('--reset-after', type=int, metavar='SECONDS',
                         help='reset after SECONDS (default: 300); 0 enables guarded continuous operation')
     parser.add_argument('--development', action='store_true', help='enable the unauthenticated USB root shell and remote HID input (boot, desktop, bundle): for a test device only')
+    parser.add_argument('--video-vt', action='store_true',
+                        help='opt into PianoVideo qualification with s2idle disabled (desktop, bundle, boot with Data and trust cache)')
     parser.add_argument('--esp', action='store_true', help='load the separate BOOT.BIN from the ESP at boot')
     parser.add_argument('--persistent-data', action='store_true', help='enable persistent APFS Data on the dedicated partition')
     parser.add_argument('--data-seed', type=Path, help='packed desktop RAM Data image for boot')
@@ -1149,6 +1150,19 @@ def main():
         parser.error('--layout sizes Data from the root image; omit --data-size-mib')
     if args.target != 'bundle' and (args.serial or args.esp_files or args.dry_run):
         parser.error('--serial, --esp-files and --dry-run require bundle')
+    if args.video_vt and (args.target not in ('boot', 'desktop', 'bundle') or
+                          (args.target == 'boot' and not args.data_seed)):
+        parser.error('--video-vt requires desktop, bundle, or boot with a matching seed and trust cache')
+    if args.target == 'bundle' and (args.esp_files or args.video_vt):
+        video = runpy.run_path(str(REPO / 'tools/installer/video_firmware.py'))
+        candidate = args.esp_files / video['ESP_PATH'] if args.esp_files else None
+        if args.video_vt or (candidate and candidate.exists()):
+            if not candidate:
+                parser.error('--video-vt bundle requires --esp-files with the pinned OPD2413 VPU firmware')
+            try:
+                video['validate'](candidate)
+            except (OSError, ValueError) as error:
+                parser.error(str(error))
     data_size = data_capacity(args.layout) if args.layout else args.data_size_mib or 51200
     output = args.output.resolve()
     if output.is_relative_to(REPO):
@@ -1159,7 +1173,7 @@ def main():
         parser.error('Collect /sys/firmware/fdt on the target and run tools/erhai-memory.py --fdt TARGET.dtb --output ' + str(memory_map))
     if args.target == 'bundle':
         bundle(output, inputs, args.layout, memory_map.resolve(), args.serial, args.recipe and args.recipe.resolve(),
-               args.esp_files and args.esp_files.resolve(), args.dry_run, args.development)
+               args.esp_files and args.esp_files.resolve(), args.dry_run, args.development, args.video_vt)
         return
     kernel = output / 'builder/out/k27/kernel.macho'
     if args.target == 'kernel-update':
@@ -1233,7 +1247,7 @@ def main():
         run(sys.executable, __file__, 'boot', '--inputs', inputs, '--output', output, *mode,
             *(['--esp'] if args.esp else []), *(['--development'] if args.development else []), '--reset-after', args.reset_after,
             '--memory-map', memory_map, '--data-seed', work / 'scratch-data.img', '--trust-cache', work / 'graphics.trustcache',
-            '--project-image', work / 'scratch-project.img')
+            '--project-image', work / 'scratch-project.img', *(['--video-vt'] if args.video_vt else []))
         return
     if args.target == 'graphics':
         graphics(output, inputs)
@@ -1298,7 +1312,7 @@ def main():
             run(sys.executable, __file__, 'collection', '--output', output, '--inputs', inputs, *mode)
         firmware(output, inputs, args.esp, memory_map=memory_map)
         pack_boot(output, inputs, args.data_seed, args.trust_cache, args.persistent_data, args.esp, args.reset_after, memory_map, args.development, args.root_image,
-                  args.project_image)
+                  args.project_image, video_vt=args.video_vt)
         return
     if args.target == 'kernel' and kernel.is_file():
         print(kernel)
