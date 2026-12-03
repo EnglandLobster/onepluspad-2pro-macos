@@ -817,7 +817,8 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
                  else f' data-persist=0 data-volatile-mib={volatile_data_mib(memory_map)} data-volatile-reserve-mib=512')
         board = tomllib.loads((REPO / 'boards/erhai/board.toml').read_text())
         gpu = board['gpu']
-        args += (f' piano-gpu-mem={gpu["memory"]} piano-gpu-mem-cap-mib={gpu["mapped_cap_mib"]}'
+        args += (f' piano-gpu-governor={gpu["governor"]} piano-gpu-wire-workers={gpu["wire_workers"]}'
+                 f' piano-gpu-mem={gpu["memory"]} piano-gpu-mem-cap-mib={gpu["mapped_cap_mib"]}'
                  f' piano-gpu-mem-ws-reserve-mib={gpu["render_reserve_mib"]}')
         rtc_off = board['rtc']['sdam_offset']
         sleep_cfg = board['sleep']

@@ -127,6 +127,8 @@ tools/build graphics --inputs /path/to/inputs --output /path/to/build
 
 `turnip-source` takes the pinned upstream Mesa, applies the series in `userland/turnip/patches` in order (each file names its origin) and prepares the native driver ABI headers under `turnip/mesa` and `turnip/abi`. Supply an optional mirror as `git/mesa`. The `turnip` target builds the arm64e dylib using Apple ld-classic inside Darling. `graphics` also links the native Metal bundle, seals it with the pinned rcodesign, and builds the firmware loader and Metal probe. The resulting files are under `graphics/`. Optional local downloads for this stage are `debs_20260608.zip` and `apple-codesign-0.29.0-x86_64-unknown-linux-musl.tar.gz`. Darling uses a separate local Docker container with SYS_ADMIN and SYS_PTRACE for its runtime. The Linux cross-compiler communicates with ld-classic over a local link-request socket.
 
+Desktop builds select the timed KGSL governor and three workers for wiring large GPU buffers. The governor can request the highest OPP allowed by the speed bin and thermal limits after 50 ms of accumulated busy time. With no work in flight it returns to the floor after 80 ms without submissions. Turnip stores Vulkan pipeline objects on disk when the cache directory is writable. If the application sandbox denies access, its in-process pipeline cache still works.
+
 ## Kernel source
 
 ```sh

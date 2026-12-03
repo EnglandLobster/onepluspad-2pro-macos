@@ -471,6 +471,10 @@ thermal_hysteresis_mc = 5000
 # GPU memory model (piano-gpu-mem): "paged" maps each buffer with one record and builds the
 # page tables on demand, so neither a fixed buffer pool nor a range table bounds the desktop.
 memory = "paged"
+# KGSL timed windows let sustained work reach the fuse-selected ceiling.
+governor = 2
+# Three sleeping workers plus the allocator wire up to four parts of a large BO.
+wire_workers = 3
 # Paged mode's two budgets (piano-gpu-mem-cap-mib, piano-gpu-mem-ws-reserve-mib): the GPU-mapped bytes of all clients
 # together, and the part of it only the render server may use. The upstream driver's daily values on a 13 GiB system;
 # about half of this board's 15144 MiB, and the first figure to revisit with measured desktop peaks.

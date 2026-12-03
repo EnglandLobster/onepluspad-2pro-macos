@@ -127,6 +127,8 @@ tools/build graphics --inputs /path/to/inputs --output /path/to/build
 
 `turnip-source` 取锁定的上游 Mesa，按顺序打上 `userland/turnip/patches` 里的补丁（每个文件写明来源），再准备原生驱动 ABI 头文件，输出位于 `turnip/mesa` 和 `turnip/abi`。可提供 `git/mesa` 作为本地镜像。`turnip` 使用 Darling 内的 Apple ld-classic 编译链接 arm64e 动态库。`graphics` 另外链接原生 Metal bundle，用固定版本的 rcodesign 完成封装签名，并构建固件加载器和 Metal 探测工具，输出位于 `graphics/`。本段可选的本地下载缓存为 `debs_20260608.zip` 和 `apple-codesign-0.29.0-x86_64-unknown-linux-musl.tar.gz`。Darling 在独立本地 Docker 容器中使用 SYS_ADMIN 和 SYS_PTRACE 运行。Linux 交叉编译器通过本地链接请求套接字调用 ld-classic。
 
+桌面构建使用 KGSL 定时调频策略，并启用三个 worker 并行锁定大型 GPU 缓冲区的内存页。GPU 在持续繁忙的窗口内累计工作 50 ms 后，可请求分档与温控上限允许的最高频点。没有在途工作且连续 80 ms 无新提交时，回落到最低频点。缓存目录可写时，Turnip 会将 Vulkan 管线对象存到磁盘；应用沙盒拒绝访问时，仍可使用进程内管线缓存。
+
 ## 内核源码
 
 ```sh

@@ -27,7 +27,7 @@ cross.write_text("[binaries]\n" +
                          for key in ('c', 'cpp', 'objc')))
 options = ('gallium-drivers= vulkan-drivers=freedreno freedreno-kmds=darwin platforms=macos glx=disabled '
            'egl=disabled gbm=disabled opengl=false gles1=disabled gles2=disabled llvm=disabled shared-glapi=disabled '
-           'xmlconfig=disabled shader-cache=disabled tools= build-tests=false video-codecs= vulkan-layers= '
+           'xmlconfig=disabled shader-cache=enabled tools= build-tests=false video-codecs= vulkan-layers= '
            'libunwind=disabled lmsensors=disabled valgrind=disabled expat=disabled zstd=disabled '
            'buildtype=release b_ndebug=true tu-builtin-pack-header=').split()
 if not (BUILD / 'build.ninja').exists():
