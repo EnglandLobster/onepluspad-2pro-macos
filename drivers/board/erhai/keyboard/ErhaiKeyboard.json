@@ -1,5 +1,5 @@
 {
-  "copyright": "Copyright © 2017–2018 The Linux Foundation; Copyright © Qualcomm Technologies, Inc. and/or its subsidiaries; Copyright © 2026 Leo Zhang; Copyright © 2026 macOS-DroidVM contributors",
+  "copyright": "Copyright © 2017–2018 The Linux Foundation; Copyright © Qualcomm Technologies, Inc. and/or its subsidiaries; Copyright © 2018 Alexandre Daoud and Kishor Prins; Copyright © 2026 Leo Zhang; Copyright © 2026 macOS-DroidVM contributors",
   "name": "ErhaiKeyboard",
   "bundle": "org.erhai.driver.ErhaiKeyboard",
   "version": "1.0.0",

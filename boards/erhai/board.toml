@@ -285,6 +285,10 @@ default_level = 913
 keyboard_types = { "14441-8921-0" = 40, "20565-6900-0" = 40 }
 
 [keyboard]
+# Absolute axis limits and resolution from oneplus-pogo-keyboard.c, linux-sm8750 658c139dd9f3.
+touchpad_x_max = 2764
+touchpad_y_max = 1630
+touchpad_counts_per_mm = 23
 uart = 0x00880000
 wrapper = 0x008c0000
 gcc = 0x00100000

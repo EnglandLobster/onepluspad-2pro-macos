@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Protocol layout: Linux oneplus-pogo-keyboard.c, erhai-v0.12.2,
 // pogo_kb_report_touchpad and pogo_kb_rx_frame.
-#include "../TrackpadGestures.h"
+#include "../PogoContacts.h"
 #include <cassert>
 #include <cstdio>
 #include <initializer_list>
@@ -17,34 +17,29 @@ static std::vector<uint8_t> wire(std::initializer_list<uint8_t> payload) {
 }
 int main() {
     erhaiwire::Parser parser{};
-    erhaiwire::TrackpadGestures g{};
-    auto feed=[&](const std::vector<uint8_t> &f,bool enabled=true) {
+    erhaiwire::Contacts contacts{};
+    auto feed=[&](const std::vector<uint8_t> &f) {
         unsigned received=0;
-        erhaiwire::TrackpadGestures::Output out;
+        unsigned snapshots=0;
         for(auto b:f)if(parser.push(b)) {
             ++received;
             assert(parser.frame[3]==3);
-            out=g.update(parser.frame+5,parser.frame[4],1000,enabled);
+            assert(contacts.update(parser.frame+5,parser.frame[4],[&](const auto &) {++snapshots;}));
         }
-        assert(received==1 && out.valid);
-        return out;
+        assert(received==1 && snapshots==1);
     };
     // One changed slot, not a full five-slot snapshot; x=500, y=500.
     auto first=wire({0x02,0xf4,1,0xf4,1,1,0});
     auto moved=wire({0x02,0x58,2,0x08,2,1,0}); // x=600, y=520
     feed(first);
-    auto o=feed(moved);
-    assert(o.send && o.mouse[1]==100 && o.mouse[2]==0 && o.mouse[3]==20);
-    // No changed slots: physical right bit is the clickpad's left button.
-    o=feed(wire({0,2}));assert(o.send && o.mouse[0]==1);
-    o=feed(wire({0,0}));assert(o.send && o.mouse[0]==0);
-    // Linux ignores ID 15 and accepts ID 0 twice, in wire order. Preserve
-    // motion and a physical click even when another slot is unusable.
-    g.release();feed(first);
-    o=feed(wire({0xf2,0,0,0,0, 0x02,0x26,2,0xf4,1, 0x02,0x58,2,0x08,2,3,1}));
-    assert(o.send && o.mouse[0]==1 && o.mouse[1]==100 && o.mouse[3]==20);
-    g.release();feed(first,false);o=feed(moved,false);
-    assert(o.send && o.mouse[1]==100); // disabling gestures preserves pointing
+    assert(contacts.slots[0].down() && contacts.slots[0].x==500 && contacts.slots[0].y==500);
+    feed(moved);
+    assert(contacts.slots[0].x==600 && contacts.slots[0].y==520);
+    feed(wire({0,2}));assert(contacts.buttons==2 && contacts.slots[0].down());
+    feed(wire({0,0}));assert(!contacts.buttons && contacts.slots[0].down());
+    // ID 15 is ignored, and the second update to ID 0 wins.
+    feed(wire({0xf2,0,0,0,0, 0x02,0x26,2,0xf4,1, 0x03,0x58,2,0x08,2,3,1}));
+    assert(contacts.buttons==1 && contacts.slots[0].x==600 && contacts.slots[0].flags==3);
     auto broken=moved;broken[broken.size()-7]^=1;
     for(auto b:broken)assert(!parser.push(b));
     assert(parser.touchCrcErrors==1);
@@ -55,7 +50,7 @@ int main() {
     assert(parser.touchHeaders==before+1);
     // Invalid length/count must be distinguishable from a stationary contact.
     uint8_t shortPayload[]={2,0};
-    o=g.update(shortPayload,2,1100);
-    assert(!o.valid && o.send && !o.mouse[0]);
-    puts("touchpad wire, pointer, button, Linux slot compatibility and diagnostics PASS");
+    assert(!contacts.update(shortPayload,2,[](const auto &) {assert(false);}));
+    assert(!contacts.buttons && contacts.slots[0].down() && contacts.slots[0].x==500);
+    puts("touchpad wire, absolute slots, button and CRC/trailer diagnostics PASS");
 }

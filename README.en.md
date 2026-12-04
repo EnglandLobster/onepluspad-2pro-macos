@@ -23,7 +23,7 @@ Currently supports the 512 GB OnePlus Pad 2 Pro (OPD2413), with 12 GB or 16 GB o
 - **Flagship performance**: Snapdragon 8 Elite, with CPU performance between Apple M2 and M3; the Adreno 830 GPU provides hardware graphics acceleration.
 - **Touch-enabled macOS**: a 13.2-inch 3.4K touchscreen at 120 Hz. Touchscreen Macs are currently found only in Apple's high-end MacBook Pro.
 - **Exceptional value**: a macOS device with touch and stylus support for the price of a tablet.
-- **Mobile productivity**: the active stylus supports pressure and tilt; the magnetic keyboard cover has an integrated trackpad with three- and four-finger gestures, suited to development, writing and everyday office work.
+- **Mobile productivity**: the active stylus supports pressure and tilt; the magnetic keyboard cover has an integrated five-slot trackpad.
 - **Three operating systems**: Android, Ubuntu and macOS can be installed on the same device, and a single restart from Ubuntu enters macOS.
 - **Fully open source**: kernel patches, drivers and toolchain are all open source; every external dependency is pinned by version and checksum, and the whole system builds locally from source.
 
@@ -45,7 +45,7 @@ Demos and development updates are published on Xiaohongshu (RED) as [yzddmr6](ht
 | ✅ | Touchscreen | Direct finger operation; text input requires a keyboard |
 | ✅ | Stylus | Writing with pressure and tilt; charging the stylus under macOS is not yet supported |
 | ✅ | Keyboard cover | Keyboard, media keys, Caps Lock indicator and trackpad |
-| ✅ | Trackpad gestures | Tap, drag, secondary click, scroll, zoom; three or four fingers switch desktops and open Mission Control, four-finger pinch shows the desktop |
+| 🟡 | Native multitouch trackpad | The system AppleMultitouchDevice provides pointer motion, mechanical clicks, tap-to-click, scrolling, zoom and Trackpad settings |
 | ✅ | Wi‑Fi | Connects to 5 GHz WPA2 networks from the system Wi‑Fi menu |
 | ✅ | Audio | Playback on six speakers; recording on the two built-in microphones, 48 kHz stereo |
 | ✅ | Battery and charging | Battery level; the stock 67 W SUPERVOOC charger and USB PD chargers with PPS charge directly through the two charge pumps, other USB PD and QC chargers at 9 V; charging stops when full, with the charge voltage and current following the cell temperature. A computer's USB port supplies too little power, so the battery still drains |

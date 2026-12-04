@@ -94,7 +94,7 @@ fastboot -s DEVICE_SERIAL boot /path/to/macos-boot.img
 | 应用 | arm64 命令行程序与 AppKit 图形窗口，包括 ad-hoc 签名应用；支持原版 CotEditor 键盘编辑与保存 |
 | 触屏 | 控制器初始化、固件通信与 HID 输入驱动接入 |
 | 主动笔 | HID 笔输入、压感、倾斜与扫描开关 |
-| 键盘盖 | 键盘、媒体键、Caps 状态同步、睡眠停机；每次控制会话打开盖子 MCU 的触控板开关；手势在驱动里识别（`drivers/board/erhai/keyboard/TrackpadGestures.h`） |
+| 键盘盖 | 键盘、媒体键、Caps 状态同步、睡眠停机；每次控制会话打开盖子 MCU 的触控板开关；独立 HID 子设备以 MT2 USB 格式发送五槽绝对触点和机械点击，经 AppleMultitouchTrackpadHIDEventDriver 和 AppleMultitouchDevice 交给 WindowServer 识别手势 |
 | Wi‑Fi | PianoWifi、WCN7860 固件、supplicant、桌面开关和 CoreWLAN 入网程序；5 GHz WPA2、系统接口关联、DHCP、DNS 与 HTTPS 访问 |
 | 蓝牙 | WCN7860 固件从原厂 `bluetooth_a` 分区加载，HCI 传输与 BLE 扫描接入 |
 | 声音 | 系统原生音频输出、六路 AW88261 功放；ADSP 固件从原厂 `modem_a` 分区只读加载；WCD9390 双麦 48 kHz 双声道录音 |

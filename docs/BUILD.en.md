@@ -216,7 +216,7 @@ The paired Erhai KTZ8868 controllers use the bundled C.34 model luminance table 
 
 ## Keyboard cover
 
-Desktop builds include the keyboard cover driver and its shared ADSP dependency. The cover retains its own MCU firmware; users do not need to extract or flash it. Common ADSP firmware is bundled with the project. When upgrading an existing Data volume, install the same ADSP files described under internal speaker firmware above. The driver handles firmware service startup, cover attachment and control responses, exposing the keyboard, media keys, Caps state and basic touchpad to the system.
+Desktop builds include the keyboard cover driver and its shared ADSP dependency. The cover retains its own MCU firmware; users do not need to extract or flash it. Common ADSP firmware is bundled with the project. When upgrading an existing Data volume, install the same ADSP files described under internal speaker firmware above. The driver handles firmware service startup, cover attachment and control responses, publishing separate HID endpoints for the keyboard (including media keys and Caps state) and five-slot trackpad.
 
 ## Version identity
 

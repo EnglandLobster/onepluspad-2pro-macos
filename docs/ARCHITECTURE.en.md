@@ -94,7 +94,7 @@ Storage write rule: code that can write internal storage accepts only partitions
 | Applications | Command-line programs and AppKit windows, including ad-hoc signed applications; keyboard editing and saving in original CotEditor |
 | Touchscreen | Controller initialization, firmware communication and HID input driver integration |
 | Active pen | HID pen input, pressure, tilt and scan controls |
-| Keyboard cover | Keyboard, media keys, Caps state synchronization and sleep quiescing; the cover MCU's touchpad switch is turned on at each control session; gestures are recognized in the driver (`drivers/board/erhai/keyboard/TrackpadGestures.h`) |
+| Keyboard cover | Keyboard, media keys, Caps state synchronization and sleep quiescing; the cover MCU's touchpad switch is turned on at each control session; a separate HID child delivers five absolute slots and mechanical clicks in MT2 USB format through AppleMultitouchTrackpadHIDEventDriver and AppleMultitouchDevice to WindowServer for gesture recognition |
 | Wi‑Fi | PianoWifi, WCN7860 firmware, supplicant, desktop toggle and CoreWLAN join program; 5 GHz WPA2, association through the system interface, DHCP, DNS and HTTPS access |
 | Bluetooth | WCN7860 firmware loaded from the stock `bluetooth_a` partition, HCI transport and BLE scan integration |
 | Sound | Native system audio output, six AW88261 amplifiers; ADSP firmware loaded read-only from the stock `modem_a` partition; WCD9390 dual microphones with 48 kHz stereo recording |

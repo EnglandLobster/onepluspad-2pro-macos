@@ -7,14 +7,14 @@ This project is not affiliated with Apple, Qualcomm or OnePlus.
 It contains and distributes no Apple files.
 
 Licences
-  Original code                 BSD-2-Clause-Patent
-  kernel/patches (XNU-derived)  APSL-2.0
-  IONetworkingFamily headers    APSL-1.1
-  Code taken from Linux         GPL-2.0-only
-  Mesa and Turnip patches       MIT
-  Bundled stock firmware        LicenseRef-OnePlus-C34-Stock and
-                                LicenseRef-LICENSE.qcom
-  docs/images (photographs)     CC-BY-4.0
+  Original code                    BSD-2-Clause-Patent
+  kernel/patches (XNU-derived)     APSL-2.0
+  IONetworkingFamily headers       APSL-1.1
+  Code from Linux and VoodooInput  GPL-2.0-only
+  Mesa and Turnip patches          MIT
+  Bundled stock firmware           LicenseRef-OnePlus-C34-Stock and
+                                   LicenseRef-LICENSE.qcom
+  docs/images (photographs)        CC-BY-4.0
 The SPDX identifier in each file is authoritative. LICENSES/ holds the text
 of every identifier used in this repository. LicenseRef-OnePlus-C34-Stock
 records provenance only and grants no rights.
@@ -27,8 +27,9 @@ Source only; build outputs must not be distributed
   These GPL-2.0-only files are compiled into the kernel collection, where
   they are linked with the APSL-2.0 XNU kernel and Apple's own kernel
   extensions: drivers/board/erhai/keyboard (ErhaiKeyboard.cpp,
-  PogoProtocol.h, TrackpadGestures.h), drivers/soc/audio/Aw88261.cpp and
-  AwRegisters.h, drivers/soc/audio-input/Wcd9390.cpp, drivers/soc/dp/Wcd9390.h
+  PogoProtocol.h, PogoContacts.h, TrackpadFeatures.h, TrackpadMT.h),
+  drivers/soc/audio/Aw88261.cpp and AwRegisters.h,
+  drivers/soc/audio-input/Wcd9390.cpp, drivers/soc/dp/Wcd9390.h
   and qmp-sm8750-dp.tbl, drivers/soc/camera/SmartSens.h, SmartSensTables.h
   and CameraTables.h, drivers/soc/thermal/Thermistor.h,
   drivers/soc/power/ChargeCell.h and ChargeEnvelope.h,
@@ -446,6 +447,16 @@ Erhai keyboard cover
   follows vendor/oplus/kernel/device_info/pogo_keyboard/pogo_keyboard_core.c
   and owb.h in OnePlusOSS android_kernel_modules_and_devicetree_oneplus_sm8750
   cc463675855afb8702a263f415330a240f5cd919 (GPL).
+
+  The MT2 feature payload tables, contact placeholders and HID collection
+  layout follow VoodooInput/VoodooInputSimulator/VoodooInputSimulatorDevice.cpp,
+  Copyright 2018 Alexandre Daoud and Kishor Prins. Origin: acidanthera/VoodooInput
+  d897813718c2ef9ad143b6a86240fe52dcb1693e, GPL version 2 (LICENSE.txt).
+  TrackpadFeatures.h adapts the feature data and declares the five-slot USB
+  interface. TrackpadMT.h encodes the cover contacts using finger identities
+  from VoodooInput/VoodooInputMultitouch/VoodooInputTransducer.h. The USB
+  frame layout also follows drivers/hid/hid-magicmouse.c, torvalds/linux v6.17
+  e5f0a698b34ed76002dc5cff3804a61c80233a7a (GPL-2.0-or-later). See pins/keyboard.lock.toml.
 
 Erhai built-in microphone
   The Qualcomm SoundWire command packing, readback and enumeration in

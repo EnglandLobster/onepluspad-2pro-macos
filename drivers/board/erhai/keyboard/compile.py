@@ -5,6 +5,7 @@ from pathlib import Path
 import hashlib
 import runpy
 import subprocess
+import sys
 import tomllib
 
 repo = Path('/project')
@@ -24,13 +25,7 @@ for member, expected in pin['sha256'].items():
         if hashlib.sha256(data).hexdigest() != expected:
             raise SystemExit(f'Keyboard header pin mismatch: {member}')
         (donor / Path(member).name).write_bytes(data)
-board = tomllib.loads((repo/'boards/erhai/board.toml').read_text())['keyboard']
-sleep = tomllib.loads((repo/'boards/erhai/board.toml').read_text())['sleep']
-board.update(hall_gpio=sleep['hall_gpio'], hall_active_low=int(sleep['hall_active_low']))
-lines = ['// SPDX-License-Identifier: BSD-2-Clause-Patent', '#pragma once', 'namespace erhaiboard {']
-for key,value in board.items():
-    lines.append(f'constexpr unsigned {key} = {value:#x}u;')
-(work/'KeyboardBoard.h').write_text('\n'.join([*lines,'}','']))
+subprocess.run([sys.executable, local/'board-header.py', repo/'boards/erhai/board.toml', work/'KeyboardBoard.h'], check=True)
 drivers = runpy.run_path(str(repo/'tools/build-support/drivers.py'))
 drivers['compile_driver']('ErhaiKeyboard', [local/'ErhaiKeyboard.cpp', local/'KeyboardUart.cpp', local/'QupDma.cpp', local/'ChargerService.cpp'],
                           [local, work, donor, drivers['INCLUDE']], descriptor=local/'ErhaiKeyboard.json')

@@ -122,49 +122,4 @@ struct KeyState {
         for(unsigned i=0;i<2;++i){usage[1+2*i]=uint8_t(mediaAsConsumer[i]);usage[2+2*i]=mediaAsConsumer[i]>>8;}
     }
 };
-struct PointerState {
-    struct Finger { int x,y; bool down; } finger[5];
-    unsigned active,buttons; int cx,cy,carryX,carryY,dragId;
-    void release() { for(auto &f:finger) f.down=false; active=buttons=0;carryX=carryY=0;dragId=-1; }
-    bool update(const uint8_t *d,unsigned n,uint8_t (&out)[7]) {
-        if(n<2 || d[n-2]>5 || 5u*d[n-2]+2>n) return false;
-        Finger prior[5];
-        for(unsigned i=0;i<5;++i)prior[i]=finger[i];
-        for(unsigned i=0;i<d[n-2];++i) {
-            const uint8_t *s=d+5*i; unsigned id=s[0]>>4;
-            if(id<5) finger[id]={int(little16(s+1)),int(little16(s+3)),bool(s[0]&2)};
-        }
-        unsigned mask=0,count=0;
-        int x=0,y=0;
-        for(unsigned i=0;i<5;++i) if(finger[i].down){mask|=1u<<i;++count;x+=finger[i].x;y+=finger[i].y;}
-        if(count){x/=int(count);y/=int(count);}
-        unsigned button=bool(d[n-1]&3);
-        int dx=0,dy=0,wheel=0,pan=0;
-        if(button && count) {
-            // Keep following the moving finger through a mechanical click while a thumb rests on the pad.
-            if(!buttons || dragId<0 || !finger[dragId].down) {
-                dragId=-1;unsigned travel=0;
-                for(unsigned i=0;i<5;++i) if(finger[i].down && prior[i].down) {
-                    int mx=finger[i].x-prior[i].x, my=finger[i].y-prior[i].y;
-                    unsigned dist=unsigned(mx<0?-mx:mx)+unsigned(my<0?-my:my);
-                    if(dragId<0 || dist>travel){dragId=int(i);travel=dist;}
-                }
-            }
-            if(dragId>=0 && prior[dragId].down) {dx=finger[dragId].x-prior[dragId].x;dy=finger[dragId].y-prior[dragId].y;}
-        } else {
-            dragId=-1;
-            if(mask==active && count==1){dx=x-cx;dy=y-cy;}
-        }
-        if(mask==active && count==2 && !button) {
-            // One wheel detent per 3 mm of accumulated contact travel.
-            int totalX=carryX+x-cx,totalY=carryY+y-cy;
-            pan=totalX/69;wheel=-totalY/69;carryX=totalX%69;carryY=totalY%69;
-        } else {carryX=carryY=0;}
-        bool send=button!=buttons || dx || dy || wheel || pan;
-        active=mask;buttons=button;cx=x;cy=y;
-        out[0]=button;out[1]=uint8_t(dx);out[2]=uint16_t(dx)>>8;out[3]=uint8_t(dy);out[4]=uint16_t(dy)>>8;
-        out[5]=uint8_t(wheel);out[6]=uint8_t(pan);
-        return send;
-    }
-};
 }

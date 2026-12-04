@@ -13,6 +13,7 @@ com.apple.plugin.IOgPTPPlugin
 com.apple.driver.AppleDiskImages2
 com.apple.filesystems.hfs.kext
 com.apple.driver.AppleMultitouchDriver
+com.apple.driver.AppleTopCaseHIDEventDriver
 com.apple.driver.AppleBluetoothMultitouch
 com.apple.filesystems.lifs
 com.apple.driver.DiskImages

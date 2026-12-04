@@ -22,6 +22,53 @@ MODULES = ('ARMPlatformStandIn', 'NativeUfs', 'NativeRamBlock', 'NativeGopDispla
            'PianoSensors', 'PianoUsbHost', 'PianoUsbHostStackA2', 'PianoXhciHost', 'PianoTorch', 'PianoDp', 'PianoCamera')
 
 
+TOPCASE = 'com.apple.driver.AppleTopCaseDriverV2'
+MT_DRIVER = 'com.apple.driver.AppleTopCaseHIDEventDriver'
+MT_RULE = 'Magic Trackpad USB macOS Event Driver - TopCase - 613'
+COVER_RULE = 'Erhai cover multitouch'
+
+
+def cover_personality(entries):
+    # Inherit parser and preference defaults from the pinned donor at build time.
+    # Only the UART cover has a mechanical switch without force or an actuator.
+    entry = next(e for e in entries if e['CFBundleIdentifier'] == TOPCASE)
+    rules = entry['IOKitPersonalities']
+    stock = rules[MT_RULE]
+    rules[COVER_RULE] = dict(stock,
+        IOParentMatch={'IOProviderClass': 'ErhaiCoverHID'},
+        IOProbeScore=stock.get('IOProbeScore', 0) + 1,
+        DefaultMultitouchProperties=dict(stock['DefaultMultitouchProperties'],
+                                         ForceSupported=False, ActuationSupported=False))
+
+
+def check_trackpad(bundles, executables):
+    by_id = {b['CFBundleIdentifier']: b for b in bundles}
+    rules = by_id[TOPCASE]['IOKitPersonalities']
+    for name in (MT_RULE, COVER_RULE):
+        rule = rules[name]
+        if (rule['CFBundleIdentifier'] != MT_DRIVER or MT_DRIVER not in executables
+                or rule['IOClass'] != 'AppleMultitouchTrackpadHIDEventDriver'
+                or rule['IOProviderClass'] != 'IOHIDInterface' or rule['VendorID'] != 0x05ac
+                # The pinned 613 rule omits Transport. If specified it must
+                # accept ErhaiCoverHID::newTransportString's USB profile.
+                or rule.get('Transport', 'USB') != 'USB'
+                or 613 not in rule['ProductIDArray']
+                or {'DeviceUsage': 2, 'DeviceUsagePage': 1} not in rule['DeviceUsagePairs']):
+            raise ValueError(f'Invalid trackpad binding: {name}')
+    stock = rules[MT_RULE]
+    stock_defaults = stock['DefaultMultitouchProperties']
+    if ('IOParentMatch' in stock or stock_defaults.get('ForceSupported') is not True
+            or stock_defaults.get('ActuationSupported') is not True):
+        raise ValueError('Modified stock 613 trackpad capabilities')
+    cover = rules[COVER_RULE]
+    defaults = cover['DefaultMultitouchProperties']
+    if (cover['IOParentMatch'] != {'IOProviderClass': 'ErhaiCoverHID'}
+            or cover['IOProbeScore'] <= rules[MT_RULE].get('IOProbeScore', 0)
+            or defaults['ForceSupported'] is not False or defaults['ActuationSupported'] is not False):
+        raise ValueError('Invalid cover-specific trackpad capabilities')
+    print(f'{MT_RULE} and {COVER_RULE} backed by {MT_DRIVER} fileset entry')
+
+
 def readback(path, expected, codeless):
     sys.path.insert(0, str(WORK / 'scripts'))
     from fileset_kc import Kernelcache
@@ -30,6 +77,7 @@ def readback(path, expected, codeless):
     start = info['fileoff']
     plist = plistlib.loads(collection.data[start:start + info['size']].rstrip(b'\0'))
     bundles = plist['_PrelinkInfoDictionary']
+    check_trackpad(bundles, collection.entries)
     names = {b['CFBundleIdentifier'] for b in bundles}
     for b in bundles:
         missing = set(b.get('OSBundleLibraries', {})) - names
@@ -114,7 +162,8 @@ def main():
             raise ValueError('Unsupported KC metadata serializer')
         source = source.replace(marker,
             "    import runpy\n    runpy.run_path('/project/tools/project_identity.py')['kext_entries'](entries, "
-            + repr(copyrights) + ")\n" + marker)
+            + repr(copyrights) + ")\n"
+            "    runpy.run_path('/project/tools/build-support/collection.py')['cover_personality'](entries)\n" + marker)
         linker.write_text(source)
         layout = staging / 'segments.json'
         subprocess.run(['python3', builder / 'k27/kc27-layout.py', normalized, kernel,

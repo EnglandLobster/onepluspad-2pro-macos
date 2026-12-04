@@ -7,14 +7,32 @@
 # C and C++ tests build with -Wall -Wextra -Werror and AddressSanitizer/UndefinedBehaviorSanitizer unless noted.
 
 [[test]]
+name = "trackpad-binding"
+paths = ["tools/build-support/collection.py", "tests/collection/"]
+run = "python3 -m unittest discover -s tests/collection"
+
+[[test]]
 name = "keyboard-cover-state"
 paths = ["drivers/board/erhai/keyboard/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all drivers/board/erhai/keyboard/tests/cover-state.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
 name = "keyboard-gestures"
-paths = ["drivers/board/erhai/keyboard/"]
-run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all drivers/board/erhai/keyboard/tests/gestures.cpp -o $OUT/t && $OUT/t"
+paths = ["drivers/board/erhai/keyboard/", "boards/erhai/board.toml"]
+run = '''
+python3 drivers/board/erhai/keyboard/board-header.py boards/erhai/board.toml "$OUT/KeyboardBoard.h"
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" drivers/board/erhai/keyboard/tests/gestures.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
+name = "keyboard-native-trackpad"
+paths = ["drivers/board/erhai/keyboard/", "boards/erhai/board.toml"]
+run = '''
+python3 drivers/board/erhai/keyboard/board-header.py boards/erhai/board.toml "$OUT/KeyboardBoard.h"
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" drivers/board/erhai/keyboard/tests/native-trackpad.cpp -o "$OUT/t"
+"$OUT/t"
+'''
 
 [[test]]
 name = "keyboard-touchpad-wire"

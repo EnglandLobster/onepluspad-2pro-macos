@@ -4,8 +4,9 @@
 // The standard IOHIDDevice publication/report pattern follows PianoKeyboard
 // (UniXNU-xiaomipad8pro 3365412ecd7bfe63fd7a7c83e309a25c8bec6119).
 #include "PogoProtocol.h"
-#include "TrackpadGestures.h"
-#include <IOKit/IOUserClient.h>
+#include "TrackpadFeatures.h"
+#include "KeyboardBoard.h"
+#include <IOKit/IOLocks.h>
 #include "HidReports.h"
 #include "KeyboardUart.h"
 #include "ChargerService.h"
@@ -55,13 +56,15 @@ struct Session {
     IOService *owner;
     erhaiwire::Parser parser;
     erhaiwire::KeyState keys;
-    erhaiwire::TrackpadGestures gestures;
+    bool hallClosed;
+    uint64_t touchEpoch;
+    unsigned featureGets, featureSets, featureFailures;
     uint8_t lastKeys[9],lastMedia[5];
     Pending pending;
     bool synced,heartbeat,restarted,online,capsSeen;
     unsigned frames,syncs,heartbeats,keyPackets,touchPackets,reports,echoes,replies,attachments;
     unsigned rxBytes,failedReports,ledEchoes,ledFailures,powerCycles;
-    unsigned touchOffline,touchRejected,touchSuppressed,pointerReports,pointerMotionReports,pointerFailures,pointerMissing;
+    unsigned touchOffline,touchRejected,touchDelivered,touchFailures;
     uint8_t rejectedTouch[255]; unsigned rejectedTouchLength;
     unsigned hostFrames,unmatchedHost,passthroughFrames,versionFrames,generalFrames,awakeFrames,otherFrames,txAttempts,txCompleted;
     ControlReceipt control[6];
@@ -83,7 +86,7 @@ struct Session {
 };
 Session session;
 static volatile uint32_t sleepWant, sleepDone;
-static uint32_t gesturesWanted=1;
+using erhaimt::surface;
 // Publish the output generation and its bit together, including concurrent HID callers.
 uint64_t requestedCaps;
 uint64_t capsRequest(){return __atomic_load_n(&requestedCaps,__ATOMIC_ACQUIRE);}
@@ -97,23 +100,87 @@ void ledOutput(unsigned value) {
 class ErhaiCoverHID : public IOHIDDevice {
     OSDeclareDefaultStructors(ErhaiCoverHID);
 public:
-    bool pointer;
+    bool trackpad;
+    IOLock *featureLock = nullptr;
+    IOBufferMemoryDescriptor *input = nullptr;
+    erhaimt::Trackpad pad{};
+    bool closed = false;
+    unsigned modeGeneration = 0, observedGeneration = 0;
+
+    void free() override {
+        if (featureLock) IOLockFree(featureLock);
+        if (input) input->release();
+        IOHIDDevice::free();
+    }
+    IOReturn feature(IOMemoryDescriptor *report, IOOptionBits options, bool write) {
+        __atomic_add_fetch(write ? &session.featureSets : &session.featureGets, 1u, __ATOMIC_RELAXED);
+        IOReturn result = kIOReturnUnsupported;
+        IOLockLock(featureLock);
+        if (closed) result = kIOReturnOffline;
+        else if (!report) result = kIOReturnBadArgument;
+        else {
+            const auto length = report->getLength();
+            if (write) {
+                uint8_t bytes[2];
+                bool enabled = pad.features.enabled;
+                if (length == 0 || length > sizeof(bytes) ||
+                    report->readBytes(0, bytes, length) != length)
+                    result = kIOReturnBadArgument;
+                else if (pad.features.set(options, bytes, length, surface)) {
+                    if (enabled != pad.features.enabled) {
+                        ++modeGeneration;
+                        erhaiuart::notify();
+                    }
+                    result = kIOReturnSuccess;
+                }
+            } else {
+                erhaimt::FeatureReport reply;
+                auto status = pad.features.get(options, surface, length, reply);
+                if (status == erhaimt::GetResult::shortBuffer) result = kIOReturnNoSpace;
+                if (status == erhaimt::GetResult::success) {
+                    auto *buffer = OSDynamicCast(IOBufferMemoryDescriptor, report);
+                    if (!buffer && length != reply.length) result = kIOReturnBadArgument;
+                    else if (report->writeBytes(0, reply.bytes, reply.length) != reply.length)
+                        result = kIOReturnError;
+                    else {
+                        if (buffer) buffer->setLength(reply.length);
+                        result = kIOReturnSuccess;
+                    }
+                }
+            }
+        }
+        IOLockUnlock(featureLock);
+        if (result != kIOReturnSuccess)
+            __atomic_add_fetch(&session.featureFailures, 1u, __ATOMIC_RELAXED);
+        return result;
+    }
+    IOReturn getReport(IOMemoryDescriptor *report, IOHIDReportType type, IOOptionBits options) override {
+        if (trackpad && type == kIOHIDReportTypeFeature) return feature(report, options, false);
+        return IOHIDDevice::getReport(report, type, options);
+    }
     IOReturn newReportDescriptor(IOMemoryDescriptor **desc) const override {
-        using namespace erhaikbd;
-        const uint8_t *data=pointer?pointerReportDescriptor.bytes:kKeyboardDescriptor;
-        *desc=IOBufferMemoryDescriptor::withBytes(data,pointer?pointerReportDescriptor.length:sizeof(kKeyboardDescriptor),kIODirectionNone);
+        using erhaikbd::kKeyboardDescriptor;
+        using erhaimt::kTrackpadDescriptor;
+        const uint8_t *data=trackpad?kTrackpadDescriptor:kKeyboardDescriptor;
+        *desc=IOBufferMemoryDescriptor::withBytes(data,trackpad?sizeof(kTrackpadDescriptor):sizeof(kKeyboardDescriptor),kIODirectionNone);
         return *desc?kIOReturnSuccess:kIOReturnNoMemory;
     }
-    OSString *newTransportString() const override {return OSString::withCString("Serial");}
+    // Mirror the external USB MT2 report format. The donor's TopCase 613 rule
+    // matches the Apple VID, PID and mouse usage on IOHIDInterface.
+    OSString *newTransportString() const override {return OSString::withCString(trackpad?"USB":"Serial");}
     OSString *newManufacturerString() const override {return OSString::withCString("OnePlus");}
-    OSString *newProductString() const override {return OSString::withCString(pointer?"OnePlus Pad 2 Pro Keyboard Touchpad":"OnePlus Pad 2 Pro Keyboard");}
-    OSNumber *newVendorIDNumber() const override {return OSNumber::withNumber(0x22d9,32);}
-    OSNumber *newProductIDNumber() const override {return OSNumber::withNumber(0x3869,32);}
-    OSNumber *newLocationIDNumber() const override {return OSNumber::withNumber(0x880000u+unsigned(pointer),32);}
+    OSString *newProductString() const override {return OSString::withCString(trackpad?"OnePlus Pad 2 Pro Keyboard Touchpad":"OnePlus Pad 2 Pro Keyboard");}
+    OSNumber *newVendorIDNumber() const override {return OSNumber::withNumber(trackpad?0x05ac:0x22d9,32);}
+    OSNumber *newProductIDNumber() const override {return OSNumber::withNumber(trackpad?0x0265:0x3869,32);}
+    OSNumber *newLocationIDNumber() const override {return OSNumber::withNumber(0x880000u+unsigned(trackpad),32);}
     OSNumber *newPrimaryUsagePageNumber() const override {return OSNumber::withNumber(1,32);}
-    OSNumber *newPrimaryUsageNumber() const override {return OSNumber::withNumber(pointer?2:6,32);}
+    OSNumber *newPrimaryUsageNumber() const override {return OSNumber::withNumber(trackpad?2:6,32);}
     IOReturn setReport(IOMemoryDescriptor *report,IOHIDReportType type,IOOptionBits options) override {
-        if(pointer || type!=kIOHIDReportTypeOutput || !report) return kIOReturnUnsupported;
+        if (trackpad) {
+            if (type == kIOHIDReportTypeFeature) return feature(report, options, true);
+            return kIOReturnUnsupported;
+        }
+        if(type!=kIOHIDReportTypeOutput || !report) return kIOReturnUnsupported;
         uint8_t data[2]={};
         const auto n=report->readBytes(0,data,sizeof(data));
         if(n==2 && data[0]==5) ledOutput(data[1]);
@@ -136,10 +203,6 @@ void setCoverAttached(bool attached) {
 void count(const char *name,uint64_t v){session.owner->setProperty(name,v,64);}
 void counts() {
     erhaiuart::publishDma(session.owner);
-    auto &g=session.gestures;
-    count("TrackpadTaps",g.taps);count("TrackpadDrags",g.drags);count("TrackpadRightTaps",g.rightTaps);
-    count("TrackpadScrolls",g.scrolls);count("TrackpadPinches",g.pinches);
-    count("TrackpadSwipes",g.swipes);count("TrackpadShowDesktop",g.desktops);
     count("CoverPowerCycles",session.powerCycles);count("RxBytes",session.rxBytes);count("ValidFrames",session.frames);count("CrcErrors",session.parser.crcErrors);
     count("TXAttempts",session.txAttempts);count("TXCompleted",session.txCompleted);
     count("HostAddressFrames",session.hostFrames);count("UnmatchedHostFrames",session.unmatchedHost);
@@ -163,14 +226,10 @@ void counts() {
     count("CoverHeartbeatLength",session.heartbeatLength);
     count("TouchpadCrcErrors",session.parser.touchCrcErrors);count("TouchpadBadTrailers",session.parser.touchBadTail);
     count("TouchpadOfflineFrames",session.touchOffline);count("TouchpadRejectedFrames",session.touchRejected);
-    count("TouchpadSuppressedFrames",session.touchSuppressed);
-    count("PointerMotionReports",session.pointerMotionReports);
-    count("PointerHIDReports",session.pointerReports);count("PointerHIDFailures",session.pointerFailures);
-    count("PointerHIDMissing",session.pointerMissing);
-    session.owner->setProperty("PointerHIDPublished",devices[1]?kOSBooleanTrue:kOSBooleanFalse);
-    auto *opened=devices[1]?devices[1]->copyProperty("DeviceOpenedByEventSystem"):nullptr;
-    session.owner->setProperty("PointerOpenedByEventSystem",opened?opened:kOSBooleanFalse);
-    if(opened)opened->release();
+    count("TouchpadDelivered",session.touchDelivered);count("TouchpadDeliveryFailures",session.touchFailures);
+    count("TouchpadFeatureGets",__atomic_load_n(&session.featureGets,__ATOMIC_RELAXED));
+    count("TouchpadFeatureSets",__atomic_load_n(&session.featureSets,__ATOMIC_RELAXED));
+    count("TouchpadFeatureFailures",__atomic_load_n(&session.featureFailures,__ATOMIC_RELAXED));
     if(session.touchRejected)session.owner->setProperty("TouchpadLastRejectedPayload",session.rejectedTouch,session.rejectedTouchLength);
     count("TouchpadReports",session.touchPackets);count("DeliveredHIDReports",session.reports);
     count("CapsLedEchoes",session.ledEchoes);count("CapsLedFailures",session.ledFailures);
@@ -204,30 +263,73 @@ void counts() {
         session.owner->setProperty(key,line);
     }
 }
-void deliver(unsigned which,const uint8_t *data,unsigned length) {
-    if(!devices[which]){if(which==1)++session.pointerMissing;return;}
+void deliverKey(const uint8_t *data,unsigned length) {
+    if(!devices[0]) return;
     auto *r=IOBufferMemoryDescriptor::withBytes(data,length,kIODirectionNone);
-    if(r && devices[which]->handleReport(r)==kIOReturnSuccess){
-        ++session.reports;
-        if(which==1){
-            ++session.pointerReports;
-            if(length==7 && (data[1] || data[2] || data[3] || data[4]))++session.pointerMotionReports;
-        }
-    } else {++session.failedReports;if(which==1)++session.pointerFailures;}
+    if(r && devices[0]->handleReport(r)==kIOReturnSuccess) ++session.reports;
+    else ++session.failedReports;
     if(r)r->release();
+}
+
+// The UART worker owns both snapshots and the preallocated input descriptor.
+// Advance the HID snapshot only when handleReport has consumed this frame.
+bool deliverTouch(const erhaiwire::Contacts &last, const erhaiwire::Contacts &now) {
+    auto *h = devices[1];
+    if (!h) return false;
+    erhaimt::InputReport r;
+    r.encode(last, now, surface, erhaiuart::milliseconds() - session.touchEpoch);
+    h->input->setLength(r.length);
+    if (h->input->writeBytes(0, r.bytes, r.length) != r.length ||
+        h->handleReport(h->input) != kIOReturnSuccess) {
+        ++session.touchFailures;
+        ++session.failedReports;
+        return false;
+    }
+    ++session.touchDelivered;
+    ++session.reports;
+    return true;
+}
+
+void releaseTouch() {
+    if (devices[1]) devices[1]->pad.release(deliverTouch);
+}
+
+void syncTouchMode() {
+    auto *h = devices[1];
+    if (!h) return;
+    IOLockLock(h->featureLock);
+    unsigned generation = h->modeGeneration;
+    IOLockUnlock(h->featureLock);
+    if (generation != h->observedGeneration) {
+        h->observedGeneration = generation;
+        releaseTouch();
+    }
+}
+
+bool touchEnabled() {
+    auto *h = devices[1];
+    if (!h || !session.synced || session.hallClosed || session.touchpadState == 1) return false;
+    IOLockLock(h->featureLock);
+    bool enabled = !h->closed && h->pad.features.enabled && h->observedGeneration == h->modeGeneration;
+    IOLockUnlock(h->featureLock);
+    return enabled;
 }
 void sendKeys() {
     uint8_t k[9],m[5];session.keys.reports(k,m);
-    if(memcmp(k,session.lastKeys,sizeof(k))){deliver(0,k,sizeof(k));memcpy(session.lastKeys,k,sizeof(k));}
-    if(memcmp(m,session.lastMedia,sizeof(m))){deliver(0,m,sizeof(m));memcpy(session.lastMedia,m,sizeof(m));}
+    if(memcmp(k,session.lastKeys,sizeof(k))){deliverKey(k,sizeof(k));memcpy(session.lastKeys,k,sizeof(k));}
+    if(memcmp(m,session.lastMedia,sizeof(m))){deliverKey(m,sizeof(m));memcpy(session.lastMedia,m,sizeof(m));}
 }
 void releaseInput() {
     session.keys={};sendKeys();
-    uint8_t out[7]={};deliver(1,out,sizeof(out));
-    session.gestures.release();
+    releaseTouch();
 }
 void removeHids() {
     releaseInput();
+    if (auto *h = devices[1]) {
+        IOLockLock(h->featureLock);
+        h->closed = true;
+        IOLockUnlock(h->featureLock);
+    }
     for(auto &h:devices) if(h){h->terminate(kIOServiceSynchronous);h->release();h=nullptr;}
     session.online=false;
 }
@@ -235,8 +337,16 @@ bool publishHids() {
     for(unsigned i=0;i<2;++i){
         ErhaiCoverHID *h=new ErhaiCoverHID;
         if(!h || !h->init()){if(h)h->release();removeHids();return false;}
-        h->pointer=i!=0;
-        h->setProperty("Built-In",kOSBooleanTrue);
+        h->trackpad=i!=0;
+        if (h->trackpad) {
+            h->featureLock = IOLockAlloc();
+            h->input = IOBufferMemoryDescriptor::withCapacity(sizeof(erhaimt::InputReport::bytes),kIODirectionNone);
+            if (!h->featureLock || !h->input) {h->release(); removeHids(); return false;}
+            session.touchEpoch = erhaiuart::milliseconds();
+        }
+        // The removable trackpad follows 613's TrackpadEmbedded=false and
+        // DefaultMultitouchProperties["MT Built-In"]=false.
+        h->setProperty("Built-In",i?kOSBooleanFalse:kOSBooleanTrue);
         if(!h->attach(session.owner)){h->release();removeHids();return false;}
         if(!h->start(session.owner)){h->detach(session.owner);h->release();removeHids();return false;}
         devices[i]=h;
@@ -262,6 +372,7 @@ void frame(const uint8_t *f) {
     auto touchpad=[](int v){
         if(v<0)return;
         if(session.touchpadState>=0 && v!=session.touchpadState)++session.touchpadChanges;
+        if (v == 1) releaseTouch();
         session.touchpadState=v;
     };
     if(cmd==0x2f && n>=3 && d[1]==2) {
@@ -304,7 +415,7 @@ void frame(const uint8_t *f) {
             count("CoverSyncUptimeMS",session.lastRx);
             if(!session.charger.ready)session.owner->setProperty("CoverControlPhase","waiting for ADSP charger domain");
             // Publish before processing the next frame in the same RX completion.
-            if(!session.online && !publishHids())phase("HID publication failed");
+            if (!session.online && !publishHids()) phase("HID publication failed");
         }
         if(d[0]==1 && session.heartbeat){
             session.restarted=true;session.heartbeat=false;
@@ -319,9 +430,7 @@ void frame(const uint8_t *f) {
                     session.changed=r;session.awaitChange=false;
                 }
             }
-            if(session.gestures.count || session.gestures.drag) {
-                uint8_t out[7]={};deliver(1,out,sizeof(out));session.gestures.release();
-            }
+            releaseTouch();
         }
         return;
     }
@@ -329,20 +438,15 @@ void frame(const uint8_t *f) {
     if(cmd==1 && n>=8){++session.keyPackets;session.keys.keyboard(d);sendKeys();}
     else if(cmd==2 && n>=4){++session.keyPackets;session.keys.consumer(d);sendKeys();}
     else if(cmd==3){
-        ++session.touchPackets;
-        auto out=session.gestures.update(d,n,erhaiuart::milliseconds(),__atomic_load_n(&gesturesWanted,__ATOMIC_ACQUIRE));
-        if(!out.valid){
+        if (!touchEnabled()) {++session.touchOffline; return;}
+        auto publish = [](const erhaiwire::Contacts &next) {
+            devices[1]->pad.publish(next, deliverTouch);
+        };
+        if (devices[1]->pad.raw.update(d, n, publish)) ++session.touchPackets;
+        else {
             ++session.touchRejected;session.rejectedTouchLength=n;
             memcpy(session.rejectedTouch,d,n);
-        } else if(!out.send && !out.click && !out.key && !out.modifier)++session.touchSuppressed;
-        uint8_t keys[9],media[5];session.keys.reports(keys,media);
-        uint8_t injected[9];memcpy(injected,keys,sizeof(keys));
-        injected[1]|=out.modifier;
-        if(out.key)for(unsigned i=3;i<9;++i)if(!injected[i]){injected[i]=out.key;break;}
-        if(out.key || out.modifier)deliver(0,injected,sizeof(injected));
-        if(out.send)deliver(1,out.mouse,sizeof(out.mouse));
-        if(out.click){uint8_t click[7]={out.click};deliver(1,click,sizeof(click));click[0]=0;deliver(1,click,sizeof(click));}
-        if(out.key || out.modifier)deliver(0,keys,sizeof(keys));
+        }
     }
 }
 void drain() {
@@ -597,6 +701,8 @@ void worker(void *,wait_result_t) {
         int hall=erhaiuart::hallOpen();
         if(hall>=0 && hall!=lastHall){
             lastHall=hall;
+            session.hallClosed = !hall;
+            if (!hall) releaseTouch();
             count("piano-keyboard-hall",unsigned(hall));
             session.owner->messageClients(kIOMessageServicePropertyChange,const_cast<char *>("piano-keyboard-hall"));
             IOLog("ErhaiKeyboard: hall %s\n",hall?"open":"closed");
@@ -641,11 +747,7 @@ void worker(void *,wait_result_t) {
             }
             erhaiuart::wait(seen,unsigned(nextSample-now));continue;
         }
-        static bool gesturesEnabled=true;
-        bool want=__atomic_load_n(&gesturesWanted,__ATOMIC_ACQUIRE);
-        if(want!=gesturesEnabled){
-            uint8_t released[7]={};deliver(1,released,sizeof(released));session.gestures.release();gesturesEnabled=want;
-        }
+        syncTouchMode();
         drain();now=erhaiuart::milliseconds();
         if(session.restarted){
             session.restarted=false;handshakeAttempted=false;clearControls("waiting for ADSP charger domain");
@@ -684,19 +786,7 @@ void worker(void *,wait_result_t) {
 class ErhaiKeyboard : public IOService {
     OSDeclareDefaultStructors(ErhaiKeyboard);
 public:
-    IOReturn setProperties(OSObject *properties) override {
-        auto *dict=OSDynamicCast(OSDictionary,properties);
-        auto *v=dict?dict->getObject("ErhaiTrackpadGestures"):nullptr;
-        if(!v)return IOService::setProperties(properties);
-        auto *b=OSDynamicCast(OSBoolean,v);
-        if(!b || dict->getCount()!=1)return kIOReturnBadArgument;
-        if(IOUserClient::clientHasPrivilege(current_task(),kIOClientPrivilegeAdministrator)!=kIOReturnSuccess &&
-           IOUserClient::clientHasPrivilege(current_task(),"console")!=kIOReturnSuccess)return kIOReturnNotPrivileged;
-        __atomic_store_n(&gesturesWanted,b->isTrue()?1u:0u,__ATOMIC_RELEASE);
-        setProperty("ErhaiTrackpadGestures",b);erhaiuart::notify();return kIOReturnSuccess;
-    }
     bool start(IOService *provider) override {
-        setProperty("ErhaiTrackpadGestures",kOSBooleanTrue);
         if(!IOService::start(provider) || session.owner)return false;
         uint32_t trace=0;
         session.traceTransfers=PE_parse_boot_argn("erhai-keyboard-trace",&trace,sizeof(trace)) && trace==1;

@@ -8,3 +8,19 @@ license = "BSD-2-Clause-Patent"
 [native.sha256]
 "package/PianoWifi/WifiSmmuWindow.h" = "0e48005c9b635b92249d4611e6ec026aaf0227c2035ebb1584f043339aa642e5"
 "package/PianoWifi/WifiHw.h" = "b86a369d2df15bdd1eebb71fc15012ee01afca9e878a6064da07f00414320530"
+
+# Source of the MT2 feature tables, HID collection layout and finger identities.
+[voodooinput]
+url = "https://github.com/acidanthera/VoodooInput.git"
+commit = "d897813718c2ef9ad143b6a86240fe52dcb1693e"
+paths = [
+    "VoodooInput/VoodooInputSimulator/VoodooInputSimulatorDevice.cpp",
+    "VoodooInput/VoodooInputMultitouch/VoodooInputTransducer.h",
+]
+license = "GPL-2.0-only"
+
+[linux_mt2]
+url = "https://github.com/torvalds/linux.git"
+commit = "e5f0a698b34ed76002dc5cff3804a61c80233a7a"
+path = "drivers/hid/hid-magicmouse.c"
+license = "GPL-2.0-or-later"
