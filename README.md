@@ -69,7 +69,7 @@
 **准备**
 
 - 一加平板 2 Pro（OPD2413）512 GB 版本（内存 12 GB 或 16 GB），已解锁 Bootloader
-- x86_64 Linux 主机，已安装 Docker，约 70 GiB 可用磁盘空间
+- x86_64 Linux 或 Apple Silicon Mac，已安装 Docker，首次构建预留 75 GiB 可用磁盘空间
 - Apple 账户（免费账户即可），用于从 Apple 开发者网站下载 Xcode SDK 与内核调试套件（KDK），存放位置见[构建](docs/BUILD.md)
 - USB-C 数据线
 
@@ -153,7 +153,7 @@
 ## 工作原理
 
 ```text
-Linux 主机
+构建主机（Linux 或 macOS）
 │  输入：从 Apple 官方获取的 macOS 系统、SDK、KDK，以及本仓源码
 │
 ├─▶ tools/build    构建安装包（仅供自用，不可分发）
