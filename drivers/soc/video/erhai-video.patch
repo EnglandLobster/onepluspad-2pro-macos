@@ -1568,6 +1568,108 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
    uint8_t sample[252], au[287];
    vtwire::put32(sample,248); memcpy(sample+4,session::kAccessUnit+38,248);
    CHECK(vtcontract::sample(sample,sizeof sample));
+--- a/package/PianoVideo/tests/vt_surface_host.cpp
++++ b/package/PianoVideo/tests/vt_surface_host.cpp
+@@ -97,6 +97,99 @@
+   const auto cleanCalls=device.cleans;
+   assert(!vtsurface::copyAndPublish(l,l.bytes-1,src.data(),s,dst.data(),device));
+   assert(device.cleans==cleanCalls && device.completions==2);
++
++  // Scattered 4 KiB physical segments (non-monotonic page order, sub-page offset,
++  // rows straddling page boundaries, and inter-plane gap untouched/uncleaned).
++  const size_t pageBytes=4096;
++  const size_t pageCount=(s.size+pageBytes-1)/pageBytes;
++  std::vector<uint8_t> physCpu(pageCount*pageBytes,0xa5),physRam(pageCount*pageBytes,0);
++  std::vector<size_t> pageMap(pageCount);
++  for(size_t i=0;i<pageCount;++i)pageMap[i]=pageCount-1-i;
++  struct ScatteredWindow {
++    std::vector<uint8_t> &backing;
++    const std::vector<size_t> &map;
++    uint64_t size;
++    size_t failAt=~size_t(0);
++    unsigned calls=0;
++    bool operator()(uint64_t offset,uint8_t *&va,uint64_t &len){
++      if(offset>=size)return false;
++      const size_t pg=size_t(offset/4096),inPg=size_t(offset%4096);
++      if(pg>=failAt)return false;
++      ++calls;
++      va=backing.data()+map[pg]*4096+inPg;
++      uint64_t avail=4096-inPg;
++      if(avail>size-offset)avail=size-offset;
++      len=avail;
++      return true;
++    }
++  } scattered{physCpu,pageMap,s.size};
++  struct PhysPublisher {
++    const std::vector<uint8_t> &cpu;
++    std::vector<uint8_t> &ram;
++    std::vector<uint8_t> cleaned;
++    unsigned cleans=0,completions=0;
++    PhysPublisher(const std::vector<uint8_t> &c,std::vector<uint8_t> &r):cpu(c),ram(r),cleaned(c.size(),0){}
++    void clean(const uint8_t *p,uint64_t bytes){
++      const size_t off=size_t(p-cpu.data());
++      assert(off<=cpu.size()&&bytes<=cpu.size()-off);
++      memcpy(ram.data()+off,p,size_t(bytes));
++      memset(cleaned.data()+off,1,size_t(bytes));
++      ++cleans;
++    }
++    void finish(){++completions;}
++  } physPub(physCpu,physRam);
++  assert(vtsurface::copyAndPublishSegments(l,src.size(),src.data(),s,scattered,physPub));
++  assert(physPub.completions==1&&physPub.cleans>=2&&scattered.calls>=pageCount-1);
++  const uint64_t p0End=s.plane[0].offset+(l.height-1)*s.plane[0].stride+rowBytes;
++  const uint64_t p1End=s.plane[1].offset+(l.height/2-1)*s.plane[1].stride+rowBytes;
++  for(size_t i=0;i<s.size;++i){
++    const size_t physOff=pageMap[i/4096]*4096+(i%4096);
++    if(touched[i]){
++      assert(physCpu[physOff]==dst[i]&&physRam[physOff]==dst[i]&&physPub.cleaned[physOff]);
++    }else{
++      assert(physCpu[physOff]==0xa5);
++      if(i<s.plane[0].offset||(i>=p0End&&i<s.plane[1].offset)||i>=p1End)
++        assert(!physPub.cleaned[physOff]);
++    }
++  }
++  // Contiguous-stride fast path (1080p NV12: l.stride == dstStride == rowBytes == 1920)
++  // over mixed multi-page runs and single-page segments.
++  if(!ten){
++    native::Layout hd;
++    hd.width=hd.codedWidth=1920;hd.height=hd.codedHeight=1080;
++    hd.stride=1920;hd.scanlines=1088;hd.uvOffset=1920*1088;
++    hd.bytes=hd.uvOffset+1920*544;
++    vtcontract::Surface hs;hs.base=0x1000;hs.id=9;hs.format=hd.format;hs.planes=2;
++    hs.plane[0]={1920,1080,256,1920,0};
++    hs.plane[1]={960,540,256+1920ull*1080+256,1920,0};
++    hs.size=hs.plane[1].offset+1920ull*540+256;
++    std::vector<uint8_t> hsrc(hd.bytes,0x3c),hcpu(hs.size,0xa5),hram(hs.size,0);
++    for(size_t i=0;i<hd.bytes;++i)hsrc[i]=uint8_t((i*37+11)&255);
++    struct ChunkWindow {
++      std::vector<uint8_t> &b;
++      uint64_t size;
++      bool operator()(uint64_t off,uint8_t *&va,uint64_t &len) const {
++        if(off>=size)return false;
++        const uint64_t chunk=((off/4096)%3==0)?12288:4096;
++        va=b.data()+off;
++        len=chunk-(off%4096);
++        if(len>size-off)len=size-off;
++        return true;
++      }
++    } chunkWin{hcpu,hs.size};
++    PhysPublisher hpub(hcpu,hram);
++    assert(vtsurface::copyAndPublishSegments(hd,hsrc.size(),hsrc.data(),hs,chunkWin,hpub));
++    assert(hpub.completions==1);
++    assert(!memcmp(hram.data()+hs.plane[0].offset,hsrc.data(),1920ull*1080));
++    assert(!memcmp(hram.data()+hs.plane[1].offset,hsrc.data()+hd.uvOffset,1920ull*540));
++    for(size_t i=0;i<256;++i)assert(hcpu[i]==0xa5&&!hpub.cleaned[i]);
++    for(size_t i=hs.plane[0].offset+1920ull*1080;i<hs.plane[1].offset;++i)assert(hcpu[i]==0xa5&&!hpub.cleaned[i]);
++  }
++  // Mid-copy window failure returns false without calling finish().
++  ScatteredWindow failWin{physCpu,pageMap,s.size,pageCount/2};
++  PhysPublisher failPub(physCpu,physRam);
++  assert(!vtsurface::copyAndPublishSegments(l,src.size(),src.data(),s,failWin,failPub));
++  assert(failPub.completions==0);
+ }
+ int main() {
+   copyTest(false);copyTest(true);
 --- a/package/PianoVideo/vt/PianoVideoAVC.h
 +++ b/package/PianoVideo/vt/PianoVideoAVC.h
 @@ -172,46 +172,31 @@
@@ -1975,16 +2077,19 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
  #include "PianoVideoVTWire.h"
  #include "PianoVideoVTContract.h"
  #include "PianoVideoVTSurface.h"
-@@ -24,8 +23,6 @@
+@@ -24,8 +23,9 @@
  volatile uint32_t droidvm_vthost_sessions, droidvm_vthost_frames_in, droidvm_vthost_frames_out, droidvm_vthost_errors;
  volatile uint32_t droidvm_vthost_error_stage, droidvm_vthost_replies, droidvm_vthost_unknown, droidvm_vthost_last_unknown;
  volatile int32_t droidvm_vthost_error_value;
 -int proc_selfpid(void);
 -task_t proc_task(proc_t);
++int arm_aperture_contains_pa(unsigned long long pa);
++boolean_t pmap_valid_address(uint64_t pa);
++vm_offset_t phystokv_range(uint64_t pa, vm_size_t *length);
  }
  namespace {
  constexpr int kBadData = -12909, kUnsupported = -12910, kBadState = -12903, kDecodeError = -12911, kNoMemory = -12904;
-@@ -50,8 +47,7 @@
+@@ -50,12 +50,12 @@
    int replyError=0;
    uint8_t replyUuid[16]={};
    IOUserClient *surfaces=nullptr;
@@ -1994,7 +2099,12 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
    unsigned surfaceOpens=0,surfaceCloses=0,maps=0;
    pianovideo::vtsurface::Lease surfaceLease;
    uint32_t writeSurfaceID=0;
-@@ -85,13 +81,10 @@
+   unsigned surfaceLookups=0,surfaceInvalidates=0,surfaceReleases=0;
++  uint64_t copyFrames=0,copyTotalUs=0,copyMaxUs=0;
+   Frame frame;
+   uint64_t currentToken=0;
+   bool current=false, currentAccepted=false, currentEmitted=false, currentImage=false;
+@@ -85,13 +85,10 @@
  }
  bool status(Client *c, const Header &h, int error) {
    uint8_t b[128]; Writer w(b,sizeof b);w.header(h.type,FlagReply,h.uuid,h.request);w.s32(cc(",err"),error);
@@ -2010,7 +2120,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
  IOService *surfaceRoot() {
    OSDictionary *matching=IOService::nameMatching("IOSurfaceRoot");
    IOService *root=matching?IOService::waitForMatchingService(matching,1000000000ULL):nullptr;
-@@ -121,108 +114,22 @@
+@@ -121,108 +118,22 @@
    const IOReturn rc=surfaceWriteMethod(s,pianovideo::vtsurface::WriteUnlock,id,&seed,bytes);
    // A successful operation released the lock even if its output is malformed.
    if(!rc)s->writeSurfaceID=0;
@@ -2120,7 +2230,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
 +// When a sandboxed client's non-global IOSurface refuses by-ID lookup through a
 +// separate IOSurfaceRoot client (kIOReturnNotPermitted), take the IOSurface
 +// object directly from IOSurfaceRoot's table and validate its fields before
-+// mapping its IOMemoryDescriptor into kernel space.
++// writing through its prepared IOMemoryDescriptor's physical segments.
 +// Field offsets of the pinned 27.3 IOSurface.kext (kc273-mac17j):
 +//   IOSurfaceRoot: +0xd0 IOSurface ** table, +0xd8 uint32 count, +0x140 IOLock *
  //   IOSurface: +0x10 id, +0x30 IOMemoryDescriptor *, +0x80 pixel format, +0x88 alloc offset, +0x90 alloc size, +0x98 plane count,
@@ -2130,7 +2240,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
  static OSObject *kernelSurfaceFor(uint32_t id,contract::Surface &v){
    IOService *root=surfaceRoot();if(!root)return nullptr;
    const uint8_t *r=reinterpret_cast<const uint8_t *>(root);OSObject *found=nullptr;
-@@ -241,9 +148,6 @@
+@@ -241,9 +152,6 @@
    if(pl&&v.planes==2)for(unsigned i=0;i<2;++i){const uint8_t *q=pl+56*i;
      v.plane[i]={*reinterpret_cast<const uint64_t *>(q),*reinterpret_cast<const uint64_t *>(q+8),*reinterpret_cast<const uint64_t *>(q+0x18),
                  *reinterpret_cast<const uint64_t *>(q+0x20),0};}
@@ -2140,7 +2250,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
    return found;
  }
  bool lookupSurface(Session *s,uint32_t id,contract::Surface &v) {
-@@ -260,44 +164,16 @@
+@@ -260,67 +168,66 @@
    uint8_t *result=static_cast<uint8_t *>(IOMallocZero(bytes));if(!result){failure(s,41,kNoMemory);return false;}
    uint32_t resultBytes=bytes;
    IOReturn rc=surfaceMethod(s,4,id,result,&resultBytes);
@@ -2186,16 +2296,72 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
 -  IOLog("PianoVideoVT V6p: lookup token %llu request %llu id %u status %08x held %u\n",s->frame.token,s->guest.request,id,rc,unsigned(s->surfaceLease.held()));
    IOFree(result,bytes);if(!ok)failure(s,42,rc?int(rc):kBadData);return ok;
  }
++// Copy decoded active samples into a prepared destination descriptor via XNU's
++// cacheable physical aperture (no per-frame kernel VM mapping or page faults),
++// then clean and invalidate every written span to PoC for non-coherent readers.
++bool copyToDescriptor(const Frame &f,const contract::Surface &v,IOMemoryDescriptor *md,uint64_t baseOff){
++  if(!f.cpu||!md||baseOff>md->getLength()||v.size>md->getLength()-baseOff)return false;
++  struct PhysicalWindow {
++    IOMemoryDescriptor *md;
++    uint64_t baseOff,limit;
++    bool operator()(uint64_t offset,uint8_t *&va,uint64_t &len) const {
++      if(offset>=limit)return false;
++      IOByteCount segLen=0;
++      const addr64_t pa=md->getPhysicalSegment(IOByteCount(baseOff+offset),&segLen,kIOMemoryMapperNone);
++      if(!pa||!segLen)return false;
++      const uint64_t maxWant=limit-offset;
++      vm_size_t run=segLen<maxWant?vm_size_t(segLen):vm_size_t(maxWant);
++      if(!arm_aperture_contains_pa(pa)||!pmap_valid_address(pa))return false;
++      const vm_offset_t addr=phystokv_range(pa,&run);
++      if(!addr||!run||run>maxWant||run>UINTPTR_MAX-addr)return false;
++      va=reinterpret_cast<uint8_t *>(addr);
++      len=uint64_t(run);
++      return true;
++    }
++  } window{md,baseOff,v.size};
++  struct Publisher {
++    uintptr_t line;
++    Publisher(){uint64_t ctr;__asm__ volatile("mrs %0, ctr_el0":"=r"(ctr));line=uintptr_t(4)<<((ctr>>16)&15);}
++    void clean(const uint8_t *start,uint64_t length) const {
++      if(!length)return;
++      const uintptr_t step=line;
++      const uintptr_t end=uintptr_t(start)+uintptr_t(length);
++      for(uintptr_t a=uintptr_t(start)&~(step-1);;a+=step){
++        __asm__ volatile("dc civac, %0"::"r"(a):"memory");
++        if(end-a<=step)break;
++      }
++    }
++    void finish() const {__asm__ volatile("dsb sy":::"memory");}
++  } publisher;
++  return pianovideo::vtsurface::copyAndPublishSegments(f.layout,f.length,const_cast<const uint8_t *>(f.cpu),v,window,publisher);
++}
  bool copyFrameKernel(Session *s,const Frame &f,const contract::Surface &v){
-@@ -320,7 +196,6 @@
-     ok=dst&&map->getLength()>=v.size&&pianovideo::vtsurface::copyAndPublish(f.layout,f.length,const_cast<const uint8_t *>(f.cpu),v,dst,publisher);
-     OSSafeReleaseNULL(map);md->complete();
+   OSObject *surf=s->kernelSurface;s->kernelSurface=nullptr;if(!surf){failure(s,90,kBadState);return false;}
+   const uint8_t *b=reinterpret_cast<const uint8_t *>(surf);
+   IOMemoryDescriptor *md=*reinterpret_cast<IOMemoryDescriptor *const *>(b+0x30);const uint64_t off=*reinterpret_cast<const uint64_t *>(b+0x88);
+   bool ok=false;
+   if(md&&off<=md->getLength()&&v.size<=md->getLength()-off&&!md->prepare()){
+-    IOMemoryMap *map=md->createMappingInTask(kernel_task,0,kIOMapAnywhere,off,v.size);
+-    uint8_t *dst=map?reinterpret_cast<uint8_t *>(map->getVirtualAddress()):nullptr;
+-    struct Publisher {
+-      uintptr_t line;
+-      Publisher(){uint64_t ctr;__asm__ volatile("mrs %0, ctr_el0":"=r"(ctr));line=uintptr_t(4)<<((ctr>>16)&15);}
+-      void clean(const uint8_t *start,uint64_t length){
+-        const uintptr_t end=uintptr_t(start)+length;
+-        for(uintptr_t a=uintptr_t(start)&~(line-1);a<end;a+=line)__asm__ volatile("dc cvac, %0"::"r"(a):"memory");
+-      }
+-      void finish(){__asm__ volatile("dsb sy":::"memory");}
+-    } publisher;
+-    ok=dst&&map->getLength()>=v.size&&pianovideo::vtsurface::copyAndPublish(f.layout,f.length,const_cast<const uint8_t *>(f.cpu),v,dst,publisher);
+-    OSSafeReleaseNULL(map);md->complete();
++    ok=copyToDescriptor(f,v,md,off);
++    if(md->complete())ok=false;
    }
 -  {char line[120];snprintf(line,sizeof line,"kernel copy token %llu id %u %s",f.token,v.id,ok?"OK":"FAILED");IOLog("PianoVideoVT B3: %s\n",line);static unsigned n=0;if(n++<4)diagRecord(line);}
    surf->release();
    if(!ok)failure(s,91,kNoMemory);
    return ok;
-@@ -336,9 +211,7 @@
+@@ -336,38 +243,20 @@
    if(!locked)s->writeSurfaceID=lookup.id;
    contract::Surface v;
    const bool valid=!locked && bytes==resultSize && contract::surfaceResult(result,bytes,lookup.id,v,f.layout.width,f.layout.height,f.layout.format);
@@ -2205,7 +2371,22 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
    if(!valid){failure(s,81,locked?int(locked):kBadData);unlockSurfaceWrite(s);return false;}
    IOMemoryDescriptor *mem=IOMemoryDescriptor::withAddressRange(v.base,v.size,kIODirectionInOut,s->client->task);
    const IOReturn prepared=mem?mem->prepare():kIOReturnNoMemory;
-@@ -360,12 +233,7 @@
+   if(prepared){OSSafeReleaseNULL(mem);failure(s,61,int(prepared));unlockSurfaceWrite(s);return false;}
+   ++s->maps;
+-  IOMemoryMap *map=mem->createMappingInTask(kernel_task,0,kIOMapAnywhere);
+-  uint8_t *dst=map?reinterpret_cast<uint8_t *>(map->getVirtualAddress()):nullptr;
+-  struct Publisher {
+-    uintptr_t line;
+-    Publisher(){uint64_t ctr;__asm__ volatile("mrs %0, ctr_el0":"=r"(ctr));line=uintptr_t(4)<<((ctr>>16)&15);}
+-    void clean(const uint8_t *start,uint64_t length){
+-      const uintptr_t end=uintptr_t(start)+length;
+-      for(uintptr_t a=uintptr_t(start)&~(line-1);a<end;a+=line)__asm__ volatile("dc cvac, %0"::"r"(a):"memory");
+-    }
+-    void finish(){__asm__ volatile("dsb sy":::"memory");}
+-  } publisher;
+-  bool ok=dst && map->getLength()>=v.size && pianovideo::vtsurface::copyAndPublish(f.layout,f.length,const_cast<const uint8_t *>(f.cpu),v,dst,publisher);
+-  OSSafeReleaseNULL(map);
++  bool ok=copyToDescriptor(f,v,mem,0);
    const IOReturn completed=mem->complete();mem->release();--s->maps;
    if(completed){failure(s,83,int(completed));ok=false;}
    const bool unlocked=unlockSurfaceWrite(s);ok=ok&&unlocked;
@@ -2218,8 +2399,11 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
 +  if(!ok)failure(s,62,kNoMemory);
    return ok;
  }
++uint64_t nowUs(){uint64_t t;clock_get_uptime(&t);uint64_t ns;absolutetime_to_nanoseconds(t,&ns);return ns/1000;}
  uint64_t nowMs(){uint64_t t;clock_get_uptime(&t);uint64_t ns;absolutetime_to_nanoseconds(t,&ns);return ns/1000000;}
-@@ -378,19 +246,15 @@
+ bool releaseSurface(Session *s){
+   // An unsuccessful unlock remains owned until session client close. Never
+@@ -378,19 +267,15 @@
      int call(uint32_t selector,uint32_t id){
        const IOReturn rc=surfaceMethod(s,selector,id);
        if(!rc){if(selector==pianovideo::vtsurface::Invalidate)++s->surfaceInvalidates;else ++s->surfaceReleases;}
@@ -2241,7 +2425,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
      ++s->surfaceCloses;s->surfaceLease.closed();s->writeSurfaceID=0;}
  }
  bool request(Session *s,Writer &w,const uint8_t *b,uint64_t id,uint32_t type){
-@@ -408,9 +272,7 @@
+@@ -408,9 +293,7 @@
    if(!id)return false;
    uint8_t b[128];Writer w(b,sizeof b);w.header(cc("dfrm"),FlagReply,s->uuid,id);
    w.s32(cc(",err"),success?0:(error?error:kDecodeError));w.u32(cc(",inf"),0);
@@ -2252,7 +2436,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
  }
  void emitFrame(Session *s,int error,const uint8_t *uuid=nullptr){
    IOLockLock(s->lock);auto *record=s->currentAccepted?s->frames.find(s->currentToken):nullptr;
-@@ -424,7 +286,6 @@
+@@ -424,7 +307,6 @@
    s->currentError=error;s->currentImage=uuid&&!error;
    const bool sent=request(s,w,b,id,cc("Demt"));
    IOLockLock(s->lock);s->currentEmitted=sent;if(s->currentAccepted){auto *f=s->frames.find(s->currentToken);if(f){f->completion.sent(sent);if(sent||f->completion.synchronous)f->phase=pianovideo::stream::Phase::Emitted;}}IOLockUnlock(s->lock);
@@ -2260,7 +2444,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
  }
  void settleCurrent(Session *s){
    IOLockLock(s->lock);
-@@ -451,8 +312,6 @@
+@@ -451,8 +333,6 @@
      if(!deferred)f.phase=pianovideo::stream::Phase::Emitted;
      s->stopping=true;
    }
@@ -2269,7 +2453,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
    return sent;
  }
  void worker(void *arg,wait_result_t){
-@@ -488,23 +347,17 @@
+@@ -488,23 +368,26 @@
      if(timedOut){failure(s,30,kDecodeError);break;}
      if(stage&&replied){
        if(stage==cc("Dbuf")){
@@ -2277,8 +2461,18 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
          contract::Surface v;bool ok=!replyError&&hasSurface&&lookupSurface(s,surfaceID,v);
 -        const uint64_t lookupEnd=nowMs();
          IOLockLock(s->lock);const bool cancelled=s->stopping;IOLockUnlock(s->lock);
-         ok=ok&&!cancelled&&copyFrame(s,s->frame,v);
+-        ok=ok&&!cancelled&&copyFrame(s,s->frame,v);
 -        const uint64_t copyEnd=nowMs();
++        if(ok&&!cancelled){
++          const uint64_t copyStart=nowUs();
++          ok=copyFrame(s,s->frame,v);
++          if(ok){
++            const uint64_t copyUs=nowUs()-copyStart;
++            ++s->copyFrames;
++            s->copyTotalUs+=copyUs;
++            if(copyUs>s->copyMaxUs)s->copyMaxUs=copyUs;
++          }
++        }else ok=false;
          // Unmap first, then drop this lookup's references. Keep the session's
          // client alive: stop() revokes creator authorization for the whole task.
          const bool disposed=releaseSurface(s);ok=ok&&disposed;
@@ -2293,7 +2487,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
          if(replyError){failure(s,31,replyError);break;}
          if(s->currentAccepted&&s->currentImage)droidvm_vthost_frames_out=droidvm_vthost_frames_out+1;
          IOLockLock(s->lock);auto *completed=s->currentAccepted?s->frames.find(s->currentToken):nullptr;
-@@ -529,7 +382,6 @@
+@@ -529,7 +412,6 @@
          if(!valid){failure(s,75,kBadData);break;}
          s->current=true;s->currentAccepted=true;s->currentToken=s->frame.token;
          if((flags&2)||s->frame.noOutput){
@@ -2301,7 +2495,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
            const int released=piano_video_native_frame_release(s->native,&s->frame);
            if(released){failure(s,74,released);break;}emitFrame(s,0);
          }else{
-@@ -562,7 +414,6 @@
+@@ -562,7 +444,6 @@
        const bool answered=done&&!s->stopping&&!s->invalidating&&!s->firstError;
        if(answered){s->finishWanted=false;status(s->client,h,0);}
        IOLockUnlock(s->lock);
@@ -2309,7 +2503,16 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
      }
      IOSleep(1);
    }
-@@ -666,21 +517,17 @@
+@@ -612,6 +493,8 @@
+   s->closeError=piano_video_native_close(s->native);
+   IOLog("PianoVideoVT V6: worker close session %u status %d pending0 cancelled %u surface-open %u surface-close %u maps %u high-water %u worker-joined-next 1\n",
+         s->native,s->closeError,s->frames.cancelled,s->surfaceOpens,s->surfaceCloses,s->maps,s->frames.highWater);
++  IOLog("PianoVideoVT: copy stats session %u frames %llu total-us %llu max-us %llu\n",
++        s->native,(unsigned long long)s->copyFrames,(unsigned long long)s->copyTotalUs,(unsigned long long)s->copyMaxUs);
+   IOLockLock(s->lock);s->native=0;s->workerRunning=false;IOLockWakeup(s->lock,&s->workerRunning,false);IOLockUnlock(s->lock);
+   thread_terminate(current_thread());
+ }
+@@ -666,21 +549,17 @@
    // Reserve under the session lock before allocating. Even a rejected ninth
    // request cannot transiently allocate a ninth MiB of SW AU storage.
    uint8_t *input=static_cast<uint8_t *>(IOMalloc(contract::kMaxAuBytes));
@@ -2333,7 +2536,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
    droidvm_vthost_frames_in=droidvm_vthost_frames_in+1;return 0;
  }
  void inventory(Client *c,const Header &h) {
-@@ -755,13 +602,11 @@
+@@ -755,13 +634,11 @@
      IOLockLock(s->lock);
      if(s->guest.matches(h.request,h.type)&&!s->guest.expired(nowMs())&&!s->stopping){s->replyError=error;s->replyHasSurface=hasSurface;if(hasSurface){s->replySurfaceID=ids[0];memcpy(s->replyUuid,uuid.value,16);}s->guest.reply(h.request,h.type);}
      IOLockUnlock(s->lock);
@@ -2350,7 +2553,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
      return kBadData;
    }
    IOLockLock(c->lock);
-@@ -786,7 +631,10 @@
+@@ -786,7 +663,10 @@
        }
      }
    }else if(!owned){
@@ -2362,7 +2565,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
      const bool sent=(h.flags&FlagRequest)?status(c,h,kBadState):false;
      if(h.type==cc("dcan"))IOLog("PianoVideoVT V5b: dcan request %llu pid %d decision uuid-session status %d can-absent 1 transport %u\n",h.request,c->pid,kBadState,unsigned(sent));
    }
-@@ -806,21 +654,21 @@
+@@ -806,21 +686,21 @@
        contract::InputReport r;const int error=queue(s,m,n,h.request,r);
        // A rejected request belongs to Apple's immediate error completion path.
        // Returning an error and later sending Demt would complete it twice.
@@ -2536,3 +2739,95 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
      droidvm_vtpv_stage = 1;
      if (!(publishLock = IOLockAlloc())) return -1;
      droidvm_vtpv_oid.oid_parent = &sysctl__kern_children;
+--- a/package/PianoVideo/vt/PianoVideoVTSurface.h
++++ b/package/PianoVideo/vt/PianoVideoVTSurface.h
+@@ -16,21 +16,81 @@
+       src+(p?l.uvOffset:l.yOffset)+uint64_t(y)*l.stride,rowBytes);
+   return true;
+ }
+-// A retained GPU import need not perform another CPU cache clean on reuse.
+-// Publish both written plane extents while their temporary CPU mapping is valid.
++// Copy active samples through arbitrary destination segments (e.g. physical
++// aperture runs from a prepared IOMemoryDescriptor) and clean+invalidate each
++// written span before advancing, ending with one completion barrier.
+ // Padding inside a plane extent is safe to clean, but is never overwritten.
+-template<class Publisher>
+-inline bool copyAndPublish(const native::Layout &l,uint64_t length,const uint8_t *src,
+-                           const vtcontract::Surface &surface,uint8_t *dst,Publisher &publisher) {
+-  if(!copy(l,length,src,surface,dst))return false;
++template<class Window,class Publisher>
++inline bool copyAndPublishSegments(const native::Layout &l,uint64_t length,const uint8_t *src,
++                                   const vtcontract::Surface &surface,Window &window,Publisher &publisher) {
++  if(!src||!vtcontract::layout(l,length)||!vtcontract::surface(surface,l.width,l.height,l.format))return false;
+   const uint64_t rowBytes=uint64_t(l.width)*(l.bitdepth==10?2:1);
+-  for(unsigned p=0;p<2;++p){
++  uint64_t segStart=0,segEnd=0,dirtyStart=0,dirtyEnd=0;
++  uint8_t *segVa=nullptr;
++  auto flush=[&]() {
++    if(dirtyStart<dirtyEnd)publisher.clean(segVa+dirtyStart,dirtyEnd-dirtyStart);
++    dirtyStart=segEnd-segStart;
++    dirtyEnd=0;
++  };
++  auto copySpan=[&](uint64_t dstOff,const uint8_t *srcPtr,uint64_t rem) -> bool {
++    while(rem) {
++      if(dstOff<segStart||dstOff>=segEnd) {
++        flush();
++        uint8_t *va=nullptr;
++        uint64_t segLen=0;
++        if(!window(dstOff,va,segLen)||!va||!segLen)return false;
++        if(segLen>surface.size-dstOff)segLen=surface.size-dstOff;
++        segStart=dstOff;
++        segEnd=dstOff+segLen;
++        segVa=va;
++        dirtyStart=segLen;
++        dirtyEnd=0;
++      }
++      const uint64_t inSeg=dstOff-segStart;
++      const uint64_t avail=segEnd-dstOff;
++      const uint64_t take=rem<avail?rem:avail;
++      memcpy(segVa+inSeg,srcPtr,size_t(take));
++      if(inSeg<dirtyStart)dirtyStart=inSeg;
++      if(inSeg+take>dirtyEnd)dirtyEnd=inSeg+take;
++      dstOff+=take;
++      srcPtr+=take;
++      rem-=take;
++    }
++    return true;
++  };
++  for(unsigned p=0;p<2;++p) {
+     const uint64_t rows=p?l.height/2:l.height;
+-    publisher.clean(dst+surface.plane[p].offset,(rows-1)*surface.plane[p].stride+rowBytes);
++    const uint64_t dstStride=surface.plane[p].stride;
++    const uint64_t srcBase=p?l.uvOffset:l.yOffset;
++    if(l.stride==rowBytes&&dstStride==rowBytes) {
++      if(!copySpan(surface.plane[p].offset,src+srcBase,rows*rowBytes))return false;
++    } else {
++      for(uint64_t y=0;y<rows;++y)
++        if(!copySpan(surface.plane[p].offset+y*dstStride,src+srcBase+y*l.stride,rowBytes))return false;
++    }
++    flush();
+   }
+   publisher.finish();
+   return true;
+ }
++// A retained GPU import need not perform another CPU cache clean on reuse.
++// Publish both written plane extents while their CPU view is valid.
++template<class Publisher>
++inline bool copyAndPublish(const native::Layout &l,uint64_t length,const uint8_t *src,
++                           const vtcontract::Surface &surface,uint8_t *dst,Publisher &publisher) {
++  if(!dst)return false;
++  struct LinearWindow {
++    uint8_t *dst;
++    uint64_t size;
++    bool operator()(uint64_t offset,uint8_t *&va,uint64_t &len) const {
++      if(offset>=size)return false;
++      va=dst+offset;
++      len=size-offset;
++      return true;
++    }
++  } window{dst,surface.size};
++  return copyAndPublishSegments(l,length,src,surface,window,publisher);
++}
+ // Native 27.3 external methods, not the similarly numbered trap ABI.
+ constexpr uint32_t WriteLock=2, WriteUnlock=3;
+ struct WriteRequest { uint32_t id,options,reserved; };
