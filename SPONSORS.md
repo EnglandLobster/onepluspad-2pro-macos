@@ -19,3 +19,8 @@ To be listed anonymously or under a different name, leave a message in Issues.
 - 昨夜星辰昨夜风
 - 乐胡胡
 - Nan Fang
+- 秦耿耿
+- xuty
+- 浅夏
+- Greco
+- SAM
