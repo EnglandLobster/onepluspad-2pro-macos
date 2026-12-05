@@ -51,7 +51,25 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
      *bytes = rc ? nullptr : fw.data;
      *size = rc ? 0 : fw.size;
      return rc;
-@@ -546,7 +553,7 @@
+@@ -531,22 +538,21 @@
+                   [&](Sm8750SmcResult *r) { return Sm8750ScmPasSetRemoteState(&gScm, state, 0, r); });
+   }
+ 
+-  // Prepared XNU owners; cached zero+clean precedes the sole NC/WC data view. No cached writes after mapping.
++  // Prepared XNU owners; coherent SMMU bank shares cacheable Normal WB-RWA ISH views directly.
+   IOBufferMemoryDescriptor *ucMem = nullptr, *tableMem = nullptr, *arenaMem = nullptr, *ledgerMem = nullptr;
+-  IOMemoryMap *ucMap = nullptr, *arenaMap = nullptr;
+   bool ucPrepared = false, tablePrepared = false, arenaPrepared = false, ledgerPrepared = false;
+   uint64_t *uniquePages = nullptr;
+   unsigned uniqueCapacity = 0;
+   void dmaOwners(const char *stage)
+   {
+-    ::note("V9h boot reservation owners %s ledger %u UC %u tables %u arena %u prepared %u/%u/%u/%u views %u/%u",
++    ::note("V9h boot reservation owners %s ledger %u UC %u tables %u arena %u prepared %u/%u/%u/%u coherent 1",
+            stage, unsigned(ledgerMem != nullptr), unsigned(ucMem != nullptr), unsigned(tableMem != nullptr),
+            unsigned(arenaMem != nullptr), unsigned(ledgerPrepared), unsigned(ucPrepared),
+-           unsigned(tablePrepared), unsigned(arenaPrepared), unsigned(ucMap != nullptr), unsigned(arenaMap != nullptr));
++           unsigned(tablePrepared), unsigned(arenaPrepared));
    }
    bool rememberPage(uint64_t pa)
    {
@@ -60,7 +78,63 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
      const uint64_t n = pa >> 12;
      const unsigned mask = uniqueCapacity - 1;
      unsigned slot = unsigned(n ^ (n >> 15)) & mask;
-@@ -695,7 +702,7 @@
+@@ -608,7 +614,7 @@
+       if (d.session && gArgs.level == 6) dmaOwners("UC-view-failed");
+       dmaFree(d); return false;
+     }
+-    bzero(cached, bytes); ::cleanToPoc(cached, bytes);
++    bzero(cached, bytes);
+     d.tables = static_cast<uint64_t *>(tableMem->getBytesNoCopy());
+     IOByteCount tableSegment = 0;
+     d.tablesPa = tableMem->getPhysicalSegment(0, &tableSegment, kIOMemoryMapperNone);
+@@ -635,26 +641,25 @@
+         if (gArgs.level == 6) dmaOwners("arena-view-failed");
+         dmaFree(d); return false;
+       }
+-      bzero(arenaCached, d.arenaBytes); ::cleanToPoc(arenaCached, d.arenaBytes);
++      bzero(arenaCached, d.arenaBytes);
+       for (unsigned i = 0; ok && i < arenaPages; ++i) {
+         IOByteCount segment = 0;
+         d.arenaPages[i] = arenaMem->getPhysicalSegment(4096ull * i, &segment, kIOMemoryMapperNone);
+         ok = segment >= 4096 && rememberPage(d.arenaPages[i]);
+       }
+-      arenaMap = ok ? arenaMem->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
+-      d.arena = arenaMap ? reinterpret_cast<volatile uint8_t *>(arenaMap->getVirtualAddress()) : nullptr;
++      d.arena = ok ? reinterpret_cast<volatile uint8_t *>(arenaCached) : nullptr;
+       ok = ok && d.arena;
+     }
+-    ucMap = ok ? ucMem->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
+-    d.uc = ucMap ? reinterpret_cast<volatile uint32_t *>(ucMap->getVirtualAddress()) : nullptr;
++    d.uc = ok ? reinterpret_cast<volatile uint32_t *>(cached) : nullptr;
+     ok = ok && d.uc;
+     if (!ok) {
+       if (d.session && gArgs.level == 6) dmaOwners("mapping-failed");
+       dmaFree(d); return false;
+     }
+-    ::note("dma: UC region %u bytes in %u pages (first %#llx), write-combined at %p; table %#llx", kUcBytes, vsmmu::kUcPages,
++    dsb();
++    ::note("dma: UC region %u bytes in %u pages (first %#llx), coherent cacheable at %p; table %#llx", kUcBytes, vsmmu::kUcPages,
+            (unsigned long long)d.pages[0], (void *)d.uc, (unsigned long long)d.tablesPa);
+-    if (d.session) ::note("V4 backing unique PASS UC scratch tables arena pages %u prepared 1 NC-view 1 no-UC-alias 1",
++    if (d.session) ::note("V4 backing unique PASS UC scratch tables arena pages %u prepared 1 coherent-view 1",
+                          unsigned(vsmmu::kUcPages + 1 + tableBytes / 4096 + arenaPages));
+     if (d.session) ::note("V9 allocated arena %u ledger-pages %u unique-slots %u table-pages %llu metadata %llu wired-prepared 1",
+       d.arenaBytes,arenaPages,uniqueCapacity,(unsigned long long)(tableBytes/4096),(unsigned long long)ledgerBytes);
+@@ -668,13 +673,10 @@
+   }
+   void dmaFree(Dma &d)
+   {
+-    if (arenaMap) arenaMap->release();
+-    if (ucMap) ucMap->release();
+     if (arenaMem) { if (arenaPrepared) arenaMem->complete(); arenaMem->release(); }
+     if (ucMem) { if (ucPrepared) ucMem->complete(); ucMem->release(); }
+     if (tableMem) { if (tablePrepared) tableMem->complete(); tableMem->release(); }
+     if (ledgerMem) { if (ledgerPrepared) ledgerMem->complete(); ledgerMem->release(); }
+-    arenaMap = ucMap = nullptr;
+     arenaMem = ucMem = tableMem = ledgerMem = nullptr;
+     arenaPrepared = ucPrepared = tablePrepared = ledgerPrepared = false;
+     uniquePages = nullptr; uniqueCapacity = 0;
+@@ -695,7 +697,7 @@
    codec::Config config;
    diagnostic::History history;
    int error = 0;
@@ -69,7 +143,21 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
    NativeOwner() : core(gBringup), tx(core, core.layout) {}
  };
  IOLock *gNativeLock;
-@@ -808,6 +815,8 @@
+@@ -751,13 +753,6 @@
+        core.ops.rd(kIris+kAonVideoCtlNocLpiCtl),core.ops.rd(kIris+kAonVideoCtlNocLpiStatus));
+ }
+ 
+-void hashBytes(const uint8_t *bytes, uint32_t size, char text[65])
+-{
+-  SHA256_CTX ctx; SHA256_Init(&ctx); SHA256_Update(&ctx, bytes, size);
+-  uint8_t digest[32]; SHA256_Final(digest, &ctx); session::hexDigest(digest, text);
+-}
+-
+-
+ }  // namespace
+ 
+ extern "C" bool piano_video_native_ready(void)
+@@ -808,6 +803,8 @@
    const bool resident=core.firstHfi;
    if (resident) {
      rc=core.prepareResidentSession();
@@ -78,7 +166,36 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
      if (!rc) {
        bzero(const_cast<uint8_t *>(core.dma.arena),core.layout.arenaBytes());
        core.hw.barrier();
-@@ -958,13 +967,39 @@
+@@ -853,9 +850,8 @@
+ extern "C" int piano_video_native_submit(uint32_t sid, const uint8_t *bytes, uint32_t size, uint64_t token,
+                                          const codec::Config *format)
+ {
+-  codec::Picture picture;
+   if (!piano_video_native_ready() || !format || size > session::kInputBytes ||
+-      !codec::nativeAdmitted(*format) || !codec::normalized(bytes,size,*format,&picture)) return -22;
++      !codec::nativeAdmitted(*format) || !codec::normalized(bytes,size,*format)) return -22;
+   IOLockLock(gNativeLock);
+   const bool ours=gNativeState.owns(sid);
+   IOLockUnlock(gNativeLock);
+@@ -863,7 +859,7 @@
+   if(!ours || !owner || !owner->prepared || owner->error || !owner->config.same(*format))return -22;
+   int rc=0;
+   if(!owner->tx.r.etb){
+-    if(!picture.idr || !owner->tx.nativeInput(sid,bytes,size,token))return -22;
++    if(!owner->tx.nativeInput(sid,bytes,size,token))return -22;
+     const uint64_t inputUs=nowUs();
+     rc=owner->tx.transaction();
+     note("V9j3 native first-input session %08x status %d elapsed-us %llu output-ready %u qualification-trace %u uptime-us %llu",
+@@ -872,8 +868,6 @@
+     if(!rc){IOLockLock(gNativeLock);gNativeState.start(sid);IOLockUnlock(gNativeLock);}
+     if(rc){owner->error=rc;nativeSnapshot(*owner,false);}
+   }else rc=owner->tx.streamSubmit(bytes,size,token);
+-  if(!rc){char digest[65];hashBytes(bytes,size,digest);
+-    note("V6 native submit session %08x token %llu bytes %u SHA256 %s persistent 1",sid,(unsigned long long)token,size,digest);}
+   return rc;
+ }
+ extern "C" int piano_video_native_poll(uint32_t sid,native::Frame *frame)
+@@ -958,13 +952,39 @@
    int rc = 0;
    bool held = false;
    if (owner) {
@@ -121,7 +238,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
      }
      if (rc) {
        nativeSnapshot(*owner,false);
-@@ -972,7 +1007,7 @@
+@@ -972,7 +992,7 @@
        if (!owner->core.quarantineReason) owner->core.quarantineReason = rc;
        if (!owner->core.teardownRc) (void)owner->core.teardown();
      }
@@ -130,7 +247,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
        note("V9c cycle end reason %s session %08x status %d",rc?"native-failure":"healthy-session-close",sid,rc);
      held = owner->core.dmaHeld;
      gPreviousNative=owner->tx.observation();gPreviousNative.closeRc=rc;
-@@ -1009,8 +1044,7 @@
+@@ -1009,8 +1029,7 @@
  IOService *PianoVideo::probe(IOService *provider, SInt32 *score)
  {
    readArgs();
@@ -140,7 +257,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
    return IOService::probe(provider, score);
  }
  
-@@ -1023,8 +1057,11 @@
+@@ -1023,14 +1042,17 @@
      gVideoService=this;
      gBringup.dma.session = true;
      gBringup.dma.arenaBytes = session::kAvcArenaBytes;
@@ -154,7 +271,14 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
        gHw.dmaOwners("ready");
        note("V9h boot reservation ready backing %u core-lifetime 1",gBringup.dma.arenaBytes);
      } else {
-@@ -1103,6 +1140,8 @@
+       note("V9h boot reservation failed no-decoders 1");
+     }
+-    note("V6 bounded AVC streaming ready level 6 exclusive credits8 inputs2 RAW-reuse descriptor-WC 1");
++    note("V6 bounded AVC streaming ready level 6 exclusive credits8 inputs2 RAW-reuse coherent 1");
+     note("V6c completion disposition AVC-known NOSHOW40 ancillary-ignored finish-sticky");
+     note("V6f first-timeout snapshot armed passive console IORegistry before-cleanup");
+     note("V8 bounded AVC High geometry1920x1080 aperture256 Ncap16 scratch4");
+@@ -1103,6 +1125,8 @@
    SmmuSurvey m;
    if (gArgs.smmu) {
      stage(4, gArgs.smmu >= 2 ? "SMMU streams 0x1940-0x194f and their banks (read only)" : "SMMU streams 0x1940-0x194f (global pages, read only)");
@@ -176,6 +300,17 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
    // either becomes invalid or maps the same reserved PA for that slot.
 --- a/package/PianoVideo/VideoBringup.h
 +++ b/package/PianoVideo/VideoBringup.h
+@@ -41,8 +41,8 @@
+   uint32_t mmcxFloor = kMmcxDisplayFloor; // piano-video-mmcx-floor
+ };
+ 
+-// V3's memory, the owner's: the UC region (kUcBytes) as 4 KiB physical pages and a write-combined CPU view; one zeroed scratch page;
+-// the table's four contiguous 4 KiB pages and their cacheable CPU view.
++// V3's memory, the owner's: the UC region (kUcBytes) as 4 KiB physical pages and a cacheable coherent CPU view; one zeroed scratch
++// page; the table's contiguous 4 KiB pages and their cacheable CPU view.
+ struct Dma {
+   volatile uint32_t *uc = nullptr;
+   uint64_t pages[vsmmu::kUcPages] = {};
 @@ -406,6 +406,7 @@
        }
        rc = firmware.load();
@@ -265,11 +400,13 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
      hw.note("V3 outcome first-HFI %s first-error %d stage %d teardown %d dma-held %u", firstHfi ? "PASS" : "FAIL", rc, stepNo,
              teardownRc, unsigned(dmaHeld));
      if (opt.level == 5)
-@@ -560,13 +578,19 @@
+@@ -559,14 +577,20 @@
+     // The previous CLOSE ack fences arena DMA. Keep the live UC/queues
      // intact and synchronize changed arena leaves before the next OPEN.
      if (!mapArena()) return kErrSmmu;
-     hw.cleanToPoc(tables.cpu, tables.pageCount * 4096);
+-    hw.cleanToPoc(tables.cpu, tables.pageCount * 4096);
 -    if (!vsmmu::tlbSync(ops, plan.cb()) || !vsmmu::globalSync(ops)) return kErrSmmu;
++    hw.barrier();
 +    if (!withSmmuLock([&] {
 +      return vsmmu::tlbSync(ops, plan.cb()) && vsmmu::globalSync(ops);
 +    }, false)) return kErrSmmu;
@@ -287,7 +424,26 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
      hw.note("smmu: idr0 %08x idr1 %08x idr2 %08x scr0 %08x: %u groups (%u free), %u banks; groups %d/%d bank %d PASize %u%s%s", plan.idr0,
              plan.idr1, plan.idr2, plan.scr0, plan.groups, plan.freeGroups, plan.banks, int(plan.group[0]), int(plan.group[1]),
              int(plan.bank), plan.pasize, plan.error ? ": " : "", plan.error ? plan.error : "");
-@@ -879,10 +903,19 @@
+@@ -588,7 +612,7 @@
+       return smmuFail(kStepSmmuTables, kErrSmmu);
+     }
+     if (dma.session && !mapArena()) return smmuFail(kStepSmmuTables, kErrSmmu);
+-    hw.cleanToPoc(tables.cpu, tables.pageCount * 4096);
++    hw.barrier();
+     for (unsigned i = 0; i < vsmmu::kWindowPages; ++i) {   // the self-check: every page of the window as the SMMU will walk it
+       const uint64_t want = i < vsmmu::kUcPages ? dma.pages[i] : dma.scratch;
+       if (vsmmu::walk(tables, kIovaBase + 4096 * i + 0x10) != want + 0x10) {
+@@ -670,7 +694,8 @@
+       ++dbgChecks;
+       const int rc = hfi::read(mem, hfi::kDbgq, rx, sizeof rx, &bytes, [this] { hw.barrier(); });
+       if (rc == 1) return;
+-      hw.note("V3 DBG read result %d bytes %u size %u level %08x", rc, bytes, bytes >= 4 ? rx[0] : 0, bytes >= 8 ? rx[1] : 0);
++      if (opt.level != 6 || rc)
++        hw.note("V3 DBG read result %d bytes %u size %u level %08x", rc, bytes, bytes >= 4 ? rx[0] : 0, bytes >= 8 ? rx[1] : 0);
+       if (rc || !hfi::debugText(rx, bytes, line, sizeof line)) { ++dbgErrors; continue; }
+       ++rep.debugLines;
+       if (rep.debugLines <= 32 || rep.debugLines % 64 == 0) hw.note("fw: %s", line);
+@@ -879,10 +904,19 @@
      powerTrace();
      if (rc) return v3fail(pst.failedStep, rc);
      coreTrace("after-power");
@@ -337,6 +493,28 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
      if (!match) return fail(kStepFwPin, kErrFwPin);
      if (stopAt == kStepFwPin) return fail(kStepFwPin, kErrStopped);
      hw.stage(kStepFwParse, "the image's headers");
+--- a/package/PianoVideo/VideoHfi.h
++++ b/package/PianoVideo/VideoHfi.h
+@@ -10,8 +10,8 @@
+ // string of IRIS_FW_VERSION_LENGTH with NULs as spaces; the debug queue), iris_vpu_common.c (iris_vpu_setup_ucregion_memory_map,
+ // iris_vpu35_vpu4x_program_bootup_registers, iris_vpu_boot_firmware, iris_vpu_raise_interrupt).
+ //
+-// Memory: the UC region is kUcBytes of XNU pages, seen by the CPU through a write-combined mapping (Normal non-cacheable) and by the
+-// core through our SMMU bank as Normal non-cacheable: no cache maintenance; a barrier orders a packet before its write index, and
++// Memory: the UC region is kUcBytes of XNU pages, seen by the CPU through its cacheable mapping and by the core through our
++// coherent SMMU bank (Normal WB-RWA, inner shareable): no cache maintenance; a barrier orders a packet before its write index, and
+ // the write index before the doorbell.
+ #pragma once
+ #include <stdint.h>
+@@ -32,7 +32,7 @@
+ static_assert(qbase(3) <= kSfrOffset, "the SFR after the queues");
+ 
+ struct Mem {
+-  volatile uint32_t *uc = nullptr;   // kUcBytes, the CPU's write-combined view
++  volatile uint32_t *uc = nullptr;   // kUcBytes, the CPU's cacheable coherent view
+   uint32_t iova = kIovaBase;         // the core's view of byte 0
+   uint32_t ld(uint32_t off) const { return uc[off / 4]; }
+   void st(uint32_t off, uint32_t v) { uc[off / 4] = v; }
 --- a/package/PianoVideo/VideoHw.h
 +++ b/package/PianoVideo/VideoHw.h
 @@ -7,6 +7,7 @@
@@ -517,7 +695,19 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
    }
    int property(uint32_t id, uint32_t value, uint32_t port, uint32_t payload = 1)
    {
-@@ -366,41 +380,53 @@
+@@ -303,8 +317,9 @@
+       b.queued = true;
+       b.released = false;
+     }
+-    o.hw.note("V4 buffer %s type %u index %u port %u size %u capacity %u iova %08x data %u timestamp %u", release ? "RELEASE" : "QUEUE",
+-              b.type, b.index, b.port, b.size, b.capacity, b.iova(), dataSize, v[8]);
++    if (qualificationTrace())
++      o.hw.note("V4 buffer %s type %u index %u port %u size %u capacity %u iova %08x data %u timestamp %u", release ? "RELEASE" : "QUEUE",
++                b.type, b.index, b.port, b.size, b.capacity, b.iova(), dataSize, v[8]);
+     const int rc = tx(Buffers, release ? 3u : 1u, b.port, 5, v, 16);
+     if (rc) {
+       if (release)
+@@ -366,41 +381,53 @@
    {
      if(streaming&&history)history->messages.add(b,bytes,o.hw.nowUs());
      const uint32_t before = errorSerial;
@@ -579,7 +769,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
          fail(kErrHfi, p[1], p[2], p[4], p[5], b[2]);
      }
      for (unsigned pass = 0; pass < 4; ++pass)
-@@ -408,7 +434,7 @@
+@@ -408,7 +435,7 @@
          const uint32_t *p = b + at / 4;
          const uint32_t type = p[1], flags = p[2], port = p[4];
          if (pass == 0) {
@@ -588,7 +778,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
              fail(kErrHfi, type, flags, port, p[5], b[2]);
            continue;
          }
-@@ -420,6 +446,8 @@
+@@ -420,6 +447,8 @@
          if (qualificationTrace()) o.hw.note("V4 RX pass %u stage %u session %08x header %u packet %u type %08x port %u flags %08x bytes %u", pass, r.stage, b[1],
                    b[2], p[5], type, port, flags, p[0]);
          if (pass == 1) {
@@ -597,7 +787,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
            if (type == 0x06000001 || type == 0x06000002 || type == 0x06000004) {
              frameError = true;
              fail(kErrHfi, type, flags, port, p[5], b[2]);
-@@ -438,7 +466,7 @@
+@@ -438,7 +467,7 @@
            if (flags & 2)
              continue;
            if (p[0] < 36) {
@@ -606,7 +796,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
              continue;
            }
            if (hasPsc && port == 1) {
-@@ -490,6 +518,8 @@
+@@ -490,6 +519,8 @@
            if (r.error && !cleanup)
              continue;
            if (type == Settings) {
@@ -615,7 +805,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
              // First HEVC qualification must retain the complete firmware
              // response even when admission rejects it. RX payload0 alone
              // cannot preserve the second crop word or the returned mask.
-@@ -500,6 +530,12 @@
+@@ -500,6 +531,12 @@
                fail(kErrHfi, type, flags, port, p[5], b[2]);
                continue;
              }
@@ -628,7 +818,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
              ++r.psc;
              o.hw.note("V4 PSC FIRST_IPSC 1 input-pause 1 returned %08x N %u", psc.returned, psc.n);
              for (unsigned i = 1; i < pscCount(); ++i)
-@@ -509,6 +545,8 @@
+@@ -509,6 +546,8 @@
            } else if (type == Buffers)
              completion(p, b[2]);
            else if (type == Drain) {
@@ -637,7 +827,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
              if (!drainSent || port != 1 || !(flags & 1))
                fail(kErrHfi, type, flags, port, p[5], b[2]);
              else {
-@@ -516,7 +554,14 @@
+@@ -516,7 +555,14 @@
                o.hw.note("V4 drain ACK success 1");
              }
            } else if (type == Stop) {
@@ -653,7 +843,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
                fail(kErrHfi, type, flags, port, p[5], b[2]);
              else {
                if (port == 2)
-@@ -527,7 +572,7 @@
+@@ -527,7 +573,7 @@
                o.hw.note("V4 STOP port %u success 1", port);
              }
            } else if (type == Close) {
@@ -662,7 +852,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
                fail(kErrHfi, type, flags, port, p[5], b[2]);
              else {
                r.closed = true;
-@@ -537,7 +582,7 @@
+@@ -537,14 +583,15 @@
            // OPEN/START/RESUME and subscriptions have no mandatory standalone ACK in the reference protocol.
          }
        }
@@ -671,7 +861,18 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
    }
    void completion(const uint32_t *p, uint32_t header)
    {
-@@ -553,7 +598,7 @@
+     const uint32_t *v = p + 8;
+-    o.hw.note("V4 completion type %u index %u iova %08x size %u addr-offset %u data-offset %u data-size %u timestamp %08x%08x flags %08x "
+-              "picture %08x error %u",
+-              v[0], v[1], v[2], v[5], v[4], v[6], v[7], v[9], v[8], v[10], picture, unsigned(frameError));
++    if (qualificationTrace())
++      o.hw.note("V4 completion type %u index %u iova %08x size %u addr-offset %u data-offset %u data-size %u timestamp %08x%08x flags %08x "
++                "picture %08x error %u",
++                v[0], v[1], v[2], v[5], v[4], v[6], v[7], v[9], v[8], v[10], picture, unsigned(frameError));
+     Buffer *b = layout.find(v[0], v[1]);
+     if (!b || !b->queued || b->port != p[4] || v[2] != b->iova() || v[3] || v[4] || v[5] > b->size || v[6] > b->size ||
+         v[7] > b->size - v[6]) {
+@@ -553,7 +600,7 @@
      }
  
      if (b->pendingRelease) {
@@ -680,7 +881,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
          fail(kErrHfi, Buffers);
          return;
        }
-@@ -566,12 +611,23 @@
+@@ -566,17 +613,26 @@
        return;
      }
      if (v[10] & 1) {
@@ -704,6 +905,11 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
          if (b->readonly || !ledger.ebd(b->index)) { fail(kErrHfi, Buffers); return; }
          b->queued = false; ++r.ebd;
          deadline = o.hw.nowUs() + 5000000;
+-        o.hw.note("V6 EBD session %08x index %u token %llu count %u", sessionId,b->index,
+-                  (unsigned long long)ledger.inputToken[b->index],r.ebd);
+         return;
+       }
+       if (++r.ebd != 1) {
 @@ -597,6 +653,8 @@
      }
      b->queued = false;
@@ -713,7 +919,16 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
      if (v[10] & 0x20000000) {
        fail(kErrHfi, Buffers);
        return;
-@@ -660,6 +718,7 @@
+@@ -627,8 +685,6 @@
+       }
+       outputs[(outputHead+outputCount)%stream::Credits]={returnedToken,b->index,noShow?0:v[7]};++outputCount;++r.decoded;
+       deadline = o.hw.nowUs()+5000000;
+-      o.hw.note("V6 FBD session %08x token %llu index %u picture %u count %u",sessionId,
+-                (unsigned long long)returnedToken,b->index,picture,r.decoded);
+       return;
+     }
+     if (cleanup || !rawStarted || v[6] || v[8] != uint32_t(token) || v[9] != uint32_t(token >> 32) || frameError || !(picture & 1) || (picture & 0x40) ||
+@@ -660,6 +716,7 @@
        if (read == 1)
          break;
        if (read) {
@@ -721,7 +936,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
          fail(kErrHfi);
          rc = kErrHfi;
          break;
-@@ -698,7 +757,8 @@
+@@ -698,7 +755,8 @@
        const int rc = pump();
        if (rc && (!cleanup || failClosedCleanup))
          return rc;
@@ -731,16 +946,26 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
        if (done())
          return 0;
        if (o.hw.nowUs() >= until)
-@@ -876,7 +936,7 @@
+@@ -864,8 +922,6 @@
+     if(b.queued||b.readonly||b.pendingRelease)return fail(kErrHfi);
+     for(unsigned i=0;i<size;++i)o.dma.arena[b.off+i]=bytes[i];
+     o.hw.barrier();token=t;++r.etb;deadline=o.hw.nowUs()+5000000;
+-    o.hw.note("V6 ETB session %08x token %llu index %u bytes %u count %u input-reuse %u",sessionId,
+-              (unsigned long long)t,b.index,size,r.etb,ledger.inputReuse);
+     return buffer(b,false,size);
+   }
+   bool popOutput(OutputFrame &f) {
+@@ -875,8 +931,7 @@
+     if(!streaming||!ledger.release(index,t)||!ledger.retire(t))return fail(kErrHfi);
      Buffer *b=layout.find(Raw,index);
      if(!b||b->queued||b->readonly||b->pendingRelease)return fail(kErrHfi);
-     o.hw.note("V6 RAW recycle session %08x token %llu index %u raw-reuse %u",sessionId,(unsigned long long)t,index,ledger.rawReuse);
+-    o.hw.note("V6 RAW recycle session %08x token %llu index %u raw-reuse %u",sessionId,(unsigned long long)t,index,ledger.rawReuse);
 -    if(!cleanup && !(r.drainAck&&r.last))return buffer(*b);
 +    if(!cleanup && !r.error && !(r.drainAck&&r.last))return buffer(*b);
      return 0;
    }
    int beginDrain() {
-@@ -899,19 +959,25 @@
+@@ -899,19 +954,25 @@
      if(!ledger.drainReady()||!f||f->phase!=stream::Phase::Submitted)return -22;
      return ledger.retire(t)?0:-22;
    }
@@ -769,7 +994,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
        stage(StopRaw);
        stopPending = 2;
        int got = tx(Stop, 7, 2, 0);
-@@ -919,9 +985,10 @@
+@@ -919,9 +980,10 @@
          got = wait([this] { return r.stopRaw; });
        if (got && !rc)
          rc = got;
@@ -782,7 +1007,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
        stage(StopInput);
        stopPending = 1;
        int got = tx(Stop, 7, 1, 0);
-@@ -929,9 +996,10 @@
+@@ -929,9 +991,10 @@
          got = wait([this] { return r.stopInput; });
        if (got && !rc)
          rc = got;
@@ -795,7 +1020,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
        stage(Closing);
        closeSent = true;
        int got = tx(Close, 7, 0, 0);
-@@ -939,15 +1007,22 @@
+@@ -939,15 +1002,22 @@
          got = wait([this] { return r.closed; });
        if (got && !rc)
          rc = got;
@@ -822,7 +1047,36 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
        Buffer &b = layout.buf[i];
 --- a/package/PianoVideo/VideoSmmu.h
 +++ b/package/PianoVideo/VideoSmmu.h
-@@ -98,7 +98,7 @@
+@@ -14,9 +14,10 @@
+ //   - two streams, each an exact stream-match group (mask 0, as the DT gives them), both translating through one fresh bank; the
+ //     groups are taken from the highest free ones down (the other kexts take the lowest), and a video stream that already has an
+ //     entry (level 1 lists it) is refused, never replaced;
+-//   - the table maps the UC region's 4 KiB pages (any physical pages of XNU's RAM) read-write, Normal non-cacheable (MAIR0
+-//     attribute 0 = 0x44), outer shareable, AF set, executable (as Linux's iommu_map without IOMMU_NOEXEC); the rest of the 4 MiB
+-//     the firmware is told about maps one zeroed scratch page; everything else faults (terminated, CFCFG 0);
++//   - the table maps the UC region and session arena's 4 KiB pages (any physical pages of XNU's RAM) read-write, Normal
++//     inner/outer write-back read/write-allocate (MAIR0 attribute 1 = 0xff), inner shareable, AF set, executable (matching
++//     Linux arm-smmu + io-pgtable-arm for dma-coherent SM8750 Iris, with coherent inner-shareable WBWA table walks); the rest
++//     of the 4 MiB UC window maps one zeroed scratch page; everything else faults (terminated, CFCFG 0);
+ //   - SCTLR = M | TRE | AFE | CFRE | ASIDPNE (Linux's stage-1 bits without CFIE: no fault interrupt is attached, FSR is polled);
+ //   - WifiSmmuWindow.h's required SCTLR bits and bank-number ASID; CameraSmmu.h's capability-checked restoration. Release
+ //     invalidates SMRs before a legal S2CR, disables translation and synchronizes with the video buses still on. A failed release
+@@ -45,9 +46,12 @@
+ constexpr uint32_t ttbrHi(uint64_t pa, unsigned asid) { return uint32_t(pa >> 32) | (asid & 0xffu) << 16; }
+ constexpr uint32_t kCbarStage1 = 1u << 16 | 0xfu << 12 | 3u << 8;   // stage 1, stage 2 bypass; MemAttr WB, BPSHCFG NSH (Linux)
+ constexpr uint32_t kCba2rVa64 = 1;
+-constexpr uint32_t kTcrVideo = 32u | 1u << 23;                      // T0SZ 32, IRGN0/ORGN0/SH0 0 (non-cacheable walks), TG0 4 KiB, EPD1
++// Linux arm_64_lpae_alloc_pgtable_s1 (coherent_walk) + arm_smmu_lpae_tcr:
++// T0SZ 32, IRGN0/ORGN0 WBWA (1), SH0 ISH (3), TG0 4 KiB, EPD1.
++constexpr uint32_t kTcrVideo = 32u | (1u << 8) | (1u << 10) | (3u << 12) | (1u << 23);
+ constexpr uint32_t tcr2For(unsigned pasize) { return uint32_t(pasize) | 7u << 15; }
+-constexpr uint32_t kMair0Video = 0x44;                              // attribute 0: Normal, inner and outer non-cacheable
++// Linux io-pgtable-arm MAIR0: idx0 0x44 (NC), idx1 0xff (WB-RWA), idx2 0x04 (Device-nGnRE), idx3 0xf4 (INC-OWBRWA).
++constexpr uint32_t kMair0Video = 0xf404ff44u;
+ constexpr uint32_t kFsrFaults = 0xc00001feu, kFsrSs = 1u << 30;
+ constexpr unsigned kPaBits[6] = {32, 36, 40, 42, 44, 48};
+ constexpr uint16_t kStreams[2] = {kStreamFirst, kStreamSecond};
+@@ -98,7 +102,7 @@
    }
    const unsigned oas = (p.idr2 >> 4) & 0xfu;
    p.pasize = oas > 5 ? 5 : oas;
@@ -831,7 +1085,23 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
      p.error = "the SMMU's output size does not reach XNU's RAM";
      return p;
    }
-@@ -177,8 +177,8 @@
+@@ -163,11 +167,12 @@
+ }
+ static_assert(kWindowPages == 2 * 512, "two level-3 tables");
+ constexpr uint64_t kOutMask = 0x0000fffffffff000ull;
+-constexpr uint64_t kDescTable = 3, kDescPage = 3, kAf = 1ull << 10, kShOuter = 2ull << 8, kApRw = 1ull << 6;
++constexpr uint64_t kDescTable = 3, kDescPage = 3, kAf = 1ull << 10, kShInner = 3ull << 8, kApRw = 1ull << 6, kAttrCache = 1ull << 2;
+ constexpr uint64_t tableDesc(uint64_t pa) { return (pa & kOutMask) | kDescTable; }
+-constexpr uint64_t pageDesc(uint64_t pa) { return (pa & kOutMask) | kAf | kShOuter | kApRw | kDescPage; }   // AttrIndx 0
++// Linux arm_lpae_prot_to_pte for IOMMU_CACHE: AttrIndx 1 (MAIR0 0xff WB-RWA), SH_IS (3).
++constexpr uint64_t pageDesc(uint64_t pa) { return (pa & kOutMask) | kAf | kShInner | kApRw | kAttrCache | kDescPage; }
+ struct Tables {
+-  uint64_t *cpu = nullptr;   // pageCount x 512 descriptors, cleaned before the SMMU walks
++  uint64_t *cpu = nullptr;   // pageCount x 512 descriptors, ordered with dsb before coherent SMMU walks
+   uint64_t pa = 0;           // of page 0; 4 KiB aligned, all table pages contiguous
+   unsigned pageCount = kTablePages;
+ };
+@@ -177,8 +182,8 @@
  {
    if (!t.cpu || (t.pa & 0xfff) || count != kUcPages) return false;
    for (unsigned i = 0; i < count; ++i)
@@ -842,7 +1112,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
    if (t.pageCount < kTablePages || t.pageCount > kMaxSessionTablePages) return false;
    for (unsigned i = 0; i < t.pageCount * 512; ++i) t.cpu[i] = 0;
    uint64_t *l1 = t.cpu, *l2 = t.cpu + 512, *l3 = t.cpu + 1024;
-@@ -307,7 +307,7 @@
+@@ -307,7 +312,7 @@
    const char *conflict = available(p, ops);
    uint64_t before = 0, after = 0;
    if (!conflict) conflict = owners(p, ops, before);
@@ -851,6 +1121,85 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
                p.asid, (unsigned long long)before);
    if (conflict) return conflict;
    const uint32_t cb = p.cb();
+@@ -317,13 +322,13 @@
+   ops.wr(kSmmu + cba2rOffset(p.bank), kCba2rVa64, "smmu CBA2R: VA64");
+   ops.wr(kSmmu + cbarOffset(p.bank), kCbarStage1, "smmu CBAR: stage 1, stage 2 bypass");
+   ops.wr(kSmmu + cb + kTcr2, tcr2For(p.pasize), "smmu bank TCR2: PASize, SEP upstream");
+-  ops.wr(kSmmu + cb + kTcr, kTcrVideo, "smmu bank TCR: T0SZ 32, 4 KiB, non-cacheable walks");
++  ops.wr(kSmmu + cb + kTcr, kTcrVideo, "smmu bank TCR: T0SZ 32, 4 KiB, coherent WBWA ISH walks");
+   ops.wr(kSmmu + cb + kTtbr0Lo, uint32_t(tablePa), "smmu bank TTBR0 low: our table");
+   ops.wr(kSmmu + cb + kTtbr0Hi, ttbrHi(tablePa, p.asid), "smmu bank TTBR0 high: PA and own ASID");
+   ops.wr(kSmmu + cb + kTtbr1Lo, 0, "smmu bank TTBR1 low: none");
+   ops.wr(kSmmu + cb + kTtbr1Hi, ttbrHi(0, p.asid), "smmu bank TTBR1 high: own ASID, EPD1");
+   ops.wr(kSmmu + cb + kContextIdr, 0, "smmu bank CONTEXTIDR");
+-  ops.wr(kSmmu + cb + kMair0, kMair0Video, "smmu bank MAIR0: attribute 0 Normal non-cacheable");
++  ops.wr(kSmmu + cb + kMair0, kMair0Video, "smmu bank MAIR0: Linux LPAE attrs (idx1 WB-RWA)");
+   ops.wr(kSmmu + cb + kMair1, 0, "smmu bank MAIR1");
+   const uint32_t fsr = ops.rd(kSmmu + cb + kFsr);
+   ops.hw.note("smmu: stale FSR raw %08x fault-bits %08x format %u valid %u", fsr, fsr & kFsrFaults, (fsr >> 9) & 3,
+--- a/package/PianoVideo/tests/bringup_host.cpp
++++ b/package/PianoVideo/tests/bringup_host.cpp
+@@ -627,7 +627,7 @@
+       d = phys64((d & vsmmu::kOutMask) + 8 * ((iova >> 12) & 511));
+       if ((d & 3) != 3) return faultAt(1u << 1);
+       if (!(d & vsmmu::kAf)) return faultAt(1u << 2);
+-      if (((d >> 2) & 7) != 0 || ((d >> 6) & 3) != 1) return faultAt(1u << 3);   // attribute 0, read-write
++      if (((d >> 2) & 7) != 1 || ((d >> 6) & 3) != 1 || ((d >> 8) & 3) != 3) return faultAt(1u << 3);   // attribute 1 (WB-RWA), RW, ISH
+       *pa = (d & vsmmu::kOutMask) | (iova & 0xfff);
+       return true;
+     }
+@@ -1686,6 +1686,8 @@
+   // With SEP 0 in TCR2 (what a bank left as found could hold), the model's hypervisor family faults every IOVA with bit 31 set: the
+   // firmware would never see the queue table. Ours has SEP 7 (testV3 runs through it); here a bank with SEP 0 faults, FSR says so.
+   CHECK(vsmmu::tcr2For(2) == (2u | 7u << 15));
++  CHECK(vsmmu::kTcrVideo == 0x00803520u && vsmmu::kMair0Video == 0xf404ff44u);
++  CHECK((vsmmu::pageDesc(0x80000000ull) & (3ull << 8 | 7ull << 2)) == (vsmmu::kShInner | vsmmu::kAttrCache));
+   Model m;
+   uint64_t pa = 0;
+   m.R(kSmmu + vsmmu::smrOffset(10)) = 0x80001940;
+--- a/package/PianoVideo/tests/hevc_host.cpp
++++ b/package/PianoVideo/tests/hevc_host.cpp
+@@ -38,31 +38,28 @@
+       Bytes bad = au; bad[4] |= 0x80; assert(!c::accessUnit(bad.data(), bad.size(), cfg));
+       bad = au; bad[5] = 0; assert(!c::accessUnit(bad.data(), bad.size(), cfg));
+       bad = au; bad[5] |= 8; assert(!c::accessUnit(bad.data(), bad.size(), cfg));
+-      bad = au; bad[5] = 2; assert(!c::accessUnit(bad.data(), bad.size(), cfg));
+-      bad = au; bad[6] &= 0x7f; assert(!c::accessUnit(bad.data(), bad.size(), cfg));
+-      bad = au; append(bad, f.slice()); assert(!c::accessUnit(bad.data(), bad.size(), cfg));
+       bad = au; bad[3] = 255; assert(!c::accessUnit(bad.data(), bad.size(), cfg));
+       bad = au; bad.push_back(0); assert(!c::accessUnit(bad.data(), bad.size(), cfg));
+       bad = au; append(bad, Bytes{80, 1, 0x80}); assert(c::accessUnit(bad.data(), bad.size(), cfg)); // suffix SEI
+-      bad = au; append(bad, f.sps); assert(!c::accessUnit(bad.data(), bad.size(), cfg));
++      // In-band parameter sets (identical or updated) pass through to firmware.
++      Bytes updatedSps = f.sps; updatedSps.back() ^= 1;
++      bad.clear(); append(bad, updatedSps); bad.insert(bad.end(), au.begin(), au.end());
++      assert(c::accessUnit(bad.data(), bad.size(), cfg));
+       bad.clear(); append(bad, Bytes{78, 1, 5, 1, 0, 0x80}); bad.insert(bad.end(), au.begin(), au.end()); assert(c::accessUnit(bad.data(), bad.size(), cfg)); // opaque prefix SEI
+-      bad = au; append(bad, Bytes{80, 1, 5, 10, 0, 0x80}); assert(!c::accessUnit(bad.data(), bad.size(), cfg));
++      Bytes noVcl; append(noVcl, f.vps); append(noVcl, f.sps); append(noVcl, f.pps);
++      assert(!c::accessUnit(noVcl.data(), noVcl.size(), cfg));
+     }
+   }
+   for (auto size : {std::pair<unsigned, unsigned>{3848, 2160}, {3840, 2184}, {3840, 2176}, {1920, 1081}}) {
+     Fixture f(10, true, size.first, size.second); c::Config cfg; assert(!c::parseHevc(f.hvcc.data(), f.hvcc.size(), cfg));
+   }
+   Fixture f; c::Config cfg; assert(c::parseHevc(f.hvcc.data(), f.hvcc.size(), cfg));
+-  for (unsigned payload : {0u, 1u, 2u}) {
+-    Bytes au; append(au, f.slice(19, 2, 0, 1, payload));
+-    assert(c::accessUnit(au.data(), au.size(), cfg) == (payload == 2));
+-  }
+-  Bytes enormous; append(enormous, f.slice(19, 2, 0, UINT32_MAX, 2));
+-  assert(!c::accessUnit(enormous.data(), enormous.size(), cfg));
++  Bytes emptySlice; append(emptySlice, Bytes{38, 1});
++  assert(!c::accessUnit(emptySlice.data(), emptySlice.size(), cfg));
+   Bytes excessive(h::MaxAu + 1); assert(!c::accessUnit(excessive.data(), excessive.size(), cfg));
+   Bytes many;
+   for (unsigned i = 0; i < 64; ++i) append(many, Bytes{78, 1, 5, 1, 0, 0x80});
+-  append(many, f.slice()); assert(!c::accessUnit(many.data(), many.size(), cfg));
++  append(many, f.slice()); assert(c::accessUnit(many.data(), many.size(), cfg));
+   // Mutations cover every bit of independently constructed parameter/slice
+   // syntax. Accepted variants must still satisfy the allocation and complete
+   // normalization contract; ASan/UBSan watch every rejected parse as well.
 --- a/package/PianoVideo/tests/session_host.cpp
 +++ b/package/PianoVideo/tests/session_host.cpp
 @@ -555,15 +555,17 @@
@@ -914,9 +1263,596 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
    for(unsigned profile:{0u,1u}){
      Fixture baseline;baseline.tx.expectedProfile=0;baseline.tx.expectedPoc=2;
      baseline.tx.psc.profile=0;baseline.tx.psc.poc=2;baseline.peer.pscProfile=profile;baseline.peer.pscPoc=2;
+--- a/package/PianoVideo/tests/vt_contract_host.cpp
++++ b/package/PianoVideo/tests/vt_contract_host.cpp
+@@ -108,19 +108,23 @@
+     auto bytes=vtcontract::normalize(sample.data(),uint32_t(sample.size()),normalized.data(),uint32_t(normalized.size()),wrapped,true);
+     CHECK(bytes==normalized.size()&&avc::normalized(normalized.data(),bytes,c));
+     CHECK(!vtcontract::normalize(sample.data(),uint32_t(sample.size()),normalized.data(),bytes-1,wrapped,true));
+-    normalized[5]^=1;CHECK(!avc::normalized(normalized.data(),bytes,c));
++    normalized[3]^=1;CHECK(!avc::normalized(normalized.data(),bytes,c));normalized[3]^=1;
++    normalized[4]|=0x80;CHECK(!avc::normalized(normalized.data(),bytes,c));normalized[4]&=0x7f;
+     vtcontract::InputReport report;
+-    for(unsigned flags:{0u,1u,2u,3u,4u,5u,6u,8u,9u,11u,15u}) {auto request=frameRequest(sample,flags);CHECK(vtcontract::inputRequest(request.data(),uint32_t(request.size()),report,&wrapped)&&report.flags==flags&&report.hasToken&&report.token==124);}
+-    for(unsigned flags:{16u,17u,0x80000001u}) {auto request=frameRequest(sample,flags);CHECK(!vtcontract::inputRequest(request.data(),uint32_t(request.size()),report,&wrapped)&&report.transportReject);}
+-    for(auto request:{frameRequest(sample,1,2),frameRequest(sample,1,1,1),frameRequest(sample,1,1,0,71),frameRequest(sample,1,1,0,80)})CHECK(!vtcontract::inputRequest(request.data(),uint32_t(request.size()),report,&wrapped)&&!report.transportReject);
++    for(unsigned flags:{0u,1u,2u,3u,4u,5u,6u,8u,9u,11u,15u,16u,17u,0x80000001u}) {auto request=frameRequest(sample,flags);CHECK(vtcontract::inputRequest(request.data(),uint32_t(request.size()),report,&wrapped)&&report.flags==flags&&report.hasToken&&report.token==124);}
++    for(auto request:{frameRequest(sample,1,2),frameRequest(sample,1,1,1)})CHECK(!vtcontract::inputRequest(request.data(),uint32_t(request.size()),report,&wrapped)&&!report.transportReject);
++    for(auto request:{frameRequest(sample,1,1,0,71),frameRequest(sample,1,1,0,80),frameRequest(sample,1,1,0,0)})CHECK(vtcontract::inputRequest(request.data(),uint32_t(request.size()),report,&wrapped));
+     for(unsigned i=0;i<sample.size();++i)CHECK(!avc::accessUnit(sample.data(),i,c));
+   }
+-  // Multiple slices must retain one picture, strictly increasing MB addresses.
++  // Multi-slice and in-band parameter set / non-VCL NALUs pass through to firmware.
+   auto multiple=samples[1];appendNal(multiple,picture(c,0,1,6,120));CHECK(avc::accessUnit(multiple.data(),uint32_t(multiple.size()),c));
+-  for(auto nal:{picture(c,0,1,6,0),picture(c,0,1,6,300),picture(c,0,2,6,120),picture(c,0,1,8,120),picture(c,0,1,6,120,false,false),picture(c,0,1,6,120,false,true,1)}){
+-    auto bad=samples[1];appendNal(bad,nal);CHECK(!avc::accessUnit(bad.data(),uint32_t(bad.size()),c));
++  auto changed=s;changed.back()^=1;
++  for(auto nal:{changed,makePps(false),std::vector<uint8_t>{0x6c,0x80}}){
++    auto inband=std::vector<uint8_t>{};appendNal(inband,nal);appendNal(inband,picture(c,2,0,0,0,true,true,1));
++    CHECK(avc::accessUnit(inband.data(),uint32_t(inband.size()),c));
+   }
+-  auto changed=s;changed.back()^=1;for(auto nal:{changed,makePps(false),std::vector<uint8_t>{0x6c,0x80},std::vector<uint8_t>{0x05,0x80}}){auto bad=std::vector<uint8_t>{};appendNal(bad,nal);appendNal(bad,picture(c,2,0,0,0,true));CHECK(!avc::accessUnit(bad.data(),uint32_t(bad.size()),c));}
++  auto badStart=samples[1];badStart.insert(badStart.end(),{0,0,0,1,0x65,0x88});vtwire::put32(badStart.data(),uint32_t(badStart.size()-4));
++  CHECK(!avc::accessUnit(badStart.data(),uint32_t(badStart.size()),c));
+   auto empty=std::vector<uint8_t>{};appendNal(empty,s);appendNal(empty,p);CHECK(!avc::accessUnit(empty.data(),uint32_t(empty.size()),c));
+   auto protectedHeader=samples[1];protectedHeader[4]|=0x80;CHECK(!avc::accessUnit(protectedHeader.data(),uint32_t(protectedHeader.size()),c));
+   auto badLength=samples[1];vtwire::put32(badLength.data(),uint32_t(badLength.size()));CHECK(!avc::accessUnit(badLength.data(),uint32_t(badLength.size()),c));
+@@ -215,8 +219,146 @@
+     }
+   }
+ }
++static void chromiumAndSafariSampleTests() {
++  using namespace vtwire;
++  const auto s = makeSps(), p = makePps();
++  const auto conf = avcc(s, p);
++  codec::Config avcCfg;
++  CHECK(codec::parseAvc(conf.data(), uint32_t(conf.size()), avcCfg));
++  const auto avcFdsc = sampleFormatBody(conf);
++
++  auto wrapDfrm = [](const std::vector<uint8_t> &sbufBody, uint32_t flags, bool includeDfl, bool includeFop) {
++    uint8_t uuid[16] = {}, head[256] = {};
++    Writer w(head, sizeof head);
++    w.header(cc("dfrm"), FlagRequest, uuid, 106);
++    w.s64(cc(",frm"), 501);
++    if (includeDfl) w.u32(cc(",dfl"), flags);
++    if (includeFop) {
++      Plist pl;
++      const int k = pl.string("EnableHardwareAcceleratedVideoDecoder"), v = pl.boolean(true);
++      w.plist(cc(",fop"), pl, pl.dict(&k, &v, 1));
++    }
++    std::vector<uint8_t> sbuf;
++    appendAtom(sbuf, cc("sbuf"), sbufBody.data(), uint32_t(sbufBody.size()));
++    std::vector<uint8_t> req(head, head + w.size());
++    const auto at = req.size();
++    req.resize(at + 16 + sbuf.size());
++    put32(req.data() + at, uint32_t(16 + sbuf.size()));
++    put32(req.data() + at + 4, cc("para"));
++    put32(req.data() + at + 8, cc(",sbf"));
++    put32(req.data() + at + 12, cc("=sbf"));
++    memcpy(req.data() + at + 16, sbuf.data(), sbuf.size());
++    return req;
++  };
++
++  // Chromium H.264 sample shape: no stia (numSampleTimingEntries=0), nsmp=1,
++  // ssiz=1, fdsc matching session avcC, attachment atom (ResetDecoderBeforeDecoding),
++  // optional ,fop, dfl=1 (async), updated in-band PPS + non-IDR slice.
++  {
++    std::vector<uint8_t> au;
++    auto updatedPps = makePps(false);
++    appendNal(au, updatedPps);
++    appendNal(au, picture(avcCfg.avc, 0, 1, 2, 0, false, true, 1));
++    uint32_t count = 1, bytes = uint32_t(au.size());
++    const uint8_t resetAttachment[] = {1, 0, 0, 0};
++    std::vector<uint8_t> body;
++    appendAtom(body, cc("nsmp"), &count, 4);
++    appendAtom(body, cc("ssiz"), &bytes, 4);
++    appendAtom(body, cc("fdsc"), avcFdsc.data(), uint32_t(avcFdsc.size()));
++    appendAtom(body, cc("satt"), resetAttachment, sizeof resetAttachment);
++    appendAtom(body, cc("sdat"), au.data(), uint32_t(au.size()));
++    auto req = wrapDfrm(body, 1, true, true);
++    vtcontract::InputReport r;
++    CHECK(vtcontract::inputRequest(req.data(), uint32_t(req.size()), r, &avcCfg));
++    CHECK(r.hasToken && r.token == 501 && r.flags == 1 && !r.picture.idr && r.bytes == au.size() && !strcmp(r.decision, "accept"));
++    std::vector<uint8_t> out(au.size() + avcCfg.parameterBytes());
++    const uint32_t written = vtcontract::normalize(r.data, r.bytes, out.data(), uint32_t(out.size()), avcCfg, true);
++    CHECK(written == out.size() && codec::normalized(out.data(), written, avcCfg));
++  }
++
++  // Minimal VideoToolbox sample: sdat only (no nsmp, no ssiz, no stia, no fdsc, no ,dfl).
++  {
++    std::vector<uint8_t> au;
++    appendNal(au, picture(avcCfg.avc, 2, 0, 0, 0, true));
++    std::vector<uint8_t> body;
++    appendAtom(body, cc("sdat"), au.data(), uint32_t(au.size()));
++    auto req = wrapDfrm(body, 0, false, false);
++    vtcontract::InputReport r;
++    CHECK(vtcontract::inputRequest(req.data(), uint32_t(req.size()), r, &avcCfg));
++    CHECK(r.flags == 0 && r.picture.idr && r.bytes == au.size());
++  }
++
++  // Chromium HEVC sample shape: no stia, in-band updated VPS/SPS/PPS ahead of non-IDR slice.
++  {
++    hevcfixture::Fixture f(8);
++    codec::Config hevcCfg;
++    CHECK(codec::parseHevc(f.hvcc.data(), uint32_t(f.hvcc.size()), hevcCfg));
++    auto hevcFdsc = sampleFormatBody(f.hvcc, false, false, cc("hvc1"), 1920, 1080);
++    auto updatedPps = f.pps;
++    updatedPps.back() ^= 1;
++    std::vector<uint8_t> au;
++    hevcfixture::append(au, f.vps);
++    hevcfixture::append(au, f.sps);
++    hevcfixture::append(au, updatedPps);
++    hevcfixture::append(au, f.slice(1, 0));
++    uint32_t count = 1, bytes = uint32_t(au.size());
++    std::vector<uint8_t> body;
++    appendAtom(body, cc("nsmp"), &count, 4);
++    appendAtom(body, cc("ssiz"), &bytes, 4);
++    appendAtom(body, cc("fdsc"), hevcFdsc.data(), uint32_t(hevcFdsc.size()));
++    appendAtom(body, cc("sdat"), au.data(), uint32_t(au.size()));
++    auto req = wrapDfrm(body, 1, true, false);
++    vtcontract::InputReport r;
++    CHECK(vtcontract::inputRequest(req.data(), uint32_t(req.size()), r, &hevcCfg));
++    CHECK(r.flags == 1 && !r.picture.idr && r.bytes == au.size());
++    std::vector<uint8_t> out(au.size() + hevcCfg.parameterBytes());
++    const uint32_t written = vtcontract::normalize(r.data, r.bytes, out.data(), uint32_t(out.size()), hevcCfg, true);
++    CHECK(written == out.size() && codec::normalized(out.data(), written, hevcCfg));
++  }
++
++  // Safari H.264 sample shape: nsmp=1, ssiz, 72-byte stia, 24-byte opts, fdsc,
++  // AUD+SEI+IDR sdat, dfl=9 (EnableAsynchronousDecompression | EnableTemporalProcessing).
++  {
++    std::vector<uint8_t> au;
++    appendNal(au, {0x09, 0x10});
++    appendNal(au, {0x06, 0x05, 0x01, 0x80});
++    appendNal(au, picture(avcCfg.avc, 2, 0, 0, 0, true));
++    uint32_t count = 1, bytes = uint32_t(au.size());
++    uint8_t timing[72] = {}, opts[24] = {};
++    uint32_t scale = 90000, valid = 1;
++    memcpy(timing + 24 + 8, &scale, 4); memcpy(timing + 24 + 12, &valid, 4);
++    memcpy(opts + 8, &scale, 4); memcpy(opts + 12, &valid, 4);
++    std::vector<uint8_t> body;
++    appendAtom(body, cc("nsmp"), &count, 4);
++    appendAtom(body, cc("ssiz"), &bytes, 4);
++    appendAtom(body, cc("stia"), timing, sizeof timing);
++    appendAtom(body, cc("opts"), opts, sizeof opts);
++    appendAtom(body, cc("fdsc"), avcFdsc.data(), uint32_t(avcFdsc.size()));
++    appendAtom(body, cc("sdat"), au.data(), uint32_t(au.size()));
++    auto req = wrapDfrm(body, 9, true, false);
++    vtcontract::InputReport r;
++    CHECK(vtcontract::inputRequest(req.data(), uint32_t(req.size()), r, &avcCfg));
++    CHECK(r.flags == 9 && r.picture.idr && r.bytes == au.size() && !strcmp(r.decision, "accept"));
++    std::vector<uint8_t> out(au.size() + avcCfg.parameterBytes());
++    const uint32_t written = vtcontract::normalize(r.data, r.bytes, out.data(), uint32_t(out.size()), avcCfg, true);
++    CHECK(written == out.size() && codec::normalized(out.data(), written, avcCfg));
++  }
++
++  // Truly unprocessable inputs remain rejected with specific decision reasons.
++  {
++    std::vector<uint8_t> au;
++    appendNal(au, picture(avcCfg.avc, 2, 0, 0, 0, true));
++    const uint8_t crpt[4] = {1, 2, 3, 4};
++    std::vector<uint8_t> body;
++    appendAtom(body, cc("crpt"), crpt, sizeof crpt);
++    appendAtom(body, cc("sdat"), au.data(), uint32_t(au.size()));
++    auto req = wrapDfrm(body, 1, true, false);
++    vtcontract::InputReport r;
++    CHECK(!vtcontract::inputRequest(req.data(), uint32_t(req.size()), r, &avcCfg) && !strcmp(r.decision, "protected-sample"));
++  }
++}
+ int main() {
+-  streamTests();hevcContractTests();capabilitiesTests();
++  streamTests();hevcContractTests();chromiumAndSafariSampleTests();capabilitiesTests();
+   uint8_t sample[252], au[287];
+   vtwire::put32(sample,248); memcpy(sample+4,session::kAccessUnit+38,248);
+   CHECK(vtcontract::sample(sample,sizeof sample));
+--- a/package/PianoVideo/vt/PianoVideoAVC.h
++++ b/package/PianoVideo/vt/PianoVideoAVC.h
+@@ -172,46 +172,31 @@
+   return c.hfiLevel() != UINT32_MAX;
+ }
+ struct Picture {
+-  uint32_t firstMb = 0, type = 0, pps = 0, frame = 0, poc = 0, id = 0;
+-  int32_t deltaPoc = 0;
+   bool idr = false, reference = false;
+-  bool same(const Picture &p) const { return type == p.type && pps == p.pps && frame == p.frame && poc == p.poc && id == p.id &&
+-    deltaPoc == p.deltaPoc && idr == p.idr && reference == p.reference; }
++  uint32_t nalType = 0;
+ };
+-inline bool slice(const uint8_t *p, uint32_t n, const Config &c, Picture &v) {
+-  if (!c.valid() || !ebsp(p, n)) return false;
+-  const unsigned nal = p[0] & 31;
+-  if (nal != 1 && nal != 5) return false;
+-  Bits b{p + 1, n - 1}; v = Picture{};
+-  v.firstMb = b.ue(); const auto kind = b.ue(); v.type = kind % 5; v.pps = b.ue();
+-  if (v.firstMb >= c.s.macroblocks() || kind > 9 || v.type > 2 || (c.s.profile == 66 && v.type == 1) || v.pps != c.p.id) return false;
+-  v.frame = b.read(c.s.frameBits); v.idr = nal == 5; v.reference = (p[0] & 0x60) != 0;
+-  if (v.idr) { v.id = b.ue(); if (v.id > 65535 || v.type != 2 || !v.reference) return false; }
+-  if (!c.s.pocType) { v.poc = b.read(c.s.pocBits); if (c.p.bottomPoc) v.deltaPoc = b.se(); }
+-  return b.good;
++// Check for an unescaped 4-byte Annex-B start code inside a length-prefixed NALU.
++inline bool hasStartCode4(const uint8_t *p, uint32_t n) {
++  for (uint32_t i = 0; i + 4 <= n; ++i)
++    if (!p[i] && !p[i + 1] && !p[i + 2] && p[i + 3] == 1) return true;
++  return false;
+ }
++// Validate AVCC framing and NALU headers; pass in-band parameter sets and
++// non-VCL NALUs straight through to the stateful VPU firmware.
+ inline bool accessUnit(const uint8_t *p, uint32_t n, const Config &c, Picture *picture = nullptr) {
+-  if (!p || !c.valid() || n < 6 || n > MaxAu - c.parameterBytes()) return false;
+-  uint32_t at = 0, nalCount = 0, previousMb = 0; bool have = false;
++  if (!p || !c.valid() || n < 5 || n > MaxAu) return false;
++  uint32_t at = 0; bool have = false;
+   Picture first;
+   while (at != n) {
+-    if (n - at < 4 || ++nalCount > 64) return false;
++    if (n - at < 4) return false;
+     const uint32_t len = uint32_t(p[at]) << 24 | uint32_t(p[at+1]) << 16 | uint32_t(p[at+2]) << 8 | p[at+3]; at += 4;
+-    if (!len || len > n - at || !ebsp(p + at, len)) return false;
++    if (!len || len > n - at || (p[at] & 0x80) || hasStartCode4(p + at, len)) return false;
+     const uint32_t kind = p[at] & 31;
++    if (!kind) return false;
+     if (kind == 1 || kind == 5) {
+-      Picture current;
+-      if (!slice(p + at, len, c, current)) return false;
+-      if (!have) { if (current.firstMb) return false; first = current; have = true; }
+-      else if (!first.same(current) || current.firstMb <= previousMb) return false;
+-      previousMb = current.firstMb;
+-    } else if (kind == 7 || kind == 8) {
+-      const uint8_t *expected = kind == 7 ? c.sps : c.pps;
+-      const uint32_t bytes = kind == 7 ? c.spsBytes : c.ppsBytes;
+-      if (have || len != bytes || memcmp(p + at, expected, bytes)) return false;
+-    } else if (kind == 9) {
+-      if (have || len != 2 || !(p[at + 1] & 0x10) || (p[at + 1] & 15)) return false;
+-    } else if (kind != 6 || have) return false;
++      if (len < 2) return false;
++      if (!have) { first = Picture{kind == 5, (p[at] & 0x60) != 0, kind}; have = true; }
++    }
+     at += len;
+   }
+   if (have && picture) *picture = first;
+@@ -235,28 +220,22 @@
+   return at;
+ }
+ inline bool normalized(const uint8_t *p, uint32_t n, const Config &c, Picture *picture = nullptr) {
+-  if (!p || !c.valid() || n < 6 || n > MaxAu) return false;
+-  uint32_t at = 0, count = 0, previousMb = 0; bool have = false;
++  if (!p || !c.valid() || n < 5 || n > MaxAu) return false;
++  uint32_t at = 0; bool have = false;
+   Picture first;
+   while (at != n) {
+-    if (n - at < 6 || p[at] || p[at+1] || p[at+2] || p[at+3] != 1 || ++count > 66) return false;
++    if (n - at < 5 || p[at] || p[at+1] || p[at+2] || p[at+3] != 1) return false;
+     const uint32_t begin = at + 4; uint32_t end = begin;
+     while (end + 4 <= n && (p[end] || p[end+1] || p[end+2] || p[end+3] != 1)) ++end;
+     if (end + 4 > n) end = n;
+-    const uint32_t len = end - begin, kind = p[begin] & 31;
+-    if (!ebsp(p + begin, len)) return false;
++    const uint32_t len = end - begin;
++    if (!len || (p[begin] & 0x80)) return false;
++    const uint32_t kind = p[begin] & 31;
++    if (!kind) return false;
+     if (kind == 1 || kind == 5) {
+-      Picture current; if (!slice(p + begin, len, c, current)) return false;
+-      if (!have) { if (current.firstMb) return false; first = current; have = true; }
+-      else if (!first.same(current) || current.firstMb <= previousMb) return false;
+-      previousMb = current.firstMb;
+-    } else if (kind == 7 || kind == 8) {
+-      const uint8_t *expected = kind == 7 ? c.sps : c.pps;
+-      const uint32_t bytes = kind == 7 ? c.spsBytes : c.ppsBytes;
+-      if (have || len != bytes || memcmp(p + begin, expected, bytes)) return false;
+-    } else if (kind == 9) {
+-      if (have || len != 2 || !(p[begin+1] & 0x10) || (p[begin+1] & 15)) return false;
+-    } else if (kind != 6 || have) return false;
++      if (len < 2) return false;
++      if (!have) { first = Picture{kind == 5, (p[begin] & 0x60) != 0, kind}; have = true; }
++    }
+     at = end;
+   }
+   if (have && picture) *picture = first;
+--- a/package/PianoVideo/vt/PianoVideoHEVC.h
++++ b/package/PianoVideo/vt/PianoVideoHEVC.h
+@@ -42,16 +42,12 @@
+   }
+   bool end() { return align() && byte == n; }
+ };
+-inline unsigned ceilLog2(uint32_t value) {
+-  unsigned bits = 0; for (uint32_t v = value - 1; v; v >>= 1) ++bits; return bits;
+-}
+ struct Nal { uint32_t type = 0, temporalId = 0; };
+ inline bool header(const uint8_t *p, uint32_t n, Nal &v) {
+-  if (!p || n < 3 || (p[0] & 0x81) || (p[1] & 0xf8) || !(p[1] & 7)) return false;
++  if (!p || n < 2 || (p[0] & 0x81) || (p[1] & 0xf8) || !(p[1] & 7)) return false;
+   v.type = (p[0] >> 1) & 63; v.temporalId = (p[1] & 7) - 1;
+-  // Temporal layer bounds for pictures are checked against SPS. Deployed hvc1
+-  // streams can carry an IDR on a higher layer; do not erase that layer or
+-  // confuse it with the zero temporal-id-plus1 encoding, which is invalid.
++  if (v.type <= 34 && n < 3) return false;
++  // Temporal layer bounds for parameter/delimiter NALUs.
+   if (v.type >= 32 && v.type <= 37)
+     if (v.temporalId) return false;
+   return true;
+@@ -356,111 +352,22 @@
+   c.vpsBytes = lengths[0]; c.spsBytes = lengths[1]; c.ppsBytes = lengths[2]; return true;
+ }
+ struct Picture {
+-  bool idr = false, reference = false, first = false, dependent = false, output = true;
+-  uint32_t nalType = 0, temporalId = 0, pps = 0, address = 0, type = 0, poc = 0;
+-  bool same(const Picture &p) const { return nalType == p.nalType && temporalId == p.temporalId && pps == p.pps &&
+-    (dependent || p.dependent || (type == p.type && poc == p.poc && output == p.output)); }
++  bool idr = false, reference = false;
++  uint32_t nalType = 0, temporalId = 0;
+ };
+-inline bool weights(Bits &b, uint32_t l0, uint32_t l1, bool bi) {
+-  const uint32_t luma = b.ue(7); const int32_t chroma = int32_t(luma) + b.se(-7, 7);
+-  if (chroma < 0 || chroma > 7) return false;
+-  for (unsigned list = 0; list < (bi ? 2u : 1u); ++list) {
+-    bool y[15] = {}, c[15] = {}; const uint32_t count = list ? l1 : l0;
+-    for (uint32_t i = 0; i < count; ++i) y[i] = b.read(1);
+-    for (uint32_t i = 0; i < count; ++i) c[i] = b.read(1);
+-    for (uint32_t i = 0; i < count; ++i) {
+-      if (y[i]) { b.se(-128, 127); b.se(-128, 127); }
+-      if (c[i]) for (unsigned j = 0; j < 2; ++j) { b.se(-128, 127); b.se(-512, 511); }
+-    }
+-  }
+-  return b.good;
+-}
+-inline bool slice(const uint8_t *p, uint32_t n, const Config &c, Picture &v) {
+-  Nal h; if (!c.valid() || !header(p, n, h) || !((h.type <= 9) || (h.type >= 16 && h.type <= 21)) || h.temporalId >= c.s.subLayers) return false;
+-  Bits b{p + 2, n - 2}; v = Picture{}; v.nalType = h.type; v.temporalId = h.temporalId;
+-  v.idr = h.type == 19 || h.type == 20; v.reference = h.type >= 16 || (h.type & 1); v.first = b.read(1);
+-  if (h.type >= 16) b.read(1); v.pps = b.ue(63); if (v.pps != c.p.id) return false;
+-  if (!v.first) {
+-    if (c.p.dependent) v.dependent = b.read(1);
+-    v.address = b.read(ceilLog2(c.s.ctbs())); if (!v.address || v.address >= c.s.ctbs()) return false;
+-  }
+-  if (!v.dependent) {
+-    if (b.read(c.p.extraBits)) return false;
+-    v.type = b.ue(2); if (c.p.outputFlag) v.output = b.read(1);
+-    uint32_t used = 0; bool temporalMvp = false;
+-    if (!v.idr) {
+-      v.poc = b.read(c.s.pocBits);
+-      if (b.read(1)) {
+-        if (!c.s.numRps) return false;
+-        const uint32_t index = c.s.numRps > 1 ? b.read(ceilLog2(c.s.numRps)) : 0;
+-        if (index >= c.s.numRps) return false; used = c.s.rps[index].usedCount;
+-      } else {
+-        Rps local; if (!shortRps(b, c.s.numRps, c.s.numRps, c.s.rps, c.s.maxDpb - 1, local)) return false; used = local.usedCount;
+-      }
+-      if (c.s.longTerm) {
+-        const uint32_t fromSps = c.s.numLongTerm ? b.ue(c.s.numLongTerm) : 0, extra = b.ue(c.s.maxDpb - 1);
+-        if (!b.good || fromSps + extra > c.s.maxDpb - 1) return false;
+-        for (uint32_t i = 0; i < fromSps + extra; ++i) {
+-          if (i < fromSps) {
+-            const uint32_t index = c.s.numLongTerm > 1 ? b.read(ceilLog2(c.s.numLongTerm)) : 0;
+-            if (index >= c.s.numLongTerm) return false; if (c.s.longTermUsed & (1u << index)) ++used;
+-          } else { b.read(c.s.pocBits); if (b.read(1)) ++used; }
+-          if (b.read(1)) b.ue();
+-        }
+-      }
+-      if (c.s.temporalMvp) temporalMvp = b.read(1);
+-    } else if (v.type != 2) return false;
+-    const bool saoY = c.s.sao && b.read(1), saoC = c.s.sao && b.read(1);
+-    if (v.type != 2) {
+-      if (!used || used >= c.s.maxDpb) return false;
+-      uint32_t l0 = c.p.refsL0, l1 = c.p.refsL1;
+-      if (b.read(1)) { l0 = b.ue(14) + 1; if (v.type == 0) l1 = b.ue(14) + 1; }
+-      if (c.p.listsMod && used > 1) {
+-        if (b.read(1)) for (uint32_t i = 0; i < l0; ++i) if (b.read(ceilLog2(used)) >= used) return false;
+-        if (v.type == 0 && b.read(1)) for (uint32_t i = 0; i < l1; ++i) if (b.read(ceilLog2(used)) >= used) return false;
+-      }
+-      if (v.type == 0) b.read(1); if (c.p.cabac) b.read(1);
+-      if (temporalMvp) { const bool fromL0 = v.type != 0 || b.read(1); const uint32_t count = fromL0 ? l0 : l1; if (count > 1) b.ue(count - 1); }
+-      if (((v.type == 1 && c.p.weighted) || (v.type == 0 && c.p.weightedBi)) && !weights(b, l0, l1, v.type == 0)) return false;
+-      b.ue(4);
+-    }
+-    const int32_t qp = 26 + c.p.qp + b.se(-128, 127);
+-    if (qp < -6 * int32_t(c.s.depth - 8) || qp > 51) return false;
+-    if (c.p.chromaQp) { const int32_t cb = b.se(-12, 12) + c.p.cbQp, cr = b.se(-12, 12) + c.p.crQp; if (cb < -12 || cb > 12 || cr < -12 || cr > 12) return false; }
+-    bool disabled = c.p.deblockDisabled;
+-    if (c.p.deblockOverride && b.read(1)) { disabled = b.read(1); if (!disabled) { b.se(-6, 6); b.se(-6, 6); } }
+-    if (c.p.loopAcross && (saoY || saoC || !disabled)) b.read(1);
+-  }
+-  uint64_t entryExtent = 0;
+-  if (c.p.tiles || c.p.wpp) {
+-    const uint32_t entries = b.ue(c.s.ctbs() - 1); if (!b.good || entries > 8192) return false;
+-    if (entries) {
+-      const uint32_t bits = b.ue(31) + 1;
+-      for (uint32_t i = 0; i < entries; ++i) { entryExtent += uint64_t(b.read(bits)) + 1; if (entryExtent > n) return false; }
+-    }
+-  }
+-  if (c.p.headerExtension) { const uint32_t bytes = b.ue(256); if (!b.good) return false; for (uint32_t i = 0; i < bytes; ++i) b.read(8); }
+-  // Slice data stays opaque to the host, but a truncated header or empty CABAC
+-  // payload is never admitted. The firmware validates coding-tree syntax.
+-  return b.align() && b.byte < b.n && entryExtent < b.n - b.byte;
+-}
+-inline bool sei(const uint8_t *p, uint32_t n) {
+-  Bits b{p + 2, n - 2};
+-  while (b.good && b.byte < b.n) {
+-    Bits tail = b; if (tail.end()) return true;
+-    uint32_t type = 0, size = 0, value;
+-    do { value = b.read(8); if (type > MaxAu - value) return false; type += value; } while (b.good && value == 255);
+-    do { value = b.read(8); if (size > MaxAu - value) return false; size += value; } while (b.good && value == 255);
+-    if (!b.good || size > b.n - b.byte) return false;
+-    for (uint32_t i = 0; i < size; ++i) b.read(8);
+-  }
++// Check for an unescaped 4-byte Annex-B start code inside a length-prefixed NALU.
++inline bool hasStartCode4(const uint8_t *p, uint32_t n) {
++  for (uint32_t i = 0; i + 4 <= n; ++i)
++    if (!p[i] && !p[i + 1] && !p[i + 2] && p[i + 3] == 1) return true;
+   return false;
+ }
++// Validate HVCC/Annex-B framing and NALU headers; pass in-band parameter sets
++// and non-VCL NALUs straight through to the stateful VPU firmware.
+ inline bool walk(const uint8_t *p, uint32_t n, const Config &c, bool annexB, Picture *picture) {
+-  if (!p || !c.valid() || n < 7 || n > MaxAu || (!annexB && n > MaxAu - c.parameterBytes())) return false;
+-  uint32_t at = 0, count = 0, previous = 0; bool have = false, terminal = false; Picture first;
++  if (!p || !c.valid() || n < 6 || n > MaxAu) return false;
++  uint32_t at = 0; bool have = false; Picture first;
+   while (at != n) {
+-    if (n - at < 7 || ++count > (annexB ? 67u : 64u)) return false;
++    if (n - at < 6) return false;
+     uint32_t length;
+     if (annexB) {
+       if (p[at] || p[at + 1] || p[at + 2] || p[at + 3] != 1) return false;
+@@ -469,26 +376,14 @@
+       if (end + 4 > n) end = n; length = end - begin;
+     } else length = uint32_t(p[at]) << 24 | uint32_t(p[at + 1]) << 16 | uint32_t(p[at + 2]) << 8 | p[at + 3];
+     at += 4; Nal h;
+-    if (length > n - at || !ebsp(p + at, length) || !header(p + at, length, h) || h.temporalId >= c.s.subLayers) return false;
++    if (length > n - at || !header(p + at, length, h) || (!annexB && hasStartCode4(p + at, length))) return false;
+     if (h.type <= 31) {
+-      Picture current; if (terminal || !slice(p + at, length, c, current)) return false;
+-      if (!have) { if (!current.first || current.dependent) return false; first = current; have = true; }
+-      else if (current.first || !first.same(current) || current.address <= previous) return false;
+-      previous = current.address;
+-    } else if (h.type >= 32 && h.type <= 34) {
+-      const uint8_t *expected = h.type == 32 ? c.vps : h.type == 33 ? c.sps : c.pps;
+-      const uint32_t bytes = h.type == 32 ? c.vpsBytes : h.type == 33 ? c.spsBytes : c.ppsBytes;
+-      if (have || length != bytes || memcmp(p + at, expected, bytes)) return false;
+-    } else if (h.type == 35) {
+-      if (have) return false; Bits b{p + at + 2, length - 2}; if (b.read(3) > 2 || !b.end()) return false;
+-    } else if (h.type == 39 || h.type == 40) {
+-      if ((h.type == 39 && have) || (h.type == 40 && !have) || !sei(p + at, length)) return false;
+-    } else if (h.type == 36 || h.type == 37) {
+-      if (!have || length != 3 || p[at + 2] != 0x80) return false; terminal = true;
+-    } else if (h.type == 38) {
+-      Bits b{p + at + 2, length - 2}; while (b.good && b.byte + 1 < b.n) if (b.read(8) != 255) return false;
+-      if (!b.end()) return false;
+-    } else return false;
++      if (!((h.type <= 9) || (h.type >= 16 && h.type <= 21))) return false;
++      if (!have) {
++        first = Picture{h.type == 19 || h.type == 20, h.type >= 16 || (h.type & 1), h.type, h.temporalId};
++        have = true;
++      }
++    }
+     at += length;
+   }
+   if (have && picture) *picture = first;
+--- a/package/PianoVideo/vt/PianoVideoNative.h
++++ b/package/PianoVideo/vt/PianoVideoNative.h
+@@ -1,6 +1,6 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+ // Copyright (c) 2026 Leo Zhang.
+-// Private kernel boundary, not a user ABI. The descriptor and WC view name the
++// Private kernel boundary, not a user ABI. The descriptor and cacheable view name the
+ // same V4 arena ledger entry; neither the CPU pointer nor the IOVA is a PA.
+ #pragma once
+ #include <stdint.h>
+@@ -15,7 +15,7 @@
+ };
+ struct Frame {
+   IOMemoryDescriptor *memory = nullptr; // retained until frameRelease
+-  const volatile uint8_t *cpu = nullptr; // borrowed WC mapping, valid until release
++  const volatile uint8_t *cpu = nullptr; // borrowed cacheable view, valid until release
+   uint32_t length = 0, iova = 0;
+   uint64_t token = 0;
+   uint32_t index = ~0u;
+@@ -30,7 +30,7 @@
+ // Metadata-only control path, before a successful VT StartSession reply. Opens
+ // HFI and starts input, with no AU or output. Close also handles zero input.
+ int piano_video_native_prepare(uint32_t session, const pianovideo::codec::Config *format);
+-// Worker-only. First submit requires an IDR and completes PSC/output setup;
++// Worker-only. First submit completes PSC/output setup;
+ // subsequent submissions return 1 for input back-pressure, without mutation.
+ int piano_video_native_submit(uint32_t session, const uint8_t *bytes, uint32_t size, uint64_t token,
+                               const pianovideo::codec::Config *format);
+--- a/package/PianoVideo/vt/PianoVideoVTContract.h
++++ b/package/PianoVideo/vt/PianoVideoVTContract.h
+@@ -134,9 +134,9 @@
+       if (key.size!=2) return false;
+       match=(uint32_t(key.body[0])|(uint32_t(key.body[1])<<8))==index;
+     } else if (key.type==vtwire::cc("strk")) {
+-      char text[128];if(!vtwire::plistString(key.body,key.size,text,sizeof text))return false;
+-      match=!strcmp(text,name);
+-    } else return false;
++      char text[128];
++      if(vtwire::plistString(key.body,key.size,text,sizeof text))match=!strcmp(text,name);
++    }
+     if (match) { if(present)*present=true;if(found)return false;found=true;out=value; }
+   }
+   return found;
+@@ -192,12 +192,10 @@
+   if (cfg) {
+     if (!vtwire::param(m,n,vtwire::cc(",frm"),p) || p.type != vtwire::cc("=s64") || p.size != 8) { r.transportReject = true; return false; }
+     r.decision = "decode-flags";
+-    if (!vtwire::param(m,n,vtwire::cc(",dfl"),p) || p.type != vtwire::cc("=u32") || p.size != 4) { r.transportReject = true; return false; }
+-    r.flags = vtwire::be32(p.value);
+-    // selector3 only enqueues; a separate worker owns synchronous completion.
+-    if (r.flags & ~15u) { r.transportReject = true; return false; }
+-    r.decision = "unsupported-frame-options";
+-    if (vtwire::param(m,n,vtwire::cc(",fop"),p)) { r.transportReject = true; return false; }
++    if (vtwire::param(m,n,vtwire::cc(",dfl"),p)) {
++      if ((p.type != vtwire::cc("=u32") && p.type != vtwire::cc("=s32")) || p.size != 4) { r.transportReject = true; return false; }
++      r.flags = vtwire::be32(p.value);
++    }
+   }
+   r.decision = "sample-parameter";
+   if (!vtwire::param(m,n,vtwire::cc(",sbf"),p)) return false;
+@@ -206,31 +204,32 @@
+   r.decision = "sbuf-layout";
+   if (!unique(p.value,p.size,vtwire::cc("sbuf"),sbuf)) return false;
+   r.decision = "sdat-layout";
+-  if (!unique(sbuf.body,sbuf.size,vtwire::cc("sdat"),sdat)) return false;
++  if (!unique(sbuf.body,sbuf.size,vtwire::cc("sdat"),sdat) || !sdat.size) return false;
+   r.data = sdat.body; r.bytes = sdat.size; r.decision = "sample-not-qualified";
+   if (cfg) {
+-    r.decision = "sample-metadata";
+-    vtwire::Atom number, sizes, timing, outputPts, protectedAtom;
++    vtwire::Atom atom;
+     auto le32 = [](const uint8_t *q) { uint32_t v; memcpy(&v,q,4); return v; };
+-    // Payloads here are memory blocks in the target serializer, unlike BE atoms
+-    // and PV scalar parameters (decoded 27.3 AppendNumSamples/SizeArray).
+-    if (!unique(sbuf.body,sbuf.size,vtwire::cc("nsmp"),number) || number.size != 4 || le32(number.body) != 1 ||
+-        !unique(sbuf.body,sbuf.size,vtwire::cc("ssiz"),sizes) || sizes.size != 4 || le32(sizes.body) != r.bytes ||
+-        !unique(sbuf.body,sbuf.size,vtwire::cc("stia"),timing) || timing.size != 72) return false;
+-    auto finiteTime = [&](const uint8_t *q, bool required) {
+-      const uint32_t scale = le32(q+8), flags = le32(q+12);
+-      if (!required && flags == 0) return true; // explicitly invalid DTS is legal
+-      return (flags & 1) && !(flags & ~3u) && scale && scale <= 0x7fffffffu;
+-    };
+-    if (!finiteTime(timing.body,false) || !finiteTime(timing.body+24,true) || !finiteTime(timing.body+48,false)) return false;
+-    if (vtwire::find(sbuf.body,sbuf.size,vtwire::cc("opts"),outputPts) &&
+-        (!unique(sbuf.body,sbuf.size,vtwire::cc("opts"),outputPts) || outputPts.size != 24 || !finiteTime(outputPts.body,true))) return false;
+-    if (vtwire::find(sbuf.body,sbuf.size,vtwire::cc("crpt"),protectedAtom) ||
+-        vtwire::find(sbuf.body,sbuf.size,vtwire::cc("kdcr"),protectedAtom)) return false;
++    // Unused sample metadata (timing, attachments, frame options) is ignored;
++    // reject only inputs the decoder cannot process.
++    r.decision = "sample-count";
++    if (vtwire::find(sbuf.body,sbuf.size,vtwire::cc("nsmp"),atom) &&
++        (!unique(sbuf.body,sbuf.size,vtwire::cc("nsmp"),atom) || atom.size != 4 || le32(atom.body) != 1)) return false;
++    r.decision = "sample-size";
++    if (vtwire::find(sbuf.body,sbuf.size,vtwire::cc("ssiz"),atom)) {
++      if (!unique(sbuf.body,sbuf.size,vtwire::cc("ssiz"),atom)) return false;
++      if (atom.size) {
++        if (atom.size != 4) return false;
++        const uint32_t declared = le32(atom.body);
++        if (!declared || declared > r.bytes) return false;
++        r.bytes = declared;
++      }
++    }
++    r.decision = "protected-sample";
++    if (vtwire::find(sbuf.body,sbuf.size,vtwire::cc("crpt"),atom) ||
++        vtwire::find(sbuf.body,sbuf.size,vtwire::cc("kdcr"),atom)) return false;
+     r.decision = "sample-format-change";
+-    vtwire::Atom fdsc;
+-    if (vtwire::find(sbuf.body,sbuf.size,vtwire::cc("fdsc"),fdsc) &&
+-        (!unique(sbuf.body,sbuf.size,vtwire::cc("fdsc"),fdsc) || !sampleFormat(fdsc,*cfg)))return false;
++    if (vtwire::find(sbuf.body,sbuf.size,vtwire::cc("fdsc"),atom) &&
++        (!unique(sbuf.body,sbuf.size,vtwire::cc("fdsc"),atom) || !sampleFormat(atom,*cfg))) return false;
+     r.decision = "sample-not-qualified";
+     if (!codec::accessUnit(r.data,r.bytes,*cfg,&r.picture)) return false;
+   } else if (!sample(r.data,r.bytes)) return false;
 --- a/package/PianoVideo/vt/PianoVideoVTHost.cpp
 +++ b/package/PianoVideo/vt/PianoVideoVTHost.cpp
-@@ -24,8 +24,6 @@
+@@ -12,7 +12,6 @@
+ #include <IOKit/IOMemoryDescriptor.h>
+ #include <kern/thread.h>
+ #include <kern/clock.h>
+-#include <libkern/crypto/sha2.h>
+ #include "PianoVideoVTWire.h"
+ #include "PianoVideoVTContract.h"
+ #include "PianoVideoVTSurface.h"
+@@ -24,8 +23,6 @@
  volatile uint32_t droidvm_vthost_sessions, droidvm_vthost_frames_in, droidvm_vthost_frames_out, droidvm_vthost_errors;
  volatile uint32_t droidvm_vthost_error_stage, droidvm_vthost_replies, droidvm_vthost_unknown, droidvm_vthost_last_unknown;
  volatile int32_t droidvm_vthost_error_value;
@@ -925,7 +1861,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
  }
  namespace {
  constexpr int kBadData = -12909, kUnsupported = -12910, kBadState = -12903, kDecodeError = -12911, kNoMemory = -12904;
-@@ -50,8 +48,7 @@
+@@ -50,8 +47,7 @@
    int replyError=0;
    uint8_t replyUuid[16]={};
    IOUserClient *surfaces=nullptr;
@@ -935,7 +1871,27 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
    unsigned surfaceOpens=0,surfaceCloses=0,maps=0;
    pianovideo::vtsurface::Lease surfaceLease;
    uint32_t writeSurfaceID=0;
-@@ -125,104 +122,24 @@
+@@ -85,13 +81,10 @@
+ }
+ bool status(Client *c, const Header &h, int error) {
+   uint8_t b[128]; Writer w(b,sizeof b);w.header(h.type,FlagReply,h.uuid,h.request);w.s32(cc(",err"),error);
+-  IOLog("PianoVideoVT V5a: reply %c%c%c%c request %llu status %d\n",int(h.type>>24),int((h.type>>16)&255),int((h.type>>8)&255),int(h.type&255),h.request,error);
++  if (error || h.type == cc("dsta") || h.type == cc("dinv"))
++    IOLog("PianoVideoVT V5a: reply %c%c%c%c request %llu status %d\n",int(h.type>>24),int((h.type>>16)&255),int((h.type>>8)&255),int(h.type&255),h.request,error);
+   return send(c,w,b);
+ }
+-void hash(const uint8_t *b, uint32_t n, char out[65]) {
+-  SHA256_CTX ctx;SHA256_Init(&ctx);SHA256_Update(&ctx,b,n);uint8_t digest[32];SHA256_Final(digest,&ctx);
+-  const char hex[]="0123456789abcdef";for(unsigned i=0;i<32;++i){out[2*i]=hex[digest[i]>>4];out[2*i+1]=hex[digest[i]&15];}out[64]=0;
+-}
+ IOService *surfaceRoot() {
+   OSDictionary *matching=IOService::nameMatching("IOSurfaceRoot");
+   IOService *root=matching?IOService::waitForMatchingService(matching,1000000000ULL):nullptr;
+@@ -121,108 +114,22 @@
+   const IOReturn rc=surfaceWriteMethod(s,pianovideo::vtsurface::WriteUnlock,id,&seed,bytes);
+   // A successful operation released the lock even if its output is malformed.
+   if(!rc)s->writeSurfaceID=0;
+-  IOLog("PianoVideoVT V9i: write-unlock token %llu id %u status %08x bytes %u seed %u\n",s->frame.token,id,rc,bytes,seed);
    if(rc||bytes!=sizeof seed){failure(s,82,rc?int(rc):kBadData);return false;}
    return true;
  }
@@ -962,18 +1918,13 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
 -  IOUserClient2022 *c=OSDynamicCast(IOUserClient2022,u);
 -  const IOReturn rc=c?c->externalMethod(selector,reinterpret_cast<IOExternalMethodArgumentsOpaque *>(&a)):u->callExternalMethod(selector,&a);
 -  if(bytes)*bytes=uint32_t(a.structureOutputSize);return rc;
-+static bool pianoVtKernelSurface(){
-+  static int enabled=-1;
-+  if(enabled<0){uint32_t v=3;PE_parse_boot_argn("piano-video-vt-borrow",&v,sizeof v);enabled=v!=0;}
-+  return enabled!=0;
- }
+-}
 -static void b1Record(const char *line);
 -static void diagRecord(const char *line){   // separate keys: the 8-slot B1 ring overwrote the diagnostic in qualvtg6
-+static void diagRecord(const char *line){
-   static unsigned seq=0;if(seq>=24)return;OSDictionary *m=IOService::nameMatching("AppleVideoToolboxParavirtualizationDriver");
-   IOService *pv=m?IOService::copyMatchingService(m):nullptr;OSSafeReleaseNULL(m);if(!pv)return;
-   char key[40];snprintf(key,sizeof key,"piano-video-vt-diag-%02u",seq++);pv->setProperty(key,line);pv->release();
- }
+-  static unsigned seq=0;if(seq>=24)return;OSDictionary *m=IOService::nameMatching("AppleVideoToolboxParavirtualizationDriver");
+-  IOService *pv=m?IOService::copyMatchingService(m):nullptr;OSSafeReleaseNULL(m);if(!pv)return;
+-  char key[40];snprintf(key,sizeof key,"piano-video-vt-diag-%02u",seq++);pv->setProperty(key,line);pv->release();
+-}
 -static void diagOwner(IOUserClient *mine,uint32_t id){
 -  static bool done=false;if(done||pianoVtBorrowMode()!=2)return;done=true;
 -  IOService *root=surfaceRoot();if(!root)return;constexpr uint32_t bytes=0xc68;uint8_t *buf=static_cast<uint8_t *>(IOMallocZero(bytes));
@@ -1038,6 +1989,11 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
 -// straight from IOSurfaceRoot's table when every lookup path refuses it (qualvtg4-9: no client of any of 507 tasks is admitted by
 -// find_surface). Field offsets of the pinned 27.3 IOSurface.kext (KC kc273-mac17j, ~/scratch/iosurface-re disassembly):
 -//   IOSurfaceRoot: +0xd0 IOSurface ** table, +0xd8 uint32 count, +0x140 IOLock * (lookupSurface takes it around find_surface)
++static bool pianoVtKernelSurface(){
++  static int enabled=-1;
++  if(enabled<0){uint32_t v=3;PE_parse_boot_argn("piano-video-vt-borrow",&v,sizeof v);enabled=v!=0;}
++  return enabled!=0;
++}
 +// When a sandboxed client's non-global IOSurface refuses by-ID lookup through a
 +// separate IOSurfaceRoot client (kIOReturnNotPermitted), take the IOSurface
 +// object directly from IOSurfaceRoot's table and validate its fields before
@@ -1051,7 +2007,17 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
  static OSObject *kernelSurfaceFor(uint32_t id,contract::Surface &v){
    IOService *root=surfaceRoot();if(!root)return nullptr;
    const uint8_t *r=reinterpret_cast<const uint8_t *>(root);OSObject *found=nullptr;
-@@ -260,33 +177,7 @@
+@@ -241,9 +148,6 @@
+   if(pl&&v.planes==2)for(unsigned i=0;i<2;++i){const uint8_t *q=pl+56*i;
+     v.plane[i]={*reinterpret_cast<const uint64_t *>(q),*reinterpret_cast<const uint64_t *>(q+8),*reinterpret_cast<const uint64_t *>(q+0x18),
+                 *reinterpret_cast<const uint64_t *>(q+0x20),0};}
+-  char line[200];snprintf(line,sizeof line,"kernel surface id %u format %08x planes %u alloc %llu+%llu p0 %llux%llu off %llu bpr %llu p1 off %llu bpr %llu",id,v.format,v.planes,
+-    *reinterpret_cast<const uint64_t *>(b+0x88),v.size,v.plane[0].width,v.plane[0].height,v.plane[0].offset,v.plane[0].stride,v.plane[1].offset,v.plane[1].stride);
+-  IOLog("PianoVideoVT B3: %s\n",line);diagRecord(line);
+   return found;
+ }
+ bool lookupSurface(Session *s,uint32_t id,contract::Surface &v) {
+@@ -260,44 +164,16 @@
    uint8_t *result=static_cast<uint8_t *>(IOMallocZero(bytes));if(!result){failure(s,41,kNoMemory);return false;}
    uint32_t resultBytes=bytes;
    IOReturn rc=surfaceMethod(s,4,id,result,&resultBytes);
@@ -1086,7 +2052,64 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
      OSSafeReleaseNULL(s->kernelSurface);contract::Surface k;s->kernelSurface=kernelSurfaceFor(id,k);
      const bool kok=s->kernelSurface&&contract::surface(k,s->config.s.width,s->config.s.height,s->config.pixelFormat());
      if(!kok){OSSafeReleaseNULL(s->kernelSurface);}
-@@ -390,7 +281,7 @@
+-    if(kok){v=k;IOFree(result,bytes);IOLog("PianoVideoVT B3: lookup id %u through the kernel surface object (no lease)\n",id);return true;}
++    if(kok){v=k;IOFree(result,bytes);return true;}
+   }
+   // A successful method owns both references, even if layout validation fails.
+   if(!rc){s->surfaceLease.acquire(id);++s->surfaceLookups;}
+   bool ok=!rc && resultBytes==bytes;
+   if(ok)ok=contract::surfaceResult(result,bytes,id,v,s->config.s.width,s->config.s.height,s->config.pixelFormat());
+-  IOLog("PianoVideoVT V5a: surface lookup id %u status %08x result-bytes %u format %08x planes %u valid %u\n",id,rc,resultBytes,v.format,v.planes,unsigned(ok));
+-  IOLog("PianoVideoVT V6p: lookup token %llu request %llu id %u status %08x held %u\n",s->frame.token,s->guest.request,id,rc,unsigned(s->surfaceLease.held()));
+   IOFree(result,bytes);if(!ok)failure(s,42,rc?int(rc):kBadData);return ok;
+ }
+ bool copyFrameKernel(Session *s,const Frame &f,const contract::Surface &v){
+@@ -320,7 +196,6 @@
+     ok=dst&&map->getLength()>=v.size&&pianovideo::vtsurface::copyAndPublish(f.layout,f.length,const_cast<const uint8_t *>(f.cpu),v,dst,publisher);
+     OSSafeReleaseNULL(map);md->complete();
+   }
+-  {char line[120];snprintf(line,sizeof line,"kernel copy token %llu id %u %s",f.token,v.id,ok?"OK":"FAILED");IOLog("PianoVideoVT B3: %s\n",line);static unsigned n=0;if(n++<4)diagRecord(line);}
+   surf->release();
+   if(!ok)failure(s,91,kNoMemory);
+   return ok;
+@@ -336,9 +211,7 @@
+   if(!locked)s->writeSurfaceID=lookup.id;
+   contract::Surface v;
+   const bool valid=!locked && bytes==resultSize && contract::surfaceResult(result,bytes,lookup.id,v,f.layout.width,f.layout.height,f.layout.format);
+-  uint32_t seed=0;if(bytes==resultSize)memcpy(&seed,result+0x68,sizeof seed);
+   IOFree(result,resultSize);
+-  IOLog("PianoVideoVT V9i: write-lock token %llu id %u status %08x bytes %u valid %u seed %u\n",f.token,lookup.id,locked,bytes,unsigned(valid),seed);
+   if(!valid){failure(s,81,locked?int(locked):kBadData);unlockSurfaceWrite(s);return false;}
+   IOMemoryDescriptor *mem=IOMemoryDescriptor::withAddressRange(v.base,v.size,kIODirectionInOut,s->client->task);
+   const IOReturn prepared=mem?mem->prepare():kIOReturnNoMemory;
+@@ -360,12 +233,7 @@
+   const IOReturn completed=mem->complete();mem->release();--s->maps;
+   if(completed){failure(s,83,int(completed));ok=false;}
+   const bool unlocked=unlockSurfaceWrite(s);ok=ok&&unlocked;
+-  if(ok){
+-    const auto &l=f.layout;
+-    IOLog("PianoVideoVT V9i: published token %llu IOSurface %u format %08x depth %u clean-to-PoC 1 unlocked 1 before-Demt 1\n",f.token,v.id,l.format,l.bitdepth);
+-    if(l.codec==cc("avc1"))IOLog("PianoVideoVT V8: copy success token %llu active %ux%u bytes %u stride %u scanlines %u uv-offset %u IOSurface %u\n",f.token,l.width,l.height,l.width*l.height*3/2,l.stride,l.scanlines,l.uvOffset,v.id);
+-    else IOLog("PianoVideoVT V9: copy success token %llu active %ux%u bytes %u stride %u scanlines %u uv-offset %u IOSurface %u format %08x depth %u\n",f.token,l.width,l.height,l.width*l.height*3/2*(l.bitdepth==10?2:1),l.stride,l.scanlines,l.uvOffset,v.id,l.format,l.bitdepth);
+-  }else failure(s,62,kNoMemory);
++  if(!ok)failure(s,62,kNoMemory);
+   return ok;
+ }
+ uint64_t nowMs(){uint64_t t;clock_get_uptime(&t);uint64_t ns;absolutetime_to_nanoseconds(t,&ns);return ns/1000000;}
+@@ -378,19 +246,15 @@
+     int call(uint32_t selector,uint32_t id){
+       const IOReturn rc=surfaceMethod(s,selector,id);
+       if(!rc){if(selector==pianovideo::vtsurface::Invalidate)++s->surfaceInvalidates;else ++s->surfaceReleases;}
+-      IOLog("PianoVideoVT V6p: surface dispose token %llu id %u selector %u status %08x maps %u\n",s->frame.token,id,selector,rc,s->maps);
+       if(rc)failure(s,selector==pianovideo::vtsurface::Invalidate?43:44,int(rc));
+       return int(rc);
+     }
+   } methods{s};
+-  const bool ok=s->surfaceLease.dispose(methods);
+-  IOLog("PianoVideoVT V6p: surface balance lookup %u invalidate %u release %u held %u maps %u\n",
+-    s->surfaceLookups,s->surfaceInvalidates,s->surfaceReleases,unsigned(s->surfaceLease.held()),s->maps);
+-  return ok;
++  return s->surfaceLease.dispose(methods);
  }
  void closeSurface(Session *s){
    OSSafeReleaseNULL(s->kernelSurface);
@@ -1095,6 +2118,159 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
      ++s->surfaceCloses;s->surfaceLease.closed();s->writeSurfaceID=0;}
  }
  bool request(Session *s,Writer &w,const uint8_t *b,uint64_t id,uint32_t type){
+@@ -408,9 +272,7 @@
+   if(!id)return false;
+   uint8_t b[128];Writer w(b,sizeof b);w.header(cc("dfrm"),FlagReply,s->uuid,id);
+   w.s32(cc(",err"),success?0:(error?error:kDecodeError));w.u32(cc(",inf"),0);
+-  const bool sent=send(s->client,w,b);
+-  IOLog("PianoVideoVT V9: sync reply token %llu request %llu status %d after-Demt-ACK %u sent %u\n",f.token,id,success?0:(error?error:kDecodeError),unsigned(f.completion.acknowledged),unsigned(sent));
+-  return sent;
++  return send(s->client,w,b);
+ }
+ void emitFrame(Session *s,int error,const uint8_t *uuid=nullptr){
+   IOLockLock(s->lock);auto *record=s->currentAccepted?s->frames.find(s->currentToken):nullptr;
+@@ -424,7 +286,6 @@
+   s->currentError=error;s->currentImage=uuid&&!error;
+   const bool sent=request(s,w,b,id,cc("Demt"));
+   IOLockLock(s->lock);s->currentEmitted=sent;if(s->currentAccepted){auto *f=s->frames.find(s->currentToken);if(f){f->completion.sent(sent);if(sent||f->completion.synchronous)f->phase=pianovideo::stream::Phase::Emitted;}}IOLockUnlock(s->lock);
+-  IOLog("PianoVideoVT V6: Demt session %u token %llu status %d image %u completed-once 1\n",s->native,s->currentToken,error,unsigned(uuid!=nullptr));
+ }
+ void settleCurrent(Session *s){
+   IOLockLock(s->lock);
+@@ -451,8 +312,6 @@
+     if(!deferred)f.phase=pianovideo::stream::Phase::Emitted;
+     s->stopping=true;
+   }
+-  IOLog("PianoVideoVT V7e: admission reply token %llu request %llu sent %u published %u live %u pending %u\n",
+-    f.token,id,unsigned(sent),unsigned(sent&&!s->stopping),s->frames.published(),s->frames.pending);
+   return sent;
+ }
+ void worker(void *arg,wait_result_t){
+@@ -488,23 +347,17 @@
+     if(timedOut){failure(s,30,kDecodeError);break;}
+     if(stage&&replied){
+       if(stage==cc("Dbuf")){
+-        const uint64_t lookupStart=nowMs();
+         contract::Surface v;bool ok=!replyError&&hasSurface&&lookupSurface(s,surfaceID,v);
+-        const uint64_t lookupEnd=nowMs();
+         IOLockLock(s->lock);const bool cancelled=s->stopping;IOLockUnlock(s->lock);
+         ok=ok&&!cancelled&&copyFrame(s,s->frame,v);
+-        const uint64_t copyEnd=nowMs();
+         // Unmap first, then drop this lookup's references. Keep the session's
+         // client alive: stop() revokes creator authorization for the whole task.
+         const bool disposed=releaseSurface(s);ok=ok&&disposed;
+-        IOLog("PianoVideoVT V6: copy timing token %llu lookup-ms %llu map-copy-unmap-ms %llu close-ms %llu surface-open %u surface-close %u maps %u\n",s->frame.token,
+-          lookupEnd-lookupStart,copyEnd-lookupEnd,nowMs()-copyEnd,s->surfaceOpens,s->surfaceCloses,s->maps);
+         const int released=piano_video_native_frame_release(s->native,&s->frame);
+         if(released){failure(s,74,released);break;}
+         if(cancelled)break;
+         emitFrame(s,ok?0:kDecodeError,hasSurface?uuid:nullptr);
+       }else{
+-        IOLog("PianoVideoVT V6: Demt ACK token %llu wait-ms %llu\n",s->currentToken,nowMs()-(s->guest.deadline-2000));
+         if(replyError){failure(s,31,replyError);break;}
+         if(s->currentAccepted&&s->currentImage)droidvm_vthost_frames_out=droidvm_vthost_frames_out+1;
+         IOLockLock(s->lock);auto *completed=s->currentAccepted?s->frames.find(s->currentToken):nullptr;
+@@ -529,7 +382,6 @@
+         if(!valid){failure(s,75,kBadData);break;}
+         s->current=true;s->currentAccepted=true;s->currentToken=s->frame.token;
+         if((flags&2)||s->frame.noOutput){
+-          IOLog("PianoVideoVT V9: no-output token %llu do-not-output %u firmware-NOSHOW %u codec %08x\n",s->currentToken,unsigned((flags&2)!=0),unsigned(s->frame.noOutput),s->config.format());
+           const int released=piano_video_native_frame_release(s->native,&s->frame);
+           if(released){failure(s,74,released);break;}emitFrame(s,0);
+         }else{
+@@ -562,7 +414,6 @@
+       const bool answered=done&&!s->stopping&&!s->invalidating&&!s->firstError;
+       if(answered){s->finishWanted=false;status(s->client,h,0);}
+       IOLockUnlock(s->lock);
+-      if(answered)IOLog("PianoVideoVT V7e: finish barrier session %u pending0 guest0 preserve-reference 1 hardware-drain 0\n",s->native);
+     }
+     IOSleep(1);
+   }
+@@ -666,21 +517,17 @@
+   // Reserve under the session lock before allocating. Even a rejected ninth
+   // request cannot transiently allocate a ninth MiB of SW AU storage.
+   uint8_t *input=static_cast<uint8_t *>(IOMalloc(contract::kMaxAuBytes));
+-  if(!input){IOLockUnlock(s->lock);return kNoMemory;}
++  if(!input){IOLockUnlock(s->lock);r.decision="no-memory";return kNoMemory;}
+   const bool first=s->frames.accepted==0;
+-  if(first&&!r.picture.idr){IOLockUnlock(s->lock);IOFree(input,contract::kMaxAuBytes);r.decision="first-picture-not-IDR";return kBadData;}
+   const uint32_t normalized=contract::normalize(r.data,r.bytes,input,contract::kMaxAuBytes,s->config,first);
+-  if(!normalized){IOLockUnlock(s->lock);IOFree(input,contract::kMaxAuBytes);return kBadData;}
++  if(!normalized){IOLockUnlock(s->lock);IOFree(input,contract::kMaxAuBytes);r.decision="normalize-failed";return kBadData;}
+   auto *record=s->frames.accept(uint64_t(r.token),r.flags,false);
+   if(!record){IOLockUnlock(s->lock);IOFree(input,contract::kMaxAuBytes);r.decision="credit-or-duplicate";return kBadState;}
+   record->completion.begin(r.flags,request,nowMs());
+   const unsigned index=unsigned(record-s->frames.frames);s->inputs[index]={input,normalized};
+-  const unsigned pending=s->frames.pending;
+-  char digest[65];hash(input,normalized,digest);
+   // Successful admission returns with the session lock held through reply
+   // enqueue/publication. Error paths unlock themselves. This also prevents an
+   // unrelated worker failure from settling an unpublished frame too early.
+-  IOLog("PianoVideoVT V6: accepted session %u token %llu flags %u normalized-bytes %u SHA256 %s pending %u SW-cap 8388608\n",s->native,uint64_t(r.token),r.flags,normalized,digest,pending);
+   droidvm_vthost_frames_in=droidvm_vthost_frames_in+1;return 0;
+ }
+ void inventory(Client *c,const Header &h) {
+@@ -755,13 +602,11 @@
+     IOLockLock(s->lock);
+     if(s->guest.matches(h.request,h.type)&&!s->guest.expired(nowMs())&&!s->stopping){s->replyError=error;s->replyHasSurface=hasSurface;if(hasSurface){s->replySurfaceID=ids[0];memcpy(s->replyUuid,uuid.value,16);}s->guest.reply(h.request,h.type);}
+     IOLockUnlock(s->lock);
+-    IOLog("PianoVideoVT V5a: guest reply %c%c%c%c request %llu status %d surface %u\n",int(h.type>>24),int((h.type>>16)&255),int((h.type>>8)&255),int(h.type&255),h.request,error,unsigned(hasSurface));return 0;
++    return 0;
+   }
+   if(h.flags!=FlagRequest&&h.flags!=0){
+-    if(h.type==cc("dfrm")){
+-      IOLog("PianoVideoVT V5a: input rejected malformed-or-unsupported before-DMA 1\n");
+-      IOLog("PianoVideoVT V5c: dfrm request %llu flags %u decision unsupported-fragment-or-flags transport-error-emit 1 status %d\n",h.request,h.flags,kBadData);
+-    }
++    if(h.type==cc("dfrm"))
++      IOLog("PianoVideoVT: dfrm rejected pid %d request %llu flags %u decision message-flags status %d\n",c->pid,h.request,h.flags,kBadData);
+     return kBadData;
+   }
+   IOLockLock(c->lock);
+@@ -786,7 +631,10 @@
+       }
+     }
+   }else if(!owned){
+-    if(h.type==cc("dfrm")){IOLockUnlock(c->lock);return kBadState;} // guest transport-error path retires its frame
++    if(h.type==cc("dfrm")){
++      IOLog("PianoVideoVT: dfrm rejected pid %d request %llu decision unowned-session status %d\n",c->pid,h.request,kBadState);
++      IOLockUnlock(c->lock);return kBadState;
++    } // guest transport-error path retires its frame
+     const bool sent=(h.flags&FlagRequest)?status(c,h,kBadState):false;
+     if(h.type==cc("dcan"))IOLog("PianoVideoVT V5b: dcan request %llu pid %d decision uuid-session status %d can-absent 1 transport %u\n",h.request,c->pid,kBadState,unsigned(sent));
+   }
+@@ -806,21 +654,21 @@
+       contract::InputReport r;const int error=queue(s,m,n,h.request,r);
+       // A rejected request belongs to Apple's immediate error completion path.
+       // Returning an error and later sending Demt would complete it twice.
+-      if(error){IOLockUnlock(c->lock);return error;}
++      if(error){
++        IOLog("PianoVideoVT: dfrm rejected pid %d request %llu token %lld flags %u bytes %u decision %s status %d\n",
++          c->pid,h.request,(long long)r.token,r.flags,r.bytes,r.decision,error);
++        IOLockUnlock(c->lock);return error;
++      }
+       auto *f=s->frames.find(uint64_t(r.token));
+       const bool synchronous=!(r.flags&1);
+       const bool deferred=synchronous||!s->frames.replyReady()||s->frames.nextAdmission()!=f;
+       bool sent=false;
+-      if(synchronous){
+-        IOLog("PianoVideoVT V9: sync admitted token %llu request %llu worker-ready 1 selector-return 1 deadline-ms 8000\n",uint64_t(r.token),h.request);
+-      }else if(deferred){
+-        auto &in=s->inputs[unsigned(f-s->frames.frames)];in.reply=h.request;in.deadline=nowMs()+900;
+-        IOLog("PianoVideoVT V7e: admission held token %llu request %llu live %u pending %u deadline-ms 900 selector-return 1\n",
+-          uint64_t(r.token),h.request,s->frames.published(),s->frames.pending);
+-      }else sent=answerAdmission(s,*f,h.request);
++      if(!synchronous){
++        if(deferred){
++          auto &in=s->inputs[unsigned(f-s->frames.frames)];in.reply=h.request;in.deadline=nowMs()+900;
++        }else sent=answerAdmission(s,*f,h.request);
++      }
+       IOLockUnlock(s->lock);
+-      IOLog("PianoVideoVT V6: dfrm request %llu token %llu decision %s status %d reply-enqueued %u published %u\n",
+-        h.request,uint64_t(r.token),r.decision,error,unsigned(sent),unsigned(sent&&!s->stopping));
+       if(!deferred&&!sent){IOLockUnlock(c->lock);return kDecodeError;}
+       break;
+     }
 --- a/package/PianoVideo/vt/PianoVideoVTParavirt.cpp
 +++ b/package/PianoVideo/vt/PianoVideoVTParavirt.cpp
 @@ -87,21 +87,6 @@
@@ -1146,6 +2322,53 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
      setProperty("piano-video-owner-pid",uint64_t(ownerPid),32);
      setProperty("piano-video-owner-name",ownerName);
      lock = IOLockAlloc();
+@@ -255,7 +227,6 @@
+ // to the native frontend without waiting for any guest reply.
+ IOReturn AppleVideoToolboxParavirtualizationUserClient::message(uint64_t length, const uint64_t *surfaces, unsigned count,
+                                                                uint64_t *status) {
+-    IOLog("PianoVideoVT V5c: send-event pid %d bytes %llu capacity %llu surfaces %u decision received\n",ownerPid,length,capacity,count);
+     if (!send || length < HeaderBytes || length > capacity || length > MaxSendBytes) {
+         droidvm_vtpv_refused = droidvm_vtpv_refused + 1;
+         IOLog("PianoVideoVT V5c: send-event decision envelope-rejected status %08x\n",kIOReturnBadArgument);
+@@ -271,7 +242,6 @@
+         IOLog("PianoVideoVT V5c: send-event decision header-rejected status %08x\n",kIOReturnBadArgument);
+         IOFree(bytes, length); return kIOReturnBadArgument;
+     }
+-    IOLog("PianoVideoVT V5c: send-event type %08x flags %u request %llu bytes %llu decision snapshot\n",checked.type,checked.flags,checked.request,length);
+     if (!pianovideo::vtcontract::message(bytes, uint32_t(length))) {
+         IOLog("PianoVideoVT V5c: send-event request %llu decision atom-layout-rejected status %08x\n",checked.request,kIOReturnBadArgument);
+         IOFree(bytes, length); return kIOReturnBadArgument;
+@@ -294,11 +264,11 @@
+     memcpy(r.payload, bytes + HeaderBytes, length - HeaderBytes < sizeof r.payload ? length - HeaderBytes : sizeof r.payload);
+     captureMessage(bytes, uint32_t(length), 0);
+     droidvm_vtpv_messages = seq + 1;
+-    IOLog("PianoVideo: vt message %c%c%c%c received count %u\n", char(r.type >> 24), char(r.type >> 16), char(r.type >> 8), char(r.type), droidvm_vtpv_messages);
+     uint32_t ids[MaxSurfaces];
+     for (unsigned i = 0; i < r.surface_count; ++i) ids[i] = r.surfaces[i];
+     const int rc = host ? droidvm_vthost_message(host, bytes, uint32_t(length), ids, r.surface_count) : -1;
+-    IOLog("PianoVideoVT V5c: send-event request %llu flags %u decision %s status %d\n",checked.request,checked.flags,host?(rc?"host-transport-rejected":"host-dispatched"):"host-closed",rc);
++    if (!host || rc)
++        IOLog("PianoVideoVT V5c: send-event request %llu flags %u decision %s status %d\n",checked.request,checked.flags,host?"host-transport-rejected":"host-closed",rc);
+     IOFree(bytes, length);
+     *status = uint64_t(int64_t(rc));
+     if (rc) droidvm_vtpv_refused = droidvm_vtpv_refused + 1;
+@@ -312,8 +282,6 @@
+     IOLockLock(self->sendLock);
+     const bool sent = self->queue && self->queue->enqueue(const_cast<uint8_t *>(bytes), size);
+     IOLockUnlock(self->sendLock);
+-    vtwire::Header h;const bool valid=vtwire::header(bytes,size,h);
+-    IOLog("PianoVideoVT V5c: reply-queue type %08x flags %u request %llu bytes %u decision %s\n",valid?h.type:0,valid?h.flags:0,valid?h.request:0,size,sent?"enqueued":"dropped");
+     if (sent) droidvm_vtpv_sent = droidvm_vtpv_sent + 1;
+     else { droidvm_vtpv_dropped = droidvm_vtpv_dropped + 1; IOLog("PianoVideoVT V5a: transport DROP size %u\n", size); }
+     return sent;
+@@ -357,7 +325,6 @@
+         if (!result) a->scalarOutputCount = 1;
+         break;
+     case 4:
+-        IOLog("PianoVideoVT V5c: reply-queue event drained-ack status 0\n");
+         result = kIOReturnSuccess;
+         break;
+     }
 --- a/package/common/PianoFirmware.cpp
 +++ b/package/common/PianoFirmware.cpp
 @@ -26,7 +26,7 @@
