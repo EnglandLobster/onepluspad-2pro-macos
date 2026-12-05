@@ -386,9 +386,8 @@ kbd_gpio = 96
 carveout_base = 0x9c300000
 carveout_size = 0x800000
 firmware_name = "qcom/sm8750/erhai/vpu35_4v.mbn"
+# Size and SHA-256 live in pins/vendor-firmware.lock.toml under this path.
 firmware_path = "PianoVideo/vpu35_4v.mbn"
-firmware_size = 2417352
-firmware_sha256 = "4fbe0a9709449bbb714a20acad9503b5e4e8feff51e0b76988370d1e753f9c65"
 
 # ABL device tree, reserved-memory and ADSP compute-cb@3. The Linux mount
 # matrix describes bmi3x0. Light/proximity uses stk3b6x and magnetism mxg4300.

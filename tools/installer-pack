@@ -118,7 +118,7 @@ def main():
     p.add_argument('--installer-image', type=Path)
     p.add_argument('--root', type=Path, help='Complete raw root.img, including manifest')
     p.add_argument('--payload', type=Path, help='Matching persistent-data BOOT.BIN')
-    p.add_argument('--esp-files', type=Path, help="Additional ESP file tree shared by every tablet (UniXNU.efi, optional Ext4Dxe.efi, firmware)")
+    p.add_argument('--esp-files', type=Path, help="Additional ESP file tree shared by every tablet (EFI/UniXNU/UniXNU.efi and optional Ext4Dxe.efi)")
     p.add_argument('--stage0', type=Path, help='Stage 0 flat binary (stage0.bin)')
     p.add_argument('--uefi-esp', type=Path, help='ESP-loader v2 image carrying BootShim, erhai-esp.fd and splash DTB')
     p.add_argument('--data-size-mib', type=int, help='Logical seed size used to build BOOT.BIN')

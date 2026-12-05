@@ -418,7 +418,9 @@ def policy_version():
 
 def video_version():
     board = tomllib.loads((REPO / 'boards/erhai/board.toml').read_text())['video']
-    state = hashlib.sha256(json.dumps(board, sort_keys=True).encode())
+    pins = tomllib.loads((REPO / 'pins/vendor-firmware.lock.toml').read_text())['file']
+    fw_pin = next(entry for entry in pins if entry['path'] == board['firmware_path'])
+    state = hashlib.sha256(json.dumps([board, fw_pin], sort_keys=True).encode())
     state.update(audio_tools()['compiler_inputs']())
     video = REPO / 'drivers/soc/video'
     for path in (REPO / 'pins/video.lock.toml', video / 'erhai-video.patch', video / 'PianoVideo.json',
@@ -1629,7 +1631,7 @@ def main():
                         help='size Data to fill the macOS share of this install layout (desktop, volumes); bundle for it')
     parser.add_argument('--memory-map', type=Path, help='target ABL/DDR map from tools/erhai-memory.py')
     parser.add_argument('--serial', help='bundle: read a missing memory map from this tablet in bootloader fastboot')
-    parser.add_argument('--esp-files', type=Path, help='bundle: extra ESP file tree (video firmware, sensor pack)')
+    parser.add_argument('--esp-files', type=Path, help='bundle: extra shared ESP file tree')
     parser.add_argument('--dry-run', action='store_true', help='bundle: print the steps without running them')
     args = parser.parse_args()
     if args.persistent_data and (args.target not in ('boot', 'desktop', 'collection', 'wifi', 'rotate') or

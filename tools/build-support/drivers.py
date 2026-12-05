@@ -446,19 +446,18 @@ def video_driver():
     with stage_dir('video') as root:
         archive = root / 'video.tar'
         run('git', '-C', '/build/video-source', 'archive', '--output', archive, pin['commit'],
-            'package/PianoVideo', 'package/include', 'package/common')
+            'package/PianoVideo', 'package/include')
         with tarfile.open(archive) as files:
             files.extractall(root, filter='data')
         run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', root,
             '-i', video / 'erhai-video.patch')
-        run(sys.executable, video / 'video-pin.py', PROJECT / 'boards/erhai/board.toml', root / 'ErhaiVideoBoard.h')
+        run(sys.executable, video / 'video-pin.py', PROJECT / 'boards/erhai/board.toml',
+            PROJECT / 'pins/vendor-firmware.lock.toml', root / 'ErhaiVideoBoard.h')
         package = root / 'package'
         vpu = package / 'PianoVideo'
-        common = package / 'common'
-        sources = [vpu / name for name in ('PianoVideo.cpp', 'FatVolume.c', 'QcomMdt.c', 'Sm8750Scm.c',
+        sources = [vpu / name for name in ('PianoVideo.cpp', 'QcomMdt.c', 'Sm8750Scm.c',
                    'vt/PianoVideoVTParavirt.cpp', 'vt/PianoVideoVTHost.cpp')]
-        sources += [common / name for name in ('PianoFirmware.cpp', 'PianoFirmwareCore.c', 'PianoFirmwareZlib.c')]
-        compile_driver('PianoVideo', sources, [root, vpu, common, package / 'include', INCLUDE],
+        compile_driver('PianoVideo', sources, [root, vpu, package / 'include', INCLUDE],
                        ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'], descriptor=video / 'PianoVideo.json')
 
 
