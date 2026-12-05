@@ -28,6 +28,43 @@ MT_DRIVER = 'com.apple.driver.AppleTopCaseHIDEventDriver'
 MT_RULE = 'Magic Trackpad USB macOS Event Driver - TopCase - 613'
 COVER_RULE = 'Erhai cover multitouch'
 
+SANDBOX = 'com.apple.security.sandbox'
+SANDBOX_SYSCTLBYNAME = '_k27_sandbox_sysctlbyname'
+
+
+def _defined_kernel_symbols(kc, names):
+    old = kc.macho('com.apple.kernel')
+    return {value for name, kind, sect, desc, value in kc.symbols(old)
+            if name in names and (kind & 0x0e) == 0x0e and not (kind & 0xe0)}
+
+
+def _bundle_ranges(kc, bundle):
+    return [(s['va'], s['va'] + s['size']) for s in kc.macho(bundle)['segments']
+            if s['size'] and s['name'] != '__LINKEDIT']
+
+
+def _in_ranges(va, ranges):
+    return any(low <= va < high for low, high in ranges)
+
+
+def sandbox_sysctlbyname_slot(kc):
+    """Locate com.apple.security.sandbox's sole chained pointer to _sysctlbyname."""
+    targets = _defined_kernel_symbols(kc, {'_sysctlbyname', '_kernel_sysctlbyname'})
+    if not targets:
+        raise ValueError('com.apple.kernel does not define _sysctlbyname')
+    sandbox = _bundle_ranges(kc, SANDBOX)
+    sites = [site for site, value, target, *_ in kc.chained_sites()
+             if target in targets and _in_ranges(site, sandbox)]
+    if len(sites) != 1:
+        raise ValueError(f'{SANDBOX} has {len(sites)} pointers to _sysctlbyname, expected one')
+    print(f'Sandbox _sysctlbyname slot {sites[0]:#x} -> {SANDBOX_SYSCTLBYNAME}')
+    return sites[0]
+
+
+def extra_rebinds(path, fileset_kc):
+    kc = fileset_kc.Kernelcache(Path(path).read_bytes())
+    return [(sandbox_sysctlbyname_slot(kc), SANDBOX_SYSCTLBYNAME)]
+
 
 def cover_personality(entries):
     # Inherit parser and preference defaults from the pinned donor at build time.
@@ -166,6 +203,21 @@ def main():
             + repr(copyrights) + ")\n"
             "    runpy.run_path('/project/tools/build-support/collection.py')['cover_personality'](entries)\n" + marker)
         linker.write_text(source)
+        # Rebind Sandbox's sole _sysctlbyname GOT slot to k27_sandbox_sysctlbyname so
+        # Seatbelt evaluates (system-attribute virtual-device) as true without exposing
+        # VM state to AMFI, IOCryptoAcceleratorFamily, or userland sysctl.
+        driver = builder / 'k27/kc-build273-piano.py'
+        driver_source = driver.read_text()
+        rebind_marker = ("module.KEPT_POINTER_REBINDS = [(amfi_page_shift_slot("
+                         "[a for a in sys.argv[1:] if not a.startswith('-')][0]), '_k27_amfi_page_shift')]")
+        if driver_source.count(rebind_marker) != 1:
+            raise ValueError('Unsupported KC pointer rebind table')
+        driver_source = driver_source.replace(
+            rebind_marker,
+            rebind_marker + "\nimport runpy as _erhai_runpy\n"
+            "module.KEPT_POINTER_REBINDS += _erhai_runpy.run_path('/project/tools/build-support/collection.py')"
+            "['extra_rebinds']([a for a in sys.argv[1:] if not a.startswith('-')][0], module.fileset_kc)")
+        driver.write_text(driver_source)
         layout = staging / 'segments.json'
         subprocess.run(['python3', builder / 'k27/kc27-layout.py', normalized, kernel,
                         '--natives', OBJECTS], check=True)
