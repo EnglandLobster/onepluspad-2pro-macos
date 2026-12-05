@@ -914,108 +914,190 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
    for(unsigned profile:{0u,1u}){
      Fixture baseline;baseline.tx.expectedProfile=0;baseline.tx.expectedPoc=2;
      baseline.tx.psc.profile=0;baseline.tx.psc.poc=2;baseline.peer.pscProfile=profile;baseline.peer.pscPoc=2;
---- /dev/null
-+++ b/package/PianoVideo/vt/PianoVideoVTAdmission.h
-@@ -0,0 +1,79 @@
-+// SPDX-License-Identifier: BSD-2-Clause-Patent
-+// Copyright (c) 2026 UniXNU contributors.
-+// Two-stage sandbox grant policy for AppleVideoToolboxParavirtualizationDriver.
-+//
-+// Stock macOS Seatbelt profiles gate AppleVideoToolboxParavirtualizationUserClient
-+// behind (system-attribute virtual-device) in WebKit's GPUProcess.sb and omit it
-+// from Chromium's sandbox/policy/mac/gpu.sb. XNU's native_sandbox_grant() checks
-+// a single 16-byte OSString returned by service->getProperty("NativeSandboxGrantProcess")
-+// against the caller's first 16 name characters.
-+//
-+// Stage 1 returns the matching 16-char grant prefix for any WebKit or Chrome
-+// helper process ("com.apple.WebKit" / "Google Chrome He").
-+// Stage 2 (initWithTask) is the security boundary: WebKit must hold the GPU
-+// sandbox entitlement, and Chrome helpers must pass cs_valid + team ID
-+// EQHXZ8M8AV + the GPU helper signing ID, refusing renderers and spoofed
-+// binaries regardless of process name.
-+#pragma once
-+#include <stddef.h>
-+#include <stdint.h>
-+#include <string.h>
-+
-+namespace pianovideo {
-+namespace vtadmission {
-+
-+// 16-char prefixes matching XNU native_sandbox_grant()'s strncmp(..., 16).
-+constexpr char kWebKitGrantPrefix[] = "com.apple.WebKit";
-+constexpr char kWebKitGrantEntitlement[] = "com.apple.rootless.storage.WebKitGPUSandbox";
-+constexpr char kChromeGrantPrefix[] = "Google Chrome He";
-+constexpr char kChromeTeamId[] = "EQHXZ8M8AV";
-+
-+// Chrome 158 signs its GPU helpers ("Helper (GPU)", "Helper (Aperitif GPU)", "Helper (Aperitif)")
-+// and its utility helper as com.google.Chrome.helper; renderers are com.google.Chrome.helper.renderer
-+// and alerts com.google.Chrome.framework.AlertNotificationService.
-+constexpr char kChromeGpuSigningId[] = "com.google.Chrome.helper";
-+
-+enum class GrantKind : uint8_t {
-+  None = 0,
-+  WebKit = 1,
-+  ChromeHelper = 2,
-+};
-+
-+inline bool isWebKitPrefix(const char *name)
-+{
-+  return name && !strncmp(name, kWebKitGrantPrefix, sizeof(kWebKitGrantPrefix) - 1);
-+}
-+
-+inline bool isChromeHelperPrefix(const char *name)
-+{
-+  return name && !strncmp(name, kChromeGrantPrefix, sizeof(kChromeGrantPrefix) - 1);
-+}
-+
-+inline bool isChromeGpuSigningId(const char *identity)
-+{
-+  return identity && !strcmp(identity, kChromeGpuSigningId);
-+}
-+
-+inline GrantKind stage1GrantForProcess(const char *name)
-+{
-+  if (isWebKitPrefix(name)) return GrantKind::WebKit;
-+  if (isChromeHelperPrefix(name)) return GrantKind::ChromeHelper;
-+  return GrantKind::None;
-+}
-+
-+inline bool admitChromeGpu(bool csValid, const char *teamId, const char *signingId)
-+{
-+  return csValid && teamId && !strcmp(teamId, kChromeTeamId) && isChromeGpuSigningId(signingId);
-+}
-+
-+inline bool admitClient(const char *name, bool grantEnabled, bool hasWebKitGpuEntitlement,
-+                        bool csValid, const char *teamId, const char *signingId)
-+{
-+  if (!grantEnabled) return true;
-+  if (isWebKitPrefix(name)) return hasWebKitGpuEntitlement;
-+  if (isChromeHelperPrefix(name)) return admitChromeGpu(csValid, teamId, signingId);
-+  return true;
-+}
-+
-+}  // namespace vtadmission
-+}  // namespace pianovideo
+--- a/package/PianoVideo/vt/PianoVideoVTHost.cpp
++++ b/package/PianoVideo/vt/PianoVideoVTHost.cpp
+@@ -24,8 +24,6 @@
+ volatile uint32_t droidvm_vthost_sessions, droidvm_vthost_frames_in, droidvm_vthost_frames_out, droidvm_vthost_errors;
+ volatile uint32_t droidvm_vthost_error_stage, droidvm_vthost_replies, droidvm_vthost_unknown, droidvm_vthost_last_unknown;
+ volatile int32_t droidvm_vthost_error_value;
+-int proc_selfpid(void);
+-task_t proc_task(proc_t);
+ }
+ namespace {
+ constexpr int kBadData = -12909, kUnsupported = -12910, kBadState = -12903, kDecodeError = -12911, kNoMemory = -12904;
+@@ -50,8 +48,7 @@
+   int replyError=0;
+   uint8_t replyUuid[16]={};
+   IOUserClient *surfaces=nullptr;
+-  bool surfacesBorrowed=false;
+-  OSObject *kernelSurface=nullptr;   // piano-video-vt-borrow=3: the surface object itself (no user-client lookup, no lease)   // piano-video-vt-borrow: the owner task's own IOSurfaceRoot client, never closed by us
++  OSObject *kernelSurface=nullptr;   // direct IOSurface object fallback when by-ID lookup is refused (no user-client lease)
+   unsigned surfaceOpens=0,surfaceCloses=0,maps=0;
+   pianovideo::vtsurface::Lease surfaceLease;
+   uint32_t writeSurfaceID=0;
+@@ -125,104 +122,24 @@
+   if(rc||bytes!=sizeof seed){failure(s,82,rc?int(rc):kBadData);return false;}
+   return true;
+ }
+-// LT-B5 (ANALYSIS.md section 12 of 20261124-browser-gpu): a sandboxed client's surfaces may refuse a lookup by ID through a second
+-// IOSurfaceRoot client of the same task (27.3 "disallowing global lookups"; WebKit's GPU process: kIOReturnNotPermitted). With boot-arg
+-// piano-video-vt-borrow=1 the lookup is retried once through that task's own existing IOSurfaceRoot client (IOUserClientCreator
+-// "pid N, ..."), which already holds the surface. The borrowed client is retained, never closed by us.
+-void closeSurface(Session *s);
+-// B1 records survive the kernel ring buffer: the last 8 B1 lines as properties piano-video-vt-b1-<n> on the PV driver service (ioreg).
+-static void b1Record(const char *line){
+-  static unsigned seq=0;OSDictionary *m=IOService::nameMatching("AppleVideoToolboxParavirtualizationDriver");
+-  IOService *pv=m?IOService::copyMatchingService(m):nullptr;OSSafeReleaseNULL(m);if(!pv)return;
+-  char key[40];snprintf(key,sizeof key,"piano-video-vt-b1-%u",seq++%8);pv->setProperty(key,line);pv->release();
+-}
+-// default 3 (the kernel-surface copy) since y12i; piano-video-vt-borrow=0 off, 1/2 the diagnostic lookup walks
+-static int pianoVtBorrowMode(){static int b=-1;if(b<0){uint32_t v=3;PE_parse_boot_argn("piano-video-vt-borrow",&v,sizeof v);b=int(v);}return b;}
+-static bool pianoVtBorrow(){return pianoVtBorrowMode()>=1;}
+-// piano-video-vt-borrow=2 (diagnostic, LT-B5): once per boot, try the refused surface ID through EVERY IOSurfaceRoot client and record
+-// which creator's client accepts it (find_surface admits the owner task or a client that knows it); each accepted lookup is undone at
+-// once on that same client (selector 56 invalidate, 1 release: the lease's own pair). Nothing is copied.
+-static IOReturn clientMethod(IOUserClient *u,uint32_t selector,uint32_t id,void *out,uint32_t *bytes){
+-  uint64_t scalar=id;IOExternalMethodArguments a={};a.version=kIOExternalMethodArgumentsCurrentVersion;a.selector=selector;
+-  a.scalarInput=&scalar;a.scalarInputCount=1;a.structureOutput=out;a.structureOutputSize=bytes?*bytes:0;
+-  IOUserClient2022 *c=OSDynamicCast(IOUserClient2022,u);
+-  const IOReturn rc=c?c->externalMethod(selector,reinterpret_cast<IOExternalMethodArgumentsOpaque *>(&a)):u->callExternalMethod(selector,&a);
+-  if(bytes)*bytes=uint32_t(a.structureOutputSize);return rc;
++static bool pianoVtKernelSurface(){
++  static int enabled=-1;
++  if(enabled<0){uint32_t v=3;PE_parse_boot_argn("piano-video-vt-borrow",&v,sizeof v);enabled=v!=0;}
++  return enabled!=0;
+ }
+-static void b1Record(const char *line);
+-static void diagRecord(const char *line){   // separate keys: the 8-slot B1 ring overwrote the diagnostic in qualvtg6
++static void diagRecord(const char *line){
+   static unsigned seq=0;if(seq>=24)return;OSDictionary *m=IOService::nameMatching("AppleVideoToolboxParavirtualizationDriver");
+   IOService *pv=m?IOService::copyMatchingService(m):nullptr;OSSafeReleaseNULL(m);if(!pv)return;
+   char key[40];snprintf(key,sizeof key,"piano-video-vt-diag-%02u",seq++);pv->setProperty(key,line);pv->release();
+ }
+-static void diagOwner(IOUserClient *mine,uint32_t id){
+-  static bool done=false;if(done||pianoVtBorrowMode()!=2)return;done=true;
+-  IOService *root=surfaceRoot();if(!root)return;constexpr uint32_t bytes=0xc68;uint8_t *buf=static_cast<uint8_t *>(IOMallocZero(bytes));
+-  unsigned tried=0,ok=0;OSIterator *it=buf?root->getClientIterator():nullptr;
+-  if(it){while(OSObject *o=it->getNextObject()){IOUserClient *u=OSDynamicCast(IOUserClient,o);if(!u||u==mine)continue;++tried;
+-      uint32_t n=bytes;const IOReturn rc=clientMethod(u,4,id,buf,&n);
+-      if(!rc){++ok;OSObject *c=u->copyProperty("IOUserClientCreator");OSString *cs=OSDynamicCast(OSString,c);
+-        clientMethod(u,56,id,nullptr,nullptr);clientMethod(u,1,id,nullptr,nullptr);
+-        char line[160];snprintf(line,sizeof line,"diag id %u ACCEPTED by %s",id,cs?cs->getCStringNoCopy():"?");IOLog("PianoVideoVT B1: %s\n",line);diagRecord(line);
+-        OSSafeReleaseNULL(c);}}
+-    it->release();}
+-  char line[160];snprintf(line,sizeof line,"diag id %u tried %u clients, %u accepted",id,tried,ok);IOLog("PianoVideoVT B1: %s\n",line);diagRecord(line);
+-  if(buf)IOFree(buf,bytes);OSSafeReleaseNULL(root);
+-}
+-// Every IOSurfaceRoot client of the task (a sandboxed process may hold several: CoreVideo's, Metal's), retained, in registry order; the
+-// diagnostic line lists how many clients each pid has.
+-// pid > 0: that task's clients ("pid N,"); pid == 0: every client whose creator names a WebKit process ("com.apple.WebKit"), other pids
+-// included. IOSurface.kext find_surface (27.3) admits a lookup when the surface's owner task (+0x170) is the looking task, or the client
+-// already knows the surface, or the surface is global. WebKit re-assigns its decode-pool surfaces to the WebContent task
+-// (IOSurfaceSetOwnershipIdentity, s_set_ownership) and the pool reuses them, so the GPU task's own client is refused.
+-static unsigned ownerSurfaceClients(IOUserClient *mine,int pid,IOUserClient **out,unsigned max){
+-  IOService *root=surfaceRoot();if(!root)return 0;
+-  char want[24];snprintf(want,sizeof want,"pid %d,",pid);const size_t n=strlen(want);
+-  unsigned count=0,total=0;OSIterator *it=root->getClientIterator();
+-  if(it){while(OSObject *o=it->getNextObject()){IOUserClient *u=OSDynamicCast(IOUserClient,o);if(!u||u==mine)continue;++total;
+-      OSObject *c=u->copyProperty("IOUserClientCreator");OSString *cs=OSDynamicCast(OSString,c);
+-      const bool match=cs&&(pid>0?!strncmp(cs->getCStringNoCopy(),want,n):strnstr(cs->getCStringNoCopy(),", com.apple.WebKit",cs->getLength()+1)!=nullptr);
+-      if(match&&pid==0){char line[160];snprintf(line,sizeof line,"candidate %s",cs->getCStringNoCopy());IOLog("PianoVideoVT B1: %s\n",line);b1Record(line);}
+-      OSSafeReleaseNULL(c);
+-      if(match&&count<max){u->retain();out[count++]=u;}}
+-    it->release();}
+-  {char line[160];snprintf(line,sizeof line,"IOSurfaceRoot has %u other clients, %u of pid %d",total,count,pid);
+-   IOLog("PianoVideoVT B1: %s\n",line);b1Record(line);}
+-  OSSafeReleaseNULL(root);return count;
+-}
+-// LT-B5 qualvtg7: no IOSurfaceRoot client of any of the 24 accepts the surface (diag), so its owner task (WebKit re-owns decode-pool
+-// surfaces to the WebContent process, which has no IOSurfaceRoot client: its sandbox) is reached by opening a client FOR that task
+-// (IOSurfaceRoot::newUserClient from the kernel, as for the GPU task): find_surface's rule (1) owner == task then admits it. The
+-// candidates are the other com.apple.WebKit processes with pids near the GPU process's (WebKit launches its processes together).
+-static IOUserClient *ownerTaskClient(int gpuPid,uint32_t id,int *ownerPid){
+-  IOService *root=surfaceRoot();if(!root)return nullptr;constexpr uint32_t bytes=0xc68;uint8_t *buf=static_cast<uint8_t *>(IOMallocZero(bytes));
+-  IOUserClient *found=nullptr;unsigned tried=0;
+-  // borrow=2 (diagnostic): every process, pid 0..99999 (qualvtg8: no WebKit task owns it); borrow=1: WebKit tasks near the GPU pid
+-  const bool all=pianoVtBorrowMode()==2;
+-  for(int pid=all?0:gpuPid-400;buf&&!found&&pid<=(all?99999:gpuPid+400);++pid){
+-    if((!all&&pid<=1)||pid==gpuPid)continue;char name[32]={};proc_name(pid,name,sizeof name);
+-    if(!all&&strncmp(name,"com.apple.WebKit",16))continue;
+-    if(all&&(!name[0]||pid==0))continue;
+-    proc_t pr=proc_find(pid);if(!pr)continue;task_t t=proc_task(pr);
+-    IOUserClient *c=nullptr;const IOReturn orc=t?root->newUserClient(t,t,0,nullptr,&c):kIOReturnNotFound;++tried;
+-    IOReturn lrc=kIOReturnNotFound;
+-    if(!orc&&c){uint32_t n=bytes;lrc=clientMethod(c,4,id,buf,&n);
+-      if(!lrc){clientMethod(c,56,id,nullptr,nullptr);clientMethod(c,1,id,nullptr,nullptr);found=c;*ownerPid=pid;}
+-      else{c->clientClose();c->release();}}
+-    proc_rele(pr);
+-    if(!all||!lrc){char line[160];snprintf(line,sizeof line,"owner-task try pid %d %s: open %08x lookup %08x",pid,name,orc,lrc);IOLog("PianoVideoVT B1: %s\n",line);diagRecord(line);}
+-  }
+-  char line[160];snprintf(line,sizeof line,"owner-task scan id %u: %u WebKit tasks tried, %s",id,tried,found?"FOUND":"none");IOLog("PianoVideoVT B1: %s\n",line);diagRecord(line);
+-  if(buf)IOFree(buf,bytes);OSSafeReleaseNULL(root);return found;
+-}
+-// LT-B5 (owner 11:55: carry the output surface itself instead of a by-ID lookup): piano-video-vt-borrow=3 takes the IOSurface object
+-// straight from IOSurfaceRoot's table when every lookup path refuses it (qualvtg4-9: no client of any of 507 tasks is admitted by
+-// find_surface). Field offsets of the pinned 27.3 IOSurface.kext (KC kc273-mac17j, ~/scratch/iosurface-re disassembly):
+-//   IOSurfaceRoot: +0xd0 IOSurface ** table, +0xd8 uint32 count, +0x140 IOLock * (lookupSurface takes it around find_surface)
++// When a sandboxed client's non-global IOSurface refuses by-ID lookup through a
++// separate IOSurfaceRoot client (kIOReturnNotPermitted), take the IOSurface
++// object directly from IOSurfaceRoot's table and validate its fields before
++// mapping its IOMemoryDescriptor into kernel space.
++// Field offsets of the pinned 27.3 IOSurface.kext (kc273-mac17j):
++//   IOSurfaceRoot: +0xd0 IOSurface ** table, +0xd8 uint32 count, +0x140 IOLock *
+ //   IOSurface: +0x10 id, +0x30 IOMemoryDescriptor *, +0x80 pixel format, +0x88 alloc offset, +0x90 alloc size, +0x98 plane count,
+ //              +0x180 plane records (56 bytes: +0 width, +8 height, +0x18 offset, +0x20 bytes per row)
+-// The copy maps [alloc offset, +alloc size) of the surface's own memory descriptor into the kernel. Guarded: the id read back,
+-// 420v/x420 two planes, sizes in bounds; any mismatch refuses (no guess).
+ static OSObject *kernelSurfaceFor(uint32_t id,contract::Surface &v){
+   IOService *root=surfaceRoot();if(!root)return nullptr;
+   const uint8_t *r=reinterpret_cast<const uint8_t *>(root);OSObject *found=nullptr;
+@@ -260,33 +177,7 @@
+   uint8_t *result=static_cast<uint8_t *>(IOMallocZero(bytes));if(!result){failure(s,41,kNoMemory);return false;}
+   uint32_t resultBytes=bytes;
+   IOReturn rc=surfaceMethod(s,4,id,result,&resultBytes);
+-  if(rc==kIOReturnNotPermitted)diagOwner(s->surfaces,id);
+-  if(rc==kIOReturnNotPermitted&&pianoVtBorrow()&&pianoVtBorrowMode()<3&&!s->surfacesBorrowed){
+-    IOUserClient *owners[8]={};unsigned n=ownerSurfaceClients(s->surfaces,s->client->pid,owners,8);
+-    {const unsigned room=8-n;IOUserClient *more[8]={};const unsigned m=ownerSurfaceClients(s->surfaces,0,more,8);
+-     for(unsigned j=0;j<m;++j){bool dup=false;for(unsigned k=0;k<n;++k)if(owners[k]==more[j])dup=true;
+-       if(!dup&&n<8&&j<room+8){owners[n++]=more[j];}else more[j]->release();}}
+-    {char line[160];snprintf(line,sizeof line,"lookup id %u refused through our client; %u owner-task client(s) (pid %d)",id,n,s->client->pid);
+-     IOLog("PianoVideoVT B1: %s\n",line);b1Record(line);}
+-    if(n){closeSurface(s);
+-      for(unsigned i=0;i<n;++i){
+-        if(s->surfacesBorrowed){owners[i]->release();continue;}
+-        s->surfaces=owners[i];s->surfacesBorrowed=true;memset(result,0,bytes);resultBytes=bytes;
+-        rc=surfaceMethod(s,4,id,result,&resultBytes);
+-        {char line[160];snprintf(line,sizeof line,"lookup id %u through owner-task client %u of %u status %08x",id,i+1,n,rc);
+-         IOLog("PianoVideoVT B1: %s\n",line);b1Record(line);}
+-        if(rc){OSSafeReleaseNULL(s->surfaces);s->surfacesBorrowed=false;}
+-      }
+-      if(!s->surfaces){rc=kIOReturnNotPermitted;}
+-    }
+-    if(rc==kIOReturnNotPermitted){   // the owner task itself (WebContent): a client of our own for it
+-      int owner=-1;IOUserClient *c=ownerTaskClient(s->client->pid,id,&owner);
+-      if(c){if(s->surfaces){closeSurface(s);}s->surfaces=c;s->surfacesBorrowed=false;++s->surfaceOpens;memset(result,0,bytes);resultBytes=bytes;
+-        rc=surfaceMethod(s,4,id,result,&resultBytes);
+-        char line[160];snprintf(line,sizeof line,"lookup id %u through a client for owner pid %d status %08x",id,owner,rc);IOLog("PianoVideoVT B1: %s\n",line);diagRecord(line);}
+-    }
+-  }
+-  if(rc==kIOReturnNotPermitted&&pianoVtBorrowMode()==3){
++  if(rc==kIOReturnNotPermitted&&pianoVtKernelSurface()){
+     OSSafeReleaseNULL(s->kernelSurface);contract::Surface k;s->kernelSurface=kernelSurfaceFor(id,k);
+     const bool kok=s->kernelSurface&&contract::surface(k,s->config.s.width,s->config.s.height,s->config.pixelFormat());
+     if(!kok){OSSafeReleaseNULL(s->kernelSurface);}
+@@ -390,7 +281,7 @@
+ }
+ void closeSurface(Session *s){
+   OSSafeReleaseNULL(s->kernelSurface);
+-  if(s->surfaces){if(!s->surfacesBorrowed)s->surfaces->clientClose();OSSafeReleaseNULL(s->surfaces);s->surfacesBorrowed=false;
++  if(s->surfaces){s->surfaces->clientClose();OSSafeReleaseNULL(s->surfaces);
+     ++s->surfaceCloses;s->surfaceLease.closed();s->writeSurfaceID=0;}
+ }
+ bool request(Session *s,Writer &w,const uint8_t *b,uint64_t id,uint32_t type){
 --- a/package/PianoVideo/vt/PianoVideoVTParavirt.cpp
 +++ b/package/PianoVideo/vt/PianoVideoVTParavirt.cpp
-@@ -18,6 +18,16 @@
- #include <sys/proc.h>
- #include <kern/task.h>
- #include "PianoVideoVTContract.h"
-+#include "PianoVideoVTAdmission.h"
-+
-+struct cs_blob;
-+extern "C" {
-+void proc_selfname(char *buf, int size);
-+int cs_valid(struct proc *p);
-+struct cs_blob *csproc_get_blob(struct proc *p);
-+const char *csblob_get_identity(struct cs_blob *csblob);
-+const char *csproc_get_teamid(struct proc *p);
-+}
- 
- extern kmod_info_t g_kernel_kmod_info;
- static IOBufferMemoryDescriptor *capture;
-@@ -87,24 +97,44 @@
+@@ -87,21 +87,6 @@
      IOLockUnlock(captureLock);
  }
  
@@ -1025,116 +1107,45 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
 -// checks for a process whose first 16 name characters match). The kernel compares only 16 characters, which also covers WebContent and
 -// Networking, so the user client then admits a com.apple.WebKit* process only if it holds the GPU process's own entitlement
 -// (com.apple.rootless.storage.WebKitGPUSandbox: on WebKit.GPU.xpc, not on WebContent / Networking, checked on 27.2).
-+// Sandbox grant policy (PianoVideoVTAdmission.h):
-+// - Safari's GPU process (com.apple.WebKit.GPU) is gated by GPUProcess.sb on
-+//   (system-attribute virtual-device), which is false on native hardware.
-+// - Chrome's GPU process (Google Chrome Helper (GPU) / (Aperitif)) is blocked
-+//   because Chromium's sandbox/policy/mac/gpu.sb does not list
-+//   AppleVideoToolboxParavirtualizationUserClient.
-+// With piano-video-vt-grant=1 (default), getProperty("NativeSandboxGrantProcess")
-+// returns the matching 16-char prefix for WebKit or Chrome helper processes, and
-+// initWithTask() enforces WebKit's GPU entitlement or Chrome's cs_valid + team ID
-+// + GPU helper signing ID so renderers (WebContent, Chrome Renderer) stay denied.
- static bool pianoVtGrant() {
-     static int grant = -1;
-     // default ON since y12i (Safari hardware decode qualified: v131y12i-qual1/qual3); piano-video-vt-grant=0 turns it off
-     if (grant < 0) { uint32_t v = 1; PE_parse_boot_argn("piano-video-vt-grant", &v, sizeof v); grant = v == 1; }
-     return grant == 1;
- }
+-static bool pianoVtGrant() {
+-    static int grant = -1;
+-    // default ON since y12i (Safari hardware decode qualified: v131y12i-qual1/qual3); piano-video-vt-grant=0 turns it off
+-    if (grant < 0) { uint32_t v = 1; PE_parse_boot_argn("piano-video-vt-grant", &v, sizeof v); grant = v == 1; }
+-    return grant == 1;
+-}
 -static constexpr const char PianoVtGrantPrefix[] = "com.apple.WebKit";            // 16 characters: the kernel's compare length
 -static constexpr const char PianoVtGrantEntitlement[] = "com.apple.rootless.storage.WebKitGPUSandbox";
- 
+-
  class AppleVideoToolboxParavirtualizationDriver : public IOService {
      OSDeclareDefaultStructors(AppleVideoToolboxParavirtualizationDriver)
-+    OSString *grantWebKit = nullptr;
-+    OSString *grantChrome = nullptr;
  public:
-+    using IOService::getProperty;
-+    OSObject *getProperty(const char *aKey) const override {
-+        if (aKey && !strcmp(aKey, "NativeSandboxGrantProcess") && pianoVtGrant()) {
-+            char fullName[33] = {};
-+            proc_selfname(fullName, sizeof(fullName));
-+            switch (pianovideo::vtadmission::stage1GrantForProcess(fullName)) {
-+            case pianovideo::vtadmission::GrantKind::WebKit:
-+                return grantWebKit;
-+            case pianovideo::vtadmission::GrantKind::ChromeHelper:
-+                return grantChrome;
-+            case pianovideo::vtadmission::GrantKind::None:
-+                return nullptr;
-+            }
-+        }
-+        return IOService::getProperty(aKey);
-+    }
-     bool start(IOService *provider) override {
-         if (!IOService::start(provider)) return false;
-         setProperty("IOUserClientClass", "AppleVideoToolboxParavirtualizationUserClient");
-@@ -113,9 +143,13 @@
+@@ -112,11 +97,6 @@
+         // It does not read kern.hv_vmm_present or a guest boolean property.  Keep a diagnostic property so the
          // registry records exactly what this service implements; IOUserClientClass is consumed by IOServiceOpen.
          setProperty("piano-video-vt-guest-gate", "IOServiceMatching(AppleVideoToolboxParavirtualizationDriver)+IOServiceOpen(type=0)");
-         if (pianoVtGrant()) {
+-        if (pianoVtGrant()) {
 -            setProperty("NativeSandboxGrantProcess", PianoVtGrantPrefix);
 -            IOLog("PianoVideoVT G1: sandbox grant %s (16-char kernel match), admitted only with %s\n", PianoVtGrantPrefix,
 -                  PianoVtGrantEntitlement);
-+            grantWebKit = OSString::withCStringNoCopy(pianovideo::vtadmission::kWebKitGrantPrefix);
-+            grantChrome = OSString::withCStringNoCopy(pianovideo::vtadmission::kChromeGrantPrefix);
-+            setProperty("NativeSandboxGrantProcess", pianovideo::vtadmission::kWebKitGrantPrefix);
-+            setProperty("piano-video-vt-grant-clients", "com.apple.WebKit*,Google Chrome He*");
-+            IOLog("PianoVideoVT G1: sandbox grants %s (entitlement %s) and %s* (team %s, GPU helper signing ID)\n",
-+                  pianovideo::vtadmission::kWebKitGrantPrefix, pianovideo::vtadmission::kWebKitGrantEntitlement,
-+                  pianovideo::vtadmission::kChromeGrantPrefix, pianovideo::vtadmission::kChromeTeamId);
-         }
+-        }
          IOLog("PianoVideo: vt guest property published: gate=IOServiceMatching(AppleVideoToolboxParavirtualizationDriver)+IOServiceOpen(type=0), kern.hv_vmm_present untouched\n");
          // Synchronously: a process that writes kern.piano_video_vt finds the service as soon as the write returns.
-@@ -123,6 +157,11 @@
-         IOLog("PianoVideo: vt service started: AppleVideoToolboxParavirtualizationDriver user-client AppleVideoToolboxParavirtualizationUserClient\n");
-         return true;
-     }
-+    void free() override {
-+        OSSafeReleaseNULL(grantWebKit);
-+        OSSafeReleaseNULL(grantChrome);
-+        IOService::free();
-+    }
- };
- OSDefineMetaClassAndStructors(AppleVideoToolboxParavirtualizationDriver, IOService)
- 
-@@ -131,7 +170,7 @@
-     typedef IOUserClient super;
-     task_t owner;
-     int ownerPid;
--    char ownerName[32];
-+    char ownerName[33];
-     IOLock *lock;
-     IOBufferMemoryDescriptor *send;
-     IOMemoryMap *sendMap;
-@@ -166,15 +205,25 @@
-     proc_t process = task ? (proc_t)get_bsdtask_info(task) : nullptr;
-     if (process) {
+         registerService(kIOServiceSynchronous);
+@@ -168,14 +148,6 @@
          ownerPid = proc_pid(process);
--        proc_name(ownerPid,ownerName,sizeof ownerName);
-+        if (task == current_task()) proc_selfname(ownerName, sizeof ownerName);
-+        else proc_name(ownerPid, ownerName, sizeof ownerName);
+         proc_name(ownerPid,ownerName,sizeof ownerName);
      }
 -    if (pianoVtGrant() && !strncmp(ownerName, PianoVtGrantPrefix, sizeof PianoVtGrantPrefix - 1)) {
 -        OSObject *entitled = task ? IOUserClient::copyClientEntitlement(task, PianoVtGrantEntitlement) : nullptr;
-+    if (pianoVtGrant() && pianovideo::vtadmission::isWebKitPrefix(ownerName)) {
-+        OSObject *entitled = task ? IOUserClient::copyClientEntitlement(task, pianovideo::vtadmission::kWebKitGrantEntitlement) : nullptr;
-         const bool gpu = entitled == kOSBooleanTrue;
-         if (entitled) entitled->release();
-         IOLog("PianoVideoVT G1: %s pid %d name %s (WebKit GPU entitlement %d)\n", gpu ? "admitted" : "refused", ownerPid, ownerName,
-               gpu);
-         if (!gpu) return false;
-+    } else if (pianoVtGrant() && pianovideo::vtadmission::isChromeHelperPrefix(ownerName)) {
-+        const bool valid = process && cs_valid(process) != 0;
-+        struct cs_blob *blob = process ? csproc_get_blob(process) : nullptr;
-+        const char *signingId = blob ? csblob_get_identity(blob) : nullptr;
-+        const char *teamId = process ? csproc_get_teamid(process) : nullptr;
-+        const bool gpu = pianovideo::vtadmission::admitChromeGpu(valid, teamId, signingId);
-+        IOLog("PianoVideoVT G1: %s pid %d name %s (Chrome GPU valid %d team %s id %s)\n", gpu ? "admitted" : "refused", ownerPid,
-+              ownerName, int(valid), teamId ? teamId : "-", signingId ? signingId : "-");
-+        if (!gpu) return false;
-     }
+-        const bool gpu = entitled == kOSBooleanTrue;
+-        if (entitled) entitled->release();
+-        IOLog("PianoVideoVT G1: %s pid %d name %s (WebKit GPU entitlement %d)\n", gpu ? "admitted" : "refused", ownerPid, ownerName,
+-              gpu);
+-        if (!gpu) return false;
+-    }
      setProperty("piano-video-owner-pid",uint64_t(ownerPid),32);
      setProperty("piano-video-owner-name",ownerName);
+     lock = IOLockAlloc();
 --- a/package/common/PianoFirmware.cpp
 +++ b/package/common/PianoFirmware.cpp
 @@ -26,7 +26,7 @@
