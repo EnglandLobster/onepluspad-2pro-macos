@@ -107,9 +107,12 @@ def compile_services():
         objc = name == 'piano-wifi-join'
         code = SERVICES / 'firmware.c' if name == BIN[0] else folder / (name + ('.m' if objc else '.c'))
         flags = ['-fobjc-arc'] if objc else []
-        subprocess.run([cc, '-target', 'arm64-apple-macos14.0', '-isysroot', sdk, '-O2', '-Wall', '-Wextra',
-                        '-I', SERVICES, '-I', work, *flags, '-fuse-ld=lld', '-Wl,-adhoc_codesign',
-                        code, *(v for f in frameworks[name] for v in ('-framework', f)), '-o', output / name], check=True)
+        obj = work / (name + '.o')
+        subprocess.run(['/usr/bin/ccache', cc, '-target', 'arm64-apple-macos14.0', '-isysroot', sdk, '-O2',
+                        '-Wall', '-Wextra', '-I', SERVICES, '-I', work, *flags, '-c', code, '-o', obj], check=True)
+        subprocess.run([cc, '-target', 'arm64-apple-macos14.0', '-isysroot', sdk, '-fuse-ld=lld',
+                        '-Wl,-adhoc_codesign', obj, *(v for f in frameworks[name] for v in ('-framework', f)),
+                        '-o', output / name], check=True)
         if name == BIN[0]:
             job = dict(Label='org.erhai.wcn7860-firmware', ProgramArguments=['/usr/local/libexec/' + name],
                        RunAtLoad=True, KeepAlive=dict(SuccessfulExit=False))
@@ -178,6 +181,7 @@ def artifacts(output, inputs, build):
     subprocess.run(['docker', 'run', '--rm', '--platform', 'linux/amd64', '--network=none',
                     '--memory', '14g', '--memory-swap', '20g', '--cpus', jobs, '--user', f'{os.getuid()}:{os.getgid()}',
                     '-v', f'{output}:/build', '-v', f'{PROJECT}:/project:ro', '-v', f'{sdk}:/sdk:ro',
+                    *build['compile_cache_args'](inputs),
                     '-e', 'PYTHONDONTWRITEBYTECODE=1', '-e', f'JOBS={jobs}', image,
                     'python3', '/project/tools/build-support/wifi.py'], check=True)
     fw = root / 'Library/Firmware/WCN7860'

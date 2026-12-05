@@ -49,9 +49,9 @@ def main():
         '--signer', BASE / 'graphics-tools/rcodesign')
 
     flags = ['-target', 'arm64e-apple-macos14.0', '-isysroot', SDK, '-O2', '-Wall', '-Wextra', '-Werror']
-    run(CC, *flags, '-c', USERLAND / 'firmware-loader/main.c', '-o', GFX / 'firmware.o')
-    run(CC, *flags, '-fobjc-arc', '-fblocks', '-c', USERLAND / 'metal-probe/main.m', '-o', GFX / 'probe.o')
-    run(CC, *flags, '-fobjc-arc', '-c', USERLAND / 'metal-probe/registry.m', '-o', GFX / 'registry.o')
+    run('/usr/bin/ccache', CC, *flags, '-c', USERLAND / 'firmware-loader/main.c', '-o', GFX / 'firmware.o')
+    run('/usr/bin/ccache', CC, *flags, '-fobjc-arc', '-fblocks', '-c', USERLAND / 'metal-probe/main.m', '-o', GFX / 'probe.o')
+    run('/usr/bin/ccache', CC, *flags, '-fobjc-arc', '-c', USERLAND / 'metal-probe/registry.m', '-o', GFX / 'registry.o')
     link(GFX / 'adreno-firmware', [GFX / 'firmware.o', '-framework', 'CoreFoundation', '-framework', 'IOKit', '-lSystem'],
          ['-e', '_main'])
     link(GFX / 'erhai-metal-probe', [GFX / 'probe.o', GFX / 'registry.o', '-lz', '-framework', 'Foundation',

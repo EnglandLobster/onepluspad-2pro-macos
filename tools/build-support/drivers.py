@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Compile the board's native driver objects against this build of XNU."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -8,7 +10,6 @@ import shutil
 import subprocess
 import sys
 import tarfile
-import tempfile
 import tomllib
 
 PROJECT = Path('/project')
@@ -20,9 +21,22 @@ PACKAGE = NATIVE / 'package'
 DRIVERS = PROJECT / 'drivers'
 OUTPUT = Path('/build/native-kexts')
 INCLUDE = OUTPUT / 'include'
+STAGE = Path('/build/driver-stage')
 PIN = tomllib.loads((PROJECT / 'pins/kernel-build.lock.toml').read_text())
 GLUE = K27 / 'NativeKextGlue.cpp'
 os.environ['PIANO_K27_TREE'] = str(WORK)
+
+
+@contextmanager
+def stage_dir(name):
+    """Prepare a fixed staging path under /build/driver-stage so ccache keys stay path-independent."""
+    path = STAGE / name
+    shutil.rmtree(path, ignore_errors=True)
+    path.mkdir(parents=True, exist_ok=True)
+    try:
+        yield path
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
 
 
 def run(*args, **kwargs):
@@ -44,15 +58,67 @@ def replace_exact(text, old, new, label):
     return text.replace(old, new)
 
 
+def _compile_objects(name, sources, target, includes=(), defines=(),
+                     c_recipe='bsd/DEVELOPMENT/bsd_init.o.json'):
+    tree = WORK / 'out/x12377/build/xnu/native-obj/DEVELOPMENT_ARM64_BCM2837'
+    recipes = {
+        suffix: json.JSONDecoder().raw_decode((tree / rel).read_text())[0]
+        for suffix, rel in (('.cpp', 'iokit/DEVELOPMENT/IOPlatformExpert.cpo.json'), ('.c', c_recipe))
+    }
+    target = Path(target)
+    target.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ, CCC_OVERRIDE_OPTIONS='+-Wno-error=missing-designated-field-initializers')
+    env.pop('SDKROOT', None)
+    jobs = max(1, int(os.environ.get('JOBS', '8')))
+
+    def build_one(src):
+        source = Path(src).resolve()
+        destination = target / (source.stem + '.o')
+        record = recipes['.c' if source.suffix == '.c' else '.cpp']
+        command, arguments, index = ['/usr/bin/ccache'], record['arguments'], 0
+        while index < len(arguments):
+            value = arguments[index]
+            if value == record['file']:
+                command.append(str(source))
+            elif value == '-o':
+                command += ['-o', str(destination)]
+                index += 1
+            elif value in ('-MF', '-MJ', '-MT', '-MQ'):
+                index += 1
+            elif value == '-Xclang' and arguments[index + 1].startswith('-W'):
+                index += 1
+            elif value not in ('-MD', '-MMD', '-MP', '-g') and not value.startswith('-W'):
+                command.append(value)
+            index += 1
+        for include in includes:
+            command += ['-I', str(include)]
+        command += ['-I', str(PACKAGE / 'include'), f'-DPIANO_KEXT_NAME="{name}"']
+        for define in defines:
+            command += ['-U', define[2:]] if define.startswith('U:') else ['-D', define]
+        command += ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-c99-designator',
+                    '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion',
+                    '-Wno-unnecessary-virtual-specifier', '-Wno-missing-designated-field-initializers']
+        result = subprocess.run(command, cwd=record['directory'], capture_output=True, text=True, env=env)
+        if result.returncode:
+            raise SystemExit(result.stdout + result.stderr)
+        return str(destination)
+
+    if len(sources) > 1 and jobs > 1:
+        with ThreadPoolExecutor(max_workers=min(jobs, len(sources))) as pool:
+            objects = list(pool.map(build_one, sources))
+    else:
+        objects = [build_one(s) for s in sources]
+    (target / 'objects.json').write_text(json.dumps(objects, indent=1) + '\n')
+    print(f'{name}: {len(objects)} object(s) in {target}')
+
+
 def compile_driver(name, sources, includes=(), defines=(), descriptor=None, destination=OUTPUT):
     stage_common_headers()
     if (INPUTS / PIN['mac_sdk']['directory']).is_dir():
         sdk_headers()
     target = destination / name
     shutil.rmtree(target, ignore_errors=True)
-    run('python3', K27 / 'build-native-kext.py', name, *sources, GLUE, '--obj', 'native-obj',
-        '--out', target, *(v for path in includes for v in ('-I', path)),
-        *(v for define in defines for v in ('-D', define)))
+    _compile_objects(name, [*sources, GLUE], target, includes=includes, defines=defines)
     objects = target / 'objects.json'
     if name == 'PianoA830':
         run('python3', K27 / 'coalesce-weak.py', objects, target / 'coalesced')
@@ -129,8 +195,7 @@ def graphics():
         f'#define ERHAI_GPU_HYSTERESIS_MC {policy["thermal_hysteresis_mc"]}\n')
     # The driver and the shared headers it includes come from their own pin (pins/gpu.lock.toml), not the native checkout.
     pin = tomllib.loads((PROJECT / 'pins/gpu.lock.toml').read_text())['source']
-    with tempfile.TemporaryDirectory(dir='/build') as tmp:
-        stage = Path(tmp)
+    with stage_dir('gpu') as stage:
         archive = stage / 'gpu.tar'
         run('git', '-C', '/build/gpu-source', 'archive', '--output', archive, pin['commit'],
             'package/PianoA830', 'package/include')
@@ -169,8 +234,7 @@ def backlight():
     run(sys.executable, panel / 'generate.py', PROJECT / 'boards/erhai/board.toml', INCLUDE / 'ErhaiBacklightBoard.h')
     compile_driver('PianoBacklight', [panel / 'Backlight.cpp'], [INCLUDE, PACKAGE / 'PianoBacklight'],
                    descriptor=panel / 'PianoBacklight.json')
-    with tempfile.TemporaryDirectory(dir='/build') as tmp:
-        stage = Path(tmp)
+    with stage_dir('display') as stage:
         archive = stage / 'display.tar'
         run('git', '-C', NATIVE, 'archive', '--output', archive, 'HEAD', 'package/NativeGopDisplay',
             'package/PianoDpu', 'package/common/PianoIrq.h', 'package/PianoDp/DpFake.h',
@@ -214,14 +278,12 @@ def storage_driver(persistent=False):
 
 
 def usb_host():
-    import shutil
     board = PROJECT / 'boards/erhai/board.toml'
     host = DRIVERS / 'soc/usb/host'
     pin = tomllib.loads((PROJECT / 'pins/usb-host.lock.toml').read_text())['source']
     checkout = Path('/build/usb-host-upstream')
     run(sys.executable, host / 'board-header.py', board, INCLUDE / 'ErhaiUsbHostBoard.h')
-    with tempfile.TemporaryDirectory(dir='/build') as tmp:
-        stage = Path(tmp)
+    with stage_dir('usb-host') as stage:
         archive = stage / 'usb-host.tar'
         run('git', '-C', checkout, 'archive', '--output', archive, pin['commit'],
             'package/PianoUsbHost', 'package/PianoXhciHost', 'package/PianoDwc3', 'package/PianoPower',
@@ -246,10 +308,10 @@ def usb_host():
         thunks = out / 'xhci-thunks.o'
         run(sys.executable, abi, 'check-kc', base)
         run(sys.executable, abi, 'header', '--out', out)
-        run(sys.executable, K27 / 'build-native-kext.py', 'PianoXhciHost', pkg / 'PianoXhciHost/PianoXhciHost.cpp',
-            '-I', out, '--obj', 'native-obj', '--out', out)
+        _compile_objects('PianoXhciHost', [pkg / 'PianoXhciHost/PianoXhciHost.cpp'], out, includes=[out])
         run(sys.executable, abi, 'thunks', obj, '--out', out)
-        run('/usr/lib/llvm-21/bin/clang', '-target', 'arm64e-apple-ios', '-c', out / 'xhci-thunks.S', '-o', thunks)
+        run('/usr/bin/ccache', '/usr/lib/llvm-21/bin/clang', '-target', 'arm64e-apple-ios', '-c',
+            out / 'xhci-thunks.S', '-o', thunks)
         run(sys.executable, abi, 'check-object', obj, '--thunks', thunks)
         run(sys.executable, abi, 'check-imports', base, '--objects', obj, thunks, '--descriptor', host / 'PianoXhciHost.json')
         (out / 'objects.json').write_text(json.dumps([str(obj), str(thunks)]))
@@ -264,8 +326,7 @@ def usb_driver():
     (INCLUDE / 'ErhaiUsbRepeater.inc').write_text(''.join(
         f'{{0x{reg:02x}, 0x{value:02x}}},\n' for reg, value in board['usb']['repeater']['tuning']))
     headers = INPUTS / PIN['mac_sdk']['directory'] / 'System/Library/Frameworks/Kernel.framework/Headers'
-    with tempfile.TemporaryDirectory(dir='/build') as tmp:
-        stage = Path(tmp)
+    with stage_dir('usb') as stage:
         # Start from the pin even if an older build modified this checkout.
         archive = stage / 'usb.tar'
         run('git', '-C', NATIVE, 'archive', '--output', archive, 'HEAD', 'package/PianoDwc3',
@@ -297,8 +358,7 @@ def input_driver():
         f'#define ERHAI_INPUT_GPIO_PPID {board["gpio_ppid"]:#x}u\n'
         f'#define ERHAI_INPUT_GPIO_VOL_DOWN_BIT {board["gpio_vol_down_bit"]:#x}u\n'
         f'#define ERHAI_INPUT_GPIO_VOL_UP_BIT {board["gpio_vol_up_bit"]:#x}u\n')
-    with tempfile.TemporaryDirectory(dir='/build') as tmp:
-        stage = Path(tmp)
+    with stage_dir('input') as stage:
         archive = stage / 'input.tar'
         run('git', '-C', NATIVE, 'archive', '--output', archive, 'HEAD', 'package/PianoInput',
             'package/common/PianoIrq.h', 'package/include/PianoPowerContract.h',
@@ -337,8 +397,7 @@ def platform_standin():
 
 
 def policy_driver():
-    with tempfile.TemporaryDirectory(dir='/build') as tmp:
-        stage = Path(tmp)
+    with stage_dir('policy') as stage:
         archive = stage / 'policy.tar'
         run('git', '-C', NATIVE, 'archive', '--output', archive, 'HEAD', 'package/PianoPolicy')
         with tarfile.open(archive) as files:
@@ -355,29 +414,18 @@ def policy_driver():
 def bluetooth_driver():
     pin = tomllib.loads((PROJECT / 'pins/bluetooth.lock.toml').read_text())['source']
     stage = Path('/build/bluetooth/kernel-source')
+    shutil.rmtree(stage, ignore_errors=True)
     stage.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir='/build/bluetooth') as tmp:
-        root = Path(tmp) / 'source'
-        root.mkdir()
-        archive = root / 'bt.tar'
-        run('git', '-C', '/build/bluetooth-upstream', 'archive', '--output', archive, pin['commit'],
-            'package/PianoBluetooth', 'package/PianoPower/FatVolume.c', 'package/PianoPower/FatVolume.h',
-            'package/PianoPower/SpmiObserver.h', 'package/PianoKeyboard/CmdDb.h',
-            'package/include/PianoPowerContract.h')
-        with tarfile.open(archive) as files:
-            files.extractall(root, filter='data')
-        archive.unlink()
-        run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', root,
-            '-i', DRIVERS / 'soc/bluetooth/erhai-bluetooth.patch')
-        if stage.exists():
-            for stale in stage.iterdir():
-                if stale.is_dir():
-                    import shutil
-                    shutil.rmtree(stale)
-                else:
-                    stale.unlink()
-        for child in root.iterdir():
-            child.rename(stage / child.name)
+    archive = stage / 'bt.tar'
+    run('git', '-C', '/build/bluetooth-upstream', 'archive', '--output', archive, pin['commit'],
+        'package/PianoBluetooth', 'package/PianoPower/FatVolume.c', 'package/PianoPower/FatVolume.h',
+        'package/PianoPower/SpmiObserver.h', 'package/PianoKeyboard/CmdDb.h',
+        'package/include/PianoPowerContract.h')
+    with tarfile.open(archive) as files:
+        files.extractall(stage, filter='data')
+    archive.unlink()
+    run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', stage,
+        '-i', DRIVERS / 'soc/bluetooth/erhai-bluetooth.patch')
     board_header = Path('/build/bluetooth/ErhaiWifiBoard.h')
     run(sys.executable, DRIVERS / 'soc/wifi/board-header.py', PROJECT / 'boards/erhai/board.toml', board_header)
     bt = stage / 'package/PianoBluetooth'
@@ -395,8 +443,7 @@ def bluetooth_driver():
 def video_driver():
     video = DRIVERS / 'soc/video'
     pin = tomllib.loads((PROJECT / 'pins/video.lock.toml').read_text())['source']
-    with tempfile.TemporaryDirectory(dir='/build') as temp:
-        root = Path(temp)
+    with stage_dir('video') as root:
         archive = root / 'video.tar'
         run('git', '-C', '/build/video-source', 'archive', '--output', archive, pin['commit'],
             'package/PianoVideo', 'package/include', 'package/common')
@@ -426,8 +473,7 @@ def sensors_driver():
     sdk_headers()
     folder = DRIVERS / 'soc/sensors'
     pin = tomllib.loads((PROJECT / 'pins/sensors.lock.toml').read_text())['source']
-    with tempfile.TemporaryDirectory(dir='/build') as tmp:
-        root = Path(tmp)
+    with stage_dir('sensors') as root:
         archive = root / 'source.tar'
         run('git', '-C', '/build/sensors-upstream', 'archive', '--output', archive, pin['commit'],
             'package/PianoSensors', 'package/PianoAuto', 'package/include')
@@ -471,8 +517,7 @@ def extra_driver(name):
 
 def null_ethernet():
     # Upstream's built-in en0, with this tablet's address from the device tree (drivers/common/network).
-    with tempfile.TemporaryDirectory(dir='/build') as tmp:
-        stage = Path(tmp)
+    with stage_dir('network') as stage:
         archive = stage / 'network.tar'
         run('git', '-C', NATIVE, 'archive', '--output', archive, 'HEAD', 'package/PianoNullEthernet')
         with tarfile.open(archive) as files:

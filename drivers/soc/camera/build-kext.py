@@ -5,6 +5,7 @@ Arguments: recipe.json pinned-package-directory NativeKextGlue.cpp generated-hea
 Run in the same path layout/container as the recipe. The package is from camera.lock.toml.
 """
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -14,10 +15,11 @@ def build(recipe, package, glue, generated, output):
     source = Path(__file__).resolve().parent
     package, generated, output = map(lambda p: Path(p).resolve(), (package, generated, output))
     output.mkdir(parents=True, exist_ok=True)
+    ccache = '/usr/bin/ccache'
     objects=[]
     for file in (source/'PianoCamera.cpp', Path(glue).resolve()):
         obj=output/(file.stem+'.o')
-        args=iter(record['arguments']); command=[]
+        args=iter(record['arguments']); command=[ccache] if os.access(ccache, os.X_OK) else []
         for arg in args:
             if arg==record['file']: command.append(str(file))
             elif arg=='-o': next(args); command+=['-o',str(obj)]

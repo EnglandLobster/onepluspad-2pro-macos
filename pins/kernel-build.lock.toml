@@ -6,7 +6,7 @@ commit = "854aac22da246ae8ddacf253e19ad9b04c37d2dd"
 # The local tag of tools/build-support/Dockerfile: its suffix is the first 16 hex digits
 # of the file's SHA-256, so a changed recipe builds a new image. Change both together.
 [container]
-image = "gunyahvm-macos-kit-build:3c36c87a07262734"
+image = "gunyahvm-macos-kit-build:1a685a24600754c0"
 
 [cltools]
 url = "https://swcdn.apple.com/content/downloads/14/48/052-59890-A_I0F5YGAY0Y/p9n40hio7892gou31o1v031ng6fnm9sb3c/CLTools_Executables.pkg"

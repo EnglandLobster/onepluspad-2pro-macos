@@ -53,14 +53,22 @@ def install_runtime():
 
 
 def build_tools():
+    cctools = LINUX / 'cctools-work/cctools'
+    if ((LINUX / 'bin26/linux-toolchain.json').is_file()
+            and (LINUX / 'appleclang/apple-tools' / PIN['cltools']['runtime']).is_file()
+            and (cctools / 'include/foreign/libc.h').is_file()
+            and (cctools / 'libmacho/.libs/libmacho.a').is_file()
+            and (cctools / 'libstuff/.libs/libstuff.a').is_file()):
+        return
     sdk = WORK / LOCK['toolchain']['sdk']
-    LINUX.mkdir(parents=True)
+    LINUX.mkdir(parents=True, exist_ok=True)
     # setup-linux.py installs the openstep_parser wheel it finds here after checking its SHA-256.
     wheel = PROJECT / 'tools/build-support/openstep_parser-2.0.3-py3-none-any.whl'
     shutil.copyfile(wheel, LINUX / wheel.name)
+    tool_env = dict(os.environ, PATH='/usr/lib/ccache:' + os.environ.get('PATH', ''))
     run('python3', WORK / 'compat/xnu-linux/scripts/setup-linux.py', 'build',
         '--sources', WORK / 'toolchains/linux-sources', '--output', LINUX, '--sdk', sdk,
-        '--llvm-bin', '/usr/lib/llvm-21/bin', '--jobs', JOBS)
+        '--llvm-bin', '/usr/lib/llvm-21/bin', '--jobs', JOBS, env=tool_env)
     config = json.loads((LINUX / 'bin/linux-toolchain.json').read_text())
     config.update(LOCK['toolchain']['bin26'])
     bin26 = LINUX / 'bin26'
@@ -74,10 +82,46 @@ def build_tools():
 def build_headers():
     ENV['gunyah_mk']()
     ENV['fakeroot'](X / 'fakeroot', int(JOBS))
+    if (X / 'kdk').is_dir() and any((X / 'kdk').rglob('*.h')):
+        return
     tmp = X / 'build/tmp'
     tmp.mkdir(exist_ok=True)
     run('python3', PROJECT / 'tools/build-support/kdk-headers.py', '--dmg', FILES / PIN['kdk']['filename'],
         X / 'kdk', env=dict(os.environ, TMPDIR=str(tmp)))
+
+
+def compile_platform_object(name, source, obj_name='native-obj'):
+    """Compile a single platform driver object using the kernel's C++ recipe through ccache."""
+    tree = X / 'build/xnu' / obj_name / 'DEVELOPMENT_ARM64_BCM2837'
+    record = json.JSONDecoder().raw_decode((tree / 'iokit/DEVELOPMENT/IOPlatformExpert.cpo.json').read_text())[0]
+    source = Path(source).resolve()
+    out = X / 'native-kexts' / name
+    out.mkdir(parents=True, exist_ok=True)
+    destination = out / (source.stem + '.o')
+    command, arguments, index = ['/usr/bin/ccache'], record['arguments'], 0
+    while index < len(arguments):
+        value = arguments[index]
+        if value == record['file']:
+            command.append(str(source))
+        elif value == '-o':
+            command += ['-o', str(destination)]
+            index += 1
+        elif value in ('-MF', '-MJ', '-MT', '-MQ'):
+            index += 1
+        elif value == '-Xclang' and arguments[index + 1].startswith('-W'):
+            index += 1
+        elif value not in ('-MD', '-MMD', '-MP', '-g') and not value.startswith('-W'):
+            command.append(value)
+        index += 1
+    command += ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-c99-designator',
+                '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion',
+                '-Wno-unnecessary-virtual-specifier', '-Wno-missing-designated-field-initializers']
+    env = dict(os.environ, CCC_OVERRIDE_OPTIONS='+-Wno-error=missing-designated-field-initializers')
+    result = subprocess.run(command, cwd=record['directory'], capture_output=True, text=True, env=env)
+    if result.returncode:
+        sys.exit(result.stdout + result.stderr)
+    (out / 'objects.json').write_text(json.dumps([str(destination)], indent=1) + '\n')
+    print(f'{name}: 1 object(s) in {out}')
 
 
 def build_kernel(incremental=False):
@@ -129,6 +173,8 @@ def build_kernel(incremental=False):
         (platform / name).mkdir(parents=True, exist_ok=True)
         recipe = (WORK / f'k27/build-platform-{script}.sh').read_text()
         recipe = recipe.replace('--obj k27-obj', '--obj native-obj')
+        recipe = recipe.replace('python3 scripts/build-native-kext.py',
+                                'python3 /project/tools/build-support/kernel.py --platform-compile')
         if name == 'ArmDTPlatform':
             # The power patch includes excludeList() as unchanged context.
             power = WORK / 'patches/drivers/ArmDTPlatform-power-hierarchy.patch'
@@ -151,8 +197,12 @@ def build_kernel(incremental=False):
 
 
 if __name__ == '__main__':
-    incremental = sys.argv[1:] == ['--incremental']
-    if not incremental:
-        build_tools()
-        build_headers()
-    build_kernel(incremental)
+    if len(sys.argv) >= 4 and sys.argv[1] == '--platform-compile':
+        obj_name = sys.argv[5] if len(sys.argv) >= 6 and sys.argv[4] == '--obj' else 'native-obj'
+        compile_platform_object(sys.argv[2], sys.argv[3], obj_name)
+    else:
+        incremental = sys.argv[1:] == ['--incremental']
+        if not incremental:
+            build_tools()
+            build_headers()
+        build_kernel(incremental)

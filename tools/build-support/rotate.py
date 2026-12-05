@@ -59,7 +59,7 @@ def _container_compile():
                    *(sensors / n for n in ('SensorsPolicy.c', 'SensorsOrient.c', 'SensorsFixed.c'))]:
         obj = work / (source.stem + '.o')
         flags = ['-fobjc-arc', '-fblocks'] if source.suffix == '.m' else []
-        subprocess.run(['/usr/lib/llvm-21/bin/clang', '-target', 'arm64e-apple-macos14.0',
+        subprocess.run(['/usr/bin/ccache', '/usr/lib/llvm-21/bin/clang', '-target', 'arm64e-apple-macos14.0',
                         '-isysroot', sdk, '-Wall', '-Wextra', '-Werror', '-O2', *flags,
                         '-I', auto, '-I', sensors, '-I', pkg / 'include', '-c', source, '-o', obj], check=True)
         objects.append(obj)
