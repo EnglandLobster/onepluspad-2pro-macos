@@ -1570,9 +1570,74 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
    CHECK(vtcontract::sample(sample,sizeof sample));
 --- a/package/PianoVideo/tests/vt_surface_host.cpp
 +++ b/package/PianoVideo/tests/vt_surface_host.cpp
-@@ -97,6 +97,99 @@
+@@ -50,21 +50,26 @@
+       if(ten)memcpy(r+2*x,&value,2);else r[x]=uint8_t(x+3*y+71*p);
+     }
+   }
+-  assert(vtsurface::copy(l,src.size(),src.data(),s,dst.data()));
++  struct LinearWindow {
++    std::vector<uint8_t> &buf;
++    bool operator()(uint64_t offset,uint8_t *&va,uint64_t &len) const {
++      if(offset>=buf.size())return false;
++      va=buf.data()+offset;
++      len=buf.size()-offset;
++      return true;
++    }
++  } linear{dst};
++  struct NoopPublisher {
++    void clean(const uint8_t *,uint64_t) const {}
++    void finish() const {}
++  } noop;
++  assert(vtsurface::copyAndPublishSegments(l,src.size(),src.data(),s,linear,noop));
+   for(unsigned p=0;p<2;++p)for(unsigned y=0;y<(p?l.height/2:l.height);++y){
+     const auto out=s.plane[p].offset+uint64_t(y)*s.plane[p].stride;
+     assert(!memcmp(dst.data()+out,src.data()+(p?l.uvOffset:l.yOffset)+uint64_t(y)*l.stride,rowBytes));
+     memset(touched.data()+out,1,rowBytes);
+   }
+   for(size_t i=0;i<dst.size();++i)if(!touched[i])assert(dst[i]==0xa5);
+-  auto bad=s;bad.format=vtwire::cc(ten?"420v":"x420");assert(!vtsurface::copy(l,src.size(),src.data(),bad,dst.data()));
+-  bad=s;bad.plane[1].offset=bad.plane[0].offset;assert(!vtsurface::copy(l,src.size(),src.data(),bad,dst.data()));
+-  bad=s;bad.plane[1].nonlinear=1;assert(!vtsurface::copy(l,src.size(),src.data(),bad,dst.data()));
+-  bad=s;bad.plane[1].offset=UINT64_MAX-8;assert(!vtsurface::copy(l,src.size(),src.data(),bad,dst.data()));
+-  bad=s;bad.plane[0].stride=rowBytes-1;assert(!vtsurface::copy(l,src.size(),src.data(),bad,dst.data()));
+-  assert(!vtsurface::copy(l,l.bytes-1,src.data(),s,dst.data()));
+-  auto badLayout=l;badLayout.uvOffset+=2;assert(!vtsurface::copy(badLayout,src.size(),src.data(),s,dst.data()));
+-  if(ten){bad=s;++bad.plane[0].offset;assert(!vtsurface::copy(l,src.size(),src.data(),bad,dst.data()));}
+ 
+   // A noncoherent reader retains this backing across two producer rewrites.
+   // memcpy/ordering alone leaves its RAM view stale; publication must cover
+@@ -81,22 +86,124 @@
+     }
+     void finish(){assert(cleans==2*(completions+1));++completions;}
+   } device(dst);
++  auto bad=s;bad.format=vtwire::cc(ten?"420v":"x420");assert(!vtsurface::copyAndPublishSegments(l,src.size(),src.data(),bad,linear,device));
++  bad=s;bad.plane[1].offset=bad.plane[0].offset;assert(!vtsurface::copyAndPublishSegments(l,src.size(),src.data(),bad,linear,device));
++  bad=s;bad.plane[1].nonlinear=1;assert(!vtsurface::copyAndPublishSegments(l,src.size(),src.data(),bad,linear,device));
++  bad=s;bad.plane[1].offset=UINT64_MAX-8;assert(!vtsurface::copyAndPublishSegments(l,src.size(),src.data(),bad,linear,device));
++  bad=s;bad.plane[0].stride=rowBytes-1;assert(!vtsurface::copyAndPublishSegments(l,src.size(),src.data(),bad,linear,device));
++  assert(!vtsurface::copyAndPublishSegments(l,l.bytes-1,src.data(),s,linear,device));
++  auto badLayout=l;badLayout.uvOffset+=2;assert(!vtsurface::copyAndPublishSegments(badLayout,src.size(),src.data(),s,linear,device));
++  if(ten){bad=s;++bad.plane[0].offset;assert(!vtsurface::copyAndPublishSegments(l,src.size(),src.data(),bad,linear,device));}
++  assert(device.cleans==0 && device.completions==0);
+   for(unsigned epoch=0;epoch<2;++epoch){
+     for(unsigned p=0;p<2;++p)for(unsigned y=0;y<(p?l.height/2:l.height);++y){
+       auto at=(p?l.uvOffset:l.yOffset)+uint64_t(y)*l.stride;
+       for(unsigned x=0;x<rowBytes;++x)src[at+x]^=0xff;
+     }
+     const auto old=device.ram;
+-    assert(vtsurface::copy(l,src.size(),src.data(),s,dst.data()));
++    assert(vtsurface::copyAndPublishSegments(l,src.size(),src.data(),s,linear,noop));
+     bool stale=false;
+     for(size_t i=0;i<dst.size();++i)if(touched[i] && old[i]!=dst[i])stale=true;
+-    assert(stale && device.ram==old); // the old copy+DSB contract cannot publish
+-    assert(vtsurface::copyAndPublish(l,src.size(),src.data(),s,dst.data(),device));
++    assert(stale && device.ram==old); // uncleaned writes leave a noncoherent reader stale
++    assert(vtsurface::copyAndPublishSegments(l,src.size(),src.data(),s,linear,device));
+     for(size_t i=0;i<dst.size();++i)if(touched[i])assert(device.ram[i]==dst[i]);
+   }
    const auto cleanCalls=device.cleans;
-   assert(!vtsurface::copyAndPublish(l,l.bytes-1,src.data(),s,dst.data(),device));
+-  assert(!vtsurface::copyAndPublish(l,l.bytes-1,src.data(),s,dst.data(),device));
++  assert(!vtsurface::copyAndPublishSegments(l,l.bytes-1,src.data(),s,linear,device));
    assert(device.cleans==cleanCalls && device.completions==2);
 +
 +  // Scattered 4 KiB physical segments (non-monotonic page order, sub-page offset,
@@ -2741,10 +2806,21 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
      droidvm_vtpv_oid.oid_parent = &sysctl__kern_children;
 --- a/package/PianoVideo/vt/PianoVideoVTSurface.h
 +++ b/package/PianoVideo/vt/PianoVideoVTSurface.h
-@@ -16,21 +16,81 @@
-       src+(p?l.uvOffset:l.yOffset)+uint64_t(y)*l.stride,rowBytes);
-   return true;
- }
+@@ -5,28 +5,59 @@
+ #include "PianoVideoVTContract.h"
+ 
+ namespace pianovideo { namespace vtsurface {
+-// Shared checked copy used by the worker and host gradients. Source and guest
+-// rowBytes/plane offsets are independently validated; only active samples move.
+-inline bool copy(const native::Layout &l,uint64_t length,const uint8_t *src,
+-                 const vtcontract::Surface &surface,uint8_t *dst) {
+-  if(!src||!dst||!vtcontract::layout(l,length)||!vtcontract::surface(surface,l.width,l.height,l.format))return false;
+-  const uint32_t rowBytes=l.width*(l.bitdepth==10?2:1);
+-  for(unsigned p=0;p<2;++p)for(uint32_t y=0,rows=p?l.height/2:l.height;y<rows;++y)
+-    memcpy(dst+surface.plane[p].offset+uint64_t(y)*surface.plane[p].stride,
+-      src+(p?l.uvOffset:l.yOffset)+uint64_t(y)*l.stride,rowBytes);
+-  return true;
+-}
 -// A retained GPU import need not perform another CPU cache clean on reuse.
 -// Publish both written plane extents while their temporary CPU mapping is valid.
 +// Copy active samples through arbitrary destination segments (e.g. physical
@@ -2809,25 +2885,3 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
    }
    publisher.finish();
    return true;
- }
-+// A retained GPU import need not perform another CPU cache clean on reuse.
-+// Publish both written plane extents while their CPU view is valid.
-+template<class Publisher>
-+inline bool copyAndPublish(const native::Layout &l,uint64_t length,const uint8_t *src,
-+                           const vtcontract::Surface &surface,uint8_t *dst,Publisher &publisher) {
-+  if(!dst)return false;
-+  struct LinearWindow {
-+    uint8_t *dst;
-+    uint64_t size;
-+    bool operator()(uint64_t offset,uint8_t *&va,uint64_t &len) const {
-+      if(offset>=size)return false;
-+      va=dst+offset;
-+      len=size-offset;
-+      return true;
-+    }
-+  } window{dst,surface.size};
-+  return copyAndPublishSegments(l,length,src,surface,window,publisher);
-+}
- // Native 27.3 external methods, not the similarly numbered trap ABI.
- constexpr uint32_t WriteLock=2, WriteUnlock=3;
- struct WriteRequest { uint32_t id,options,reserved; };
