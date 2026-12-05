@@ -13,7 +13,11 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
  //                  init_image / mem_setup / segments / auth_and_reset and MP_VIDEO_VAR under one hold of the kernel-wide
  //                  secure-call lock (package/include/PianoScmLock.h), then PAS shutdown before the power-off
  //   piano-video=4  V3: + the streams' own SMMU bank and the UC region (VideoSmmu.h), the boot words and the HFI handshake
-@@ -41,11 +41,11 @@
+@@ -38,14 +38,15 @@
+ #include <libkern/libkern.h>
+ #include <libkern/crypto/sha2.h>
+ #include <kern/thread.h>
++#include <kern/sched_prim.h>
  #include <kern/clock.h>
  #include <pexpert/pexpert.h>
  #include <sys/errno.h>
@@ -27,13 +31,17 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
  extern "C" {
  #include "Sm8750Scm.h"
  // PianoA830's DRV-2 owner word (package/PianoA830/adreno830/platform/sm8750/Sm8750Rpmh.h, "DRV-2 lock"): one 32-bit word, 0 =
-@@ -64,6 +64,14 @@
+@@ -64,6 +65,18 @@
  #include "vt/PianoVideoNative.h"
  #include "vt/PianoVideoVTContract.h"
  
 +extern "C" boolean_t pmap_valid_address(uint64_t);
 +extern "C" unsigned long gPhysBase, gPhysSize;
 +extern "C" proc_t kernproc;
++// Resolve ArmCpu SPI exports as direct kernel imports (same pattern as PianoA830 irq-platform.patch).
++extern "C" IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
++                                      uint32_t *readback, uint64_t *router);
++extern "C" IOReturn armcpu_spi_set_enabled(uint32_t intid, bool enabled);
 +
 +namespace pianovideo {
 +bool managedPage(uint64_t pa) { return pmap_valid_address(pa); }
@@ -42,7 +50,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
  using namespace pianovideo;
  
  namespace {
-@@ -428,23 +436,88 @@
+@@ -428,23 +441,88 @@
      return db;
    }
  
@@ -145,7 +153,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
    void sha256(const uint8_t *p, uint64_t n, uint8_t out[32])
    {
      SHA256_CTX c;
-@@ -531,22 +604,21 @@
+@@ -531,22 +609,21 @@
                    [&](Sm8750SmcResult *r) { return Sm8750ScmPasSetRemoteState(&gScm, state, 0, r); });
    }
  
@@ -172,7 +180,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
      const uint64_t n = pa >> 12;
      const unsigned mask = uniqueCapacity - 1;
      unsigned slot = unsigned(n ^ (n >> 15)) & mask;
-@@ -608,7 +680,7 @@
+@@ -608,7 +685,7 @@
        if (d.session && gArgs.level == 6) dmaOwners("UC-view-failed");
        dmaFree(d); return false;
      }
@@ -181,7 +189,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
      d.tables = static_cast<uint64_t *>(tableMem->getBytesNoCopy());
      IOByteCount tableSegment = 0;
      d.tablesPa = tableMem->getPhysicalSegment(0, &tableSegment, kIOMemoryMapperNone);
-@@ -635,26 +707,25 @@
+@@ -635,26 +712,25 @@
          if (gArgs.level == 6) dmaOwners("arena-view-failed");
          dmaFree(d); return false;
        }
@@ -214,7 +222,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
                           unsigned(vsmmu::kUcPages + 1 + tableBytes / 4096 + arenaPages));
      if (d.session) ::note("V9 allocated arena %u ledger-pages %u unique-slots %u table-pages %llu metadata %llu wired-prepared 1",
        d.arenaBytes,arenaPages,uniqueCapacity,(unsigned long long)(tableBytes/4096),(unsigned long long)ledgerBytes);
-@@ -668,13 +739,10 @@
+@@ -668,13 +744,10 @@
    }
    void dmaFree(Dma &d)
    {
@@ -228,7 +236,155 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
      arenaMem = ucMem = tableMem = ledgerMem = nullptr;
      arenaPrepared = ucPrepared = tablePrepared = ledgerPrepared = false;
      uniquePages = nullptr; uniqueCapacity = 0;
-@@ -695,7 +763,7 @@
+@@ -686,6 +759,147 @@
+ KernelHw gHw;
+ Bringup<KernelHw> gBringup(gHw);
+ 
++// Level-6 decoder interrupt state (DT interrupts = <GIC_SPI 174 IRQ_TYPE_LEVEL_HIGH>, INTID 206).
++// Mirrors Linux drivers/media/platform/qcom/iris/ (iris_vpu_interrupt_init,
++// iris_vpu_clear_interrupt, iris_vpu_watchdog, iris_hfi_isr_handler): primary handler
++// only acknowledges/clears the hardware interrupt and wakes the VT worker thread;
++// queue reads and frame copies stay in the worker.
++struct IrisIrq {
++  uintptr_t statusVa = 0;   // kIris + kWrapperIntrStatus (0x0aab000c)
++  uintptr_t maskVa = 0;     // kIris + kWrapperIntrMask (0x0aab0010)
++  uintptr_t clearVa = 0;    // kIris + kCpuCsA2hSoftIntClr (0x0aaa001c)
++  bool tried = false;
++  bool attached = false;
++  uint32_t readback = 0;
++  uint64_t router = 0;
++  volatile uint32_t active = 0;
++  volatile uint32_t inFlight = 0;
++  volatile uint32_t watchdog = 0;
++  volatile uint32_t stormed = 0;
++  volatile uint32_t stormLogged = 0;
++  volatile uint32_t eventGen = 0;
++  volatile uint64_t count = 0;
++  volatile uint64_t spurious = 0;
++  uint32_t stalls = 0;
++};
++IrisIrq gIrisIrq;
++
++void irisWake()
++{
++  __atomic_add_fetch(&gIrisIrq.eventGen, 1u, __ATOMIC_SEQ_CST);
++  thread_wakeup_prim((event_t)(uintptr_t)&gIrisIrq.eventGen, FALSE, THREAD_AWAKENED);
++}
++
++// Primary interrupt context (ArmCpu.cpp, before EOI): must not allocate, sleep or log.
++// Mirrors Linux iris_vpu_clear_interrupt() and iris_vpu_watchdog() (iris_vpu_common.c).
++void irisPrimaryIrq(void *)
++{
++  IrisIrq &q = gIrisIrq;
++  __atomic_add_fetch(&q.inFlight, 1u, __ATOMIC_SEQ_CST);
++  if (!__atomic_load_n(&q.active, __ATOMIC_SEQ_CST) || !q.statusVa || !q.clearVa) {
++    armcpu_spi_set_enabled(kIrisIntid, false);
++    dsb();
++    __atomic_sub_fetch(&q.inFlight, 1u, __ATOMIC_SEQ_CST);
++    return;
++  }
++  const uint32_t status = rd32(q.statusVa);
++  const uint32_t wd = status & kWrapperIntrA2hWd;
++  if (wd) {
++    // Mirror Linux iris_hfi_isr_handler / iris_vpu_watchdog: keep IRQ masked and
++    // disabled once watchdog fires so the level-high SPI cannot re-trigger.
++    __atomic_fetch_or(&q.watchdog, wd, __ATOMIC_RELEASE);
++    __atomic_store_n(&q.active, 0u, __ATOMIC_SEQ_CST);
++    wr32(q.maskVa, rd32(q.maskVa) | kWrapperIntrA2hCpu | kWrapperIntrA2hWd);
++    wr32(q.clearVa, kClearXtensa2HostIntr);
++    dsb();
++    armcpu_spi_set_enabled(kIrisIntid, false);
++    dsb();
++    __atomic_fetch_add(&q.count, 1u, __ATOMIC_RELAXED);
++    irisWake();
++    __atomic_sub_fetch(&q.inFlight, 1u, __ATOMIC_SEQ_CST);
++    return;
++  }
++  wr32(q.clearVa, kClearXtensa2HostIntr);
++  dsb();
++  const uint32_t reread = rd32(q.statusVa);
++  if ((status & kWrapperIntrA2hCpu) && !(reread & kWrapperIntrA2hCpu)) {
++    q.stalls = 0;
++    __atomic_fetch_add(&q.count, 1u, __ATOMIC_RELAXED);
++    irisWake();
++  } else {
++    __atomic_fetch_add(&q.spurious, 1u, __ATOMIC_RELAXED);
++    if (status & kWrapperIntrA2hCpu) {
++      __atomic_fetch_add(&q.count, 1u, __ATOMIC_RELAXED);
++      irisWake();
++    }
++    if (++q.stalls >= 64) {
++      __atomic_store_n(&q.stormed, 1u, __ATOMIC_RELEASE);
++      __atomic_store_n(&q.active, 0u, __ATOMIC_SEQ_CST);
++      wr32(q.maskVa, rd32(q.maskVa) | kWrapperIntrA2hCpu | kWrapperIntrA2hWd);
++      dsb();
++      armcpu_spi_set_enabled(kIrisIntid, false);
++      dsb();
++      irisWake();
++    }
++  }
++  __atomic_sub_fetch(&q.inFlight, 1u, __ATOMIC_SEQ_CST);
++}
++
++// Called in thread context once the level-6 core is powered and PAS 9 + HFI are up.
++// Mirrors Linux iris_vpu_interrupt_init() (iris_vpu_common.c): unmask A2HCPU and A2HWD
++// in WRAPPER_INTR_MASK after clearing any stale A2H status from cold bring-up.
++void irisIrqEnable()
++{
++  IrisIrq &q = gIrisIrq;
++  if (q.tried) return;
++  q.tried = true;
++  const uintptr_t wrapPage = pageVa(kIris + kWrapperIntrStatus);
++  const uintptr_t cpuPage = pageVa(kIris + kCpuCsA2hSoftIntClr);
++  if (!wrapPage || !cpuPage) {
++    note("irq: cannot map WRAPPER/CPU_CS pages; progress-timeout fallback only");
++    return;
++  }
++  q.statusVa = wrapPage + uintptr_t((kIris + kWrapperIntrStatus) & 0xfff);
++  q.maskVa = wrapPage + uintptr_t((kIris + kWrapperIntrMask) & 0xfff);
++  q.clearVa = cpuPage + uintptr_t((kIris + kCpuCsA2hSoftIntClr) & 0xfff);
++  const uint32_t stale = rd32(q.statusVa);
++  wr32(q.clearVa, kClearXtensa2HostIntr);
++  const uint32_t maskBefore = rd32(q.maskVa);
++  wr32(q.maskVa, maskBefore | kWrapperIntrA2hCpu | kWrapperIntrA2hWd);
++  dsb();
++  const IOReturn rc = armcpu_spi_attach(kIrisIntid, false, irisPrimaryIrq, nullptr, &q.readback, &q.router);
++  // Group 1 (bit 0), enabled (bit 1), level-triggered (bit 2 == 0).
++  if (rc != kIOReturnSuccess || (q.readback & 0x7u) != 0x3u) {
++    if (rc == kIOReturnSuccess) armcpu_spi_set_enabled(kIrisIntid, false);
++    note("irq: SPI %u (INTID %u, level) attach refused rc %#x readback %#x router %#llx; progress-timeout fallback only",
++         kIrisSpi, kIrisIntid, unsigned(rc), q.readback, (unsigned long long)q.router);
++    return;
++  }
++  q.attached = true;
++  q.stalls = 0;
++  __atomic_store_n(&q.active, 1u, __ATOMIC_SEQ_CST);
++  wr32(q.maskVa, maskBefore & ~(kWrapperIntrA2hCpu | kWrapperIntrA2hWd));
++  dsb();
++  note("irq: SPI %u (INTID %u, level) attached readback %#x router %#llx stale %08x mask %08x->%08x",
++       kIrisSpi, kIrisIntid, q.readback, (unsigned long long)q.router, stale, maskBefore, rd32(q.maskVa));
++}
++
++// Quiesce SPI 174 before PAS shutdown / power-off (mirrors Linux iris_vpu_disable_irq).
++void irisIrqDisable(const Bringup<KernelHw> &core)
++{
++  IrisIrq &q = gIrisIrq;
++  __atomic_store_n(&q.active, 0u, __ATOMIC_SEQ_CST);
++  if (q.attached) {
++    armcpu_spi_set_enabled(kIrisIntid, false);
++    dsb();
++  }
++  if (q.maskVa && core.power.controllerReadable() && !core.watchdogSeen && !core.quarantineReason) {
++    wr32(q.maskVa, rd32(q.maskVa) | kWrapperIntrA2hCpu | kWrapperIntrA2hWd);
++    dsb();
++  }
++  for (unsigned i = 0; i < 10 && __atomic_load_n(&q.inFlight, __ATOMIC_SEQ_CST); ++i) IOSleep(1);
++}
++
+ // Level 6 uses the boot-lifetime core and backing. The serialized worker
+ // owns only the HFI session, its history and the output loans.
+ struct NativeOwner {
+@@ -695,7 +909,7 @@
    codec::Config config;
    diagnostic::History history;
    int error = 0;
@@ -237,7 +393,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
    NativeOwner() : core(gBringup), tx(core, core.layout) {}
  };
  IOLock *gNativeLock;
-@@ -751,13 +819,6 @@
+@@ -751,13 +965,6 @@
         core.ops.rd(kIris+kAonVideoCtlNocLpiCtl),core.ops.rd(kIris+kAonVideoCtlNocLpiStatus));
  }
  
@@ -251,7 +407,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
  }  // namespace
  
  extern "C" bool piano_video_native_ready(void)
-@@ -808,6 +869,8 @@
+@@ -808,6 +1015,8 @@
    const bool resident=core.firstHfi;
    if (resident) {
      rc=core.prepareResidentSession();
@@ -260,7 +416,15 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
      if (!rc) {
        bzero(const_cast<uint8_t *>(core.dma.arena),core.layout.arenaBytes());
        core.hw.barrier();
-@@ -853,9 +916,8 @@
+@@ -815,6 +1024,7 @@
+   } else {
+     Options options; options.level=6; options.mmcxFloor=gArgs.mmcxFloor;
+     rc=core.run(options);
++    if (!rc) irisIrqEnable();
+   }
+   owner->prepared=rc==0;
+   nativeStartTrace(core,sid,resident,rc);
+@@ -853,9 +1063,8 @@
  extern "C" int piano_video_native_submit(uint32_t sid, const uint8_t *bytes, uint32_t size, uint64_t token,
                                           const codec::Config *format)
  {
@@ -271,7 +435,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
    IOLockLock(gNativeLock);
    const bool ours=gNativeState.owns(sid);
    IOLockUnlock(gNativeLock);
-@@ -863,7 +925,7 @@
+@@ -863,7 +1072,7 @@
    if(!ours || !owner || !owner->prepared || owner->error || !owner->config.same(*format))return -22;
    int rc=0;
    if(!owner->tx.r.etb){
@@ -280,7 +444,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
      const uint64_t inputUs=nowUs();
      rc=owner->tx.transaction();
      note("V9j3 native first-input session %08x status %d elapsed-us %llu output-ready %u qualification-trace %u uptime-us %llu",
-@@ -872,8 +934,6 @@
+@@ -872,17 +1081,27 @@
      if(!rc){IOLockLock(gNativeLock);gNativeState.start(sid);IOLockUnlock(gNativeLock);}
      if(rc){owner->error=rc;nativeSnapshot(*owner,false);}
    }else rc=owner->tx.streamSubmit(bytes,size,token);
@@ -289,7 +453,28 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
    return rc;
  }
  extern "C" int piano_video_native_poll(uint32_t sid,native::Frame *frame)
-@@ -958,13 +1018,39 @@
+ {
+   if(!frame||!gNativeOwner||!gNativeState.owns(sid))return -22;
+   NativeOwner &o=*gNativeOwner;
++  const uint32_t wd = __atomic_load_n(&gIrisIrq.watchdog, __ATOMIC_ACQUIRE);
++  if (wd) o.core.watchdogSeen |= wd;
++  if (__atomic_load_n(&gIrisIrq.stormed, __ATOMIC_ACQUIRE) &&
++      !__atomic_exchange_n(&gIrisIrq.stormLogged, 1u, __ATOMIC_ACQ_REL)) {
++    note("irq: SPI %u storm guard tripped (count %llu spurious %llu); line disabled, progress-timeout fallback only",
++         kIrisSpi, (unsigned long long)__atomic_load_n(&gIrisIrq.count, __ATOMIC_RELAXED),
++         (unsigned long long)__atomic_load_n(&gIrisIrq.spurious, __ATOMIC_RELAXED));
++  }
+   // Caller may already hold one output loan during a guest request. Pumping
+   // continues without replacing it; other RAW completions remain in the ledger.
+   const int rc=o.tx.pump();if(rc)return rc;
++  if (o.core.mem.uc) {
++    const uint32_t h = hfi::qhdr(hfi::kMsgq);
++    if (o.core.mem.ld(h + hfi::kQRead) != o.core.mem.ld(h + hfi::kQWrite)) irisWake();
++  }
+   if(frame->memory)return 1;
+   session::SelfTest<Bringup<KernelHw>>::OutputFrame f;
+   if(!o.tx.popOutput(f))return 1;
+@@ -958,21 +1177,48 @@
    int rc = 0;
    bool held = false;
    if (owner) {
@@ -332,8 +517,9 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
      }
      if (rc) {
        nativeSnapshot(*owner,false);
-@@ -972,7 +1058,7 @@
+       // A failed cold bring-up may already have entered quarantine.
        if (!owner->core.quarantineReason) owner->core.quarantineReason = rc;
++      irisIrqDisable(owner->core);
        if (!owner->core.teardownRc) (void)owner->core.teardown();
      }
 -    if (owner->prepared)
@@ -341,7 +527,62 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
        note("V9c cycle end reason %s session %08x status %d",rc?"native-failure":"healthy-session-close",sid,rc);
      held = owner->core.dmaHeld;
      gPreviousNative=owner->tx.observation();gPreviousNative.closeRc=rc;
-@@ -1009,8 +1095,7 @@
+@@ -992,6 +1238,54 @@
+   return rc;
+ }
+ 
++extern "C" uint32_t piano_video_native_event_seq(void)
++{
++  return __atomic_load_n(&gIrisIrq.eventGen, __ATOMIC_SEQ_CST);
++}
++
++extern "C" void piano_video_native_wake(void)
++{
++  irisWake();
++}
++
++extern "C" int piano_video_native_wait(uint32_t seen, uint64_t deadlineUs)
++{
++  IrisIrq &q = gIrisIrq;
++  if (__atomic_load_n(&q.eventGen, __ATOMIC_SEQ_CST) != seen) return 0;
++  if (deadlineUs != UINT64_MAX) {
++    const uint64_t nowAbs = mach_absolute_time();
++    uint64_t nowNs = 0;
++    absolutetime_to_nanoseconds(nowAbs, &nowNs);
++    const uint64_t now = nowNs / 1000;
++    if (now >= deadlineUs) return 3;
++    const uint64_t deltaUs = deadlineUs - now;
++    const uint64_t clampedUs = deltaUs > (UINT64_MAX / 1000ull) ? (UINT64_MAX / 1000ull) : deltaUs;
++    uint64_t deltaAbs = 0, oneUsAbs = 0;
++    nanoseconds_to_absolutetime(clampedUs * 1000ull, &deltaAbs);
++    nanoseconds_to_absolutetime(1000ull, &oneUsAbs);
++    assert_wait_deadline((event_t)(uintptr_t)&q.eventGen, THREAD_UNINT, nowAbs + deltaAbs + oneUsAbs + 1);
++  } else {
++    assert_wait((event_t)(uintptr_t)&q.eventGen, THREAD_UNINT);
++  }
++  if (__atomic_load_n(&q.eventGen, __ATOMIC_SEQ_CST) != seen) {
++    clear_wait(current_thread(), THREAD_AWAKENED);
++    return 0;
++  }
++  const wait_result_t r = thread_block(THREAD_CONTINUE_NULL);
++  return (r == THREAD_AWAKENED || __atomic_load_n(&q.eventGen, __ATOMIC_SEQ_CST) != seen) ? 1 : 2;
++}
++
++extern "C" uint64_t piano_video_native_deadline_us(uint32_t sid)
++{
++  if (!gNativeOwner || !gNativeState.owns(sid)) return UINT64_MAX;
++  return gNativeOwner->tx.deadline;
++}
++
++extern "C" uint64_t piano_video_native_irq_count(void)
++{
++  return __atomic_load_n(&gIrisIrq.count, __ATOMIC_RELAXED);
++}
++
+ // ------------------------------------------------------------------------------------------------------------ the service
+ class PianoVideo : public IOService {
+   OSDeclareDefaultStructors(PianoVideo)
+@@ -1009,8 +1303,7 @@
  IOService *PianoVideo::probe(IOService *provider, SInt32 *score)
  {
    readArgs();
@@ -351,7 +592,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
    return IOService::probe(provider, score);
  }
  
-@@ -1023,14 +1108,17 @@
+@@ -1023,14 +1316,17 @@
      gVideoService=this;
      gBringup.dma.session = true;
      gBringup.dma.arenaBytes = session::kAvcArenaBytes;
@@ -372,7 +613,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
      note("V6c completion disposition AVC-known NOSHOW40 ancillary-ignored finish-sticky");
      note("V6f first-timeout snapshot armed passive console IORegistry before-cleanup");
      note("V8 bounded AVC High geometry1920x1080 aperture256 Ncap16 scratch4");
-@@ -1103,6 +1191,8 @@
+@@ -1103,6 +1399,8 @@
    SmmuSurvey m;
    if (gArgs.smmu) {
      stage(4, gArgs.smmu >= 2 ? "SMMU streams 0x1940-0x194f and their banks (read only)" : "SMMU streams 0x1940-0x194f (global pages, read only)");
@@ -629,6 +870,28 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
    uint32_t iova = kIovaBase;         // the core's view of byte 0
    uint32_t ld(uint32_t off) const { return uc[off / 4]; }
    void st(uint32_t off, uint32_t v) { uc[off / 4] = v; }
+@@ -102,13 +102,19 @@
+ template <class Barrier>
+ int read(Mem &m, unsigned q, uint32_t *out, uint32_t cap, uint32_t *bytes, Barrier barrier)
+ {
+-  const uint32_t h = qhdr(q), w = m.ld(h + kQWrite) * 4, r = m.ld(h + kQRead) * 4, rxReq = q == kMsgq ? 1 : 0;
++  const uint32_t h = qhdr(q), r = m.ld(h + kQRead) * 4, rxReq = q == kMsgq ? 1 : 0;
++  uint32_t w = m.ld(h + kQWrite) * 4;
+   *bytes = 0;
+   if (w >= kHfiQueueBytes || r >= kHfiQueueBytes) return -3;
+   if (r == w) {
+     m.st(h + kQRxReq, rxReq);
+     barrier();
+-    return 1;
++    if (!rxReq) return 1;
++    // Re-check write_idx after publishing rx_req = 1 so a packet written just
++    // before rx_req became visible is never missed before the worker blocks.
++    w = m.ld(h + kQWrite) * 4;
++    if (w >= kHfiQueueBytes) return -3;
++    if (r == w) return 1;
+   }
+   barrier();   // the packet after the index that announced it
+   const uint32_t size = m.ld(qbase(q) + r);
 --- a/package/PianoVideo/VideoHw.h
 +++ b/package/PianoVideo/VideoHw.h
 @@ -7,6 +7,7 @@
@@ -639,7 +902,12 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
  
  namespace pianovideo {
  
-@@ -18,13 +19,7 @@
+@@ -14,17 +15,12 @@
+ constexpr uint64_t kIris = 0x0aa00000;        // DT video-codec@aa00000 (len 0xf0000), compatible qcom,sm8750-iris, status okay
+ constexpr uint32_t kIrisBytes = 0xf0000;
+ constexpr unsigned kIrisSpi = 174;            // DT interrupts <0 0xae 4>: SPI 174 level high = GIC INTID 206
++constexpr uint32_t kIrisIntid = kIrisSpi + 32;
+ constexpr uint64_t kVideoCc = 0x0aaf0000;     // DT clock-controller@aaf0000 (qcom,sm8750-videocc, len 0x10000); its own power
  constexpr uint32_t kVideoCcBytes = 0x10000;   // domains are MMCX and MXC (DT power-domains, required-opps low_svs)
  constexpr uint64_t kGcc = 0x00100000;         // GCC (DpuHw.h, the same SoC block)
  constexpr uint64_t kSmmu = 0x15000000, kSmmuBytes = 0x100000;   // apps SMMU (qcom,sm8750-smmu-500, dma-coherent in the DT)
@@ -654,7 +922,24 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
  
  // The video core's SMMU streams: DT iommus = <&apps_smmu 0x1940 0>, <&apps_smmu 0x1947 0> (one Linux domain for both). The survey
  // lists every stream-match group covering 0x1940..0x194f, to see what else the boot stages or the hypervisor keep there.
-@@ -113,10 +108,7 @@
+@@ -70,6 +66,7 @@
+ constexpr unsigned kVppPipes = 4;
+ constexpr uint32_t kAonNocResetReq = 0x1f000, kAonNocResetAck = 0x1f004;   // AON_WRAPPER_MVP_NOC_RESET_REQ/ACK (codec space)
+ constexpr uint32_t kCpuCsA2hSoftIntClr = 0xa001c;   // write-to-clear: never loaded by the survey
++constexpr uint32_t kClearXtensa2HostIntr = 1u << 0; // CLEAR_XTENSA2HOST_INTR (iris_vpu_register_defines.h)
+ constexpr uint32_t kCtrlInit = 0xa0048;       // CTRL_INIT: bit 0 written by the host to start the firmware's HFI
+ constexpr uint32_t kCtrlStatus = 0xa004c;     // CTRL_STATUS: bit 0 init done, 7:1 error (0x4: bad UC region), bit 8 PC_READY, bit 30
+                                               // idle message
+@@ -85,6 +82,8 @@
+                                                   // major 30:28 (mask 0x78000000), minor 27:16, step 15:0
+ constexpr uint32_t kWrapperIntrStatus = 0xb000c;  // bit 2 A2H (a message), bit 3 A2H watchdog
+ constexpr uint32_t kWrapperIntrMask = 0xb0010;    // bit 2 / bit 3 masked when set
++constexpr uint32_t kWrapperIntrA2hCpu = 1u << 2;  // WRAPPER_INTR_STATUS_A2H_BMSK / WRAPPER_INTR_MASK_A2HCPU_BMSK
++constexpr uint32_t kWrapperIntrA2hWd = 1u << 3;   // WRAPPER_INTR_STATUS_A2HWD_BMSK / WRAPPER_INTR_MASK_A2HWD_BMSK
+ constexpr uint32_t kDebugBridgeLpiCtl = 0xb0054, kDebugBridgeLpiStatus = 0xb0058;
+ constexpr uint32_t kCpuNocLpiCtl = 0xb005c, kCpuNocLpiStatus = 0xb0060;   // status: bit 0 done, 1 deny, 2 active
+ constexpr uint32_t kWrapperSpare0 = 0xb0078;      // VPU 3.5 boot register (the host writes 1 before CTRL_INIT)
+@@ -113,10 +112,7 @@
  constexpr uint32_t kScmMpVideoVar = 0x42000c08;
  // The device address limit (iris_platform_vpu3x.c sm8750_data.dma_mask = 0xe0000000 - 1): every IOVA the core is given lies below.
  constexpr uint64_t kIovaLimit = 0xe0000000;
@@ -666,7 +951,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
  
  // --------------------------------------------------------------------------------------------------------- HFI (level 4 = V3)
  // iris_hfi_queue.h: one queue table (a 288-byte table header, then three 56-byte queue headers: command, message, debug; 456
-@@ -223,14 +215,6 @@
+@@ -223,14 +219,6 @@
  constexpr uint32_t kDrv2Tag = 0x56494445;                           // "VIDE": PianoVideo in sm8750_rpmh_drv2_owner
  
  // ------------------------------------------------------------------------------------------------- the firmware file (V2)
@@ -681,7 +966,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
  constexpr uint32_t kScmPilShutdownCmd = 0x06;                       // QCOM_SCM_PIL_PAS_SHUTDOWN
  constexpr uint32_t kScmMpVideoVarArgs = 4;                          // QCOM_SCM_ARGS(4, VAL, VAL, VAL, VAL)
  constexpr uint32_t kRemoteStateSuspend = 0, kRemoteStateResume = 1; // iris_set_hw_state: qcom_scm_set_remote_state(resume, 0)
-@@ -239,7 +223,15 @@
+@@ -239,7 +227,15 @@
  // The streams' own stage-1 bank: IOVAs from 0x80000000 (above the content-protection range MP_VIDEO_VAR declares, below the core's
  // 0xe0000000 limit); the UC region (queue table + three queues + the SFR) at its start, 1 MiB aligned, declared 4 MiB
  // (ALIGN(SFR + queues, 1 MiB) as iris_vpu_setup_ucregion_memory_map computes it).
@@ -2046,6 +2331,22 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
  // subsequent submissions return 1 for input back-pressure, without mutation.
  int piano_video_native_submit(uint32_t session, const uint8_t *bytes, uint32_t size, uint64_t token,
                                const pianovideo::codec::Config *format);
+@@ -45,4 +45,15 @@
+ // Always attempts STOP/CLOSE and PAS/routes/TLB teardown. On unconfirmed quiesce
+ // all DMA and dependencies remain retained and subsequent opens are refused.
+ int piano_video_native_close(uint32_t session);
++// Event wait/wake for the VT worker (decoder IRQ, client messages, stop, progress timeout).
++uint32_t piano_video_native_event_seq(void);
++void piano_video_native_wake(void);
++// Blocks until event_seq != seen or deadlineUs (uptime us; UINT64_MAX = no timeout).
++// Returns: 0 already signaled, 1 blocked and awakened, 2 blocked and timed out,
++//          3 deadline already elapsed without blocking.
++int piano_video_native_wait(uint32_t seen, uint64_t deadlineUs);
++// Active HFI progress deadline in uptime us (UINT64_MAX when idle).
++uint64_t piano_video_native_deadline_us(uint32_t session);
++// Total decoder interrupts acknowledged by the primary handler since boot.
++uint64_t piano_video_native_irq_count(void);
+ }
 --- a/package/PianoVideo/vt/PianoVideoVTContract.h
 +++ b/package/PianoVideo/vt/PianoVideoVTContract.h
 @@ -134,9 +134,9 @@
@@ -2154,6 +2455,15 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
  }
  namespace {
  constexpr int kBadData = -12909, kUnsupported = -12910, kBadState = -12903, kDecodeError = -12911, kNoMemory = -12904;
+@@ -35,7 +35,7 @@
+   uint8_t uuid[16] = {};
+   uint32_t native = 0, selectedCodec = 0;
+   IOLock *lock = nullptr;
+-  bool started=false, stopping=false, invalidating=false, workerRunning=false, busy=false;
++  bool started=false, stopping=false, invalidating=false, workerRunning=false;
+   pianovideo::codec::Config config;
+   pianovideo::stream::Ledger frames;
+   struct Input { uint8_t *bytes=nullptr; uint32_t size=0; uint64_t reply=0, deadline=0; } inputs[pianovideo::stream::Credits];
 @@ -50,12 +50,12 @@
    int replyError=0;
    uint8_t replyUuid[16]={};
@@ -2165,10 +2475,19 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
    pianovideo::vtsurface::Lease surfaceLease;
    uint32_t writeSurfaceID=0;
    unsigned surfaceLookups=0,surfaceInvalidates=0,surfaceReleases=0;
-+  uint64_t copyFrames=0,copyTotalUs=0,copyMaxUs=0;
++  uint64_t copyFrames=0,copyTotalUs=0,copyMaxUs=0,workerWakeups=0,irqMissed=0;
    Frame frame;
    uint64_t currentToken=0;
    bool current=false, currentAccepted=false, currentEmitted=false, currentImage=false;
+@@ -74,7 +74,7 @@
+   droidvm_vthost_errors = droidvm_vthost_errors + 1;
+   droidvm_vthost_error_stage = stage;
+   droidvm_vthost_error_value = error;
+-  if (s) { IOLockLock(s->lock); if (!s->firstError) s->firstError = error; IOLockUnlock(s->lock); }
++  if (s) { IOLockLock(s->lock); if (!s->firstError) s->firstError = error; IOLockUnlock(s->lock); piano_video_native_wake(); }
+   IOLog("PianoVideoVT V5a: first-error stage %u status %d session %u\n", stage, error, s ? s->native : 0);
+ }
+ bool send(Client *c, const Writer &w, const uint8_t *b) {
 @@ -85,13 +85,10 @@
  }
  bool status(Client *c, const Header &h, int error) {
@@ -2509,7 +2828,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
  }
  void settleCurrent(Session *s){
    IOLockLock(s->lock);
-@@ -451,8 +333,6 @@
+@@ -451,13 +333,16 @@
      if(!deferred)f.phase=pianovideo::stream::Phase::Emitted;
      s->stopping=true;
    }
@@ -2518,9 +2837,39 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
    return sent;
  }
  void worker(void *arg,wait_result_t){
-@@ -488,23 +368,26 @@
+   Session *s=static_cast<Session *>(arg);thread_set_thread_name(current_thread(),"piano-video-v6");
++  const uint64_t irqStart=piano_video_native_irq_count();
+   for(;;){
++    // Capture event generation before checking session state and HFI queues so
++    // any decoder IRQ or client message arriving mid-pass skips blocking.
++    const uint32_t seen=piano_video_native_event_seq();
++    bool progress=false;
+     IOLockLock(s->lock);const bool stopping=s->stopping||s->firstError;IOLockUnlock(s->lock);if(stopping)break;
+     IOLockLock(s->lock);
+     auto *admission=s->frames.nextAdmission();
+@@ -468,7 +353,7 @@
+       expired=expired||(in.reply&&nowMs()>=in.deadline);
+       if(!expired&&in.reply&&s->frames.replyReady()){
+         const uint64_t reply=in.reply;
+-        if(answerAdmission(s,*admission,reply,true))in.reply=in.deadline=0;
++        if(answerAdmission(s,*admission,reply,true)){in.reply=in.deadline=0;progress=true;}
+       }
+     }
+     const bool admissionStopped=s->stopping||s->invalidating||s->firstError;
+@@ -479,7 +364,7 @@
+     if(admissionStopped)break;
+     // StartSession already prepared input. Observe idle HFI errors too, before
+     // the first AU and while waiting for a guest surface or Demt ACK.
+-    {const int rc=piano_video_native_poll(s->native,&s->frame);if(rc<0){failure(s,70,rc);break;}}
++    {const int rc=piano_video_native_poll(s->native,&s->frame);if(rc<0){failure(s,70,rc);break;}if(!rc)progress=true;}
+     IOLockLock(s->lock);const uint32_t stage=s->guest.type;const bool replied=s->guest.replied;
+     const int replyError=s->replyError;const bool hasSurface=s->replyHasSurface;
+     const uint32_t surfaceID=s->replySurfaceID;uint8_t uuid[16];memcpy(uuid,s->replyUuid,16);
+@@ -487,24 +372,28 @@
+     IOLockUnlock(s->lock);
      if(timedOut){failure(s,30,kDecodeError);break;}
      if(stage&&replied){
++      progress=true;
        if(stage==cc("Dbuf")){
 -        const uint64_t lookupStart=nowMs();
          contract::Surface v;bool ok=!replyError&&hasSurface&&lookupSurface(s,surfaceID,v);
@@ -2552,7 +2901,17 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
          if(replyError){failure(s,31,replyError);break;}
          if(s->currentAccepted&&s->currentImage)droidvm_vthost_frames_out=droidvm_vthost_frames_out+1;
          IOLockLock(s->lock);auto *completed=s->currentAccepted?s->frames.find(s->currentToken):nullptr;
-@@ -529,7 +412,6 @@
+@@ -521,15 +410,15 @@
+     if(!s->current){
+       contract::RejectedFrame rejected;
+       IOLockLock(s->lock);const bool reject=s->rejected.pop(rejected);IOLockUnlock(s->lock);
+-      if(reject){s->current=true;s->currentToken=uint64_t(rejected.token);s->currentAccepted=false;emitFrame(s,rejected.error);}
++      if(reject){progress=true;s->current=true;s->currentToken=uint64_t(rejected.token);s->currentAccepted=false;emitFrame(s,rejected.error);}
+       else if(s->frame.memory){
++        progress=true;
+         IOLockLock(s->lock);auto *f=s->frames.find(s->frame.token);
+         const bool valid=f&&f->phase==pianovideo::stream::Phase::Submitted;
+         const uint32_t flags=valid?f->flags:0;if(valid)f->phase=pianovideo::stream::Phase::Delivering;IOLockUnlock(s->lock);
          if(!valid){failure(s,75,kBadData);break;}
          s->current=true;s->currentAccepted=true;s->currentToken=s->frame.token;
          if((flags&2)||s->frame.noOutput){
@@ -2560,24 +2919,85 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
            const int released=piano_video_native_frame_release(s->native,&s->frame);
            if(released){failure(s,74,released);break;}emitFrame(s,0);
          }else{
-@@ -562,7 +444,6 @@
+@@ -547,6 +436,7 @@
+       const int rc=piano_video_native_submit(s->native,in.bytes,in.size,record.token,&s->config);
+       if(rc<0){failure(s,70,rc);break;}
+       if(!rc){
++        progress=true;
+         IOFree(in.bytes,contract::kMaxAuBytes);in={};
+         IOLockLock(s->lock);if(!s->stopping)record.phase=pianovideo::stream::Phase::Submitted;IOLockUnlock(s->lock);
+       }
+@@ -560,11 +450,48 @@
+       IOLockLock(s->lock);const bool done=s->frames.pending==0;
+       Header h;h.type=cc("dfin");h.request=s->finishRequest;memcpy(h.uuid,s->uuid,16);
        const bool answered=done&&!s->stopping&&!s->invalidating&&!s->firstError;
-       if(answered){s->finishWanted=false;status(s->client,h,0);}
+-      if(answered){s->finishWanted=false;status(s->client,h,0);}
++      if(answered){s->finishWanted=false;status(s->client,h,0);progress=true;}
        IOLockUnlock(s->lock);
 -      if(answered)IOLog("PianoVideoVT V7e: finish barrier session %u pending0 guest0 preserve-reference 1 hardware-drain 0\n",s->native);
      }
-     IOSleep(1);
+-    IOSleep(1);
++    if(progress)continue;
++    // Block until decoder IRQ, client input/reply/finish, stop/invalidate, or
++    // the nearest active progress/guest/admission deadline (no periodic polling).
++    const uint64_t nativeDeadlineUs=piano_video_native_deadline_us(s->native);
++    uint64_t deadlineUs=nativeDeadlineUs;
++    IOLockLock(s->lock);
++    const bool stoppingNow=s->stopping||s->invalidating||s->firstError;
++    const bool guestWaiting=s->guest.type&&!s->guest.replied;
++    if(guestWaiting){
++      const uint64_t d=s->guest.deadline*1000ull;
++      if(d<deadlineUs)deadlineUs=d;
++    }
++    for(const auto &f:s->frames.frames){
++      if(f.phase!=pianovideo::stream::Phase::Free&&f.completion.synchronous&&!f.completion.replied){
++        const uint64_t d=f.completion.deadline*1000ull;
++        if(d<deadlineUs)deadlineUs=d;
++      }
++    }
++    for(unsigned i=0;i<pianovideo::stream::Credits;++i){
++      if(s->inputs[i].reply){
++        const uint64_t d=s->inputs[i].deadline*1000ull;
++        if(d<deadlineUs)deadlineUs=d;
++      }
++    }
++    IOLockUnlock(s->lock);
++    if(stoppingNow)continue;
++    const uint64_t irqBefore=piano_video_native_irq_count();
++    const int waited=piano_video_native_wait(seen,deadlineUs);
++    if(waited==1||waited==2)++s->workerWakeups;
++    if((waited==2||waited==3)&&nativeDeadlineUs!=UINT64_MAX&&!guestWaiting&&piano_video_native_irq_count()==irqBefore){
++      ++s->irqMissed;
++      IOLog("PianoVideoVT: progress timeout without decoder IRQ, polling HFI queue (session %u missed %llu irqs %llu)\n",
++            s->native,(unsigned long long)s->irqMissed,(unsigned long long)irqBefore);
++      if(deadlineUs<nativeDeadlineUs){
++        // Admission/sync timeout fired before nativeDeadlineUs: still poll HFI once.
++        const int rc=piano_video_native_poll(s->native,&s->frame);
++        if(rc<0){failure(s,70,rc);break;}
++      }
++    }
    }
-@@ -612,6 +493,8 @@
+   // Cancellation suppresses success before STOP/CLOSE. Old epoch replies cannot
+   // enter a new session: teardown joins this worker before releasing the client.
+@@ -612,12 +539,16 @@
    s->closeError=piano_video_native_close(s->native);
    IOLog("PianoVideoVT V6: worker close session %u status %d pending0 cancelled %u surface-open %u surface-close %u maps %u high-water %u worker-joined-next 1\n",
          s->native,s->closeError,s->frames.cancelled,s->surfaceOpens,s->surfaceCloses,s->maps,s->frames.highWater);
-+  IOLog("PianoVideoVT: copy stats session %u frames %llu total-us %llu max-us %llu\n",
-+        s->native,(unsigned long long)s->copyFrames,(unsigned long long)s->copyTotalUs,(unsigned long long)s->copyMaxUs);
++  const uint64_t sessionIrqs=piano_video_native_irq_count()-irqStart;
++  IOLog("PianoVideoVT: copy stats session %u frames %llu total-us %llu max-us %llu irqs %llu wakeups %llu\n",
++        s->native,(unsigned long long)s->copyFrames,(unsigned long long)s->copyTotalUs,(unsigned long long)s->copyMaxUs,
++        (unsigned long long)sessionIrqs,(unsigned long long)s->workerWakeups);
    IOLockLock(s->lock);s->native=0;s->workerRunning=false;IOLockWakeup(s->lock,&s->workerRunning,false);IOLockUnlock(s->lock);
    thread_terminate(current_thread());
  }
-@@ -666,21 +549,17 @@
+ void teardown(Session *s) {
+   IOLockLock(s->lock);s->invalidating=true;s->stopping=true;
+-  IOLockWakeup(s->lock,&s->busy,false);
++  piano_video_native_wake();
+   while(s->workerRunning)IOLockSleep(s->lock,&s->workerRunning,THREAD_UNINT);
+   IOLockUnlock(s->lock);
+   if(s->native){s->closeError=piano_video_native_close(s->native);s->native=0;}
+@@ -666,21 +597,17 @@
    // Reserve under the session lock before allocating. Even a rejected ninth
    // request cannot transiently allocate a ninth MiB of SW AU storage.
    uint8_t *input=static_cast<uint8_t *>(IOMalloc(contract::kMaxAuBytes));
@@ -2601,11 +3021,17 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
    droidvm_vthost_frames_in=droidvm_vthost_frames_in+1;return 0;
  }
  void inventory(Client *c,const Header &h) {
-@@ -755,13 +634,11 @@
+@@ -752,16 +679,16 @@
+       hasSurface=surfaces==1&&param(m,n,cc(",uui"),uuid)&&uuid.type==cc("=uui")&&uuid.size==16;
+       if(!hasSurface)error=kDecodeError;
+     }
++    bool woke=false;
      IOLockLock(s->lock);
-     if(s->guest.matches(h.request,h.type)&&!s->guest.expired(nowMs())&&!s->stopping){s->replyError=error;s->replyHasSurface=hasSurface;if(hasSurface){s->replySurfaceID=ids[0];memcpy(s->replyUuid,uuid.value,16);}s->guest.reply(h.request,h.type);}
+-    if(s->guest.matches(h.request,h.type)&&!s->guest.expired(nowMs())&&!s->stopping){s->replyError=error;s->replyHasSurface=hasSurface;if(hasSurface){s->replySurfaceID=ids[0];memcpy(s->replyUuid,uuid.value,16);}s->guest.reply(h.request,h.type);}
++    if(s->guest.matches(h.request,h.type)&&!s->guest.expired(nowMs())&&!s->stopping){s->replyError=error;s->replyHasSurface=hasSurface;if(hasSurface){s->replySurfaceID=ids[0];memcpy(s->replyUuid,uuid.value,16);}s->guest.reply(h.request,h.type);woke=true;}
      IOLockUnlock(s->lock);
 -    IOLog("PianoVideoVT V5a: guest reply %c%c%c%c request %llu status %d surface %u\n",int(h.type>>24),int((h.type>>16)&255),int((h.type>>8)&255),int(h.type&255),h.request,error,unsigned(hasSurface));return 0;
++    if(woke)piano_video_native_wake();
 +    return 0;
    }
    if(h.flags!=FlagRequest&&h.flags!=0){
@@ -2618,7 +3044,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
      return kBadData;
    }
    IOLockLock(c->lock);
-@@ -786,7 +663,10 @@
+@@ -786,7 +713,10 @@
        }
      }
    }else if(!owned){
@@ -2630,7 +3056,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
      const bool sent=(h.flags&FlagRequest)?status(c,h,kBadState):false;
      if(h.type==cc("dcan"))IOLog("PianoVideoVT V5b: dcan request %llu pid %d decision uuid-session status %d can-absent 1 transport %u\n",h.request,c->pid,kBadState,unsigned(sent));
    }
-@@ -806,21 +686,21 @@
+@@ -806,21 +736,22 @@
        contract::InputReport r;const int error=queue(s,m,n,h.request,r);
        // A rejected request belongs to Apple's immediate error completion path.
        // Returning an error and later sending Demt would complete it twice.
@@ -2659,9 +3085,18 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
        IOLockUnlock(s->lock);
 -      IOLog("PianoVideoVT V6: dfrm request %llu token %llu decision %s status %d reply-enqueued %u published %u\n",
 -        h.request,uint64_t(r.token),r.decision,error,unsigned(sent),unsigned(sent&&!s->stopping));
++      piano_video_native_wake();
        if(!deferred&&!sent){IOLockUnlock(c->lock);return kDecodeError;}
        break;
      }
+@@ -831,6 +762,7 @@
+       const bool schedule=decision==pianovideo::stream::FinishDecision::Schedule;
+       if(schedule){s->finishWanted=true;s->finishRequest=h.request;}
+       IOLockUnlock(s->lock);
++      if(schedule)piano_video_native_wake();
+       if(!schedule)status(c,h,decision==pianovideo::stream::FinishDecision::Failed?kDecodeError:kBadState);break;
+     }
+     case cc("dinv"):teardown(s);status(c,h,s->closeError?kDecodeError:0);break;
 --- a/package/PianoVideo/vt/PianoVideoVTParavirt.cpp
 +++ b/package/PianoVideo/vt/PianoVideoVTParavirt.cpp
 @@ -11,7 +11,6 @@
