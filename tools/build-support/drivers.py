@@ -460,13 +460,6 @@ def video_driver():
         sources += [common / name for name in ('PianoFirmware.cpp', 'PianoFirmwareCore.c', 'PianoFirmwareZlib.c')]
         compile_driver('PianoVideo', sources, [root, vpu, common, package / 'include', INCLUDE],
                        ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'], descriptor=video / 'PianoVideo.json')
-    # VT registers its Apple-named classes only when the boot argument enables them.
-    objects = OUTPUT / 'PianoVideo'
-    vt = objects / 'PianoVideoVTParavirt.o'
-    late = objects / 'PianoVideoVTParavirt.late.o'
-    run('/usr/lib/llvm-21/bin/llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
-        '--globalize-symbol=__GLOBAL__sub_I_PianoVideoVTParavirt.cpp', vt, late)
-    late.replace(vt)
 
 
 def sensors_driver():
