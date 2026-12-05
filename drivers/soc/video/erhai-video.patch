@@ -914,6 +914,227 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
    for(unsigned profile:{0u,1u}){
      Fixture baseline;baseline.tx.expectedProfile=0;baseline.tx.expectedPoc=2;
      baseline.tx.psc.profile=0;baseline.tx.psc.poc=2;baseline.peer.pscProfile=profile;baseline.peer.pscPoc=2;
+--- /dev/null
++++ b/package/PianoVideo/vt/PianoVideoVTAdmission.h
+@@ -0,0 +1,79 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Copyright (c) 2026 UniXNU contributors.
++// Two-stage sandbox grant policy for AppleVideoToolboxParavirtualizationDriver.
++//
++// Stock macOS Seatbelt profiles gate AppleVideoToolboxParavirtualizationUserClient
++// behind (system-attribute virtual-device) in WebKit's GPUProcess.sb and omit it
++// from Chromium's sandbox/policy/mac/gpu.sb. XNU's native_sandbox_grant() checks
++// a single 16-byte OSString returned by service->getProperty("NativeSandboxGrantProcess")
++// against the caller's first 16 name characters.
++//
++// Stage 1 returns the matching 16-char grant prefix for any WebKit or Chrome
++// helper process ("com.apple.WebKit" / "Google Chrome He").
++// Stage 2 (initWithTask) is the security boundary: WebKit must hold the GPU
++// sandbox entitlement, and Chrome helpers must pass cs_valid + team ID
++// EQHXZ8M8AV + the GPU helper signing ID, refusing renderers and spoofed
++// binaries regardless of process name.
++#pragma once
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++
++namespace pianovideo {
++namespace vtadmission {
++
++// 16-char prefixes matching XNU native_sandbox_grant()'s strncmp(..., 16).
++constexpr char kWebKitGrantPrefix[] = "com.apple.WebKit";
++constexpr char kWebKitGrantEntitlement[] = "com.apple.rootless.storage.WebKitGPUSandbox";
++constexpr char kChromeGrantPrefix[] = "Google Chrome He";
++constexpr char kChromeTeamId[] = "EQHXZ8M8AV";
++
++// Chrome 158 signs its GPU helpers ("Helper (GPU)", "Helper (Aperitif GPU)", "Helper (Aperitif)")
++// and its utility helper as com.google.Chrome.helper; renderers are com.google.Chrome.helper.renderer
++// and alerts com.google.Chrome.framework.AlertNotificationService.
++constexpr char kChromeGpuSigningId[] = "com.google.Chrome.helper";
++
++enum class GrantKind : uint8_t {
++  None = 0,
++  WebKit = 1,
++  ChromeHelper = 2,
++};
++
++inline bool isWebKitPrefix(const char *name)
++{
++  return name && !strncmp(name, kWebKitGrantPrefix, sizeof(kWebKitGrantPrefix) - 1);
++}
++
++inline bool isChromeHelperPrefix(const char *name)
++{
++  return name && !strncmp(name, kChromeGrantPrefix, sizeof(kChromeGrantPrefix) - 1);
++}
++
++inline bool isChromeGpuSigningId(const char *identity)
++{
++  return identity && !strcmp(identity, kChromeGpuSigningId);
++}
++
++inline GrantKind stage1GrantForProcess(const char *name)
++{
++  if (isWebKitPrefix(name)) return GrantKind::WebKit;
++  if (isChromeHelperPrefix(name)) return GrantKind::ChromeHelper;
++  return GrantKind::None;
++}
++
++inline bool admitChromeGpu(bool csValid, const char *teamId, const char *signingId)
++{
++  return csValid && teamId && !strcmp(teamId, kChromeTeamId) && isChromeGpuSigningId(signingId);
++}
++
++inline bool admitClient(const char *name, bool grantEnabled, bool hasWebKitGpuEntitlement,
++                        bool csValid, const char *teamId, const char *signingId)
++{
++  if (!grantEnabled) return true;
++  if (isWebKitPrefix(name)) return hasWebKitGpuEntitlement;
++  if (isChromeHelperPrefix(name)) return admitChromeGpu(csValid, teamId, signingId);
++  return true;
++}
++
++}  // namespace vtadmission
++}  // namespace pianovideo
+--- a/package/PianoVideo/vt/PianoVideoVTParavirt.cpp
++++ b/package/PianoVideo/vt/PianoVideoVTParavirt.cpp
+@@ -18,6 +18,16 @@
+ #include <sys/proc.h>
+ #include <kern/task.h>
+ #include "PianoVideoVTContract.h"
++#include "PianoVideoVTAdmission.h"
++
++struct cs_blob;
++extern "C" {
++void proc_selfname(char *buf, int size);
++int cs_valid(struct proc *p);
++struct cs_blob *csproc_get_blob(struct proc *p);
++const char *csblob_get_identity(struct cs_blob *csblob);
++const char *csproc_get_teamid(struct proc *p);
++}
+ 
+ extern kmod_info_t g_kernel_kmod_info;
+ static IOBufferMemoryDescriptor *capture;
+@@ -87,24 +97,44 @@
+     IOLockUnlock(captureLock);
+ }
+ 
+-// LT-B5 B1 (private/host-checks/20261124-browser-gpu ANALYSIS section 12): Safari's GPU process may open this service only on a virtual
+-// device (GPUProcess.sb (system-attribute virtual-device)), which piano is not. With boot-arg piano-video-vt-grant=1 the service names
+-// "com.apple.WebKit" in NativeSandboxGrantProcess (the k27 kernel's per-service grant: is_io_service_open_extended skips the MACF open
+-// checks for a process whose first 16 name characters match). The kernel compares only 16 characters, which also covers WebContent and
+-// Networking, so the user client then admits a com.apple.WebKit* process only if it holds the GPU process's own entitlement
+-// (com.apple.rootless.storage.WebKitGPUSandbox: on WebKit.GPU.xpc, not on WebContent / Networking, checked on 27.2).
++// Sandbox grant policy (PianoVideoVTAdmission.h):
++// - Safari's GPU process (com.apple.WebKit.GPU) is gated by GPUProcess.sb on
++//   (system-attribute virtual-device), which is false on native hardware.
++// - Chrome's GPU process (Google Chrome Helper (GPU) / (Aperitif)) is blocked
++//   because Chromium's sandbox/policy/mac/gpu.sb does not list
++//   AppleVideoToolboxParavirtualizationUserClient.
++// With piano-video-vt-grant=1 (default), getProperty("NativeSandboxGrantProcess")
++// returns the matching 16-char prefix for WebKit or Chrome helper processes, and
++// initWithTask() enforces WebKit's GPU entitlement or Chrome's cs_valid + team ID
++// + GPU helper signing ID so renderers (WebContent, Chrome Renderer) stay denied.
+ static bool pianoVtGrant() {
+     static int grant = -1;
+     // default ON since y12i (Safari hardware decode qualified: v131y12i-qual1/qual3); piano-video-vt-grant=0 turns it off
+     if (grant < 0) { uint32_t v = 1; PE_parse_boot_argn("piano-video-vt-grant", &v, sizeof v); grant = v == 1; }
+     return grant == 1;
+ }
+-static constexpr const char PianoVtGrantPrefix[] = "com.apple.WebKit";            // 16 characters: the kernel's compare length
+-static constexpr const char PianoVtGrantEntitlement[] = "com.apple.rootless.storage.WebKitGPUSandbox";
+ 
+ class AppleVideoToolboxParavirtualizationDriver : public IOService {
+     OSDeclareDefaultStructors(AppleVideoToolboxParavirtualizationDriver)
++    OSString *grantWebKit = nullptr;
++    OSString *grantChrome = nullptr;
+ public:
++    using IOService::getProperty;
++    OSObject *getProperty(const char *aKey) const override {
++        if (aKey && !strcmp(aKey, "NativeSandboxGrantProcess") && pianoVtGrant()) {
++            char fullName[33] = {};
++            proc_selfname(fullName, sizeof(fullName));
++            switch (pianovideo::vtadmission::stage1GrantForProcess(fullName)) {
++            case pianovideo::vtadmission::GrantKind::WebKit:
++                return grantWebKit;
++            case pianovideo::vtadmission::GrantKind::ChromeHelper:
++                return grantChrome;
++            case pianovideo::vtadmission::GrantKind::None:
++                return nullptr;
++            }
++        }
++        return IOService::getProperty(aKey);
++    }
+     bool start(IOService *provider) override {
+         if (!IOService::start(provider)) return false;
+         setProperty("IOUserClientClass", "AppleVideoToolboxParavirtualizationUserClient");
+@@ -113,9 +143,13 @@
+         // registry records exactly what this service implements; IOUserClientClass is consumed by IOServiceOpen.
+         setProperty("piano-video-vt-guest-gate", "IOServiceMatching(AppleVideoToolboxParavirtualizationDriver)+IOServiceOpen(type=0)");
+         if (pianoVtGrant()) {
+-            setProperty("NativeSandboxGrantProcess", PianoVtGrantPrefix);
+-            IOLog("PianoVideoVT G1: sandbox grant %s (16-char kernel match), admitted only with %s\n", PianoVtGrantPrefix,
+-                  PianoVtGrantEntitlement);
++            grantWebKit = OSString::withCStringNoCopy(pianovideo::vtadmission::kWebKitGrantPrefix);
++            grantChrome = OSString::withCStringNoCopy(pianovideo::vtadmission::kChromeGrantPrefix);
++            setProperty("NativeSandboxGrantProcess", pianovideo::vtadmission::kWebKitGrantPrefix);
++            setProperty("piano-video-vt-grant-clients", "com.apple.WebKit*,Google Chrome He*");
++            IOLog("PianoVideoVT G1: sandbox grants %s (entitlement %s) and %s* (team %s, GPU helper signing ID)\n",
++                  pianovideo::vtadmission::kWebKitGrantPrefix, pianovideo::vtadmission::kWebKitGrantEntitlement,
++                  pianovideo::vtadmission::kChromeGrantPrefix, pianovideo::vtadmission::kChromeTeamId);
+         }
+         IOLog("PianoVideo: vt guest property published: gate=IOServiceMatching(AppleVideoToolboxParavirtualizationDriver)+IOServiceOpen(type=0), kern.hv_vmm_present untouched\n");
+         // Synchronously: a process that writes kern.piano_video_vt finds the service as soon as the write returns.
+@@ -123,6 +157,11 @@
+         IOLog("PianoVideo: vt service started: AppleVideoToolboxParavirtualizationDriver user-client AppleVideoToolboxParavirtualizationUserClient\n");
+         return true;
+     }
++    void free() override {
++        OSSafeReleaseNULL(grantWebKit);
++        OSSafeReleaseNULL(grantChrome);
++        IOService::free();
++    }
+ };
+ OSDefineMetaClassAndStructors(AppleVideoToolboxParavirtualizationDriver, IOService)
+ 
+@@ -131,7 +170,7 @@
+     typedef IOUserClient super;
+     task_t owner;
+     int ownerPid;
+-    char ownerName[32];
++    char ownerName[33];
+     IOLock *lock;
+     IOBufferMemoryDescriptor *send;
+     IOMemoryMap *sendMap;
+@@ -166,15 +205,25 @@
+     proc_t process = task ? (proc_t)get_bsdtask_info(task) : nullptr;
+     if (process) {
+         ownerPid = proc_pid(process);
+-        proc_name(ownerPid,ownerName,sizeof ownerName);
++        if (task == current_task()) proc_selfname(ownerName, sizeof ownerName);
++        else proc_name(ownerPid, ownerName, sizeof ownerName);
+     }
+-    if (pianoVtGrant() && !strncmp(ownerName, PianoVtGrantPrefix, sizeof PianoVtGrantPrefix - 1)) {
+-        OSObject *entitled = task ? IOUserClient::copyClientEntitlement(task, PianoVtGrantEntitlement) : nullptr;
++    if (pianoVtGrant() && pianovideo::vtadmission::isWebKitPrefix(ownerName)) {
++        OSObject *entitled = task ? IOUserClient::copyClientEntitlement(task, pianovideo::vtadmission::kWebKitGrantEntitlement) : nullptr;
+         const bool gpu = entitled == kOSBooleanTrue;
+         if (entitled) entitled->release();
+         IOLog("PianoVideoVT G1: %s pid %d name %s (WebKit GPU entitlement %d)\n", gpu ? "admitted" : "refused", ownerPid, ownerName,
+               gpu);
+         if (!gpu) return false;
++    } else if (pianoVtGrant() && pianovideo::vtadmission::isChromeHelperPrefix(ownerName)) {
++        const bool valid = process && cs_valid(process) != 0;
++        struct cs_blob *blob = process ? csproc_get_blob(process) : nullptr;
++        const char *signingId = blob ? csblob_get_identity(blob) : nullptr;
++        const char *teamId = process ? csproc_get_teamid(process) : nullptr;
++        const bool gpu = pianovideo::vtadmission::admitChromeGpu(valid, teamId, signingId);
++        IOLog("PianoVideoVT G1: %s pid %d name %s (Chrome GPU valid %d team %s id %s)\n", gpu ? "admitted" : "refused", ownerPid,
++              ownerName, int(valid), teamId ? teamId : "-", signingId ? signingId : "-");
++        if (!gpu) return false;
+     }
+     setProperty("piano-video-owner-pid",uint64_t(ownerPid),32);
+     setProperty("piano-video-owner-name",ownerName);
 --- a/package/common/PianoFirmware.cpp
 +++ b/package/common/PianoFirmware.cpp
 @@ -26,7 +26,7 @@
