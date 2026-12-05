@@ -1,6 +1,5 @@
 SPDX-License-Identifier: BSD-2-Clause-Patent
 Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
-
 --- a/package/PianoVideo/PianoVideo.cpp
 +++ b/package/PianoVideo/PianoVideo.cpp
 @@ -14,7 +14,7 @@
@@ -61,7 +60,77 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
      const uint64_t n = pa >> 12;
      const unsigned mask = uniqueCapacity - 1;
      unsigned slot = unsigned(n ^ (n >> 15)) & mask;
-@@ -1009,8 +1016,7 @@
+@@ -695,7 +702,7 @@
+   codec::Config config;
+   diagnostic::History history;
+   int error = 0;
+-  bool prepared = false, attempted = false;
++  bool prepared = false, attempted = false, residentCleanReject = false;
+   NativeOwner() : core(gBringup), tx(core, core.layout) {}
+ };
+ IOLock *gNativeLock;
+@@ -808,6 +815,8 @@
+   const bool resident=core.firstHfi;
+   if (resident) {
+     rc=core.prepareResidentSession();
++    // Layout > reserved arena returns kErrNoMemory before mapArena() touches SMMU or HFI.
++    owner->residentCleanReject = (rc == kErrNoMemory && !core.watchdogSeen && !core.rep.fsr && !core.quarantineReason);
+     if (!rc) {
+       bzero(const_cast<uint8_t *>(core.dma.arena),core.layout.arenaBytes());
+       core.hw.barrier();
+@@ -958,13 +967,39 @@
+   int rc = 0;
+   bool held = false;
+   if (owner) {
+-    rc = owner->error ? owner->error : owner->tx.r.error ? owner->tx.r.error : owner->core.rep.error ? owner->core.rep.error :
+-         owner->core.watchdogSeen ? kErrWatchdog : owner->core.rep.fsr ? kErrFault : owner->core.quarantineReason;
+-    if (!rc && owner->attempted) {
++    const int coreRc = owner->core.rep.error ? owner->core.rep.error :
++                       owner->core.watchdogSeen ? kErrWatchdog :
++                       owner->core.rep.fsr ? kErrFault :
++                       owner->core.quarantineReason;
++    const int sessionRc = owner->error ? owner->error : owner->tx.r.error;
++    bool recovered = false;
++    if (!coreRc && owner->residentCleanReject && !owner->prepared && !owner->attempted) {
++      rc = 0;
++      recovered = true;
++      note("V9c cycle end reason resident-layout-rejected session %08x error %d close 0", sid, sessionRc);
++    } else if (!coreRc && !sessionRc && owner->attempted) {
+       owner->tx.ledger.cancel();
+       rc = owner->tx.shutdown(true);
+       note("V6 ownership session %08x input-reuse %u raw-reuse %u high-water %u cancelled %u loans %u",sid,
+            owner->tx.ledger.inputReuse,owner->tx.ledger.rawReuse,owner->tx.ledger.highWater,owner->tx.ledger.cancelled,unsigned(loans));
++    } else if (!coreRc && sessionRc && owner->prepared && owner->attempted && owner->tx.sessionRecoverable()) {
++      // Session-scoped failure on a healthy resident core (e.g. rejected PSC or
++      // firmware HFI_ERROR_*): run bounded STOP/CLOSE to fence arena DMA so only
++      // this session fails while keeping the VPU resident (Linux iris_common.c).
++      owner->tx.ledger.cancel();
++      const int closeRc = owner->tx.shutdown(true, true);
++      note("V6 ownership session %08x input-reuse %u raw-reuse %u high-water %u cancelled %u loans %u",sid,
++           owner->tx.ledger.inputReuse,owner->tx.ledger.rawReuse,owner->tx.ledger.highWater,owner->tx.ledger.cancelled,unsigned(loans));
++      if (!closeRc && (!owner->tx.openSent || owner->tx.r.closed) && !owner->tx.coreFatal &&
++          !owner->core.watchdogSeen && !owner->core.rep.fsr) {
++        rc = 0;
++        recovered = true;
++        note("V9c cycle end reason session-error-recovered session %08x error %d close 0", sid, sessionRc);
++      } else {
++        rc = closeRc ? closeRc : sessionRc;
++      }
++    } else {
++      rc = coreRc ? coreRc : sessionRc;
+     }
+     if (rc) {
+       nativeSnapshot(*owner,false);
+@@ -972,7 +1007,7 @@
+       if (!owner->core.quarantineReason) owner->core.quarantineReason = rc;
+       if (!owner->core.teardownRc) (void)owner->core.teardown();
+     }
+-    if (owner->prepared)
++    if (owner->prepared && !recovered)
+       note("V9c cycle end reason %s session %08x status %d",rc?"native-failure":"healthy-session-close",sid,rc);
+     held = owner->core.dmaHeld;
+     gPreviousNative=owner->tx.observation();gPreviousNative.closeRc=rc;
+@@ -1009,8 +1044,7 @@
  IOService *PianoVideo::probe(IOService *provider, SInt32 *score)
  {
    readArgs();
@@ -71,7 +140,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
    return IOService::probe(provider, score);
  }
  
-@@ -1023,8 +1029,11 @@
+@@ -1023,8 +1057,11 @@
      gVideoService=this;
      gBringup.dma.session = true;
      gBringup.dma.arenaBytes = session::kAvcArenaBytes;
@@ -85,7 +154,7 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
        gHw.dmaOwners("ready");
        note("V9h boot reservation ready backing %u core-lifetime 1",gBringup.dma.arenaBytes);
      } else {
-@@ -1103,6 +1112,8 @@
+@@ -1103,6 +1140,8 @@
    SmmuSurvey m;
    if (gArgs.smmu) {
      stage(4, gArgs.smmu >= 2 ? "SMMU streams 0x1940-0x194f and their banks (read only)" : "SMMU streams 0x1940-0x194f (global pages, read only)");
@@ -370,6 +439,387 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
        } while (false);
      }
      // disable_power: iris_vpu_power_off_hw
+--- a/package/PianoVideo/VideoSession.h
++++ b/package/PianoVideo/VideoSession.h
+@@ -112,7 +112,8 @@
+   Result r;
+   Psc psc;
+   bool openSent = false, inputStarted = false, rawStarted = false, drainSent = false, closeSent = false, cleanup = false;
+-  bool failClosedCleanup = false;
++  bool failClosedCleanup = false, recoverCleanup = false, coreFatal = false;
++  int cleanupError = 0;
+   uint32_t stopPending = 0, picture = 0, errorSerial = 0;
+   bool frameError = false;
+   uint64_t deadline = 0;
+@@ -202,19 +203,22 @@
+     for(unsigned i=0;i<layout.used;++i){const auto &b=layout.buf[i];s.queued+=b.queued;s.releasing+=b.pendingRelease;s.readonly+=b.readonly;}
+     return s;
+   }
++  // Follow Linux iris_hfi_gen2_response.c: reject only PSC changes that violate
++  // reserved buffer capacities or output pixel/frame layout; adopt firmware's
++  // reported profile/level/tier/POC verbatim and write them back on port 2.
+   bool pscSupported() const {
+     if (!streaming) return psc.supported();
+     if (layout.hevc) {
+-      // HEVC has no CODED_FRAMES/AVC POC subscription. Never promote seeded
+-      // profile/tier/level or buffer minimum to firmware-confirmed values.
+-      constexpr uint32_t required = (1u<<1)|(1u<<2)|(1u<<3)|(1u<<5)|(1u<<7)|(1u<<8)|(1u<<10);
++      constexpr uint32_t required = (1u<<1)|(1u<<2)|(1u<<3)|(1u<<5);
+       return (psc.returned & required) == required && pscGeometry() && psc.n && psc.n <= layout.maxN() &&
+-        psc.depth == ((expectedDepth<<16)|expectedDepth) && psc.profile == expectedProfile &&
+-        psc.level == expectedLevel && psc.tier == expectedTier;
++        psc.depth == ((expectedDepth<<16)|expectedDepth);
+     }
+     return pscGeometry() && psc.depth == 0x00080008 && psc.coded == 1 &&
+-      psc.n && psc.n <= layout.maxN() && (!(psc.returned & (1u << 6)) || psc.poc == expectedPoc) &&
+-      (!(psc.returned & (1u << 7)) || (expectedProfile == 0 ? psc.profile <= 1 : psc.profile == expectedProfile)) && (!(psc.returned & (1u << 8)) || psc.level == expectedLevel);
++      psc.n && psc.n <= layout.maxN();
++  }
++  bool sessionRecoverable() const {
++    return streaming && !coreFatal && !o.watchdogSeen && !o.rep.fsr &&
++      r.error != kErrSysError && r.error != kErrWatchdog && r.error != kErrFault && r.error != kErrHfiTimeout;
+   }
+   // The first AU may arrive after metadata-only input preparation. It cannot
+   // change an opened session's identity or replace already submitted input.
+@@ -234,6 +238,10 @@
+   int fail(int code, uint32_t type = 0, uint32_t flags = 0, uint32_t port = 0, uint32_t id = 0, uint32_t header = 0)
+   {
+     ++errorSerial;
++    if (code == kErrSysError || code == kErrWatchdog || code == kErrFault || code == kErrHfiTimeout)
++      coreFatal = true;
++    if (cleanup && !cleanupError)
++      cleanupError = code;
+     if (!r.error) {
+       r.error = code;
+       r.failedStage = r.stage;
+@@ -252,8 +260,10 @@
+   int tx(uint32_t type, uint32_t flags, uint32_t port, uint32_t payload, const uint32_t *data = nullptr, unsigned words = 0,
+          bool systemOpen = false)
+   {
+-    if (words > hfi::kBufferWords - 16 || o.ids.header == 0xffffffffu || o.ids.packet == 0xffffffffu)
++    if (words > hfi::kBufferWords - 16 || o.ids.header == 0xffffffffu || o.ids.packet == 0xffffffffu) {
++      coreFatal = true;
+       return fail(kErrHfi);
++    }
+     hfi::begin(o.tx, systemOpen ? 0 : sessionId, o.ids);
+     hfi::add(o.tx, type, flags, payload, data, words, o.ids, port);
+     // Keep the reviewed OPB/output-START proof without formatting every command
+@@ -263,7 +273,11 @@
+               o.tx[13], type, port, flags, payload, words);
+     if(streaming&&history)history->commands.add(o.tx,o.tx[0],o.hw.nowUs());
+     const int rc = o.send(o.tx[0], "V4-session");
+-    return rc ? fail(rc, type, flags, port) : 0;
++    if (rc) {
++      coreFatal = true;
++      return fail(rc, type, flags, port);
++    }
++    return 0;
+   }
+   int property(uint32_t id, uint32_t value, uint32_t port, uint32_t payload = 1)
+   {
+@@ -366,41 +380,53 @@
+   {
+     if(streaming&&history)history->messages.add(b,bytes,o.hw.nowUs());
+     const uint32_t before = errorSerial;
+-    if (!validate(b, bytes))
++    if (!validate(b, bytes)) {
++      coreFatal = true;
+       return fail(kErrHfi);
++    }
+     // System failures remain actionable even when the header is for a session we do not own.
+     for (unsigned at = 32; at < bytes; at += b[at / 4]) {
+       const uint32_t *p = b + at / 4;
+-      if ((p[2] & 8) || (p[1] > 0x05000000 && p[1] < 0x05ffffff))
++      if ((p[2] & 8) || (p[1] > 0x05000000 && p[1] < 0x05ffffff)) {
++        coreFatal = true;
+         return fail(kErrSysError, p[1], p[2], p[4], p[5], b[2]);
++      }
+     }
+     if (!b[1]) {
+       for (unsigned at = 32; at < bytes; at += b[at / 4]) {
+         const uint32_t *p = b + at / 4;
+-        if (p[2] & 4)
++        if (p[2] & 4) {
++          coreFatal = true;
+           return fail(kErrHfi, p[1], p[2], p[4], p[5], b[2]);
++        }
+       }
+       // No new system transaction is outstanding; errors were handled above. Do not reinterpret session SUCCESS as INIT.
+       return 0;
+     }
+-    if (b[1] != sessionId || r.closed)
++    if (b[1] != sessionId || r.closed) {
++      coreFatal = true;
+       return fail(kErrHfi, 0, b[1], 0, 0, b[2]);
++    }
+     bool hasPsc = false;
+     for (unsigned at = 32; at < bytes; at += b[at / 4])
+       if (b[at / 4 + 1] == Settings && b[at / 4 + 4] == 1)
+         hasPsc = true;
+     if (hasPsc) {
+-      if (r.psc || r.stage != FirstPsc)
++      if (recoverCleanup) {
++        hasPsc = false;
++      } else if (r.psc || r.stage != FirstPsc) {
+         return fail(kErrHfi, Settings);
+-      psc = streaming ? initialPsc : Psc{};
+-      if(streaming){psc.poc=expectedPoc;psc.profile=expectedProfile;psc.level=expectedLevel;}
++      } else {
++        psc = streaming ? initialPsc : Psc{};
++        if(streaming){psc.poc=expectedPoc;psc.profile=expectedProfile;psc.level=expectedLevel;psc.tier=expectedTier;}
++      }
+     }
+     picture = 0;
+     frameError = false;
+     // Prefer the firmware's specific error code to the generic command carrying SESSION_ERROR.
+     for (unsigned at = 32; at < bytes; at += b[at / 4]) {
+       const uint32_t *p = b + at / 4;
+-      if (p[1] > 0x04000000 && p[1] < 0x04ffffff)
++      if (p[1] > 0x04000000 && p[1] < 0x04ffffff && !recoverCleanup)
+         fail(kErrHfi, p[1], p[2], p[4], p[5], b[2]);
+     }
+     for (unsigned pass = 0; pass < 4; ++pass)
+@@ -408,7 +434,7 @@
+         const uint32_t *p = b + at / 4;
+         const uint32_t type = p[1], flags = p[2], port = p[4];
+         if (pass == 0) {
+-          if (flags & 4)
++          if ((flags & 4) && (!recoverCleanup || type == Close))
+             fail(kErrHfi, type, flags, port, p[5], b[2]);
+           continue;
+         }
+@@ -420,6 +446,8 @@
+         if (qualificationTrace()) o.hw.note("V4 RX pass %u stage %u session %08x header %u packet %u type %08x port %u flags %08x bytes %u", pass, r.stage, b[1],
+                   b[2], p[5], type, port, flags, p[0]);
+         if (pass == 1) {
++          if (recoverCleanup)
++            continue;
+           if (type == 0x06000001 || type == 0x06000002 || type == 0x06000004) {
+             frameError = true;
+             fail(kErrHfi, type, flags, port, p[5], b[2]);
+@@ -438,7 +466,7 @@
+           if (flags & 2)
+             continue;
+           if (p[0] < 36) {
+-            fail(kErrHfi, type);
++            if (!recoverCleanup) fail(kErrHfi, type);
+             continue;
+           }
+           if (hasPsc && port == 1) {
+@@ -490,6 +518,8 @@
+           if (r.error && !cleanup)
+             continue;
+           if (type == Settings) {
++            if (recoverCleanup)
++              continue;
+             // First HEVC qualification must retain the complete firmware
+             // response even when admission rejects it. RX payload0 alone
+             // cannot preserve the second crop word or the returned mask.
+@@ -500,6 +530,12 @@
+               fail(kErrHfi, type, flags, port, p[5], b[2]);
+               continue;
+             }
++            if (streaming) {
++              expectedPoc = psc.poc;
++              expectedProfile = psc.profile;
++              expectedLevel = psc.level;
++              expectedTier = psc.tier;
++            }
+             ++r.psc;
+             o.hw.note("V4 PSC FIRST_IPSC 1 input-pause 1 returned %08x N %u", psc.returned, psc.n);
+             for (unsigned i = 1; i < pscCount(); ++i)
+@@ -509,6 +545,8 @@
+           } else if (type == Buffers)
+             completion(p, b[2]);
+           else if (type == Drain) {
++            if (recoverCleanup)
++              continue;
+             if (!drainSent || port != 1 || !(flags & 1))
+               fail(kErrHfi, type, flags, port, p[5], b[2]);
+             else {
+@@ -516,7 +554,14 @@
+               o.hw.note("V4 drain ACK success 1");
+             }
+           } else if (type == Stop) {
+-            if (stopPending != port || !port || !(flags & 1))
++            if (recoverCleanup && stopPending == port && port && (flags & 4)) {
++              if (port == 2)
++                r.stopRaw = true;
++              else
++                r.stopInput = true;
++              stopPending = 0;
++              o.hw.note("V4 STOP port %u session-error-ack 1", port);
++            } else if (stopPending != port || !port || !(flags & 1))
+               fail(kErrHfi, type, flags, port, p[5], b[2]);
+             else {
+               if (port == 2)
+@@ -527,7 +572,7 @@
+               o.hw.note("V4 STOP port %u success 1", port);
+             }
+           } else if (type == Close) {
+-            if (!closeSent || port || !(flags & 1))
++            if (!closeSent || port || !(flags & 1) || (flags & 4))
+               fail(kErrHfi, type, flags, port, p[5], b[2]);
+             else {
+               r.closed = true;
+@@ -537,7 +582,7 @@
+           // OPEN/START/RESUME and subscriptions have no mandatory standalone ACK in the reference protocol.
+         }
+       }
+-    return errorSerial != before ? r.error : 0;
++    return errorSerial != before ? (cleanup && cleanupError ? cleanupError : r.error) : 0;
+   }
+   void completion(const uint32_t *p, uint32_t header)
+   {
+@@ -553,7 +598,7 @@
+     }
+ 
+     if (b->pendingRelease) {
+-      if (!(v[10] & 1) || (v[10] & 0x10)) {
++      if (!recoverCleanup && (!(v[10] & 1) || (v[10] & 0x10))) {
+         fail(kErrHfi, Buffers);
+         return;
+       }
+@@ -566,12 +611,23 @@
+       return;
+     }
+     if (v[10] & 1) {
++      if (recoverCleanup) {
++        b->queued = false;
++        b->readonly = false;
++        return;
++      }
+       fail(kErrHfi, Buffers);
+       return;
+     }
+     b->readonly = (v[10] & 0x10) != 0;
+     if (b->type == Bitstream) {
+       if (streaming) {
++        if (recoverCleanup) {
++          b->queued = false;
++          b->readonly = false;
++          (void)ledger.ebd(b->index);
++          return;
++        }
+         if (b->readonly || !ledger.ebd(b->index)) { fail(kErrHfi, Buffers); return; }
+         b->queued = false; ++r.ebd;
+         deadline = o.hw.nowUs() + 5000000;
+@@ -597,6 +653,8 @@
+     }
+     b->queued = false;
+     ++r.rawReturns;
++    if (recoverCleanup)
++      return;
+     if (v[10] & 0x20000000) {
+       fail(kErrHfi, Buffers);
+       return;
+@@ -660,6 +718,7 @@
+       if (read == 1)
+         break;
+       if (read) {
++        coreFatal = true;
+         fail(kErrHfi);
+         rc = kErrHfi;
+         break;
+@@ -698,7 +757,8 @@
+       const int rc = pump();
+       if (rc && (!cleanup || failClosedCleanup))
+         return rc;
+-      if (failClosedCleanup && r.error) return r.error;
++      const int err = recoverCleanup ? cleanupError : r.error;
++      if (failClosedCleanup && err) return err;
+       if (done())
+         return 0;
+       if (o.hw.nowUs() >= until)
+@@ -876,7 +936,7 @@
+     Buffer *b=layout.find(Raw,index);
+     if(!b||b->queued||b->readonly||b->pendingRelease)return fail(kErrHfi);
+     o.hw.note("V6 RAW recycle session %08x token %llu index %u raw-reuse %u",sessionId,(unsigned long long)t,index,ledger.rawReuse);
+-    if(!cleanup && !(r.drainAck&&r.last))return buffer(*b);
++    if(!cleanup && !r.error && !(r.drainAck&&r.last))return buffer(*b);
+     return 0;
+   }
+   int beginDrain() {
+@@ -899,19 +959,25 @@
+     if(!ledger.drainReady()||!f||f->phase!=stream::Phase::Submitted)return -22;
+     return ledger.retire(t)?0:-22;
+   }
+-  int shutdown(bool failClosed = false)
++  int shutdown(bool failClosed = false, bool recoverSession = false)
+   {
+     cleanup = true;
+     failClosedCleanup = failClosed;
++    recoverCleanup = failClosed && recoverSession;
++    cleanupError = 0;
+     auto abortCleanup = [this](int error) {
+       r.close = error;
+       o.hw.note("V9c session cleanup stopped at first error %d no-further-HFI 1",error);
+       stage(Finished);
+       return error;
+     };
+-    if (failClosed && r.error) return abortCleanup(r.error);
++    if (recoverCleanup) {
++      if (!sessionRecoverable()) return abortCleanup(r.error ? r.error : kErrHfi);
++    } else if (failClosed && r.error) {
++      return abortCleanup(r.error);
++    }
+     int rc = 0;
+-    if (rawStarted) {
++    if (rawStarted && !r.stopRaw) {
+       stage(StopRaw);
+       stopPending = 2;
+       int got = tx(Stop, 7, 2, 0);
+@@ -919,9 +985,10 @@
+         got = wait([this] { return r.stopRaw; });
+       if (got && !rc)
+         rc = got;
+-      if (failClosed && (got || r.error)) return abortCleanup(got ? got : r.error);
++      const int err = got ? got : (recoverCleanup ? cleanupError : r.error);
++      if (failClosed && err) return abortCleanup(err);
+     }
+-    if (inputStarted) {
++    if (inputStarted && !r.stopInput) {
+       stage(StopInput);
+       stopPending = 1;
+       int got = tx(Stop, 7, 1, 0);
+@@ -929,9 +996,10 @@
+         got = wait([this] { return r.stopInput; });
+       if (got && !rc)
+         rc = got;
+-      if (failClosed && (got || r.error)) return abortCleanup(got ? got : r.error);
++      const int err = got ? got : (recoverCleanup ? cleanupError : r.error);
++      if (failClosed && err) return abortCleanup(err);
+     }
+-    if (openSent) {
++    if (openSent && !r.closed) {
+       stage(Closing);
+       closeSent = true;
+       int got = tx(Close, 7, 0, 0);
+@@ -939,15 +1007,22 @@
+         got = wait([this] { return r.closed; });
+       if (got && !rc)
+         rc = got;
+-      if (failClosed && (got || r.error)) return abortCleanup(got ? got : r.error);
++      const int err = got ? got : (recoverCleanup ? cleanupError : r.error);
++      if (failClosed && err) return abortCleanup(err);
+     }
+     // A bounded extra pump detects already queued late replies while backing
+     // remains owned by the core.
+     const int late = pump();
+     if (late && !rc)
+       rc = late;
++    if (recoverCleanup && cleanupError && !rc)
++      rc = cleanupError;
++    if (recoverCleanup && openSent && !r.closed && !rc)
++      rc = kErrHfi;
+     r.close = rc;
+-    const bool released = failClosed && !rc && r.closed;
++    const bool released = failClosed && !rc && (!openSent || r.closed);
++    if (released && streaming)
++      outputHead = outputCount = 0;
+     unsigned queued = 0, refs = 0, pending = 0;
+     for (unsigned i = 0; i < layout.used; ++i) {
+       Buffer &b = layout.buf[i];
 --- a/package/PianoVideo/VideoSmmu.h
 +++ b/package/PianoVideo/VideoSmmu.h
 @@ -98,7 +98,7 @@
@@ -401,6 +851,69 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro at 3365412ecd7bfe63fd7a
                p.asid, (unsigned long long)before);
    if (conflict) return conflict;
    const uint32_t cb = p.cb();
+--- a/package/PianoVideo/tests/session_host.cpp
++++ b/package/PianoVideo/tests/session_host.cpp
+@@ -555,15 +555,17 @@
+     CHECK(tx.shutdown()==0 && tx.r.stopRaw && tx.r.stopInput && tx.r.closed);
+   }
+   // A 4K10 returned PSC may shrink coded2176 to2160 only if all capacities
+-  // still fit. Missing profile/tier/level/crop/minimum is never a seeded pass.
++  // still fit. Only buffer/format-sizing fields (resolution, crop, depth, N)
++  // are required; profile/level/tier are adopted like Linux iris.
+   Peer p;Layout layout;CHECK(layout.initHevc(3840,2176,10));SelfTest<Peer> tx(p,layout);
+   tx.streaming=true;tx.activeWidth=3840;tx.activeHeight=2160;tx.expectedDepth=10;tx.expectedProfile=2;tx.expectedLevel=11;tx.expectedTier=1;
+   tx.psc.resolution=(3840u<<16)|2160;tx.psc.depth=0x000a000a;tx.psc.profile=2;tx.psc.level=11;tx.psc.tier=1;tx.psc.n=10;tx.psc.returned=0x7ae;
+   CHECK(tx.pscSupported());
+-  for(unsigned bit:{1u,2u,3u,5u,7u,8u,10u}) {tx.psc.returned^=1u<<bit;CHECK(!tx.pscSupported());tx.psc.returned^=1u<<bit;}
++  for(unsigned bit:{1u,2u,3u,5u}) {tx.psc.returned^=1u<<bit;CHECK(!tx.pscSupported());tx.psc.returned^=1u<<bit;}
++  for(unsigned bit:{7u,8u,10u}) {tx.psc.returned^=1u<<bit;CHECK(tx.pscSupported());tx.psc.returned^=1u<<bit;}
+   tx.psc.n=11;CHECK(!tx.pscSupported());tx.psc.n=10;
+   tx.psc.depth=0x00080008;CHECK(!tx.pscSupported());tx.psc.depth=0x000a000a;
+-  tx.psc.tier=0;CHECK(!tx.pscSupported());tx.psc.tier=1;
++  tx.psc.tier=0;CHECK(tx.pscSupported());tx.psc.tier=1;
+   CHECK(tx.adoptPscGeometry() && tx.rawPixelStride()==3840 && tx.rawStride()==7680 && layout.rawBytes()==25067520);
+   // Rejected PSC still preserves both crop words and the full returned mask
+   // before the first-error line; this is the evidence needed on the first boot.
+--- a/package/PianoVideo/tests/stream_host.cpp
++++ b/package/PianoVideo/tests/stream_host.cpp
+@@ -381,21 +381,30 @@
+     Fixture f;f.peer.n=n;f.start(77);f.peer.output(77,1);f.pump();f.releaseAll();f.drain();f.close();
+     CHECK(f.tx.psc.n==n&&f.peer.dpbs==n&&f.peer.comvCounts==std::vector<uint32_t>({4,n}));
+   }
+-  for(unsigned kind=0;kind<9;++kind){
++  for(unsigned kind=0;kind<6;++kind){
+     Fixture f;
+-    switch(kind){case 0:f.peer.n=0;break;case 1:f.peer.n=65;break;case 2:f.peer.pscPoc=2;break;
+-      case 3:f.peer.pscProfile=0;break;case 4:f.peer.pscLevel=5;break;case 5:f.peer.pscResolution=0x01400100;break;
+-      case 6:f.peer.pscDepth=0x000a000a;break;case 7:f.peer.pscCoded=0;break;case 8:f.peer.pscCrop1=1;break;}
++    switch(kind){case 0:f.peer.n=0;break;case 1:f.peer.n=65;break;case 2:f.peer.pscResolution=0x01400100;break;
++      case 3:f.peer.pscDepth=0x000a000a;break;case 4:f.peer.pscCoded=0;break;case 5:f.peer.pscCrop1=1;break;}
+     CHECK(f.tx.nativeInput(f.sid,kAccessUnit,sizeof kAccessUnit,78));CHECK(f.tx.transaction()!=0&&f.tx.r.error);
+     CHECK(!f.tx.rawStarted&&f.peer.dpbs==0&&f.peer.ftbs==0&&f.peer.drains==0);
+     CHECK(f.tx.shutdown()==0&&f.peer.stops==1&&f.peer.closes==1);
+   }
++  for(unsigned kind=0;kind<3;++kind){
++    Fixture f;
++    if(kind==0)f.peer.pscPoc=2;else if(kind==1)f.peer.pscProfile=0;else f.peer.pscLevel=5;
++    f.start(79);
++    if(kind==0)CHECK(f.tx.psc.poc==2&&f.tx.expectedPoc==2);
++    else if(kind==1)CHECK(f.tx.psc.profile==0&&f.tx.expectedProfile==0);
++    else CHECK(f.tx.psc.level==5&&f.tx.expectedLevel==5);
++    f.peer.output(79,1);f.pump();f.releaseAll();f.drain();f.close();
++  }
+ }
+ static void profileAbiTests() {
+-  // Pinned gen2/sheng ABI, independent of the AVC header's conversion helper.
++  // Firmware-reported AVC profile is adopted like Linux iris and echoed to port 2.
+   Fixture main;CHECK(main.tx.expectedProfile==2&&main.peer.pscProfile==2);
+-  main.peer.pscProfile=1;CHECK(main.tx.nativeInput(main.sid,kAccessUnit,sizeof kAccessUnit,98));
+-  CHECK(main.tx.transaction()!=0&&!main.tx.rawStarted);CHECK(main.tx.shutdown()==0);
++  main.peer.pscProfile=1;main.start(98);
++  CHECK(main.tx.psc.profile==1&&main.tx.expectedProfile==1);
++  main.peer.output(98,1);main.pump();main.releaseAll();main.drain();main.close();
+   for(unsigned profile:{0u,1u}){
+     Fixture baseline;baseline.tx.expectedProfile=0;baseline.tx.expectedPoc=2;
+     baseline.tx.psc.profile=0;baseline.tx.psc.poc=2;baseline.peer.pscProfile=profile;baseline.peer.pscPoc=2;
 --- a/package/common/PianoFirmware.cpp
 +++ b/package/common/PianoFirmware.cpp
 @@ -26,7 +26,7 @@
