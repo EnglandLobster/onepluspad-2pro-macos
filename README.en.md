@@ -55,7 +55,8 @@ Demos and development updates are published on Xiaohongshu (RED) as [yzddmr6](ht
 | ✅ | Thermal protection | Reads hardware temperatures and throttles automatically when overheating |
 | 🟡 | Camera | Photos with front and rear cameras through the ErhaiCamera app (fixed focus); video recording is not yet supported and other apps cannot access the cameras |
 | ✅ | Flashlight | Run `piano-torch on` or `piano-torch off` in Terminal |
-| ✅ | Multi-boot | Coexists with Ubuntu and Android; switches via the UniXNU boot menu or `boot-switch` |
+| ✅ | Multi-boot | Coexists with Ubuntu and Android; switches via the UniXNU boot menu, the menu bar or `boot-switch` |
+| ✅ | Menu bar | Shows CPU, memory, charging protocol and power; restarts into Ubuntu or Android in one click; checks for project updates and shows the release notes |
 | ✅ | USB-C peripherals | External USB devices and docks (keyboards, mice, flash drives), including 5 V OTG power and powered docks |
 | ✅ | Bluetooth | Classic and LE Bluetooth; pairs with keyboards, mice and headphones, and keeps pairings across restarts |
 | ✅ | Video playback | H.264 hardware decoding up to 1080p, used by default in Safari and Chrome 159 or later; HEVC (8-bit and 10-bit, up to 1080p) hardware decoding through VideoToolbox; higher resolutions, VP9, AV1 and Chrome 158 or earlier decode in software |

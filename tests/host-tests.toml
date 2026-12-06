@@ -326,6 +326,11 @@ paths = ["userland/osk/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all userland/osk/tests/osk_policy.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
+name = "menubar-version"
+paths = ["userland/menubar/ErhaiVersion.h", "userland/menubar/tests/"]
+run = "cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Iuserland/menubar userland/menubar/tests/version_test.c -o $OUT/t && $OUT/t"
+
+[[test]]
 name = "usb-shell-relay"
 paths = ["userland/usb-shell/", "pins/kernel.lock.toml"]
 needs = ["BUILD"]

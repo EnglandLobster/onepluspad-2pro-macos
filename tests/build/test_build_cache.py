@@ -504,6 +504,9 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertEqual(len(r0), 64)
         self.assertIn('usr/local/libexec/erhai-osk', util['REQUIRED'])
         self.assertIn('Library/LaunchAgents/org.erhai.osk.plist', util['REQUIRED'])
+        self.assertIn('Applications/ErhaiStatus.app/Contents/MacOS/ErhaiStatus', util['BINARIES'])
+        self.assertIn('Applications/ErhaiStatus.app/Contents/MacOS/ErhaiStatus', util['REQUIRED'])
+        self.assertIn('Library/LaunchAgents/org.erhai.status.plist', util['REQUIRED'])
         self.assertIn('usr/local/bin/erhai-bt-probe', util['DEV_BINARIES'])
         self.assertIn('usr/local/bin/erhai-bt-probe', util['REQUIRED'])
         self.assertNotIn('usr/local/bin/erhai-bt-probe', util['BINARIES'])
@@ -513,6 +516,8 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
             'userland/torch/piano-torch.c',
             'userland/usb-shell/nonblocking-relay.patch',
             'userland/osk/erhai-osk.m',
+            'userland/menubar/main.m',
+            'userland/menubar/build.py',
             'userland/bt-probe/erhai-bt-probe.m',
             'userland/bt-probe/build.py',
             'drivers/soc/camera/PianoCameraABI.h',
