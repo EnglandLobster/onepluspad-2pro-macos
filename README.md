@@ -29,6 +29,8 @@
 
 当前的功能限制见[支持状态](#支持状态)。
 
+技术细节见公众号文章[《安卓平板移植 macOS：你的下一台 Mac，何必是 Mac？》](https://mp.weixin.qq.com/s/4pZE2k48yLtNTpnrZCMwJA)。
+
 实机演示与开发进展发布在小红书 [yzddmr6](https://xhslink.cn/o/7ioJZ8wAado)，欢迎关注。
 
 ## 支持状态

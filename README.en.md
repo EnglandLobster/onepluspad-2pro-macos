@@ -29,6 +29,8 @@ Currently supports the 512 GB OnePlus Pad 2 Pro (OPD2413), with 12 GB or 16 GB o
 
 Current limitations are listed under [Status](#status).
 
+Technical details are in the article [“安卓平板移植 macOS：你的下一台 Mac，何必是 Mac？”](https://mp.weixin.qq.com/s/4pZE2k48yLtNTpnrZCMwJA) (in Chinese) on the WeChat official account 熵减矩阵.
+
 Demos and development updates are published on Xiaohongshu (RED) as [yzddmr6](https://xhslink.cn/o/7ioJZ8wAado).
 
 ## Status
