@@ -2,6 +2,8 @@
 #pragma once
 #include <stdint.h>
 namespace erhaipower {
+// Active charging path reported from Supply::Path (values match Supply::Path).
+enum ChargePath : uint8_t { PathBase = 0, PathFixed9 = 1, PathPump = 2, PathPps = 3, PathQc9 = 4 };
 // What the charge model knows: its full decision, the enable the firmware
 // took, and the raised input when it is in use.
 struct ChargeView {
@@ -18,6 +20,8 @@ struct ChargeView {
     // known.
     bool pump = false;
     uint32_t pumpMv = 0, pumpMa = 0, pumpW = 0;
+    ChargePath path = PathBase;
+    bool svooc = false;     // the adapter answered SUPERVOOC during this attachment
 };
 struct PowerValues {
     int64_t percent, fullMah, designMah, rawMah, voltageMv;
@@ -25,6 +29,14 @@ struct PowerValues {
     bool valid, online, charging, full, contractKnown;
     unsigned toEmpty, toFull;
     uint32_t mv, ma, watts;
+    const char *description;
+    // Live measurements for Apple's PowerTelemetryData dictionary:
+    // SystemVoltageIn (mV), SystemCurrentIn (mA), SystemPowerIn (mW),
+    // BatteryPower (mW, signed: charging positive, discharging negative),
+    // SystemLoad (mW, input minus battery, clamped at 0).
+    uint32_t systemVoltageInMv, systemCurrentInMa;
+    uint64_t systemPowerInMw, systemLoadMw;
+    int64_t batteryPowerMw;
 };
 inline unsigned minutes(int64_t mah, int64_t ma) {
     if (mah <= 0 || ma <= 0) return 65535;

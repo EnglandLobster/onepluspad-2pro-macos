@@ -185,6 +185,12 @@ paths = ["drivers/soc/power/PowerValues.h", "drivers/soc/power/tests/reserve.cpp
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/power drivers/soc/power/tests/reserve.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
+name = "power-telemetry"
+paths = ["drivers/soc/power/PowerValues.h", "drivers/soc/power/PowerSourceMap.h", "drivers/soc/power/tests/telemetry.cpp"]
+needs = ["BUILD"]
+run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/power -Idrivers/soc/power/protocol -I\"$BUILD/driver-inputs/native/package/PianoPower\" drivers/soc/power/tests/telemetry.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
 name = "power-seam"
 paths = ["drivers/soc/power/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/power -Idrivers/soc/power/pump -Idrivers/soc/power/protocol drivers/soc/power/tests/seam.cpp -o $OUT/t && $OUT/t"
