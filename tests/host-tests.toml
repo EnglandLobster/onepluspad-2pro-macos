@@ -593,6 +593,7 @@ name = "sleep-forensics"
 paths = [
   "boards/erhai/board.toml",
   "kernel/patches/xnu-12377.121.6/local/arm64-record-s2idle-elapsed-time-and-poll-count-in-PMIC-SDAM.patch",
+  "kernel/patches/xnu-12377.121.6/local/arm64-pack-wake-IRQ-and-collapse-flags-into-SDAM2-0x68.0x6f.patch",
   "tools/read-sleep-forensics.py",
   "tests/tools/test_read_sleep_forensics.py",
 ]

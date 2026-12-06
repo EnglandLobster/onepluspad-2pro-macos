@@ -17,6 +17,19 @@ DEFAULT_REBOOT_REASON_OFFSET = 0x48
 SDAM_NVMEM_MIN = 0x40
 SDAM_NVMEM_MAX = 0x7F
 
+WAKE_REASON_NAMES = {
+    0: "none",
+    1: "aborted",
+    2: "power-key",
+    3: "lid",
+    4: "usb",
+    5: "volume-down",
+    6: "timer",
+    7: "irq",
+    8: "keyboard",
+    9: "cancelled",
+}
+
 # PMK8550 GEN3 PON (pon_hlos@1300 / pon_pbs@800) regmap status register offsets (drivers/power/reset/qcom-pon.c, pm8941-pwrkey.c).
 PON_REG_NAMES = {
     0x08: "PON_REASON1",
@@ -80,18 +93,42 @@ def read_sdam2(path: Path) -> bytes:
 
 
 def decode_sdam2(data: bytes, poll_offset: int, reboot_offset: int) -> dict:
-    """Decode little-endian (elapsed_s, poll_count) and reboot_reason from SDAM2 nvmem."""
+    """Decode packed v1 (u16 elapsed_s, u16 poll_count, u16 wake_irq, u8 wake_reason, u8 flags) from SDAM2 nvmem."""
     if poll_offset < SDAM_NVMEM_MIN or poll_offset + 8 > SDAM_NVMEM_MAX + 1:
         raise ValueError(f"SDAM poll offset {poll_offset:#x} outside nvmem window 0x40..0x7f")
     if len(data) < poll_offset + 8:
         raise ValueError(f"SDAM2 image too short ({len(data)} bytes) for offset {poll_offset:#x}")
-    elapsed_s, poll_count = struct.unpack_from("<II", data, poll_offset)
+    raw = data[poll_offset:poll_offset + 8]
+    elapsed_s, poll_count, wake_irq, wake_reason, flags = struct.unpack_from("<HHHBB", raw, 0)
+    if (flags >> 4) == 1:
+        format_version = 1
+        cxsd_inc = bool(flags & 0x01)
+        ddr_inc = bool(flags & 0x02)
+        aosd_inc = bool(flags & 0x04)
+        exited = bool(flags & 0x08)
+        wake_reason_name = WAKE_REASON_NAMES.get(wake_reason, f"unknown-{wake_reason}")
+    else:
+        format_version = 0
+        elapsed_s, poll_count = struct.unpack_from("<II", raw, 0)
+        wake_irq = 0
+        wake_reason = 0
+        wake_reason_name = "none" if raw == b"\x00" * 8 else "legacy"
+        cxsd_inc = ddr_inc = aosd_inc = exited = False
     reboot_reason = data[reboot_offset] if len(data) > reboot_offset else None
-    raw_hex = data[poll_offset:poll_offset + 8].hex()
+    raw_hex = raw.hex()
     return {
         "poll_offset": poll_offset,
+        "format_version": format_version,
         "elapsed_s": elapsed_s,
         "poll_count": poll_count,
+        "wake_irq": wake_irq,
+        "wake_reason": wake_reason,
+        "wake_reason_name": wake_reason_name,
+        "cxsd_inc": cxsd_inc,
+        "ddr_inc": ddr_inc,
+        "aosd_inc": aosd_inc,
+        "exited": exited,
+        "flags": flags,
         "raw_hex": raw_hex,
         "reboot_reason_offset": reboot_offset,
         "reboot_reason": reboot_reason,
@@ -229,9 +266,14 @@ def format_report(report: dict) -> str:
     sdam = report["sdam2"]
     if sdam is not None:
         rr = f"{sdam['reboot_reason']:#04x}" if sdam["reboot_reason"] is not None else "n/a"
+        wake_desc = sdam["wake_reason_name"]
+        if sdam["wake_irq"]:
+            wake_desc = f"{wake_desc}(irq={sdam['wake_irq']})"
         lines.append(
-            f"SDAM2 ({sdam['source']} @ {sdam['poll_offset']:#x}): "
+            f"SDAM2 ({sdam['source']} @ {sdam['poll_offset']:#x} v{sdam['format_version']}): "
             f"elapsed_s={sdam['elapsed_s']}s, poll_count={sdam['poll_count']}, "
+            f"wake={wake_desc}, exited={int(sdam['exited'])}, "
+            f"cxsd_inc={int(sdam['cxsd_inc'])}, ddr_inc={int(sdam['ddr_inc'])}, aosd_inc={int(sdam['aosd_inc'])}, "
             f"raw={sdam['raw_hex']}, reboot_reason@{sdam['reboot_reason_offset']:#x}={rr}"
         )
     else:

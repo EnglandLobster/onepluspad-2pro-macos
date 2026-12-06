@@ -41,7 +41,7 @@ class ReadSleepForensicsTest(unittest.TestCase):
 
             buf = bytearray(0x80)
             buf[0x48] = 0x05
-            struct.pack_into("<II", buf, 0x68, 103, 14)
+            struct.pack_into("<HHHBB", buf, 0x68, 103, 14, 0, 0, 0x10 | 0x01 | 0x02)
             (nvmem_dev / "nvmem").write_bytes(bytes(buf))
 
             debugfs = root / "debug"
@@ -68,8 +68,16 @@ class ReadSleepForensicsTest(unittest.TestCase):
             )
             payload = json.loads(proc.stdout)
             self.assertEqual(payload["sdam2"]["poll_offset"], 0x68)
+            self.assertEqual(payload["sdam2"]["format_version"], 1)
             self.assertEqual(payload["sdam2"]["elapsed_s"], 103)
             self.assertEqual(payload["sdam2"]["poll_count"], 14)
+            self.assertEqual(payload["sdam2"]["wake_irq"], 0)
+            self.assertEqual(payload["sdam2"]["wake_reason"], 0)
+            self.assertEqual(payload["sdam2"]["wake_reason_name"], "none")
+            self.assertTrue(payload["sdam2"]["cxsd_inc"])
+            self.assertTrue(payload["sdam2"]["ddr_inc"])
+            self.assertFalse(payload["sdam2"]["aosd_inc"])
+            self.assertFalse(payload["sdam2"]["exited"])
             self.assertEqual(payload["sdam2"]["reboot_reason"], 0x05)
             self.assertEqual(payload["pon"]["values"]["PON_REASON1 (0x1308)"], "0x80")
             self.assertEqual(payload["pon"]["values"]["PON_WARM_RESET_REASON1 (0x1309)"], "0x02")
@@ -79,7 +87,7 @@ class ReadSleepForensicsTest(unittest.TestCase):
     def test_reads_sdam2_from_0x40_only(self) -> None:
         """Like Linux qcom-spmi-sdam: a read that starts below 0x40 fails with EINVAL."""
         buf = bytearray(0x80)
-        struct.pack_into("<II", buf, 0x68, 101, 10)
+        struct.pack_into("<HHHBB", buf, 0x68, 101, 10, 261, 7, 0x10 | 0x01 | 0x02 | 0x04 | 0x08)
         buf[0x48] = 0x01
 
         class Sdam(io.BytesIO):
@@ -91,7 +99,28 @@ class ReadSleepForensicsTest(unittest.TestCase):
         with mock.patch.object(MOD, "open", lambda *_a, **_k: Sdam(bytes(buf)), create=True):
             data = MOD.read_sdam2(Path("nvmem"))
         info = MOD.decode_sdam2(data, 0x68, 0x48)
-        self.assertEqual((info["elapsed_s"], info["poll_count"], info["reboot_reason"]), (101, 10, 0x01))
+        self.assertEqual(
+            (info["format_version"], info["elapsed_s"], info["poll_count"], info["wake_irq"],
+             info["wake_reason"], info["wake_reason_name"], info["cxsd_inc"], info["ddr_inc"],
+             info["aosd_inc"], info["exited"], info["reboot_reason"]),
+            (1, 101, 10, 261, 7, "irq", True, True, True, True, 0x01),
+        )
+
+    def test_packed_v1_timer_and_zero_roundtrip(self) -> None:
+        buf = bytearray(0x80)
+        info0 = MOD.decode_sdam2(bytes(buf), 0x68, 0x48)
+        self.assertEqual(info0["format_version"], 0)
+        self.assertEqual(info0["wake_reason_name"], "none")
+
+        struct.pack_into("<HHHBB", buf, 0x68, 600, 60, 0, 6, 0x10 | 0x01 | 0x02 | 0x08)
+        info1 = MOD.decode_sdam2(bytes(buf), 0x68, 0x48)
+        self.assertEqual(info1["format_version"], 1)
+        self.assertEqual(info1["elapsed_s"], 600)
+        self.assertEqual(info1["poll_count"], 60)
+        self.assertEqual(info1["wake_irq"], 0)
+        self.assertEqual(info1["wake_reason_name"], "timer")
+        self.assertTrue(info1["cxsd_inc"] and info1["ddr_inc"] and info1["exited"])
+        self.assertFalse(info1["aosd_inc"])
 
     def test_rejects_short_sdam_image(self) -> None:
         with self.assertRaises(ValueError):
