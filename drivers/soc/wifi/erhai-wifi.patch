@@ -2394,6 +2394,15 @@ diff -ruN a/package/PianoWifi/tests/user_control_host.cpp b/package/PianoWifi/te
 diff -ruN a/package/PianoWifi/tests/wmi_host.cpp b/package/PianoWifi/tests/wmi_host.cpp
 --- a/package/PianoWifi/tests/wmi_host.cpp
 +++ b/package/PianoWifi/tests/wmi_host.cpp
+@@ -33,7 +33,7 @@
+ #define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++failures; } } while (0)
+ 
+ static constexpr uint64_t kBusBase = 0x20000000;        // the window's bus address, as piano-wifi-iova=1 gives it
+-static constexpr uint32_t kWindowBytes = 4u << 20;
++static constexpr uint32_t kWindowBytes = 32u << 20;
+ 
+ static uint32_t get32(const uint8_t *at)
+ {
 @@ -182,7 +182,13 @@
    bool readySent = false, connectSeen = false, setupSeen = false, initSeen = false, vdevSeen = false, scanSeen = false,
         stopSeen = false, deleteSeen = false;
@@ -2972,6 +2981,15 @@ diff -ruN a/package/PianoWifi/WifiHw.h b/package/PianoWifi/WifiHw.h
  #if __has_include(<new>)
  #include <new>
  #else
+@@ -27,7 +28,7 @@
+ namespace pianowifi {
+ 
+ // A value reset in place. `x = T{}` builds the fresh T on the stack first and copies it over: with Link (the scan list,
+-// about 12 KiB) and HttRx (the buffers' addresses, about 13 KiB) inlined into level 6, the ladder's 16 KiB kernel stack
++// about 12 KiB) and HttRx (the buffers' address arrays) inlined into level 6, the ladder's 16 KiB kernel stack
+ // overflowed as level 6 began (boots 10c, 10d and 10d-ctl, 2026-11-14: "Invalid kernel stack pointer (probable overflow)" in
+ // the mailbox). Every whole-object reset of this package is renew() for that reason.
+ template <class T>
 @@ -112,12 +113,8 @@
  constexpr uint64_t kTlmm = 0x0f100000;
  constexpr uint32_t kTlmmStride = 0x1000;
@@ -3069,7 +3087,22 @@ diff -ruN a/package/PianoWifi/WifiHw.h b/package/PianoWifi/WifiHw.h
  constexpr unsigned kSsidMax = 32;                 // 802.11: a service set identifier is at most 32 bytes
  // A management frame's status word: a frame with one of these bits set is thrown away, as this firmware's own host does (a
  // frame that failed its check may carry any bytes at all, and a network's address must never come from one).
-@@ -817,6 +807,16 @@
+@@ -758,8 +748,12 @@
+ constexpr uint32_t kRxBufEntryWords = 2, kRxDmaDstEntryWords = 8;
+ constexpr uint32_t kRxBufRbmFw = 4, kRxBufRbmSw1 = 6;
+ constexpr uint32_t kRxBufAddrHiMask = 0xffu, kRxBufRbmShift = 8, kRxBufCookieShift = 12, kRxBufCookieMask = 0xfffffu;
+-// How many of each this host makes (the chip's own host uses 2048/4096/1024; the firmware takes the sizes from the messages).
+-constexpr uint32_t kRxRefillEntries = 512, kRxMacBufEntries = 512, kRxErrDstEntries = 128, kRxMonStatusEntries = 64;
++// WCN7860 ring sizes from Linux ath12k (erhai-v1.0.2, ATH12K_QMI_MEMORY_MODE_DEFAULT per wifi7/pci.c:168):
++// rx_refill_buf_ring uses rxdma_buf_ring_size=8192 (core.c:57; DP_RXDMA_REFILL_RING_SIZE=2048 in dp.h:215 is rx_buf_size
++// passed to ath12k_dp_tx_htt_rx_filter_setup at dp_htt.c:1245,982-985), rx_mac_buf_ring uses DP_RX_MAC_BUF_RING_SIZE=4096
++// (dp.h:214, dp_rx.c:1713), rxdma_err_dst_ring uses DP_RXDMA_ERR_DST_RING_SIZE=1024 (dp.h:216, dp_rx.c:1725). Monitor-status
++// rings stay at 64 (scan diagnostics only).
++constexpr uint32_t kRxRefillEntries = 8192, kRxMacBufEntries = 4096, kRxErrDstEntries = 1024, kRxMonStatusEntries = 64;
+ constexpr uint32_t kRxBufferBytes = 2048, kRxRadios = 2;
+ // The scan's diagnostics: the firmware's channel-information event (one at the start and one at the end of every channel visit:
+ // its counters of busy and receiving cycles and its noise floor say whether the radio hears anything at all), and its radio
+@@ -817,6 +811,16 @@
  constexpr uint32_t kRegRuleFlagDisabled = 1u << 0, kRegRuleFlagNoIr = 1u << 1, kRegRuleFlagRadar = 1u << 3,
                     kRegRuleFlagNoOfdm = 1u << 6, kRegRuleFlagIndoorOnly = 1u << 9;
  constexpr unsigned kRegRulesMax = 16;             // per band; a country has a handful
@@ -3948,3 +3981,101 @@ diff -ruN a/package/PianoWifi/WifiWmi.h b/package/PianoWifi/WifiWmi.h
        ++list.dropped;
        return nullptr;
      }
+diff -ruN a/package/PianoWifi/WifiDp.h b/package/PianoWifi/WifiDp.h
+--- a/package/PianoWifi/WifiDp.h
++++ b/package/PianoWifi/WifiDp.h
+@@ -28,9 +28,15 @@
+ 
+ namespace pianowifi {
+ 
+-constexpr uint32_t kDpTclEntries = 64, kDpTxCompEntries = 64, kDpReoEntries = 256, kDpReoExcEntries = 128,
+-                   kDpRelEntries = 256, kDpIdleEntries = 1024;
+-constexpr uint32_t kDpTxBuffers = 32, kDpTxBufferBytes = 2048;
++// WCN7860 data-path ring sizes from Linux ath12k (erhai-v1.0.2, ATH12K_QMI_MEMORY_MODE_DEFAULT per wifi7/pci.c:168):
++// DP_TCL_DATA_RING_SIZE=512 (dp.h:205, dp.c:464), DP_REO_DST_RING_SIZE=2048 (dp.h:209, dp_rx.c:314),
++// DP_REO_EXCEPTION_RING_SIZE=128 (dp.h:211, dp.c:498), WBM2SW3 rx_release_ring_size=16384 (core.c:56, dp.c:489-491),
++// WBM idle link=32768 (dp.c:709-734, dp.h:188-194, hal.h:45-48: 2730+227+4681+10922=18560 rounded up to power of 2;
++// direct ring since 32768*8=256 KiB < 2 MiB threshold at dp.c:788-793). TX copies frames into DMA-window buffers rather than
++// Linux's 32768-entry pool (core.c:51,54, dp.c:473), sized to firmware MSDU descriptors kWmiCfgNumMsduDesc=0x400 (wifi7/wmi.c:92).
++constexpr uint32_t kDpTclEntries = 512, kDpTxCompEntries = kWmiCfgNumMsduDesc, kDpReoEntries = 2048, kDpReoExcEntries = 128,
++                   kDpRelEntries = 16384, kDpIdleEntries = 32768;
++constexpr uint32_t kDpTxBuffers = kDpTxCompEntries - 1, kDpTxBufferBytes = 2048;
+ constexpr uint32_t kDpReoErrQueueAddrZero = 0;   // the reorder unit's error 0: no queue descriptor for the frame's TID
+ constexpr uint32_t kDpLinkDescBytes = 128;
+ // An MSDU link descriptor (the exception ring's entries name these): a 4-byte header, the next descriptor's address info (8),
+diff -ruN a/package/PianoWifi/tests/dp_host.cpp b/package/PianoWifi/tests/dp_host.cpp
+--- a/package/PianoWifi/tests/dp_host.cpp
++++ b/package/PianoWifi/tests/dp_host.cpp
+@@ -90,17 +90,22 @@
+ int main()
+ {
+   // ---- the window: one arena, as the kext's (bus addresses above 4 GiB, to see the high bits carried)
+-  const uint32_t bytes = 8u << 20;
++  const uint32_t bytes = 32u << 20;
+   uint8_t *window = static_cast<uint8_t *>(std::aligned_alloc(1u << 20, bytes));
+   Arena arena;
+   arenaInit(arena, window, 0x1'2340'0000ull, bytes);
+   HttRx rx;
+   CHECK(httPlan(rx, arena, true));
++  const uint32_t httUsed = arena.used;
+   httFill(rx);
+   CHECK(rx.rbm == kRxBufRbmSw1);
+   for (uint32_t i = 0; i + 1 < kRxRefillEntries; ++i) CHECK(rx.refillVa[i] && rx.refillVa[i] == window + (rx.refillBus[i] - arena.bus));
+   Dp dp;
+   CHECK(dpPlan(dp, arena, &rx));
++  CHECK(kRxRefillEntries == 8192 && kRxMacBufEntries == 4096 && kRxErrDstEntries == 1024);
++  CHECK(kDpTclEntries == 512 && kDpTxCompEntries == 1024 && kDpReoEntries == 2048);
++  CHECK(kDpReoExcEntries == 128 && kDpRelEntries == 16384 && kDpIdleEntries == 32768 && kDpTxBuffers == 1023);
++  CHECK(httUsed == 17264640u && arena.used == 27260928u && arena.used < kDmaWindowBytesL5);
+   CHECK(dp.planned && dp.linkDescs == kDpIdleEntries - 1);
+   CHECK((dp.linkBus & 127) == 0);
+   Chip chip;
+@@ -129,6 +134,7 @@
+   CHECK(chip.regs[kDpReo2Sw0R0 + kDstRingHpAddrLo] == uint32_t(dp.reoExc.theirsBus));
+   // the receive error release ring at its stride (WBM2SW3 at +3 * 0x78, ring 131); WBM2SW1 is never touched
+   CHECK(chip.regs[kDpWbm2Sw0R0 + 3 * 0x78 + kRingId] == (8u | 131u << kRingIdRingIdShift));
++  CHECK(chip.regs[kDpWbm2Sw0R0 + 3 * 0x78 + kRingBaseMsb] == (uint32_t(dp.rel3.bus >> 32) | (kDpRelEntries * 8) << kRingBaseMsbSizeShift));
+   for (uint32_t off = 0; off < 0x78; off += 4) CHECK(!written(chip, kDpWbm2Sw0R0 + 0x78 + off));
+   CHECK(!written(chip, kDpWbm2Sw0R2 + 8) && !written(chip, kDpWbm2Sw0R2 + 12));
+   CHECK(written(chip, kDpWbm2Sw0R2 + 3 * 8) && written(chip, kDpWbm2Sw0R2 + 3 * 8 + 4));
+@@ -138,6 +144,7 @@
+   for (unsigned i = 0; i < 6; ++i)
+     for (unsigned k = i + 1; k < 6; ++k) CHECK(ptrs[i] != ptrs[k]);
+   // the idle link ring: no ring identifier check, no tail address, every link descriptor in it, its head after the last one
++  CHECK(chip.regs[kDpIdleLinkR0 + kRingBaseMsb] == (uint32_t(dp.idle.bus >> 32) | (kDpIdleEntries * 2) << kRingBaseMsbSizeShift));
+   CHECK(chip.regs[kDpIdleLinkR0 + kRingMisc] == (kRingMiscEnable | kRingMiscLoopCountDisable | kRingMiscNoRingId));
+   CHECK(!written(chip, kDpIdleLinkR0 + kSrcRingTpAddrLo) && !written(chip, kDpIdleLinkR0 + kSrcRingTpAddrHi));
+   CHECK(chip.regs[kDpIdleLinkR0 + kRingId] == 2);
+@@ -242,7 +249,7 @@
+   // the refill ring full: a buffer that comes back while there is no room is counted
+   *refill.tail = refill.ours * refill.entryWords;       // the firmware has taken everything up to our head: all free
+   CHECK(httRefillFree(rx) == refill.entries - 1);
+-  // the reorder ring wraps: entries 255 and 0 read in one turn
++  // the reorder ring wraps: the last entry and entry 0 read in one turn
+   {
+     got.clear();
+     dp.reo.ours = kDpReoEntries - 1;
+@@ -433,7 +440,11 @@
+     CHECK(!dpSend(dp, io, big.data(), uint32_t(big.size())) && dp.st.txTooLong == 2);
+   }
+   uint32_t sent = 0;
+-  while (dpSend(dp, io, out.data(), uint32_t(out.size()))) ++sent;
++  while (true) {
++    *dp.tcl.theirs = dp.tcl.ours * dp.tcl.words;
++    if (!dpSend(dp, io, out.data(), uint32_t(out.size()))) break;
++    ++sent;
++  }
+   CHECK(sent == kDpTxBuffers && dp.st.txNoBuffer == 1);
+   // the TCL ring full before the buffers run out (the chip has read nothing: its tail stays where it was)
+   {
+@@ -459,8 +470,8 @@
+   // ---- block by block (boot 10c's reset): the trace comes before each block's first access, and the owner may stop early
+   {
+     Arena a2;
+-    uint8_t *w2 = static_cast<uint8_t *>(std::aligned_alloc(1u << 20, 4u << 20));
+-    arenaInit(a2, w2, 0x2000'0000ull, 4u << 20);
++    uint8_t *w2 = static_cast<uint8_t *>(std::aligned_alloc(1u << 20, 32u << 20));
++    arenaInit(a2, w2, 0x2000'0000ull, 32u << 20);
+     Dp d2;
+     CHECK(dpPlan(d2, a2, &rx));
+     Chip c2;
