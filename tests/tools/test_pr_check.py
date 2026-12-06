@@ -173,6 +173,70 @@ class PrCheckTests(unittest.TestCase):
             self.assertIn('## Examples', rev.stdout)
             self.assertIn('Fill in every table below', rev.stdout)
 
+    def test_kernel_patch_series_bijection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = init_sample_repo(tmp)
+            pdir = repo / 'kernel/patches/xnu-test'
+            for rel in ('droidvm/0001-import.patch', 'local/first-change.patch', 'platform/armdt-options.patch'):
+                p = pdir / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text('SPDX-License-Identifier: APSL-2.0\n', encoding='utf-8')
+            (pdir / 'series').write_text(
+                '# SPDX-License-Identifier: APSL-2.0\ndroidvm/0001-import.patch\nlocal/first-change.patch\n',
+                encoding='utf-8',
+            )
+            run_git(repo, 'add', '.')
+            run_git(repo, 'commit', '-q', '-m', 'kernel: add matching patch series')
+            run_git(repo, 'checkout', '-q', '-b', 'feat')
+
+            # Normal matching series (with platform/ outside series) passes.
+            (pdir / 'local/second-change.patch').write_text('SPDX-License-Identifier: APSL-2.0\n', encoding='utf-8')
+            (pdir / 'series').write_text(
+                '# SPDX-License-Identifier: APSL-2.0\ndroidvm/0001-import.patch\n'
+                'local/first-change.patch\nlocal/second-change.patch\n',
+                encoding='utf-8',
+            )
+            run_git(repo, 'add', '.')
+            run_git(repo, 'commit', '-q', '-m', 'kernel: add second local patch')
+            res = self.run_check(repo, '--base', 'main', '--no-tests')
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+            # Extra patch file not in series fails.
+            (pdir / 'local/extra.patch').write_text('SPDX-License-Identifier: APSL-2.0\n', encoding='utf-8')
+            run_git(repo, 'add', '.')
+            run_git(repo, 'commit', '-q', '--amend', '--no-edit')
+            res = self.run_check(repo, '--base', 'main', '--no-tests')
+            self.assertEqual(res.returncode, 1)
+            self.assertIn('FAIL series kernel/patches/xnu-test/local/extra.patch', res.stdout)
+            (pdir / 'local/extra.patch').unlink()
+            run_git(repo, 'add', '-A')
+
+            # Missing patch file listed in series fails.
+            (pdir / 'series').write_text(
+                '# SPDX-License-Identifier: APSL-2.0\ndroidvm/0001-import.patch\n'
+                'local/first-change.patch\nlocal/second-change.patch\nlocal/missing.patch\n',
+                encoding='utf-8',
+            )
+            run_git(repo, 'add', '.')
+            run_git(repo, 'commit', '-q', '--amend', '--no-edit')
+            res = self.run_check(repo, '--base', 'main', '--no-tests')
+            self.assertEqual(res.returncode, 1)
+            self.assertIn('FAIL series kernel/patches/xnu-test/series: lists missing patch "local/missing.patch"',
+                          res.stdout)
+
+            # Duplicate line in series fails.
+            (pdir / 'series').write_text(
+                '# SPDX-License-Identifier: APSL-2.0\ndroidvm/0001-import.patch\n'
+                'local/first-change.patch\nlocal/second-change.patch\nlocal/first-change.patch\n',
+                encoding='utf-8',
+            )
+            run_git(repo, 'add', '.')
+            run_git(repo, 'commit', '-q', '--amend', '--no-edit')
+            res = self.run_check(repo, '--base', 'main', '--no-tests')
+            self.assertEqual(res.returncode, 1)
+            self.assertIn('FAIL series kernel/patches/xnu-test/series: duplicate entry "local/first-change.patch"',
+                          res.stdout)
+
 
 if __name__ == '__main__':
     unittest.main()

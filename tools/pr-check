@@ -33,7 +33,7 @@ import sys
 import tempfile
 import tomllib
 
-GATES = ('merge', 'message', 'hygiene', 'dead', 'template', 'tests', 'source', 'history', 'pins', 'board', 'size', 'plan')
+GATES = ('merge', 'message', 'hygiene', 'series', 'dead', 'template', 'tests', 'source', 'history', 'pins', 'board', 'size', 'plan')
 LEVELS = ('FAIL', 'NOTE', 'CHECK')
 CODE = {'.c', '.cc', '.cpp', '.h', '.hpp', '.m', '.mm', '.py', '.sh', '.S', '.swift'}
 HASH_COMMENT = {'.py', '.sh'}
@@ -380,6 +380,45 @@ def check_hygiene(base, head, files_added):
             report('FAIL', 'hygiene', where, f'{what}; fix the Markdown until tools/check-docs.py passes')
 
 
+def check_patch_series(head):
+    listed = (git('ls-tree', '-r', '--name-only', head, 'kernel/patches', check=False) or '').splitlines()
+    by_version = defaultdict(set)
+    versions = set()
+    for path in listed:
+        parts = path.split('/', 3)
+        if len(parts) < 4:
+            continue
+        version, rel = parts[2], parts[3]
+        versions.add(version)
+        # platform/ patches apply to ArmDTPlatform in tools/build-support/kernel.py, not XNU's series.
+        if rel.endswith('.patch') and not rel.startswith('platform/'):
+            by_version[version].add(rel)
+    for version in sorted(versions):
+        prefix = f'kernel/patches/{version}'
+        series_path = f'{prefix}/series'
+        raw = git('show', f'{head}:{series_path}', check=False)
+        files = by_version[version]
+        if raw is None:
+            if files:
+                report('FAIL', 'series', series_path, f'missing series file for {len(files)} patch(es); add {series_path}')
+            continue
+        entries, seen = [], set()
+        for line in raw.splitlines():
+            entry = line.strip()
+            if not entry or entry.startswith('#'):
+                continue
+            if entry in seen:
+                report('FAIL', 'series', series_path, f'duplicate entry "{entry}"; list each patch once in series')
+            else:
+                seen.add(entry)
+                entries.append(entry)
+        for entry in entries:
+            if entry not in files:
+                report('FAIL', 'series', series_path, f'lists missing patch "{entry}"; add the file or remove it from series')
+        for rel in sorted(files - seen):
+            report('FAIL', 'series', f'{prefix}/{rel}', f'not listed in {series_path}; add it to series or remove the file')
+
+
 def design_issue_value(text):
     """Value on the design-issue line after stripping HTML comments, or None if the line is absent."""
     cleaned = COMMENT_BLOCK.sub('', text.replace('\r\n', '\n'))
@@ -495,6 +534,7 @@ def check(base, head, merge_base, body_path, tests):
     check_history(info, diffs)
     whole = parse_diff(git('diff', '--no-color', '--no-ext-diff', '-M', merge_base, head))
     check_hygiene(merge_base, head, [(f.new, f.binary) for f in whole if f.status == 'A'])
+    check_patch_series(head)
     if body_path:
         check_template(base, body_path)
     design_val = design_issue_value(Path(body_path).read_text(encoding='utf-8', errors='replace')) if body_path else None
