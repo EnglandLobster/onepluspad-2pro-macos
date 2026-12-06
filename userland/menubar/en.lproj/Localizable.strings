@@ -1,0 +1,84 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+"cpu.header" = "CPU\t%d%%";
+"cpu.headerUnknown" = "CPU\t--";
+"cpu.usage" = "User %d%% · System %d%%";
+"cpu.cluster" = "%u cores %.2f GHz";
+"cpu.clusterNoCount" = "%.2f GHz";
+"cpu.governor" = "Governor %@";
+"cpu.governor.boot" = "Boot";
+"cpu.governor.fixed" = "Fixed";
+"cpu.governor.auto" = "Auto";
+"cpu.load" = "Load %.2f";
+
+"mem.header" = "Memory\t%@ / %@";
+"mem.detail" = "Pressure %@ · Compressed %@ · Swap %@";
+"mem.compressed" = "Compressed %@";
+"mem.pressure.normal" = "Normal";
+"mem.pressure.warn" = "Warn";
+"mem.pressure.critical" = "Critical";
+
+"power.header.charging" = "Power\tCharging %d%%";
+"power.header.full" = "Power\tFully Charged %d%%";
+"power.header.external" = "Power\tExternal Power %d%%";
+"power.header.battery" = "Power\tOn Battery %d%%";
+"power.header.unavailable" = "Power\tUnavailable";
+"power.adapterWithWatts" = "%@ · Adapter %u W";
+"power.input" = "Input %.1f V · %.2f A · %.1f W";
+"power.battery" = "Battery %@%.1f W";
+"power.systemLoad" = "System %.1f W";
+"power.timeToFullMin" = "~%u min to full";
+"power.timeToFullHr" = "~%uh %um to full";
+"power.timeToFullHrExact" = "~%uh to full";
+"power.timeToEmptyMin" = "~%u min left";
+"power.timeToEmptyHr" = "~%uh %um left";
+"power.timeToEmptyHrExact" = "~%uh left";
+"power.temp" = "%.1f °C";
+
+"thermal.line" = "Thermal %@";
+"thermal.nominal" = "Normal";
+"thermal.fair" = "Fair";
+"thermal.serious" = "Serious";
+"thermal.critical" = "Critical";
+
+"switch.ubuntu" = "Restart to Ubuntu…";
+"switch.android" = "Restart to Android…";
+"switch.androidNotInstalled" = "Android (Not Installed)";
+"switch.pending" = "Next Boot: %@ — Cancel";
+"switch.target.linux" = "Ubuntu";
+"switch.target.android" = "Android";
+"switch.target.macos" = "macOS";
+"switch.target.menu" = "Boot Menu";
+"switch.confirmTitle" = "Restart to %@?";
+"switch.confirmBody" = "macOS will restart normally; apps with unsaved work will prompt you to save.";
+"switch.confirmButton" = "Restart";
+"switch.cancelButton" = "Cancel";
+"switch.errorTitle" = "Unable to Switch Operating System";
+
+"update.check" = "Check for Updates";
+"update.checking" = "Checking for Updates…";
+"update.upToDate" = "Up to Date";
+"update.available" = "New Version %@…";
+"update.failed" = "Update Check Failed — Retry";
+"update.changelog" = "Release Notes…";
+
+"changelog.title" = "Release Notes";
+"changelog.loading" = "Loading release notes…";
+"changelog.emptyBody" = "No release notes provided.";
+"changelog.fetchFailed" = "Unable to reach GitHub Releases. Check your network connection and try again.";
+"changelog.notFoundForVersion" = "No release entry found for version %@.";
+"changelog.upgradeHint" = "To upgrade, run `tools/install update` on your computer.";
+"changelog.upgradeGuide" = "Upgrade Guide…";
+"changelog.releasesPage" = "Releases Page…";
+
+"about.menu" = "About onepluspad-2pro-macos";
+"about.author" = "Author: yzddmr6";
+"about.license" = "License: BSD-2-Clause-Patent";
+"about.project" = "Project: ";
+"about.notices" = "Third-party notices: ";
+
+"display.menu" = "Menu Bar Display";
+"display.cpu" = "CPU";
+"display.memory" = "Memory";
+"display.power" = "Charging Power";
+
+"app.quit" = "Quit";

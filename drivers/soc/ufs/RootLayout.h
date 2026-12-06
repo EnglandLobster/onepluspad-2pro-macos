@@ -25,6 +25,7 @@ struct RootLayout {
   uint32_t magic0, magic1;                // first 8 bytes of the partition's first block
   uint32_t ext4Magic;                     // 16 bits at byte 1080 of the partition (0xef53 on Linux ext4)
   uint32_t ext4Blocks;                    // s_blocks_count_lo at byte 1028
+  bool haveLinux;                         // true when LUN 0 GPT contains a Linux filesystem partition named linux_rootfs
 };
 
 // UniXNU-piano: allocated in NativeUfs::start (k27 links native kexts into gaps of the kernel collection, where a 128 KiB
@@ -112,6 +113,7 @@ static bool findRootLayout (RootLayout *layout, const char **why)
   }
   // GPT encodes the first three GUID fields little-endian.
   static const uint8_t apfs[] = { 0xef,0x57,0x34,0x7c,0,0,0xaa,0x11,0xaa,0x11,0,0x30,0x65,0x43,0xec,0xac };
+  static const uint8_t linuxFs[] = { 0xaf,0x3d,0xc6,0x0f,0x83,0x84,0x72,0x47,0x8e,0x79,0x3d,0x69,0xd8,0x47,0x7d,0xe4 };
   bool found = false;
   for (uint32_t index = 0; index < count; index++) {
     const uint8_t *entry = gScratch + index * 128;
@@ -137,6 +139,9 @@ static bool findRootLayout (RootLayout *layout, const char **why)
     IOLog ("NativeUfs: GPT LUN0 entry=%u name=%s type=%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x first=%llu last=%llu\n",
            index + 1, label, le32 (entry), entry[4] | (entry[5] << 8), entry[6] | (entry[7] << 8),
            entry[8], entry[9], entry[10], entry[11], entry[12], entry[13], entry[14], entry[15], entryFirst, entryLast);
+    if (!strcmp (label, "linux_rootfs") && !memcmp (entry, linuxFs, sizeof (linuxFs))) {
+      layout->haveLinux = true;
+    }
     if (memcmp (entry, apfs, sizeof (apfs))) continue;
     if (!strcmp (label, kDataName)) {
       if (layout->data.first) { *why = "duplicate Data partition"; return false; }

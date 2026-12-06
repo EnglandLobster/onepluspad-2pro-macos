@@ -3,6 +3,10 @@
 
 [English](CHANGELOG.en.md)
 
+## 0.6.0
+
+- **状态栏**：新增状态栏应用，登录后自动出现。显示 CPU 占用与频率、内存、充电协议、输入功率和电池充放电功率；一键重启到 Ubuntu 或 Android；每天最多一次匿名检查新版本，可查看更新日志和升级方法。充电协议和功率经 macOS 标准的 `AdapterDetails`、`PowerTelemetryData` 发布，其他监控工具也能读到
+
 ## 0.5.0
 
 2026-12-06

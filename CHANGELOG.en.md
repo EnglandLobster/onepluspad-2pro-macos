@@ -3,6 +3,10 @@
 
 [中文](CHANGELOG.md)
 
+## 0.6.0
+
+- **Menu bar**: a menu bar app that appears at login. It shows CPU load and clocks, memory, the charging protocol, input power and battery charge or discharge power; restarts into Ubuntu or Android in one click; checks anonymously for a new release at most once a day and shows the release notes and how to upgrade. The charging protocol and power are published through the standard macOS `AdapterDetails` and `PowerTelemetryData`, so other monitoring tools read them too
+
 ## 0.5.0
 
 2026-12-06

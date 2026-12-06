@@ -290,6 +290,11 @@ static void sample(uint64_t now) {
     view.modelKnown = usbDecided;
     view.online = m.online && !m.unpowered(clock);
     view.holding = m.holdSince && !m.unpowered(clock);
+    static_assert(uint8_t(Supply::Base) == PathBase && uint8_t(Supply::Fixed9) == PathFixed9 &&
+                  uint8_t(Supply::Pump) == PathPump && uint8_t(Supply::Pps) == PathPps &&
+                  uint8_t(Supply::Qc9) == PathQc9, "ChargePath matches Supply::Path");
+    view.path = m.online ? ChargePath(m.supply.path) : PathBase;
+    view.svooc = m.online && m.supply.pump.evidence;
     view.pump = m.online && (m.supply.path == Supply::Pump || m.supply.path == Supply::Pps);
     if (view.pump) {
         IOLockLock(runtime.lock);

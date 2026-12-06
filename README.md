@@ -55,7 +55,8 @@
 | ✅ | 温度保护 | 读取硬件温度，过热时自动降频 |
 | 🟡 | 相机 | 通过 ErhaiCamera 应用拍照，前后摄均可用（固定焦点）；暂不支持录像，其他应用无法调用 |
 | ✅ | 手电筒 | 在终端运行 `piano-torch on` 开启，`piano-torch off` 关闭 |
-| ✅ | 多系统 | 可与 Ubuntu、Android 共存；通过 UniXNU 启动菜单或 `boot-switch` 切换 |
+| ✅ | 多系统 | 可与 Ubuntu、Android 共存；通过 UniXNU 启动菜单、状态栏或 `boot-switch` 切换 |
+| ✅ | 状态栏 | 显示 CPU、内存、充电协议与功率；一键重启到 Ubuntu 或 Android；检查项目更新、查看更新日志 |
 | ✅ | USB-C 外设 | 支持外接 USB 设备与扩展坞（键盘、鼠标、U 盘等），支持 5 V OTG 供电与带独立供电的扩展坞 |
 | ✅ | 蓝牙 | 支持经典蓝牙与低功耗蓝牙，可配对键盘、鼠标与耳机，配对信息在重启后保留 |
 | ✅ | 视频播放 | H.264 硬件解码（最高 1080p），Safari 与 Chrome 159 及以上默认使用；HEVC（8 位、10 位，最高 1080p）可经 VideoToolbox 硬件解码；更高分辨率、VP9、AV1 与 Chrome 158 及更早版本使用软件解码 |

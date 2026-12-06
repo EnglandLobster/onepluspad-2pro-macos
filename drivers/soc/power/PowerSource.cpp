@@ -38,9 +38,13 @@ class AppleSmartBattery : public IOPMPowerSource {
         OSNumber *n = OSNumber::withNumber(value, 32);
         if (n) { dict->setObject(name, n); n->release(); }
     }
+    static void telemetryNumber(OSDictionary *dict, const char *name, int64_t value) {
+        OSNumber *n = OSNumber::withNumber((uint64_t)value, 64);
+        if (n) { dict->setObject(name, n); n->release(); }
+    }
 public:
     void adapter(const erhaipower::PowerValues &p) {
-        OSDictionary *details = OSDictionary::withCapacity(6);
+        OSDictionary *details = OSDictionary::withCapacity(7);
         if (!details) return;
         if (p.online) {
             adapterNumber(details, kIOPMPSAdapterDetailsFamilyKey, 0xe0004009u);
@@ -49,11 +53,30 @@ public:
             adapterNumber(details, kIOPMPSAdapterDetailsWattsKey, p.watts);
             adapterNumber(details, kIOPMPSAdapterDetailsIDKey, 0);
             details->setObject("IsWireless", kOSBooleanFalse);
+            if (p.description && p.description[0]) {
+                if (OSString *desc = OSString::withCString(p.description)) {
+                    details->setObject(kIOPMPSAdapterDetailsDescriptionKey, desc);
+                    desc->release();
+                }
+            }
         }
         property("AdapterContractKnown", p.contractKnown ? kOSBooleanTrue : kOSBooleanFalse);
         property(kIOPMPSAdapterDetailsKey, details);
         property("AppleRawAdapterDetails", details);
         details->release();
+    }
+    void powerTelemetry(const erhaipower::PowerValues &p) {
+        OSDictionary *telemetry = OSDictionary::withCapacity(5);
+        if (!telemetry) return;
+        if (p.valid) {
+            telemetryNumber(telemetry, "SystemVoltageIn", (int64_t)p.systemVoltageInMv);
+            telemetryNumber(telemetry, "SystemCurrentIn", (int64_t)p.systemCurrentInMa);
+            telemetryNumber(telemetry, "SystemPowerIn", (int64_t)p.systemPowerInMw);
+            telemetryNumber(telemetry, "BatteryPower", p.batteryPowerMw);
+            telemetryNumber(telemetry, "SystemLoad", (int64_t)p.systemLoadMw);
+        }
+        property("PowerTelemetryData", telemetry);
+        telemetry->release();
     }
     void apply(const PbmState &b, const PianoChargeContract &c, const erhaipower::ChargeView &view, uint64_t now) {
         uint32_t wantPack = 0;
@@ -117,6 +140,7 @@ public:
         property("built-in", kOSBooleanTrue);
         property("TelemetryValid", kOSBooleanTrue);
         adapter(p);
+        powerTelemetry(p);
         clock_sec_t sec; clock_usec_t usec;
         clock_get_calendar_microtime(&sec, &usec);
         if (sec > 0) number("UpdateTime", sec);
@@ -132,6 +156,7 @@ public:
     void stale() {
         property("TelemetryValid", kOSBooleanFalse);
         adapter({});
+        powerTelemetry({});
         updateStatus();
     }
 };

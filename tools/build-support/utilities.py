@@ -15,12 +15,17 @@ import tomllib
 PROJECT = Path(__file__).resolve().parents[2]
 BINARIES = ('usr/local/bin/gop-shot', 'usr/local/bin/piano-torch', 'usr/local/bin/erhai-pen',
             'usr/local/bin/erhai-camera', 'Applications/ErhaiCamera.app/Contents/MacOS/ErhaiCamera',
+            'Applications/ErhaiStatus.app/Contents/MacOS/ErhaiStatus',
             'usr/local/bin/erhai-bench', 'usr/local/bin/boot-switch', 'usr/local/libexec/pianousb-shell',
             'usr/local/libexec/erhai-osk')
 DEV_BINARIES = ('usr/local/bin/erhai-bt-probe',)
 REQUIRED = (*BINARIES, *DEV_BINARIES, 'Applications/ErhaiCamera.app/Contents/Info.plist',
+            'Applications/ErhaiStatus.app/Contents/Info.plist',
+            'Applications/ErhaiStatus.app/Contents/Resources/en.lproj/Localizable.strings',
+            'Applications/ErhaiStatus.app/Contents/Resources/zh-Hans.lproj/Localizable.strings',
             'Library/LaunchDaemons/com.unixnu.pianousb-shell.plist',
-            'Library/LaunchAgents/org.erhai.osk.plist')
+            'Library/LaunchAgents/org.erhai.osk.plist',
+            'Library/LaunchAgents/org.erhai.status.plist')
 
 
 def install_entries(directory, development=False):
@@ -66,7 +71,7 @@ def version():
         PROJECT / 'boot/stage0/handoff.h',
         PROJECT / 'tools/boot-switch/boot-switch.c',
         PROJECT / 'tools/boot-switch/build.py',
-        *(PROJECT / 'userland' / name for name in ('gop-shot', 'torch', 'stylus', 'bench', 'camera', 'usb-shell', 'osk', 'bt-probe')),
+        *(PROJECT / 'userland' / name for name in ('gop-shot', 'torch', 'stylus', 'bench', 'camera', 'usb-shell', 'osk', 'bt-probe', 'menubar')),
         PROJECT / 'drivers/soc/frametrace/FrameTrace.h',
         *sorted((PROJECT / 'drivers/soc/camera').glob('*.h')),
     ]
@@ -102,6 +107,8 @@ def _container_compile():
     subprocess.run([sys.executable, PROJECT / 'userland/usb-shell/build.py', work], check=True,
                    env=dict(os.environ, SDK=sdk, CC=cc, LD=ld, SIGNER=signer))
     subprocess.run([sys.executable, PROJECT / 'userland/osk/build.py', work], check=True,
+                   env=dict(os.environ, SDK=sdk, CC=cc, LD=ld, SIGNER=signer))
+    subprocess.run([sys.executable, PROJECT / 'userland/menubar/build.py', work], check=True,
                    env=dict(os.environ, SDK=sdk, CC=cc, LD=ld, SIGNER=signer))
     subprocess.run([sys.executable, PROJECT / 'userland/bt-probe/build.py', work], check=True,
                    env=dict(os.environ, SDK=sdk, CC=cc, LD=ld, SIGNER=signer))

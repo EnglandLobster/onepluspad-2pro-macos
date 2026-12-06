@@ -4,6 +4,36 @@
 #include "ChargeContract.h"
 #include "PowerValues.h"
 namespace erhaipower {
+inline int64_t divRoundSigned(int64_t num, int64_t den) {
+    return num >= 0 ? (num + den / 2) / den : (num - den / 2) / den;
+}
+
+inline const char *adapterDescription(const PbmState &b, const PianoChargeContract &c,
+                                      const ChargeView &view, uint64_t now, bool contractKnown) {
+    if (view.path == PathPump) return "SUPERVOOC";
+    if (view.path == PathPps) return "PD PPS";
+    if (view.path == PathFixed9) return "PD";
+    if (view.path == PathQc9) return "QC";
+    if (view.svooc) return "SUPERVOOC";
+    if (contractKnown) return c.protocol == PIANO_CONTRACT_PPS ? "PD PPS" : "PD";
+    if (piano_contract_status_fresh(&c, now) && c.connected && c.sink && c.pd) return "PD";
+    // USB property 7 (USB_ADAP_TYPE) is authoritative on this firmware (ChargeFacts.h);
+    // USB property 11 (USB_REAL_TYPE) also reports HVDCP 0x80..0x82; property 6 is fallback.
+    const uint32_t adap = pagani_bm_has(&b, PbmUsbAdapter) ? uint32_t(b.value[PbmUsbAdapter]) : 0;
+    const uint32_t real = pagani_bm_has(&b, PbmUsbRealType) ? uint32_t(b.value[PbmUsbRealType]) : 0;
+    const uint32_t type = adap ? adap : (pagani_bm_has(&b, PbmUsbType) ? uint32_t(b.value[PbmUsbType]) : 0);
+    if ((adap >= 0x80u && adap <= 0x82u) || (real >= 0x80u && real <= 0x82u)) return "QC";
+    switch (type) {
+        case 8: return "PD PPS";
+        case 6: case 7: case 17: return "PD";
+        case 2: case 9: return "USB DCP";
+        case 3: return "USB CDP";
+        case 5: return "USB-C";
+        case 1:
+        default: return "USB";
+    }
+}
+
 inline PowerValues mapPower(const PbmState &b, const PianoChargeContract &c, const ChargeView &view, uint64_t now) {
     const int32_t *v = b.value;
     PowerValues p = {};
@@ -21,9 +51,13 @@ inline PowerValues mapPower(const PbmState &b, const PianoChargeContract &c, con
     p.toEmpty = p.amperageMa < 0 ? minutes(p.rawMah, -int64_t(p.amperageMa)) : 65535;
     p.toFull = p.charging && p.fullMah > p.rawMah ? minutes(p.fullMah - p.rawMah, p.amperageMa) : 65535;
     p.contractKnown = p.online && piano_contract_fresh(&c, now);
+    if (p.online) p.description = adapterDescription(b, c, view, now, p.contractKnown);
     if (p.online && view.pump && view.pumpMv && view.pumpMa) {
         p.mv = view.pumpMv; p.ma = view.pumpMa;
         p.watts = view.pumpW ? view.pumpW : (uint64_t(p.mv) * p.ma + 500000ULL) / 1000000ULL;
+        p.systemVoltageInMv = view.pumpMv;
+        p.systemCurrentInMa = view.pumpMa;
+        p.systemPowerInMw = (uint64_t(p.systemVoltageInMv) * p.systemCurrentInMa + 500ULL) / 1000ULL;
     } else if (p.online && view.raised) {
         p.mv = view.mv; p.ma = view.ma;
         p.watts = (uint64_t(p.mv) * p.ma + 500000ULL) / 1000000ULL;
@@ -33,6 +67,16 @@ inline PowerValues mapPower(const PbmState &b, const PianoChargeContract &c, con
             v[PbmUsbInputLimit] > 0 ? v[PbmUsbInputLimit] / 1000 : 500;
         p.watts = (uint64_t(p.mv) * p.ma + 500000ULL) / 1000000ULL;
     }
+    if (p.online && !(view.pump && view.pumpMv && view.pumpMa)) {
+        p.systemVoltageInMv = (pagani_bm_has(&b, PbmUsbVoltage) && v[PbmUsbVoltage] > 0)
+            ? uint32_t(v[PbmUsbVoltage] / 1000) : 0;
+        p.systemCurrentInMa = (pagani_bm_has(&b, PbmUsbCurrent) && v[PbmUsbCurrent] > 0)
+            ? uint32_t(v[PbmUsbCurrent] / 1000) : 0;
+        p.systemPowerInMw = (uint64_t(p.systemVoltageInMv) * p.systemCurrentInMa + 500ULL) / 1000ULL;
+    }
+    p.batteryPowerMw = divRoundSigned(int64_t(p.voltageMv) * int64_t(p.amperageMa), 1000);
+    const int64_t loadMw = int64_t(p.systemPowerInMw) - p.batteryPowerMw;
+    p.systemLoadMw = loadMw > 0 ? uint64_t(loadMw) : 0;
     return p;
 }
 }
