@@ -113,3 +113,4 @@ local/0112-arm64-export-serialized-PMIC-SDAM-read-write-helpers.patch
 local/0113-arm64-s2idle-blocker-stats-and-early-llcc-island.patch
 local/0114-arm64-llcc-island-linux-views.patch
 local/0115-arm64-unified-rpmh-sleep-tcs.patch
+local/0116-arm64-pdc-hall-rtc-pon-wakeup.patch
