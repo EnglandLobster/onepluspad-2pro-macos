@@ -85,17 +85,17 @@ fastboot -s DEVICE_SERIAL boot /path/to/macos-boot.img
 
 `BOOT.BIN` 包含内核集合、Apple 设备树、Data 种子、项目映像和信任缓存。项目映像装着项目自己的组件，启动时只读叠在项目专属的目录上，所以升级换 `BOOT.BIN` 时它们一起更换，见[构建](BUILD.md#完整桌面构建)。UEFI 按 GPT 类型和 `macos_esp` 名称识别只读窗口，从中读取 `BOOT.BIN`。
 
-写盘规则：能写内部存储的代码只接受类型 GUID 是 Apple APFS、并且名字是 `macos_root` 或 `macos_data` 的分区；`macos_esp` 在固件和 XNU 内只读。原厂引导链、B 槽和校准分区不作修改。构建产物包含本地取得的 Apple 和原厂组件，不随源码分发。
+写盘安全边界见[参与贡献：来源、数据与存储](../CONTRIBUTING.md#来源数据与存储)，四布局分区分配与不动分区的完整清单见[安装说明](INSTALL.md#准备)。构建产物包含本地取得的 Apple 和原厂组件，不随源码分发。
 
 ## 各子系统的实现
 
 | 子系统 | 参照 | 实现 | 代码所在 |
 | --- | --- | --- | --- |
-| CPU 与内存 | macOS: XNU、`IOPlatformExpert`；Linux: `scmi-cpufreq`、`tsens-v2` | 八个 CPU 核心启用；按目标内存图接管可用内存，16 GB 机型约 14.8 GiB。内存图在构建前从本机读出。PianoThermal 按负载调频，保留温度保护 | `kernel/`、`boot/darwin/`、`drivers/soc/thermal/` |
+| CPU、内存与温度 | macOS: XNU、`IOPlatformExpert`；Linux: `scmi-cpufreq`、`tsens-v2`、`qcom-spmi-adc5-gen3` | 八个 CPU 核心启用；按目标内存图接管可用内存，16 GB 机型约 14.8 GiB（内存图在构建前从本机读出）；PianoThermal 读取硬件温度并按负载调频，保留温度保护 | `kernel/`、`boot/darwin/`、`drivers/soc/thermal/` |
 | 系统根卷 | macOS: `IOBlockStorageDevice`；Linux: `ufs-qcom` | 从内部 UFS 读取 macOS 系统 | `drivers/soc/ufs/`、`drivers/common/ramblock/` |
 | 显示与图形 | macOS: Metal；Linux: `drm/msm`、Turnip | Adreno 830 GPU 渲染（Turnip），原生 DPU 零拷贝翻转与中性色彩矩阵（PCC）；面板扫描实测约 119.876 Hz（不代表应用帧率） | `drivers/soc/gpu/`、`drivers/soc/display/`、`userland/turnip/`、`userland/metal/` |
 | 应用 | macOS: XNU、AppKit | arm64 命令行程序与 AppKit 图形应用，包括 ad-hoc 签名应用 | `kernel/`、`image/` |
-| 触屏 | macOS: `IOHIDDevice`；Linux: `nt36536` | 控制器初始化、固件通信与 HID 输入驱动接入 | `drivers/board/erhai/touch/`、`userland/osk/` |
+| 触屏 | macOS: `IOHIDDevice`；Linux: `nt36536` | 控制器初始化、固件通信、原生多点触控 HID 输入及 `erhai-osk` 自动屏幕键盘 | `drivers/board/erhai/touch/`、`userland/osk/` |
 | 主动笔 | macOS: `IOHIDDevice`；Linux: `nt36536` | HID 笔输入、压感、倾斜与扫描开关 | `drivers/board/erhai/touch/`、`userland/stylus/` |
 | 键盘盖 | macOS: `IOHIDDevice`；Linux: `oneplus-pogo-keyboard`、`hid-magicmouse` | 键盘、媒体键、Caps 状态同步、睡眠停机；每次控制会话打开盖子 MCU 的触控板开关；独立 HID 子设备以 MT2 USB 格式发送五槽绝对触点和机械点击，经 AppleMultitouchTrackpadHIDEventDriver 和 AppleMultitouchDevice 交给 WindowServer 识别手势 | `drivers/board/erhai/keyboard/` |
 | Wi‑Fi | macOS: CoreWLAN；Linux: `ath12k` | PianoWifi、WCN7860 固件、supplicant、桌面开关和 CoreWLAN 入网程序；5 GHz WPA2、系统接口关联、DHCP、DNS 与 HTTPS 访问 | `drivers/soc/wifi/`、`userland/wifi-services/` |
@@ -110,7 +110,6 @@ fastboot -s DEVICE_SERIAL boot /path/to/macos-boot.img
 | 外接显示器 | Linux: `drm/msm/dp`、`phy-qcom-qmp-combo` | 已接入 USB-C 端口状态；尚无实际 DP 链路训练和外屏输出 | `drivers/soc/dp/` |
 | 相机 | macOS: AVFoundation；Linux: `qcom/camss`、`sc1300cs`、`sc820cs` | 专用 `ErhaiCamera.app` / `erhai-camera` 前后摄固定焦点 PNG 抓帧；不含自动对焦、录像或系统通用摄像头接口 | `drivers/soc/camera/`、`userland/camera/` |
 | 手电筒 | Linux: `leds-qcom-flash` | 后置四通道开关，默认 400 mA，最高 1000 mA；`piano-torch` 命令行控制 | `drivers/soc/torch/`、`userland/torch/` |
-| 温度 | Linux: `tsens-v2`、`qcom-spmi-adc5-gen3` | 硬件温度读数 | `drivers/soc/thermal/` |
 
 ## 名字的来历
 

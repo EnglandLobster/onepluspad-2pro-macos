@@ -28,11 +28,11 @@ tools/build desktop --inputs /path/to/inputs --output /path/to/build --persisten
 
 产物为 `boot-persistent.img`、专用系统分区的 `desktop/volumes/root.img`、初始 Data 的 `desktop/volumes/scratch-data.img` 和项目映像 `desktop/volumes/scratch-project.img`。启动镜像已包含压紧的 Data 种子、项目映像（项目自己的组件，启动时只读叠在项目专属的目录上）及其对应的 `graphics.trustcache`。持久配置单独编译打开 Data 写入的 UFS 驱动并设置对应启动参数。驱动同时核对 Apple APFS 类型和本板 `macos_data` 分区名。省略 `--persistent-data` 则得到 `boot.img`，使用易失 Data 与只读 UFS 驱动。
 
-默认配方创建本地账户 `erhai`，初始密码 `yzddmr6`，启用自动登录并跳过系统设置助理，开机直接进入桌面。指定自己的账户设置或其他文件可传入 `--recipe /path/to/private.toml`。输出含账户数据，以及本地组装的 Apple 和原厂组件，请保存在本地。构建仅生成主机文件，不操作平板。
+默认配方自动登录默认账户（见 [FAQ](FAQ.md#默认账户和密码是什么)）并跳过系统设置助理，开机直接进入桌面。指定自己的账户设置或其他文件可传入 `--recipe /path/to/private.toml`。输出含账户数据，以及本地组装的 Apple 和原厂组件，请保存在本地。构建仅生成主机文件，不操作平板。
 
 ## 从 ESP 加载桌面
 
-`boot` 与 `desktop` 默认在 300 秒后复位。`--reset-after 0` 启用常驻模式，启动守卫在 180 秒检查 WindowServer 是否已执行，未执行时普通复位并由 Stage 0 / UniXNU 尝试计数保护（连续两次失败后自动尝试上一版载荷并停在菜单）。
+`boot` 与 `desktop` 传入 `--reset-after 0` 启用常驻模式与启动守卫（默认 300 秒定时复位与自动回退机制见[启动守卫与回退](ARCHITECTURE.md#启动守卫与回退)）。
 
 ```sh
 tools/build desktop --inputs /path/to/inputs --output /path/to/build --esp --persistent-data --reset-after 0
@@ -144,7 +144,7 @@ tools/build wifi --persistent-data --inputs /path/to/inputs --output /path/to/bu
   --trust-cache /path/to/current.trustcache
 ```
 
-产物为 `kernelcollection-persistent.bin`、`wifi/install.tar` 和 `wifi/wifi.trustcache`。合并后的信任缓存保留原有模块，加入四个 Mach-O 程序的 CDHash。打包时使用这一套内核集合与信任缓存，并沿用原 Data 种子。桌面启动入口设置 `piano-wifi=8 piano-wifi-iova=1 piano-wifi-apple80211=1 piano-wifi-native-boot=1 piano-wifi-phy=2`，并按桌面的系统地区设置 `piano-wifi-country=<国家码>`（简体中文为 `CN`）。桌面开关及入网程序从 PianoWifi80211 查询实际 BSD 接口名。
+产物为 `kernelcollection-persistent.bin`、`wifi/install.tar` 和 `wifi/wifi.trustcache`。合并后的信任缓存保留原有模块，加入四个 Mach-O 程序的 CDHash。打包时使用这一套内核集合与信任缓存，并沿用原 Data 种子。默认 Wi‑Fi 启动参数以 [`tools/build`](../tools/build) 为准，其中 `piano-wifi-country=<国家码>` 随桌面系统地区设置（简体中文为 `CN`）。桌面开关及入网程序从 PianoWifi80211 查询实际 BSD 接口名。
 
 在 macOS 上以 root 执行 `/usr/bin/tar -xpf /path/to/install.tar -C /`，将 16 个 Wi-Fi 文件装入 Data。下次用匹配内核集合及信任缓存启动时，launchd 自动加载服务。若当前系统已经使用这套内核集合及信任缓存，解包后可直接注册：
 
@@ -192,16 +192,16 @@ if [ "$managed" = yes ]; then sudo nmcli device set "$ncm" managed yes; fi
 
 ## 蓝牙与待机（WCN7860 / `s2idle`）
 
-桌面构建默认包含 `PianoBluetooth`（直接从原厂 `bluetooth_a` 分区加载 WCN7860 固件，在内核侧向原版未修改的 `BlueTool` 和 `bluetoothd` 提供 POSIX H4 串口兼容垫片，无须用户态补丁包）、`PianoPolicy` 及 `s2idle` 系统待机支持（`piano-sleep=1 piano-policy=2 piano-bt=5`）。更新蓝牙驱动只需重新链接内核集合（`tools/build collection`）并刷新启动包；开发构建（`--development`）额外启用的调试项（含 `/usr/local/bin/erhai-bt-probe`）见[安全说明](../SECURITY.md)。并行度默认按 `ERHAI_BUILD_JOBS` 或宿主全部 CPU 核数设置。
+桌面构建默认包含 `PianoBluetooth`（直接从原厂 `bluetooth_a` 分区加载 WCN7860 固件，在内核侧向原版未修改的 `BlueTool` 和 `bluetoothd` 提供 POSIX H4 串口兼容垫片，无须用户态补丁包）、`PianoPolicy` 及 `s2idle` 系统待机支持（默认启动参数见 [`tools/build`](../tools/build)）。更新蓝牙驱动只需重新链接内核集合（`tools/build collection`）并刷新启动包；开发构建（`--development`）额外启用的调试项（含 `/usr/local/bin/erhai-bt-probe`）见[安全说明](../SECURITY.md)。并行度默认按 `ERHAI_BUILD_JOBS` 或宿主全部 CPU 核数设置。
 
 ## 原生显示（DPU 零拷贝与 PCC）、硬件视频解码、传感器与 USB 主机
 
-桌面启动配方默认启用以下四项原生子系统（当命令行超过 1023 字节时，`tools/boot-build-kc.py` 自动将溢出参数写入 ADT `/chosen/piano-boot-args`，由 XNU `PE_boot_args_extend()` 合并至 4096 字节缓冲区）：
+桌面启动配方默认启用以下四项原生子系统，完整启动参数以 [`tools/build`](../tools/build) 为准（命令行超过 896 字节上限时，`tools/boot-build-kc.py` 自动将溢出参数写入 ADT `/chosen/piano-boot-args`，由 XNU `PE_boot_args_extend()` 合并至 4096 字节缓冲区）：
 
-- **原生显示链（`PianoDpu` + `NativeGopDisplay`）**：启用 4 条 VIG 管线零拷贝 `'&BGA'` 帧翻转（`piano-dpu=2 piano-dpu-flip=4 native-gop-display-flip-lossless=1`）与 DSPP 色彩矩阵（`piano-dpu-pcc=1`，适配 macOS 27.3 120 字节 `IOMFBColorFixedMatrix`），ADT `gop.toml` 声明面板物理尺寸 `274x193 mm`。
-- **硬件视频解码（`PianoVideo` SM8750 Iris VPU 3.5 + VideoToolbox）**：默认启用 `piano-video=6 piano-video-vt=1`，开机时保留解码器的 256 MiB DMA 缓冲并将硬件解码器发布到 VideoToolbox（`kern.piano_video_vt` 为 `2`；如需退回软件解码并跳过 256 MiB 缓冲，启动参数改用 `piano-video-vt=0`）。`vpu35_4v.mbn` 固件随仓提供（位于 `firmware/vendor/erhai/PianoVideo/vpu35_4v.mbn`，哈希钉在 `pins/vendor-firmware.lock.toml`），构建时核对哈希并打入项目映像的 `/Library/Firmware/PianoVideo/vpu35_4v.mbn`，所有启动路径自动携带，无须手工提取。
-- **传感器、自动亮度与自动旋屏（`PianoSensors` + `PianoAuto`）**：启用 `piano-sensors=4 piano-rotate=3`，将环境光传感器发布为原生 `IOHIDEventService` 交给 CoreBrightness 自动调节亮度。安装器和 `update` 会自动读取本机校准、生成私有 `erhai-sensors.pack` 并写入 `macos_esp` 的 `/EFI/DARWIN/erhai-sensors.pack`；手动生成用 `python3 drivers/soc/sensors/make-erhai-sensor-pack.py`（**切勿提交到公开仓**）。自动旋屏守护进程 `piano-rotated` 与 `ErhaiTouchHID` 四角度触控旋转随项目映像构建并经 `tools/install update` 升级；独立 `tools/build rotate` 仅作开发调试。
-- **USB-C 主机角色与 Apple xHCI（`PianoUsbHost` + `PianoXhciHost`）**：启用 `piano-usb-handoff=1 piano-usb-smmu=2 piano-usbhost=4 piano-usbhost-handoff=6 piano-usbhost-a2=1`，通过 `ErhaiPower` 共享 UCSI 与端口事件在设备模式（NCM/HID）与主机模式（`PianoXhciHost`，`AppleUSBXHCI` 子类）间切换。
+- **原生显示链（`PianoDpu` + `NativeGopDisplay`）**：启用 4 条 VIG 管线零拷贝 `'&BGA'` 帧翻转与 DSPP 色彩矩阵（适配 macOS 27.3 120 字节 `IOMFBColorFixedMatrix`），ADT `gop.toml` 声明面板物理尺寸 `274x193 mm`。
+- **硬件视频解码（`PianoVideo` SM8750 Iris VPU 3.5 + VideoToolbox）**：默认在开机时保留解码器的 256 MiB DMA 缓冲并将硬件解码器发布到 VideoToolbox（`kern.piano_video_vt` 为 `2`；如需退回软件解码并跳过 256 MiB 缓冲，改用 `piano-video-vt=0`）。`vpu35_4v.mbn` 固件随仓提供（位于 `firmware/vendor/erhai/PianoVideo/vpu35_4v.mbn`，哈希钉在 `pins/vendor-firmware.lock.toml`），构建时核对哈希并打入项目映像的 `/Library/Firmware/PianoVideo/vpu35_4v.mbn`，所有启动路径自动携带，无须手工提取。
+- **传感器、自动亮度与自动旋屏（`PianoSensors` + `PianoAuto`）**：将环境光传感器发布为原生 `IOHIDEventService` 交给 CoreBrightness 自动调节亮度。安装器和 `update` 会自动读取本机校准、生成私有 `erhai-sensors.pack` 并写入 `macos_esp` 的 `/EFI/DARWIN/erhai-sensors.pack`；手动生成用 `python3 drivers/soc/sensors/make-erhai-sensor-pack.py`（**切勿提交到公开仓**）。自动旋屏守护进程 `piano-rotated` 与 `ErhaiTouchHID` 四角度触控旋转随项目映像构建并经 `tools/install update` 升级；独立 `tools/build rotate` 仅作开发调试。
+- **USB-C 主机角色与 Apple xHCI（`PianoUsbHost` + `PianoXhciHost`）**：通过 `ErhaiPower` 共享 UCSI 与端口事件在设备模式（NCM/HID）与主机模式（`PianoXhciHost`，`AppleUSBXHCI` 子类）间切换。
 
 ## 背光标定
 
@@ -285,6 +285,6 @@ python3 tools/installer-pack --inputs /path/to/inputs \
 
 单系统或含 Android 的布局改传对应 `--layout` 分别查询和打包。`--data-size-mib` 必须与生成 BOOT.BIN 的 Data 逻辑容量一致。用 `--esp-files /path/to/esp-files` 传入 `EFI/UniXNU/` 及其他各机共用的 ESP 文件，保持它们在 ESP 中的相对路径；传感器包和身份文件由安装器按每台平板写入，不放进安装包。打包生成 sparse root、1 GiB FAT ESP、BOOT.BIN、VERSION、`stage0.bin`、`uefi-esp.img`、`UniXNU.efi`、`unixnu.toml`（Linux 布局另含 `Ext4Dxe.efi`）与格式版本 2 的 `install.json`；安装时按计算的 ESP LBA 修正 FAT hidden-sector 字段并转换为 sparse。VERSION 保存版本、原始 root 内容标识和 Data 长度，升级据此确认兼容性。原始 root 的零区域以 sparse FILL 表达，不能让旧文件系统内容残留在应为零的块中。
 
-安装器的分区布局：GPT 由 RAM 环境的发行版 `sgdisk` 编辑，保留原厂前十四个分区及 `userdata` 的起点、类型、唯一 GUID 和属性；四种布局下 `userdata` 均改为 16 GiB，其后按 8 MiB 对齐分配。含 Linux 时 Linux 与 macOS 平分 `userdata` 之后的剩余空间，差不超过 8 MiB；`linux_rootfs` 为 60 GiB，余下为 `linux_data`。`macos_root` 至少 48 GiB，以后更大的系统卷可以原地刷写，不用重新分区、清空 Data；完整 `root.img` 的逻辑长度更大时按它向上对齐，不能按稀疏文件的实际磁盘占用算。`macos_esp` 的类型必须是 EFI System，`macos_root` 与 `macos_data` 必须是 Apple APFS。
+安装器的分区几何约束（四种布局分配见[安装](INSTALL.md#安装)）：GPT 由 RAM 环境的发行版 `sgdisk` 编辑，保留原厂前十四个分区及 `userdata` 的起点、类型、唯一 GUID 和属性；`userdata` 之后的分区按 8 MiB 对齐，含 Linux 时 Linux 与 macOS 平分剩余空间（差不超过 8 MiB）。`macos_root` 至少 48 GiB，以后更大的系统卷可以原地刷写，不用重新分区、清空 Data；完整 `root.img` 的逻辑长度更大时按它向上对齐，不能按稀疏文件的实际磁盘占用算。`macos_esp` 的类型必须是 EFI System，`macos_root` 与 `macos_data` 必须是 Apple APFS。
 
 覆盖层容量：令 `N=ceil(Data逻辑字节数/4096)`，`macos_data` 至少需要 `4096*(1+ceil(N/32768)+N)` 字节。512 GB、48 GiB root 时，四种形态的 Data 容量分别为：`macos` 与 `android-macos` 为 404435 MiB，`linux-macos` 与 `android-linux-macos` 为 177130 MiB。各形态分别构建满容量的载荷，不自动扩大已有文件系统。ESP、完整 root 和 Data 初始化块用 `fastboot -S 256M flash` 写入 Android sparse 镜像。Data 种子在 `BOOT.BIN` 内；**不要向 `macos_data` 写入 APFS `data.img` 或 `scratch-data.img`**，安装只初始化覆盖层首块，之后由驱动展开种子。

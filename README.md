@@ -90,92 +90,26 @@
      --layout macos --work /path/to/private-install --erase-android
    ```
 
-3. **首次启动**：开机默认进入 macOS（多系统布局显示 UniXNU 启动菜单，单系统布局可在开机时按住音量键打开菜单）。默认账户 `erhai`，密码 `yzddmr6`，请在首次登录后于“终端”中运行 `passwd` 修改。
+3. **首次启动**：开机默认进入 macOS（多系统布局显示 UniXNU 启动菜单，单系统布局可在开机时按住音量键打开菜单）。默认账户和密码见 [FAQ](docs/FAQ.md#默认账户和密码是什么)，首次登录后请及时修改。
 
 多系统安装、升级与恢复 Android，见[安装、升级与恢复](docs/INSTALL.md)。
 
 ## 常见问题
 
-<details>
-<summary><b>支持哪些机型？</b></summary>
-
-一加平板 2 Pro（OPD2413）各版本：
-
-| 版本 | 能否安装 |
-| --- | --- |
-| 16 GB + 512 GB | 支持 |
-| 12 GB + 512 GB | 支持 |
-| 8 GB + 256 GB、12 GB + 256 GB | 暂不支持 |
-
-内存容量不影响安装：构建安装包时读取这台平板自己的内存布局，安装器写盘前再核对一次。存储目前只支持 512 GB：安装器按 512 GB 的分区布局规划，其他容量在写入任何内容之前就会被拒绝。海外版 OnePlus Pad 3 型号不同，暂不支持。
-
-安装器会核对机型与分区布局，不符合时拒绝安装，不会写入其他设备。
-
-</details>
-
-<details>
-<summary><b>安装是否会清除数据？能否恢复 Android？</b></summary>
-
-会清除 Android、Linux、macOS 的全部用户数据，请提前备份。原厂引导程序、固件与 Android 系统分区保持不变；写入前，安装器会将分区表与启动分区备份到主机。使用该备份运行 `tools/install restore-android` 即可恢复原厂 Android（需重新完成初始设置），见[恢复](docs/INSTALL.md#恢复)。
-
-</details>
-
-<details>
-<summary><b>为什么需要自行构建，而不提供预构建镜像？</b></summary>
-
-安装包包含 macOS 系统文件与 Apple 组件，只能由用户在本地从 Apple 获取；此外，内核同时包含 GPL 与 APSL 两种许可的代码，按许可条款，合并后的构建产物不可分发。构建过程全自动，只需一条命令。
-
-</details>
-
-<details>
-<summary><b>是否支持 App Store、iCloud 与 Apple 账户？</b></summary>
-
-不支持。这些服务依赖 Mac 的安全芯片与 Apple 安全启动，本设备不具备。应用请从软件官网下载 Apple 芯片（arm64）版本安装，包括仅有 ad-hoc 签名的应用。
-
-</details>
-
-<details>
-<summary><b>如何升级到新版本？</b></summary>
-
-构建新版本的安装包后运行 `tools/install update`。升级只替换本项目的内核与组件，不影响用户文件和设置；升级 macOS 版本需要重新安装。见[升级](docs/INSTALL.md#升级)。
-
-</details>
-
-<details>
-<summary><b>安装失败或无法启动时如何恢复？</b></summary>
-
-原厂引导程序不会被修改，设备随时可以进入 fastboot。安装中断后，可使用同一工作目录继续执行；如果连续两次未能进入桌面，启动管理器会自动尝试上一版载荷并停在菜单等待选择。见[恢复](docs/INSTALL.md#恢复)。
-
-</details>
+- [支持哪些机型](docs/FAQ.md#支持哪些机型)（目前仅支持 OPD2413 512 GB 的 12 GB / 16 GB 版本；安装器会核对机型与布局）
+- [会清空数据吗，能装回 Android 吗](docs/FAQ.md#会清空数据吗能装回-android-吗)（会清空全部用户数据，可用主机备份运行 `tools/install restore-android` 恢复）
+- [为什么要自己构建，不提供下载](docs/FAQ.md#为什么要自己构建不提供下载)（含 Apple 文件与 GPL/APSL 链接限制，构建产物不可分发）
+- [能用 App Store 和 iCloud 吗](docs/FAQ.md#能用-app-store-和-icloud-吗)（不支持；应用请从开发者官网下载 arm64 版本）
+- [如何升级到新版本](docs/INSTALL.md#升级)（构建新安装包后运行 `tools/install update`，保留用户文件与设置）
+- [装坏了怎么救](docs/FAQ.md#装坏了怎么救)（原厂引导程序不变，随时可进 fastboot，并有自动回退与续跑恢复）
 
 完整问答见 [FAQ](docs/FAQ.md)。遇到问题请提交 [Issue](../../issues)；参与开发请阅读 [CONTRIBUTING](CONTRIBUTING.md)；安全问题请见 [SECURITY](SECURITY.md)。
 
 ## 工作原理
 
-```text
-Linux 主机
-│  输入：从 Apple 官方获取的 macOS 系统、SDK、KDK，以及本仓源码
-│
-├─▶ tools/build    构建安装包（仅供自用，不可分发）
-└─▶ tools/install  经 USB 写入 macOS 分区
-                       │
-                       ▼
-一加平板 2 Pro 启动
-│  原厂引导程序（XBL → ABL，已解锁，不作修改）；原厂 Gunyah 虚拟化层保留在 EL2
-│
-└─▶ boot_a 第 0 段（Stage 0）
-     ├─▶ 原厂 Android 内核（仅含 Android 布局，按请求或充电/recovery 模式进入）
-     └─▶ 板级 UEFI → macos_esp 上的 UniXNU 启动菜单（UniXNU.efi）
-          ├─▶ Ubuntu：经 Ext4Dxe 从 linux_rootfs 读取内核并移植设备树
-          └─▶ macOS：DarwinBoot 从 ESP 分区读取 BOOT.BIN
-               └─▶ XNU 内核：Apple 开源内核与本项目补丁，运行于 EL1
-                    └─▶ 原生驱动：显示、GPU、存储、触控、手写笔、键盘、Wi‑Fi、音频、传感器、电源、相机
-                         └─▶ macOS 桌面
+主机侧由 `tools/build` 在本地组装来自 Apple 官方的 macOS 系统、开源 XNU 内核补丁、原生驱动与项目映像，再由 `tools/install` 经 USB 写入专用 macOS 分区。平板原厂引导链（XBL → ABL，Gunyah 留在 EL2）保持不变；`boot_a` 的 Stage 0 启动内置 UEFI 与 `UniXNU.efi` 菜单，经 DarwinBoot 在 EL1 运行 XNU 与原生驱动并进入 macOS 桌面，同时支持与 Android、Ubuntu 共存。
 
-存储分区：Android（16 GiB）│ Linux（可选）│ macOS：ESP · 系统卷 · Data
-```
-
-驱动参照本机型的主线 Linux 移植 [linux-sm8750](https://github.com/yzddmr6/linux-sm8750) 实现；macOS 系统文件在本地从 Apple 官方获取并组装。详见[架构](docs/ARCHITECTURE.md)。
+驱动参照本机型的主线 Linux 移植 [linux-sm8750](https://github.com/yzddmr6/linux-sm8750) 实现；完整启动流程、仓库分层与各子系统参照见[架构](docs/ARCHITECTURE.md)。
 
 ## 赞助
 

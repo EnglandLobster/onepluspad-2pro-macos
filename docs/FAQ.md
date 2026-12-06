@@ -21,7 +21,7 @@ Bootloader 要先解锁。安装器核对机型和 project ID，别的设备都�
 
 ## 会清空数据吗，能装回 Android 吗
 
-会清空。安装要重新分区：Android 的 `userdata` 在四种布局里都缩到 16 GiB 并擦除，`metadata` 擦除，后面的空间分给 macOS（`linux-macos` 和 `android-linux-macos` 形态另均分一半给 Linux），Android、Linux、macOS 的用户数据都会丢失。原厂引导程序和固件、Android 系统分区、B 槽、vbmeta、persist 和校准分区不动，完整清单见[准备](INSTALL.md#准备)。安装器只备份分区表和启动分区，不备份你的文件，请先自己备份。
+会清空。安装会重新分区并擦除 Android、Linux 与 macOS 的全部用户数据，四种布局的空间分配与受保护的原厂分区清单见[准备](INSTALL.md#准备)和[安装](INSTALL.md#安装)。安装器只备份分区表和启动分区，不备份你的文件，请先自己备份。
 
 能装回。写盘之前，安装器把安装前的分区表和原厂 Android 的三个启动分区存到电脑上的 `--work/backup/`。`tools/install restore-android` 用它们还原分区表和原厂 Android，会再擦一次 `userdata` 和 `metadata`；已擦掉的 Android 文件和之前的 Linux、macOS 文件系统找不回来。为此要保留整个 `--work` 目录和安装包，Bootloader 保持解锁。步骤见[恢复 Android](INSTALL.md#恢复-android)。
 
@@ -56,7 +56,7 @@ Bootloader 要先解锁。安装器核对机型和 project ID，别的设备都�
 - **完全没有反应**：长按电源键强制重启，再进 fastboot，方法见[准备](INSTALL.md#准备)。
 - **不知道停在哪**：在 fastboot 下运行只读的 `tools/install inspect`，它打印当前分区表，不写盘，见[平板开不了机](INSTALL.md#平板开不了机)。
 - **安装中途停下**：分区表还没改，就刷回备份的 `boot_a`，回到原来的系统；分区表改好了，就用同一个安装包和同一个 `--work` 运行 `resume` 续跑；分区表没写完整时，不要再写任何分区，按[安装中途停下](INSTALL.md#安装中途停下)处理。
-- **装好后进不了桌面**：启动守卫在开机 180 秒时复位，尝试计数连续两次未清零时，`UniXNU.efi` 会自动尝试 `BOOT.PREV.BIN` 与 `UniXNU.prev.efi` 并停在菜单等待选择（也可以开机按住音量键打开菜单选 `Fastboot` 或其他系统）。刚升级完出的问题，也可以用旧安装包再运行一次 `update` 换回旧版本。
+- **装好后进不了桌面**：连续失败时启动守卫会自动复位并回退到上一版载荷并停在菜单（见[启动守卫与回退](ARCHITECTURE.md#启动守卫与回退)）；也可以开机按住音量键打开菜单选 `Fastboot` 或其他系统，或在升级出问题后用旧安装包再运行一次 `update`。
 - **想回原厂 Android**：运行 `restore-android`，见[恢复 Android](INSTALL.md#恢复-android)。
 
 自己解决不了时，保留整个 `--work` 目录，提 Issue 并附上安装器的完整输出，见[怎么取日志](#怎么取日志)。

@@ -128,7 +128,7 @@ python3 tools/install update --serial DEVICE_SERIAL --bundle /path/to/new-bundle
 
 Both commands first show the installed and the new version, including the project image identity `project_sha256`. Executing first backs up the replaced ESP boot files to `--work/update-backup/<time>/` (one directory per upgrade, so the same `--work` can be reused), rotates the previous `BOOT.BIN` / `UniXNU.efi` to `.PREV`, writes `.NEW` files, syncs and renames them; a missing sensor calibration pack or identity file is added. When it finishes, the tablet restarts into the new version. The older spelling `--erase-android` works here the same as `--execute`.
 
-**Rolling back**: after two unconfirmed boots the boot manager automatically tries `BOOT.PREV.BIN` and `UniXNU.prev.efi` and pauses on the menu; you can also keep the old bundle and run `update` again with it to put the old files back.
+**Rolling back**: repeated failed boots automatically fall back to the `.PREV` payload and pause on the menu (see [Boot guard and fallback](ARCHITECTURE.en.md#boot-guard-and-fallback)); you can also keep the old bundle and run `update` again with it to put the old files back.
 
 ## Recovery
 
@@ -151,7 +151,7 @@ Keep the entire `--work` directory of every installation and upgrade, and the ma
 
 ### The tablet does not boot
 
-The macOS boot guard checks 180 seconds after power-on whether WindowServer has executed, and resets the tablet if not; after two consecutive unconfirmed boots, `UniXNU.efi` automatically tries `BOOT.PREV.BIN` and `UniXNU.prev.efi` and pauses on the menu. If it keeps failing, hold a Volume key at power-on to open the menu and select `Fastboot`, or force a restart to [enter fastboot](#preparation) and then:
+Repeated failed boots are reset by the boot guard and fall back automatically to the previous payload (see [Boot guard and fallback](ARCHITECTURE.en.md#boot-guard-and-fallback)). If it keeps failing, hold a Volume key at power-on to open the menu and select `Fastboot`, or force a restart to [enter fastboot](#preparation) and then:
 
 - **A problem right after an upgrade**: run `update` once with the old bundle; see rolling back under [upgrade](#upgrade).
 - **Look at the tablet's current state first**: the command below is read-only; it starts the RAM installer, checks the model, prints the current partition table and returns to fastboot without writing.

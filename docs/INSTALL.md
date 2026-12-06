@@ -128,7 +128,7 @@ python3 tools/install update --serial DEVICE_SERIAL --bundle /path/to/new-bundle
 
 两条命令都先显示已装的版本和新版本，包括项目映像的标识 `project_sha256`。执行时先把旧的 ESP 启动组件备份到 `--work/update-backup/<时间>/`（每次升级一个目录，同一个 `--work` 可以反复使用），将旧 `BOOT.BIN` / `UniXNU.efi` 轮转为 `.PREV`，再写 `.NEW` 文件、同步并改名；ESP 上没有传感器校准包或身份文件时补写。完成后平板自动重启进新版本。旧写法 `--erase-android` 在这里和 `--execute` 等效。
 
-**回退**：新版本连续两次未能进入桌面时，启动管理器会自动尝试 `BOOT.PREV.BIN` 与 `UniXNU.prev.efi` 并停在菜单；也可以保留旧的安装包，用旧安装包再运行一次 `update` 换回旧版。
+**回退**：新版本连续启动失败时会自动回退到 `.PREV` 载荷并停在菜单（见[启动守卫与回退](ARCHITECTURE.md#启动守卫与回退)）；也可以保留旧的安装包，用旧安装包再运行一次 `update` 换回旧版。
 
 ## 恢复
 
@@ -151,7 +151,7 @@ python3 tools/install update --serial DEVICE_SERIAL --bundle /path/to/new-bundle
 
 ### 平板开不了机
 
-macOS 的启动守卫在开机 180 秒时检查 WindowServer 是否已执行，没有就复位；尝试计数连续两次未清零时，`UniXNU.efi` 会自动尝试 `BOOT.PREV.BIN` 与 `UniXNU.prev.efi` 并停在菜单等待选择。进不了桌面时可开机按住音量键打开菜单选 `Fastboot`，或强制重启[进 fastboot](#准备)，然后：
+连续启动失败时由启动守卫复位并自动回退到上一版载荷（见[启动守卫与回退](ARCHITECTURE.md#启动守卫与回退)）。进不了桌面时可开机按住音量键打开菜单选 `Fastboot`，或强制重启[进 fastboot](#准备)，然后：
 
 - **刚升级完出的问题**：用旧安装包运行一次 `update`，见[升级](#升级)的回退。
 - **先看看平板现在的状态**：下面的命令只读，启动 RAM 安装环境核对机型、打印当前分区表，然后回到 fastboot，不写盘。

@@ -90,92 +90,26 @@ Put the tablet in fastboot mode and connect it to the host with the cable. `DEVI
      --layout macos --work /path/to/private-install --erase-android
    ```
 
-3. **First boot**: boots macOS by default (multi-boot layouts display the UniXNU menu; on `macos` only, hold a Volume key at power-on to open the menu). The default account is `erhai` with password `yzddmr6`; change it after the first login by running `passwd` in Terminal.
+3. **First boot**: boots macOS by default (multi-boot layouts display the UniXNU menu; on `macos` only, hold a Volume key at power-on to open the menu). See the [FAQ](docs/FAQ.en.md#what-are-the-default-account-and-password) for the default account and password, and change it after first login.
 
 Multi-boot installation, upgrades and restoring Android are covered in [Install, upgrade and recovery](docs/INSTALL.en.md).
 
 ## FAQ
 
-<details>
-<summary><b>Which devices are supported?</b></summary>
-
-Versions of the OnePlus Pad 2 Pro (OPD2413):
-
-| Version | Installable |
-| --- | --- |
-| 16 GB + 512 GB | Yes |
-| 12 GB + 512 GB | Yes |
-| 8 GB + 256 GB, 12 GB + 256 GB | Not yet |
-
-The amount of RAM does not matter: the bundle is built from this tablet's own memory layout, and the installer checks it again before writing. Storage is limited to 512 GB for now: the installer plans the 512 GB partition layout and refuses other capacities before writing anything. The international OnePlus Pad 3 is a different model and is not supported yet.
-
-The installer checks the model and the partition layout and refuses to install on anything else, so it never writes to another device.
-
-</details>
-
-<details>
-<summary><b>Does installation erase my data? Can I restore Android?</b></summary>
-
-It erases all user data of Android, Linux and macOS, so back up first. The stock bootloaders, firmware and Android system partitions remain unchanged, and before writing the installer backs up the partition table and boot partitions to the host. Running `tools/install restore-android` with that backup restores stock Android (initial setup is required again); see [Recovery](docs/INSTALL.en.md#recovery).
-
-</details>
-
-<details>
-<summary><b>Why must I build it myself instead of downloading a prebuilt image?</b></summary>
-
-The bundle contains macOS system files and Apple components, which users can only obtain from Apple locally; in addition, the kernel combines GPL- and APSL-licensed code, and under those licenses the combined build output cannot be distributed. The build is fully automatic and takes a single command.
-
-</details>
-
-<details>
-<summary><b>Are the App Store, iCloud and Apple Account supported?</b></summary>
-
-No. These services depend on a Mac's security chip and Apple's secure boot, which this device lacks. Install the Apple silicon (arm64) version of apps from the developers' websites, including apps with only an ad-hoc signature.
-
-</details>
-
-<details>
-<summary><b>How do I upgrade to a new version?</b></summary>
-
-Build the bundle of the new version and run `tools/install update`. An upgrade replaces only this project's kernel and components and leaves user files and settings untouched; a new macOS version requires a fresh installation. See [Upgrade](docs/INSTALL.en.md#upgrade).
-
-</details>
-
-<details>
-<summary><b>How do I recover from a failed installation or a device that won't boot?</b></summary>
-
-The stock bootloader is never modified, so fastboot is always available. An interrupted installation can resume from the same work directory. After two consecutive failures to reach the desktop, the boot manager automatically tries the previous payload and pauses on the menu. See [Recovery](docs/INSTALL.en.md#recovery).
-
-</details>
+- [Which devices are supported](docs/FAQ.en.md#which-devices-are-supported) (currently 512 GB OPD2413 with 12 GB or 16 GB RAM; the installer verifies model and layout)
+- [Will it erase my data, and can I go back to Android](docs/FAQ.en.md#will-it-erase-my-data-and-can-i-go-back-to-android) (erases all user data; host backups restore stock Android via `tools/install restore-android`)
+- [Why do I have to build it myself instead of downloading it](docs/FAQ.en.md#why-do-i-have-to-build-it-myself-instead-of-downloading-it) (contains Apple files and GPL/APSL-linked code, so build outputs cannot be distributed)
+- [Can I use the App Store and iCloud](docs/FAQ.en.md#can-i-use-the-app-store-and-icloud) (not supported; install arm64 apps directly from developers' websites)
+- [How to upgrade](docs/INSTALL.en.md#upgrade) (build a new bundle and run `tools/install update` while keeping user files and settings)
+- [How do I rescue a broken installation](docs/FAQ.en.md#how-do-i-rescue-a-broken-installation) (stock bootloader stays intact for fastboot, with automatic fallback and resume support)
 
 More answers are in the [FAQ](docs/FAQ.en.md). To report a problem, open an [issue](../../issues); to contribute, read [CONTRIBUTING](CONTRIBUTING.en.md); for security issues, see [SECURITY](SECURITY.en.md).
 
 ## How it works
 
-```text
-Linux host
-│  Inputs: macOS, SDKs and KDK obtained from Apple, plus this repository
-│
-├─▶ tools/build    builds the bundle (personal use only, not redistributable)
-└─▶ tools/install  writes the macOS partitions over USB
-                       │
-                       ▼
-OnePlus Pad 2 Pro starts
-│  Stock bootloaders (XBL → ABL, unlocked, unmodified); the stock Gunyah hypervisor stays at EL2
-│
-└─▶ boot_a Stage 0
-     ├─▶ Stock Android kernel (layouts with Android, via request or charger/recovery mode)
-     └─▶ Board UEFI → UniXNU boot menu on macos_esp (UniXNU.efi)
-          ├─▶ Ubuntu: loads kernel from linux_rootfs via Ext4Dxe with live FDT transplant
-          └─▶ macOS: DarwinBoot reads BOOT.BIN from the ESP
-               └─▶ XNU kernel: Apple's open-source kernel plus this project's patches, at EL1
-                    └─▶ Native drivers: display, GPU, storage, touch, stylus, keyboard, Wi‑Fi, audio, sensors, power, cameras
-                         └─▶ macOS desktop
+On the host, `tools/build` locally assembles Apple's macOS system files with open-source XNU patches, native drivers and the project image, and `tools/install` writes the dedicated macOS partitions over USB. The stock boot chain (XBL → ABL, with Gunyah at EL2) stays untouched; Stage 0 in `boot_a` launches board UEFI and the `UniXNU.efi` menu, which hands off via DarwinBoot to EL1 XNU and native drivers on macOS while coexisting with Android and Ubuntu.
 
-Partitions: Android (16 GiB) │ Linux (optional) │ macOS: ESP · system volume · Data
-```
-
-The drivers are implemented after this device's mainline Linux port, [linux-sm8750](https://github.com/yzddmr6/linux-sm8750); the macOS system files are obtained from Apple and assembled locally. Details in [Architecture](docs/ARCHITECTURE.en.md).
+The drivers follow this device's mainline Linux port, [linux-sm8750](https://github.com/yzddmr6/linux-sm8750); the full boot flow, repository layout and subsystem references are in [Architecture](docs/ARCHITECTURE.en.md).
 
 ## Sponsor
 
