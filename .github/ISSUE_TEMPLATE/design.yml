@@ -1,0 +1,56 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+name: 设计讨论 / Design proposal
+description: 大规模、跨模块、涉及安全边界或根因尚待确认的改动，动手前先对齐设计 / Align on design before coding for large, cross-module, security-boundary or uncertain changes
+labels: [design]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        请先阅读 [参与贡献](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/main/CONTRIBUTING.md) 与 [架构](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/main/docs/ARCHITECTURE.md)，按四个问题填写，待维护者答复后再写代码。
+        Please read [CONTRIBUTING](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/main/CONTRIBUTING.en.md) and [Architecture](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/main/docs/ARCHITECTURE.en.md) first, answer the four questions below, and wait for maintainer feedback before writing code.
+  - type: textarea
+    id: gap
+    attributes:
+      label: 1. 差异是什么、值不值得 / 1. What is the gap, and is it worth closing?
+      description: 用户失去了什么，附证据（日志、读数、测量或源码位置）；端到端是否可用，前提是否已满足 / What users lose, with evidence (logs, readings, measurements or source lines); whether it works end-to-end and prerequisites are in place
+    validations:
+      required: true
+  - type: textarea
+    id: origin
+    attributes:
+      label: 2. 差异从哪里开始 / 2. Where does the gap begin?
+      description: 对照哪个参照（真 Mac 原版组件或硬件规格 / 本机 Linux 驱动与提交），从现象追到第一次偏离的起点、拟改动的层及同一根源的其他位置 / Which reference (stock macOS on a real Mac, or hardware spec / Linux driver and commit), the first point of divergence, target layer and other places with the same cause
+    validations:
+      required: true
+  - type: textarea
+    id: minimal
+    attributes:
+      label: 3. 最少要多少 / 3. What is the least mechanism needed?
+      description: 优先复用哪些已有机制，为何这是最少改动；是否引入新开关、延时、重试或阈值（及其出处）；失败路径行为 / What existing mechanisms are reused, why this is minimal, any new flags/delays/retries/thresholds with sources, and failure behaviour
+    validations:
+      required: true
+  - type: textarea
+    id: verification
+    attributes:
+      label: 4. 怎么知道成了 / 4. How do we know it works?
+      description: 与问题来路相称的验证方案（单元测试与审查 / 复现与计数 / 改前、改后、本机 Ubuntu 参照三个数）及构建与真机验收标准 / Validation commensurate with the problem (unit tests + review / reproducer + counts / before, after, Ubuntu reference numbers) and build/hardware criteria
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: 涉及的模块与预计规模 / Affected modules and estimated scope
+      description: 涉及的目录/模块、预计非测试改动行数，以及是否放宽任何安全、权限或隔离边界 / Directories/modules touched, estimated non-test changed lines, and whether any security, privilege or containment boundary is relaxed
+      placeholder: |
+        - 模块 / Modules:
+        - 预计规模 / Estimated lines:
+        - 安全或隔离边界 / Security or containment boundary: 无变化 / unchanged
+    validations:
+      required: true
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: 个人信息与来源 / Personal information and inputs
+      options:
+        - label: 我已确认不含 Apple 恢复镜像/内核/系统卷内容、序列号、无线地址、单机校准、凭据或个人路径 / I confirm this contains no Apple binaries/images, serial numbers, wireless addresses, per-device calibration, credentials or personal paths
+          required: true
