@@ -629,6 +629,25 @@ int main() {
         Sim n; n.m.otgRequest = true; n.run(20000);
         assert(n.count(OtgAp) == 0 && n.count(OtgVbus) == 0 && n.count(OtgMa) == 0);
     }
+    { // Runtime input suspend hold (erhai-input-suspend): suspends buck input with Icl=0,
+      // keeps suspension even if firmware reports offline or after wake, and releases on 0.
+        Sim s; s.raise();
+        size_t at = s.mark();
+        s.f.inputSuspend = true; s.tick();
+        assert(s.find(Icl, Supply::suspendUA, at) >= 0 && s.m.supply.suspended);
+        // If firmware drops USB_ONLINE while suspended, suspension stays held (no releaseUA).
+        at = s.mark();
+        s.f.usb.online = false; s.tick();
+        assert(s.m.supply.suspended && s.find(Icl, Supply::releaseUA, at) < 0);
+        // After a system sleep (wake() forgets acks), Icl=0 is reasserted while held.
+        s.m.wake(); at = s.mark(); s.tick();
+        assert(s.find(Icl, Supply::suspendUA, at) >= 0 && s.m.supply.suspended);
+        // Clearing inputSuspend restores normal charging/raising decisions via releaseUA.
+        s.f.inputSuspend = false; s.f.usb.online = true;
+        at = s.mark(); s.tick();
+        assert(s.find(Icl, Supply::releaseUA, at) >= 0 && !s.m.supply.suspended);
+        assert(s.find(Pdo, 9000, at) > s.find(Icl, Supply::releaseUA, at));
+    }
     UsbcPanState pan = {1, 0, 0, 0}; uint8_t wire[32] = {};
     assert(usbc_pan_next(&pan, wire) == 24);
     pbat_put32(wire, USBC_PAN_OWNER); pbat_put32(wire + 4, 2); pbat_put32(wire + 8, 0x16);

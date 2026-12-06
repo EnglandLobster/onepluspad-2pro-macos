@@ -132,7 +132,7 @@ struct ChargeModel {
         // pump path's votes only once released (a suspension that outlived
         // the removal would stop the next charge).
         if (pendingOffline && w.lever == Icl) supply.iclTouched = false;
-        if (pendingOffline && w.lever == Icl && !result) supply.suspended = supply.vote = false;
+        if (pendingOffline && w.lever == Icl && !result && w.value != Supply::suspendUA) supply.suspended = supply.vote = false;
         if (pendingOffline && w.lever == Pdo) supply.pdoTouched = false;
         if (pendingOffline && w.lever == Qc) supply.qcTouched = false;
     }
@@ -186,7 +186,8 @@ struct ChargeModel {
             // it. A PPS session asks until its pumps are off and releases it
             // on its own (pps_buck_set).
             const bool svooc = r.kind == PumpWant::Svooc;
-            const bool buckOff = (online && (r.open || (r.closing && !svooc)) && f.pump.needsBuckOff) ||
+            const bool buckOff = f.inputSuspend ||
+                (online && (r.open || (r.closing && !svooc)) && f.pump.needsBuckOff) ||
                 (supply.suspended && ((svooc && (r.open || r.closing)) ||
                                       (r.tail && !r.tailOff && r.tailKind == PumpWant::Svooc)));
             supply.update(f, s, allowed, maxInputUA, now, r.reserved || r.pps.reserved || pumpFirst);
@@ -375,11 +376,12 @@ private:
 
     // The cell side lets the pump start or keep running (can_probe).
     bool pumpCellOk(const Facts &f) const {
-        return cell.phase != Cell::Full && !cell.disable && !cell.timeLimited && !held && !f.stop;
+        return cell.phase != Cell::Full && !cell.disable && !cell.timeLimited && !held && !f.stop && !f.inputSuspend;
     }
     // The driver and the cell supervisor permit a raised input.
     bool raiseAllowed(const Facts &f) const {
-        return online && !f.stop && !cell.timeLimited && !cell.overVoltage && cell.tempRegion != 0 && cell.tempRegion != 8;
+        return online && !f.stop && !f.inputSuspend && !cell.timeLimited && !cell.overVoltage &&
+            cell.tempRegion != 0 && cell.tempRegion != 8;
     }
     // A PPS session may start: a qualified cell below the curve's CV, its
     // battery limits known (pps_deployable, pps_save_buck_fcc).

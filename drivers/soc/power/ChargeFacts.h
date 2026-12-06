@@ -39,6 +39,7 @@ struct Facts {
     } port;
     unsigned limit = 0;              // user end threshold in %, 0 or 80
     bool stop = false;               // the driver is stopping
+    bool inputSuspend = false;       // runtime test hold: keep buck input suspended
     PumpStatus pump;                 // the charge pump session's last report
 };
 

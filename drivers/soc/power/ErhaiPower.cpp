@@ -36,7 +36,9 @@ struct Runtime {
 static Runtime runtime;
 static bool portEvents;
 static unsigned chargeLimit;
+static bool inputSuspend;
 static bool pdStop;
+static bool refreshNow;
 static uint64_t asleep;            // s2idle time; the charge model runs on awake time
 static IOPMDriverAssertionID awake; // held while the AP supervises a charge
 static uint64_t relinkAt, relinkMs; // UCSI quarantine recovery
@@ -105,6 +107,14 @@ static uint64_t uptimeMs() {
 static void signal() {
     runtime.wake = true;
     IOLockWakeup(runtime.lock, &runtime.wake, true);
+}
+static void wakeWorker() {
+    IOLock *lock = __atomic_load_n(&snapshotLock, __ATOMIC_ACQUIRE);
+    if (!lock) return;
+    IOLockLock(lock);
+    refreshNow = true;
+    signal();
+    IOLockUnlock(lock);
 }
 extern "C" void erhai_power_pump_sync(const PumpStatus *status, bool recheck, PumpFeed *out) {
     IOLock *lock = __atomic_load_n(&snapshotLock, __ATOMIC_ACQUIRE);
@@ -405,6 +415,7 @@ static Facts facts(uint64_t now) {
     }
     f.limit = __atomic_load_n(&chargeLimit, __ATOMIC_RELAXED);
     f.stop = __atomic_load_n(&pdStop, __ATOMIC_RELAXED);
+    f.inputSuspend = __atomic_load_n(&inputSuspend, __ATOMIC_RELAXED);
     return f;
 }
 
@@ -449,6 +460,8 @@ static void telemetry(uint64_t clock) {
     d->setObject("OTGRequest", m.otgRequest ? kOSBooleanTrue : kOSBooleanFalse);
     d->setObject("OTGVbus", m.otgVbus ? kOSBooleanTrue : kOSBooleanFalse);
     d->setObject("OTGSourceDetection", m.otgReady ? kOSBooleanTrue : kOSBooleanFalse);
+    d->setObject("InputSuspendRequested", __atomic_load_n(&inputSuspend, __ATOMIC_RELAXED) ? kOSBooleanTrue : kOSBooleanFalse);
+    d->setObject("InputSuspended", m.supply.suspended ? kOSBooleanTrue : kOSBooleanFalse);
     runtime.service->setProperty("ChargeModel", d);
     d->release();
 }
@@ -492,7 +505,7 @@ static void charge(uint64_t now) {
         const LeverAddress &a = leverAddress[w.lever];
         if (pagani_bm_set(&b, a.opcode, a.property, w.value, w.lever + 1u)) m.ack(-1, clock);
     }
-    keepAwake(!f.stop && m.online && !m.unpowered(clock) && !m.computerPort(f) && !m.full() && !m.held);
+    keepAwake(!f.stop && !f.inputSuspend && m.online && !m.unpowered(clock) && !m.computerPort(f) && !m.full() && !m.held);
     telemetry(clock);
 }
 
@@ -502,9 +515,10 @@ static void pump(uint64_t now) {
     PianoChargeContract &c = s.contract;
     uint8_t bytes[PIANO_CONTRACT_REQUEST_MAX];
     IOLockLock(runtime.lock);
-    const bool recheck = pumpLink.recheck;
+    const bool recheck = pumpLink.recheck || refreshNow;
     const bool pumping = s.model.pumpWant.session || pumpLink.status.end == PumpStatus::Running;
     pumpLink.recheck = false;
+    refreshNow = false;
     IOLockUnlock(runtime.lock);
     if (recheck) s.refresh = 0;
     if (portEvents) {
@@ -772,11 +786,24 @@ public:
     }
     IOReturn setProperties(OSObject *properties) override {
         OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
-        OSNumber *n = dict ? OSDynamicCast(OSNumber, dict->getObject("erhai-charge-limit")) : nullptr;
-        if (!n || n->unsigned64BitValue() > erhaipower::ChargeModel::kLimitMax ||
-            !erhaipower::ChargeModel::validLimit(n->unsigned32BitValue()))
-            return kIOReturnBadArgument;
-        __atomic_store_n(&erhaipower::chargeLimit, n->unsigned32BitValue(), __ATOMIC_RELAXED);
+        if (!dict) return kIOReturnBadArgument;
+        OSObject *limitObj = dict->getObject("erhai-charge-limit");
+        OSObject *suspendObj = dict->getObject("erhai-input-suspend");
+        if (!limitObj && !suspendObj) return kIOReturnBadArgument;
+        if (limitObj) {
+            OSNumber *n = OSDynamicCast(OSNumber, limitObj);
+            if (!n || n->unsigned64BitValue() > erhaipower::ChargeModel::kLimitMax ||
+                !erhaipower::ChargeModel::validLimit(n->unsigned32BitValue()))
+                return kIOReturnBadArgument;
+            __atomic_store_n(&erhaipower::chargeLimit, n->unsigned32BitValue(), __ATOMIC_RELAXED);
+        }
+        if (suspendObj) {
+            OSNumber *n = OSDynamicCast(OSNumber, suspendObj);
+            if (!n || n->unsigned64BitValue() > 1)
+                return kIOReturnBadArgument;
+            __atomic_store_n(&erhaipower::inputSuspend, n->unsigned32BitValue() != 0, __ATOMIC_RELAXED);
+        }
+        erhaipower::wakeWorker();
         return kIOReturnSuccess;
     }
     bool start(IOService *provider) override {

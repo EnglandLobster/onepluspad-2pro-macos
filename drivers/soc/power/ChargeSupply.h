@@ -258,6 +258,7 @@ struct Supply {
     // pump source at 5 V.
     void plan(const Facts &f, const Source &s, uint32_t fixedMv, Plan &p, bool buckOff = false,
               uint32_t pumpSourceUA = 0) const {
+        if (buckOff) { p.icl = {true, suspendUA}; return; }
         if (!s.online) {
             if (pdoTouched) p.pdo = {true, defaultMv};
             if (qcTouched) p.qc = {true, defaultMv};
@@ -267,7 +268,6 @@ struct Supply {
         }
         // Nothing else moves on the input while the pump holds it or until
         // a suspended buck input is released.
-        if (buckOff) { p.icl = {true, suspendUA}; return; }
         if (suspended) { p.icl = {true, releaseUA}; return; }
         if (path == Pump || path == Pps) return;
         if (raisedPath()) {
