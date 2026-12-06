@@ -603,3 +603,38 @@ grep -q 'piano_sdam_read8' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-reco
 grep -q 'piano_sdam_write8' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-record-s2idle-elapsed-time-and-poll-count-in-PMIC-SDAM.patch"
 python3 tests/tools/test_read_sleep_forensics.py
 '''
+
+[[test]]
+name = "video-bringup"
+paths = [
+  "drivers/soc/video/",
+  "pins/video.lock.toml",
+  "boards/erhai/board.toml",
+  "pins/vendor-firmware.lock.toml",
+]
+needs = ["BUILD"]
+run = '''
+c=$(sed -n 's/^commit = "\(.*\)"$/\1/p' pins/video.lock.toml | head -n1)
+git -C "$BUILD/video-source" archive "$c" package/PianoVideo package/include | tar -x -C "$OUT"
+patch -s --batch --fuzz=0 -p1 -d "$OUT" -i "$PWD/drivers/soc/video/erhai-video.patch"
+python3 drivers/soc/video/video-pin.py boards/erhai/board.toml pins/vendor-firmware.lock.toml "$OUT/ErhaiVideoBoard.h"
+mkdir -p "$OUT/shim/CommonCrypto"
+cat > "$OUT/shim/CommonCrypto/CommonDigest.h" << 'EOF'
+#pragma once
+#define OPENSSL_SUPPRESS_DEPRECATED 1
+#include <openssl/sha.h>
+typedef uint32_t CC_LONG;
+#define CC_SHA256_DIGEST_LENGTH SHA256_DIGEST_LENGTH
+#define CC_SHA256_CTX SHA256_CTX
+#define CC_SHA256_Init SHA256_Init
+#define CC_SHA256_Update SHA256_Update
+#define CC_SHA256_Final SHA256_Final
+static inline void CC_SHA256(const void *d, CC_LONG n, unsigned char *md) { SHA256((const unsigned char *)d, n, md); }
+EOF
+cc -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -c "$OUT/package/PianoVideo/QcomMdt.c" -o "$OUT/QcomMdt.o"
+c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$OUT/shim" -I"$OUT" -I"$OUT/package/PianoVideo" -I"$OUT/package/include" \
+  "$OUT/package/PianoVideo/tests/bringup_host.cpp" "$OUT/QcomMdt.o" -lcrypto -o "$OUT/t"
+"$OUT/t"
+'''
