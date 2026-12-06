@@ -233,6 +233,14 @@ static void limitedPowerCallback(void *context);
         [weakSelf refreshUpdateItem];
     };
 
+    // The app's icon in its alerts and About panel; a template symbol would vanish on a dark alert.
+    NSImageSymbolConfiguration *iconCfg = [[NSImageSymbolConfiguration configurationWithPointSize:64.0
+                                                                                           weight:NSFontWeightRegular]
+        configurationByApplyingConfiguration:[NSImageSymbolConfiguration
+                                                 configurationWithHierarchicalColor:[NSColor controlAccentColor]]];
+    NSApp.applicationIconImage = [[NSImage imageWithSystemSymbolName:@"gauge.with.dots.needle.33percent"
+                                            accessibilityDescription:nil] imageWithSymbolConfiguration:iconCfg];
+
     [self prepareBarResources];
     [self buildStatusMenu];
 
@@ -273,10 +281,11 @@ static void limitedPowerCallback(void *context);
 - (void)prepareBarResources {
     CGFloat barSize = [NSFont menuBarFontOfSize:0].pointSize;
     _barFont = [NSFont monospacedDigitSystemFontOfSize:barSize weight:NSFontWeightRegular];
+    // The menu bar's own size, as the system's status items draw their symbols.
     NSImageSymbolConfiguration *symCfg =
-        [NSImageSymbolConfiguration configurationWithPointSize:barSize - 1.0
+        [NSImageSymbolConfiguration configurationWithPointSize:barSize
                                                         weight:NSFontWeightRegular
-                                                         scale:NSImageSymbolScaleSmall];
+                                                         scale:NSImageSymbolScaleMedium];
     _cpuIcon = [[NSImage imageWithSystemSymbolName:@"cpu" accessibilityDescription:@"CPU"]
                 imageWithSymbolConfiguration:symCfg];
     _cpuIcon.template = YES;
