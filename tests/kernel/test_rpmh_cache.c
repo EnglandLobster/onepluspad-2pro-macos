@@ -153,6 +153,253 @@ test_vcd_no_split_across_tcs(void)
 	assert(plan.wake[0].resp_req[0] && !plan.sleep[0].resp_req[0]);
 }
 
+struct fake_tcs {
+	uint32_t control;
+	uint32_t status;
+	uint32_t cmd_enable;
+	uint32_t msgid[PIANO_RPMH_MAX_NCPT];
+	uint32_t addr[PIANO_RPMH_MAX_NCPT];
+	uint32_t data[PIANO_RPMH_MAX_NCPT];
+	uint32_t cmd_status[PIANO_RPMH_MAX_NCPT];
+	uint32_t trigger_delay_us;
+	uint32_t armed_elapsed_us;
+	bool     armed;
+	bool     never_complete;
+};
+
+struct fake_rsc {
+	uint32_t        irq_enable;
+	uint32_t        raw_irq_pending;
+	uint32_t        write_count;
+	struct fake_tcs tcs[PIANO_RPMH_ACTIVE_TCS_CNT];
+};
+
+static void
+fake_rsc_init(struct fake_rsc *r)
+{
+	memset(r, 0, sizeof(*r));
+	for (uint32_t t = 0u; t < PIANO_RPMH_ACTIVE_TCS_CNT; t++) {
+		r->tcs[t].status = 1u;
+	}
+}
+
+static uint32_t
+fake_rsc_rd32(void *ctx, uint32_t off)
+{
+	const struct fake_rsc *r = (const struct fake_rsc *)ctx;
+	if (off == PIANO_RPMH_TCS_OFFSET + PIANO_RSC_IRQ_ENABLE) {
+		return r->irq_enable;
+	}
+	if (off == PIANO_RPMH_TCS_OFFSET + PIANO_RSC_IRQ_STATUS) {
+		return r->raw_irq_pending & r->irq_enable;
+	}
+	for (uint32_t t = 0u; t < PIANO_RPMH_ACTIVE_TCS_CNT; t++) {
+		if (off == piano_rpmh_tcs_off(t, PIANO_RSC_TCS_CONTROL)) {
+			return r->tcs[t].control;
+		}
+		if (off == piano_rpmh_tcs_off(t, PIANO_RSC_TCS_STATUS)) {
+			return r->tcs[t].status;
+		}
+		if (off == piano_rpmh_tcs_off(t, PIANO_RSC_TCS_CMD_ENABLE)) {
+			return r->tcs[t].cmd_enable;
+		}
+		for (uint32_t c = 0u; c < PIANO_RPMH_MAX_NCPT; c++) {
+			if (off == piano_rpmh_tcs_cmd_off(t, c, PIANO_RSC_TCS_CMD_MSGID)) {
+				return r->tcs[t].msgid[c];
+			}
+			if (off == piano_rpmh_tcs_cmd_off(t, c, PIANO_RSC_TCS_CMD_ADDR)) {
+				return r->tcs[t].addr[c];
+			}
+			if (off == piano_rpmh_tcs_cmd_off(t, c, PIANO_RSC_TCS_CMD_DATA)) {
+				return r->tcs[t].data[c];
+			}
+			if (off == piano_rpmh_tcs_cmd_off(t, c, PIANO_RSC_TCS_CMD_STATUS)) {
+				return r->tcs[t].cmd_status[c];
+			}
+		}
+	}
+	assert(false && "unexpected register read offset");
+	return 0u;
+}
+
+static void
+fake_rsc_wr32(void *ctx, uint32_t off, uint32_t val)
+{
+	struct fake_rsc *r = (struct fake_rsc *)ctx;
+	r->write_count++;
+	if (off == PIANO_RPMH_TCS_OFFSET + PIANO_RSC_IRQ_ENABLE) {
+		r->irq_enable = val;
+		return;
+	}
+	if (off == PIANO_RPMH_TCS_OFFSET + PIANO_RSC_IRQ_CLEAR) {
+		for (uint32_t t = 0u; t < PIANO_RPMH_ACTIVE_TCS_CNT; t++) {
+			if ((val & (1u << t)) != 0u) {
+				assert(r->tcs[t].control == 0u);
+				assert(r->tcs[t].cmd_enable == 0u);
+			}
+		}
+		r->raw_irq_pending &= ~val;
+		return;
+	}
+	for (uint32_t t = 0u; t < PIANO_RPMH_ACTIVE_TCS_CNT; t++) {
+		assert(off != piano_rpmh_tcs_off(t, 0x20u)); /* Never touch CMD_WAIT_FOR_CMPL. */
+		if (off == piano_rpmh_tcs_off(t, PIANO_RSC_TCS_CONTROL)) {
+			const uint32_t old = r->tcs[t].control;
+			if ((old & PIANO_RSC_TCS_AMC_ENABLE) != 0u &&
+			    (val & PIANO_RSC_TCS_AMC_ENABLE) == 0u) {
+				assert((old & PIANO_RSC_TCS_AMC_TRIGGER) == 0u);
+				assert((val & PIANO_RSC_TCS_AMC_TRIGGER) == 0u);
+			}
+			r->tcs[t].control = val;
+			if ((val & PIANO_RSC_TCS_AMC_TRIGGER) != 0u) {
+				assert((val & PIANO_RSC_TCS_AMC_ENABLE) != 0u);
+				assert(r->tcs[t].cmd_enable != 0u);
+				r->tcs[t].armed = true;
+				r->tcs[t].status = 0u;
+				r->tcs[t].armed_elapsed_us = 0u;
+			}
+			return;
+		}
+		if (off == piano_rpmh_tcs_off(t, PIANO_RSC_TCS_CMD_ENABLE)) {
+			if (val == 0u) {
+				assert((r->tcs[t].control & (PIANO_RSC_TCS_AMC_TRIGGER | PIANO_RSC_TCS_AMC_ENABLE)) == 0u);
+				assert(!r->tcs[t].armed);
+			}
+			r->tcs[t].cmd_enable = val;
+			return;
+		}
+		for (uint32_t c = 0u; c < PIANO_RPMH_MAX_NCPT; c++) {
+			if (off == piano_rpmh_tcs_cmd_off(t, c, PIANO_RSC_TCS_CMD_MSGID)) {
+				r->tcs[t].msgid[c] = val;
+				return;
+			}
+			if (off == piano_rpmh_tcs_cmd_off(t, c, PIANO_RSC_TCS_CMD_ADDR)) {
+				r->tcs[t].addr[c] = val;
+				return;
+			}
+			if (off == piano_rpmh_tcs_cmd_off(t, c, PIANO_RSC_TCS_CMD_DATA)) {
+				r->tcs[t].data[c] = val;
+				return;
+			}
+		}
+	}
+	assert(false && "unexpected register write offset");
+}
+
+static void
+fake_rsc_delay_us(void *ctx, uint32_t us)
+{
+	struct fake_rsc *r = (struct fake_rsc *)ctx;
+	for (uint32_t t = 0u; t < PIANO_RPMH_ACTIVE_TCS_CNT; t++) {
+		if (!r->tcs[t].armed) {
+			continue;
+		}
+		r->tcs[t].armed_elapsed_us += us;
+		if (!r->tcs[t].never_complete &&
+		    r->tcs[t].armed_elapsed_us >= r->tcs[t].trigger_delay_us) {
+			r->tcs[t].armed = false;
+			r->tcs[t].status = 1u;
+			r->raw_irq_pending |= (1u << t);
+			for (uint32_t c = 0u; c < PIANO_RPMH_MAX_NCPT; c++) {
+				if ((r->tcs[t].cmd_enable & (1u << c)) != 0u) {
+					r->tcs[t].cmd_status[c] = 0x00010101u;
+				}
+			}
+		}
+	}
+}
+
+static void
+test_amc_ignores_stale_cmd_status_and_orders_cleanup(void)
+{
+	struct fake_rsc rsc;
+	fake_rsc_init(&rsc);
+	for (uint32_t c = 0u; c < 3u; c++) {
+		rsc.tcs[0].cmd_status[c] = PIANO_RSC_CMD_STATUS_COMPL | 0x101u;
+	}
+	rsc.tcs[0].trigger_delay_us = 30u;
+
+	const struct piano_rpmh_io io = {
+		.rd32 = fake_rsc_rd32,
+		.wr32 = fake_rsc_wr32,
+		.delay_us = fake_rsc_delay_us,
+		.ctx = &rsc,
+	};
+	bool stuck[PIANO_RPMH_ACTIVE_TCS_CNT] = { false, false, false };
+	const struct piano_rpmh_cmd ddr_cmds[3] = {
+		{ 0x50008u, PIANO_BCM_TCS_CMD(0u, 1u, 100u, 100u), 1u },
+		{ 0x50004u, PIANO_BCM_TCS_CMD(0u, 1u, 100u, 100u), 1u },
+		{ 0x50000u, PIANO_BCM_TCS_CMD(1u, 1u, 0u, 1u),     1u },
+	};
+	struct piano_rpmh_tx_diag diag = { 0 };
+	assert(piano_rpmh_amc_send_chunk(&io, stuck, ddr_cmds, 3u, &diag) == KERN_SUCCESS);
+	assert(diag.tcs == 0u && diag.waited_us == 30u);
+	assert(diag.rb_addr == ddr_cmds[0].addr && diag.rb_data == ddr_cmds[0].data);
+	assert(rsc.tcs[0].control == 0u && rsc.tcs[0].cmd_enable == 0u);
+	assert(rsc.irq_enable == 0u && rsc.raw_irq_pending == 0u);
+
+	/* Second write on the same TCS still sees stale CMD_STATUS=0x10101 and must wait for IRQ. */
+	const struct piano_rpmh_cmd mm1_cmd = { 0x5002Cu, PIANO_BCM_TCS_CMD(1u, 1u, 0u, 1u), 1u };
+	memset(&diag, 0, sizeof(diag));
+	assert(piano_rpmh_amc_send_chunk(&io, stuck, &mm1_cmd, 1u, &diag) == KERN_SUCCESS);
+	assert(diag.tcs == 0u && diag.waited_us == 30u);
+	assert(diag.rb_addr == mm1_cmd.addr && diag.rb_data == mm1_cmd.data);
+	assert(rsc.tcs[0].control == 0u && rsc.tcs[0].cmd_enable == 0u);
+}
+
+static void
+test_amc_skips_pending_irq_and_preserves_other_irq_bits(void)
+{
+	struct fake_rsc rsc;
+	fake_rsc_init(&rsc);
+	/* TCS 0: visible pending IRQ; TCS 1: masked pending IRQ; TCS 2: already enabled by another owner. */
+	rsc.irq_enable = (1u << 0) | (1u << 2);
+	rsc.raw_irq_pending = (1u << 0) | (1u << 1);
+	rsc.tcs[2].trigger_delay_us = 20u;
+
+	const struct piano_rpmh_io io = {
+		.rd32 = fake_rsc_rd32,
+		.wr32 = fake_rsc_wr32,
+		.delay_us = fake_rsc_delay_us,
+		.ctx = &rsc,
+	};
+	bool stuck[PIANO_RPMH_ACTIVE_TCS_CNT] = { false, false, false };
+	const struct piano_rpmh_cmd cmd = { 0x30080u, 6u, 1u };
+	struct piano_rpmh_tx_diag diag = { 0 };
+	assert(piano_rpmh_amc_send_chunk(&io, stuck, &cmd, 1u, &diag) == KERN_SUCCESS);
+	assert(diag.tcs == 2u && diag.waited_us == 20u);
+	assert(rsc.irq_enable == ((1u << 0) | (1u << 2)));
+	assert(rsc.raw_irq_pending == ((1u << 0) | (1u << 1)));
+}
+
+static void
+test_amc_timeout_marks_stuck_and_preserves_inflight_state(void)
+{
+	struct fake_rsc rsc;
+	fake_rsc_init(&rsc);
+	rsc.tcs[0].never_complete = true;
+	rsc.tcs[1].trigger_delay_us = 10u;
+
+	const struct piano_rpmh_io io = {
+		.rd32 = fake_rsc_rd32,
+		.wr32 = fake_rsc_wr32,
+		.delay_us = fake_rsc_delay_us,
+		.ctx = &rsc,
+	};
+	bool stuck[PIANO_RPMH_ACTIVE_TCS_CNT] = { false, false, false };
+	const struct piano_rpmh_cmd cmd = { 0x300A0u, 3u, 1u };
+	struct piano_rpmh_tx_diag diag = { 0 };
+	assert(piano_rpmh_amc_send_chunk(&io, stuck, &cmd, 1u, &diag) == KERN_OPERATION_TIMED_OUT);
+	assert(stuck[0] && !stuck[1] && !stuck[2]);
+	assert(rsc.tcs[0].control == (PIANO_RSC_TCS_AMC_ENABLE | PIANO_RSC_TCS_AMC_TRIGGER));
+	assert(rsc.tcs[0].cmd_enable == 1u);
+	assert(rsc.irq_enable == 0u);
+
+	memset(&diag, 0, sizeof(diag));
+	assert(piano_rpmh_amc_send_chunk(&io, stuck, &cmd, 1u, &diag) == KERN_SUCCESS);
+	assert(diag.tcs == 1u && diag.waited_us == 10u);
+}
+
 int
 main(void)
 {
@@ -161,6 +408,9 @@ main(void)
 	assert(((cfg >> PIANO_RSC_NCPT_SHIFT) & PIANO_RSC_NCPT_MASK) == 16u);
 	test_cmddb_arc_keepalive_and_handover();
 	test_vcd_no_split_across_tcs();
+	test_amc_ignores_stale_cmd_status_and_orders_cleanup();
+	test_amc_skips_pending_irq_and_preserves_other_irq_bits();
+	test_amc_timeout_marks_stuck_and_preserves_inflight_state();
 	puts("test_rpmh_cache: OK");
 	return 0;
 }
