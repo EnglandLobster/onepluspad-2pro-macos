@@ -31,7 +31,8 @@ for p in \
   hidpi-cpu-fallback.patch \
   hidpi-gop-shot.patch \
   frame-trace.patch \
-  flip-no-black-flash.patch
+  flip-no-black-flash.patch \
+  display-hold.patch
 do
   if [ -f "drivers/soc/display/$p" ]; then
     patch -s --batch --forward --fuzz=0 -p1 -d "$OUT/src" -i "$PWD/drivers/soc/display/$p"
@@ -67,6 +68,10 @@ if [ -f "drivers/soc/display/tests/flip-boot-back.cpp" ]; then
     drivers/soc/display/tests/flip-boot-back.cpp -o "$OUT/flip-boot-back"
   "$OUT/flip-boot-back"
 fi
+
+$CXX_BIN -std=c++20 -O1 $FLAGS -Idrivers/soc/gpu -I"$OUT/src/package/NativeGopDisplay" \
+  drivers/soc/display/tests/display-hold.cpp -o "$OUT/display-hold"
+"$OUT/display-hold"
 
 $CXX_BIN -std=c++20 -O2 $FLAGS -I"$OUT" -I"$OUT/src/package/PianoDpu" \
   "$OUT/src/package/PianoDpu/tests/dpu_flip_host.cpp" -o "$OUT/dpu_flip_host"
