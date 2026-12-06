@@ -570,3 +570,18 @@ cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize
   -I"$OUT/xnu/osfmk/arm64" tests/kernel/test_pdc_wake.c -o "$OUT/t"
 "$OUT/t"
 '''
+
+[[test]]
+name = "sleep-forensics"
+paths = [
+  "boards/erhai/board.toml",
+  "kernel/patches/xnu-12377.121.6/local/0117-arm64-s2idle-sdam2-poll-forensics.patch",
+  "tools/read-sleep-forensics.py",
+  "tests/tools/test_read_sleep_forensics.py",
+]
+run = '''
+! grep -qE 'piano_sdam2_probe|piano_sdam2_write\(' "$PWD/kernel/patches/xnu-12377.121.6/local/0117-arm64-s2idle-sdam2-poll-forensics.patch"
+grep -q 'piano_sdam_read8' "$PWD/kernel/patches/xnu-12377.121.6/local/0117-arm64-s2idle-sdam2-poll-forensics.patch"
+grep -q 'piano_sdam_write8' "$PWD/kernel/patches/xnu-12377.121.6/local/0117-arm64-s2idle-sdam2-poll-forensics.patch"
+python3 tests/tools/test_read_sleep_forensics.py
+'''
