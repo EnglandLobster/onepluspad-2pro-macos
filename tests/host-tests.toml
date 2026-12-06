@@ -429,8 +429,23 @@ run = "cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanit
 
 [[test]]
 name = "darwin-identity"
-paths = ["boot/darwin/"]
-run = "cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -DDARWIN_IDENTITY_HOST_TEST -Iboot/darwin boot/darwin/tests/identity.c boot/darwin/DarwinBundle.c -o $OUT/t && $OUT/t"
+paths = ["boot/darwin/", "boot/adt/unixnu/devicetree.py"]
+run = '''
+python3 - <<'PY' "$OUT/nvram.bin"
+import struct, sys
+sys.path.insert(0, "boot/adt")
+from unixnu.devicetree import empty_nvram_proxy
+props = dict(empty_nvram_proxy())
+assert struct.unpack("<I", props["nvram-bank-size"])[0] == 0x10000
+assert struct.unpack("<I", props["nvram-bank-count"])[0] == 1
+assert struct.unpack("<I", props["nvram-current-bank"])[0] == 0
+assert struct.unpack("<I", props["nvram-raw"])[0] == 0
+assert len(props["nvram-proxy-data"]) == 0x10000
+open(sys.argv[1], "wb").write(props["nvram-proxy-data"])
+PY
+cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -DDARWIN_IDENTITY_HOST_TEST -Iboot/darwin boot/darwin/tests/identity.c boot/darwin/DarwinBundle.c -o "$OUT/t"
+"$OUT/t" "$OUT/nvram.bin"
+'''
 
 [[test]]
 name = "boot-menu-config"

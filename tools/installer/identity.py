@@ -8,7 +8,7 @@ state), so update must never regenerate ECID when an identity file exists.
 The build carries placeholders, so one bundle installs on any number of tablets.
 XNU derives IOPlatformUUID and the Bluetooth address from /chosen/unique-chip-id;
 the Wi-Fi drivers read /chosen/mac-address-wifi0; DarwinLoader also publishes
-root /serial-number, /mlb-serial-number, and CHRP NVRAM MLB/ROM (ROM reuses the
+root /serial-number, /mlb-serial-number, and V3 NVRAM MLB/ROM (ROM reuses the
 6-byte Wi-Fi MAC).
 
 Version 2 layout (64 bytes), read by boot/darwin/DarwinBundle.c:
