@@ -4003,7 +4003,24 @@ diff -ruN a/package/PianoWifi/WifiDp.h b/package/PianoWifi/WifiDp.h
  constexpr uint32_t kDpReoErrQueueAddrZero = 0;   // the reorder unit's error 0: no queue descriptor for the frame's TID
  constexpr uint32_t kDpLinkDescBytes = 128;
  // An MSDU link descriptor (the exception ring's entries name these): a 4-byte header, the next descriptor's address info (8),
-@@ -115,16 +121,6 @@
+@@ -57,6 +63,7 @@
+   uint8_t *va = nullptr;
+   uint64_t bus = 0;
+   uint32_t length = 0;
++  uint16_t nextFree = 0;
+   bool busy = false;
+ };
+ 
+@@ -91,6 +98,8 @@
+   uint64_t linkBus = 0;
+   uint32_t linkDescs = 0;
+   DpTxBuf tx[kDpTxBuffers];
++  static_assert(kDpTxBuffers <= UINT16_MAX);
++  uint32_t freeTx = 0;             // index of first free TX cookie, kDpTxBuffers ends the list
+   HttRx *rx = nullptr;             // the refill ring the receive buffers go back into
+   bool planned = false, programmed = false, txReady = false;
+   uint32_t vdevId = 0, pdevId = 0, bank = 0, tclMetadata = 0, searchIndex = 0, cacheSet = 0, tid = 0;
+@@ -115,16 +124,6 @@
  }
  inline uint32_t get16(const uint8_t *at) { return uint32_t(at[0] | at[1] << 8); }
  
@@ -4020,7 +4037,7 @@ diff -ruN a/package/PianoWifi/WifiDp.h b/package/PianoWifi/WifiDp.h
  inline void write(Dp &dp, const ChipIo &io, uint32_t address, uint32_t value)
  {
    ++dp.writes;
-@@ -190,10 +186,17 @@
+@@ -190,10 +189,17 @@
  {
    if (!at) return 0;
    const uint32_t v = *at;
@@ -4039,7 +4056,22 @@ diff -ruN a/package/PianoWifi/WifiDp.h b/package/PianoWifi/WifiDp.h
  // The cookie of a buffer address info (bits 31:12 of its second word), and its address.
  inline uint32_t cookieOf(const uint8_t *e) { return get32(e + 4) >> 12; }
  inline uint64_t addrOf(const uint8_t *e) { return uint64_t(get32(e)) | uint64_t(get32(e + 4) & 0xffu) << 32; }
-@@ -319,7 +322,7 @@
+@@ -224,10 +230,13 @@
+   dp.linkDescs = kDpIdleEntries - 1;
+   dp.linkVa = arenaAlloc(arena, dp.linkDescs * kDpLinkDescBytes, &dp.linkBus);   // 128-byte aligned (the arena's rule)
+   if (!dp.linkVa) return false;
+-  for (DpTxBuf &b : dp.tx) {
++  for (uint32_t i = 0; i < kDpTxBuffers; ++i) {
++    DpTxBuf &b = dp.tx[i];
++    b.nextFree = uint16_t(i + 1);
+     b.va = arenaAlloc(arena, kDpTxBufferBytes, &b.bus);
+     if (!b.va) return false;
+   }
++  dp.freeTx = 0;
+   dp.planned = true;
+   return true;
+ }
+@@ -319,7 +328,7 @@
          put32(e + 4, uint32_t((bus >> 32) & 0xffu) | kDpRbmIdleDescDev0 << 8 | (i & 0xfffffu) << 12);
        }
        dp.idle.ours = dp.linkDescs;
@@ -4048,7 +4080,78 @@ diff -ruN a/package/PianoWifi/WifiDp.h b/package/PianoWifi/WifiDp.h
        write(dp, io, dp.idle.r2, dp.idle.ours * dp.idle.words);
        break;
      }
-@@ -446,7 +449,7 @@
+@@ -403,6 +412,43 @@
+   return bytes;
+ }
+ 
++// Reap WBM2SW0 transmit completions and push freed cookies onto dp.freeTx,
++// matching ath12k/dp_tx.c ath12k_dp_tx_release_txbuf().
++inline uint32_t dpReapTx(Dp &dp, const ChipIo &io)
++{
++  using namespace dpdetail;
++  uint32_t seen = 0;
++  CeRing &r = dp.txComp;
++  const uint32_t head = slotOf(r, load(r.theirs));
++  bool moved = false;
++  while (r.ours != head) {
++    const uint8_t *e = r.va + r.ours * r.words * 4;
++    const uint32_t cookie = cookieOf(e), info0 = get32(e + 8);
++    const uint32_t source = info0 & kDpRelSrcMask, reason = (info0 >> kDpTqmReasonShift) & kDpTqmReasonMask;
++    ++dp.st.txCompletions;
++    dp.st.lastTxSource = source;
++    dp.st.lastTxReason = reason;
++    if (source == kDpRelSrcTqm) {
++      if (reason == 0) ++dp.st.txAcked;
++      else ++dp.st.txNotAcked;
++    } else if (source == kDpRelSrcFw) {
++      ++dp.st.txFwReleased;
++    } else {
++      ++dp.st.txOtherRelease;
++    }
++    if (cookie < kDpTxBuffers && dp.tx[cookie].busy && addrOf(e) == dp.tx[cookie].bus) {
++      dp.tx[cookie].busy = false;
++      dp.tx[cookie].nextFree = uint16_t(dp.freeTx);
++      dp.freeTx = cookie;
++    } else ++dp.st.txBadCookie;
++    r.ours = (r.ours + 1) % r.entries;
++    moved = true;
++    ++seen;
++  }
++  if (moved) publishTail(dp, io, r);
++  return seen;
++}
++
+ // An 802.3 frame out: a transmit buffer, the descriptor, the TCL ring's head. False when the station is not up, the frame does
+ // not fit, every buffer is in flight or the ring is full (the caller keeps the frame for a later turn or drops it).
+ inline bool dpSend(Dp &dp, const ChipIo &io, const uint8_t *frame, uint32_t length)
+@@ -416,13 +462,9 @@
+     ++dp.st.txTooLong;
+     return false;
+   }
+-  int buffer = -1;
+-  for (uint32_t i = 0; i < kDpTxBuffers; ++i)
+-    if (!dp.tx[i].busy) {
+-      buffer = int(i);
+-      break;
+-    }
+-  if (buffer < 0) {
++  if (dp.freeTx == kDpTxBuffers) dpReapTx(dp, io);
++  const uint32_t buffer = dp.freeTx;
++  if (buffer == kDpTxBuffers) {
+     ++dp.st.txNoBuffer;
+     return false;
+   }
+@@ -433,7 +475,8 @@
+     return false;
+   }
+   DpTxBuf &b = dp.tx[buffer];
+-  for (uint32_t i = 0; i < length; ++i) b.va[i] = frame[i];
++  dp.freeTx = b.nextFree;
++  __builtin_memcpy(b.va, frame, length);
+   b.length = length;
+   b.busy = true;
+   uint8_t *e = r.va + r.ours * r.words * 4;
+@@ -446,7 +489,7 @@
    put32(e + 24, dp.searchIndex | dp.cacheSet << kDpTclCacheSetShift);
    put32(e + 28, 0);
    r.ours = (r.ours + 1) % r.entries;
@@ -4057,16 +4160,42 @@ diff -ruN a/package/PianoWifi/WifiDp.h b/package/PianoWifi/WifiDp.h
    write(dp, io, r.r2, r.ours * r.words);
    ++dp.st.txFrames;
    dp.st.txBytes += length;
-@@ -534,7 +537,7 @@
-       moved = true;
-       ++seen;
-     }
+@@ -509,33 +552,7 @@
+   uint32_t seen = 0;
+   if (!dp.programmed) return 0;
+   // ---- transmit completions
+-  {
+-    CeRing &r = dp.txComp;
+-    const uint32_t head = slotOf(r, load(r.theirs));
+-    bool moved = false;
+-    while (r.ours != head) {
+-      const uint8_t *e = r.va + r.ours * r.words * 4;
+-      const uint32_t cookie = cookieOf(e), info0 = get32(e + 8);
+-      const uint32_t source = info0 & kDpRelSrcMask, reason = (info0 >> kDpTqmReasonShift) & kDpTqmReasonMask;
+-      ++dp.st.txCompletions;
+-      dp.st.lastTxSource = source;
+-      dp.st.lastTxReason = reason;
+-      if (source == kDpRelSrcTqm) {
+-        if (reason == 0) ++dp.st.txAcked;
+-        else ++dp.st.txNotAcked;
+-      } else if (source == kDpRelSrcFw) {
+-        ++dp.st.txFwReleased;
+-      } else {
+-        ++dp.st.txOtherRelease;
+-      }
+-      if (cookie < kDpTxBuffers && dp.tx[cookie].busy && addrOf(e) == dp.tx[cookie].bus) dp.tx[cookie].busy = false;
+-      else ++dp.st.txBadCookie;
+-      r.ours = (r.ours + 1) % r.entries;
+-      moved = true;
+-      ++seen;
+-    }
 -    if (moved) write(dp, io, r.r2 + 4, r.ours * r.words);
-+    if (moved) publishTail(dp, io, r);
-   }
+-  }
++  seen += dpReapTx(dp, io);
    // ---- received MSDUs
    {
-@@ -561,14 +564,10 @@
+     CeRing &r = dp.reo;
+@@ -561,14 +578,10 @@
        const uint8_t *va = rx->refillVa[cookie];
        if (va)
          deliverBuffer(dp, va, (msdu & kDpMsduFirst) != 0, (msdu & kDpMsduLast) != 0, (msdu & kDpMsduContinuation) != 0, deliver);
@@ -4084,7 +4213,7 @@ diff -ruN a/package/PianoWifi/WifiDp.h b/package/PianoWifi/WifiDp.h
    }
    // ---- the reorder unit's exceptions (2026-11-20, WIFI-RX-STALL.md): the frames are dropped, their receive buffers are not.
    // An entry names an MSDU link descriptor (one of ours: its cookie is its index in the bank, its address that slot's) whose MSDU
-@@ -593,7 +592,7 @@
+@@ -593,7 +606,7 @@
        auto takeBack = [&](const uint8_t *info) {
          const uint64_t bus = addrOf(info);
          const uint32_t cookie = cookieOf(info);
@@ -4093,7 +4222,7 @@ diff -ruN a/package/PianoWifi/WifiDp.h b/package/PianoWifi/WifiDp.h
            ++dp.st.excBufRecycled;
          else if (bus)
            ++dp.st.excBufOther;
-@@ -615,7 +614,7 @@
+@@ -615,7 +628,7 @@
          takeBack(info);
        }
      }
@@ -4102,7 +4231,7 @@ diff -ruN a/package/PianoWifi/WifiDp.h b/package/PianoWifi/WifiDp.h
    }
    // ---- released receive buffers (ring 3, this chip's host's receive error ring)
    {
-@@ -668,15 +667,17 @@
+@@ -668,15 +681,17 @@
          if (deliverBuffer(dp, va, (info5 & kRxDescFirstMsdu) != 0, (info5 & kRxDescLastMsdu) != 0, false, deliver))
            ++dp.st.relDelivered;
        }
@@ -4216,7 +4345,7 @@ diff -ruN a/package/PianoWifi/tests/dp_host.cpp b/package/PianoWifi/tests/dp_hos
    }
  
    // ---- the release rings: a receive buffer back on WBM2SW3 is posted again; an unknown one is only counted
-@@ -433,7 +446,11 @@
+@@ -433,25 +446,58 @@
      CHECK(!dpSend(dp, io, big.data(), uint32_t(big.size())) && dp.st.txTooLong == 2);
    }
    uint32_t sent = 0;
@@ -4227,9 +4356,69 @@ diff -ruN a/package/PianoWifi/tests/dp_host.cpp b/package/PianoWifi/tests/dp_hos
 +    ++sent;
 +  }
    CHECK(sent == kDpTxBuffers && dp.st.txNoBuffer == 1);
-   // the TCL ring full before the buffers run out (the chip has read nothing: its tail stays where it was)
+-  // the TCL ring full before the buffers run out (the chip has read nothing: its tail stays where it was)
++  // inline reap inside dpSend frees a completed cookie without waiting for dpPoll
++  {
++    *dp.tcl.theirs = dp.tcl.ours * dp.tcl.words;
++    const uint32_t compSlot = dp.txComp.ours;
++    uint8_t *e = dp.txComp.va + compSlot * dp.txComp.words * 4;
++    put32(e, uint32_t(dp.tx[42].bus));
++    put32(e + 4, (uint32_t(dp.tx[42].bus >> 32) & 0xffu) | 5u << 8 | 42u << 12);
++    put32(e + 8, kDpRelSrcTqm);
++    *dp.txComp.theirs = ((compSlot + 1) % dp.txComp.entries) * dp.txComp.words;
++    CHECK(dpSend(dp, io, out.data(), uint32_t(out.size())));
++    CHECK(dp.tx[42].busy && dp.freeTx == kDpTxBuffers);
++  }
++  // stale/duplicate completions cannot corrupt the free list; full reverse-order wrap returns all kDpTxBuffers cookies
++  {
++    const uint32_t badBefore = dp.st.txBadCookie;
++    uint32_t head = dp.txComp.ours;
++    auto pushComp = [&](uint64_t bus, uint32_t cookie) {
++      uint8_t *e = dp.txComp.va + head * dp.txComp.words * 4;
++      put32(e, uint32_t(bus));
++      put32(e + 4, (uint32_t(bus >> 32) & 0xffu) | 5u << 8 | cookie << 12);
++      put32(e + 8, kDpRelSrcTqm);
++      head = (head + 1) % dp.txComp.entries;
++    };
++    pushComp(dp.tx[1].bus + 4096, 1);
++    *dp.txComp.theirs = head * dp.txComp.words;
++    CHECK(dpPoll(dp, io, deliver) == 1 && dp.st.txBadCookie == badBefore + 1 && dp.tx[1].busy);
++    for (uint32_t i = kDpTxBuffers; i != 0; --i) pushComp(dp.tx[i - 1].bus, i - 1);
++    *dp.txComp.theirs = head * dp.txComp.words;
++    CHECK(dpPoll(dp, io, deliver) == kDpTxBuffers);
++    for (const DpTxBuf &b : dp.tx) CHECK(!b.busy);
++    pushComp(dp.tx[1].bus, 1);
++    *dp.txComp.theirs = head * dp.txComp.words;
++    CHECK(dpPoll(dp, io, deliver) == 1 && dp.st.txBadCookie == badBefore + 2 && !dp.tx[1].busy);
++  }
++  // the TCL ring full before the buffers run out (full ring must not pop a free cookie)
    {
-@@ -459,8 +476,8 @@
+-    for (DpTxBuf &b : dp.tx) b.busy = false;
+     *dp.tcl.theirs = dp.tcl.ours * dp.tcl.words;   // everything so far read
+     uint32_t more = 0;
+-    for (uint32_t i = 0; i < 2 * kDpTclEntries && more < kDpTclEntries; ++i) {
+-      const uint32_t noBuffer = dp.st.txNoBuffer;
+-      if (!dpSend(dp, io, out.data(), uint32_t(out.size()))) {
+-        if (dp.st.txNoBuffer != noBuffer) {   // the buffers ran out first: the chip "completed" them all
+-          for (DpTxBuf &b : dp.tx) b.busy = false;
+-          continue;
+-        }
+-        break;
+-      }
+-      ++more;
+-    }
++    while (dpSend(dp, io, out.data(), uint32_t(out.size()))) ++more;
+     CHECK(more == kDpTclEntries - 1 && dp.st.txRingFull == 1);
++    const uint32_t headBefore = dp.freeTx;
++    CHECK(headBefore < kDpTxBuffers && !dp.tx[headBefore].busy);
++    CHECK(!dpSend(dp, io, out.data(), uint32_t(out.size())));
++    CHECK(dp.st.txRingFull == 2 && dp.freeTx == headBefore && !dp.tx[headBefore].busy);
++    *dp.tcl.theirs = ((dp.tcl.ours + 2) % dp.tcl.entries) * dp.tcl.words;
++    CHECK(dpSend(dp, io, out.data(), uint32_t(out.size())) && dp.tx[headBefore].busy);
+   }
+   dpTxStop(dp);
+   CHECK(!dpSend(dp, io, out.data(), uint32_t(out.size())));
+@@ -459,8 +505,8 @@
    // ---- block by block (boot 10c's reset): the trace comes before each block's first access, and the owner may stop early
    {
      Arena a2;
