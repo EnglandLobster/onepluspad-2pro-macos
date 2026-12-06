@@ -28,8 +28,9 @@ typedef struct {
 // Validates a 64-byte v2 IDENTITY.BIN record into out; returns NULL on success or a short reason string.
 const CHAR8 *darwin_identity_parse(const UINT8 *data, UINTN bytes, DEVICE_IDENTITY *out);
 
-// Parses a CHRP NVRAM image (/chosen/nvram-proxy-data), replaces an existing variable or inserts a new one in the
-// "common" partition (XNU 0xFF byte escaping), and recomputes the header Adler-32. Leaves nv untouched on failure.
+// Parses an Apple Silicon V3 NVRAM image (/chosen/nvram-proxy-data), routes the key by GUID and
+// IONVRAMSystemVariableList, replaces an existing variable or appends a new one with IEEE CRC-32, and fills the free
+// tail with 0xFF. Leaves nv untouched on failure.
 BOOLEAN darwin_nvram_set_var(UINT8 *nv, UINTN sz, const CHAR8 *name, const UINT8 *val, UINTN vlen);
 
 // Inserts or replaces a property on ADT root (/). Leaves the tree untouched on failure.
