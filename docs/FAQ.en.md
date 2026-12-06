@@ -37,7 +37,7 @@ So this repository distributes only source code and model-wide stock firmware; e
 
 ## Can I use the App Store and iCloud
 
-No. Apple Account, iCloud, the App Store and FileVault all depend on a Mac's security chip and Apple's secure boot. This tablet has no Apple security chip, and its kernel is compiled by this project; see [security](../SECURITY.en.md). None of them work.
+Not yet. Apple Account, iCloud and the App Store are in development; until then, install the Apple silicon (arm64) versions of apps from developers' websites. FileVault is not yet supported.
 
 Online system updates do not work either: the system is assembled on your computer from a fixed macOS version. Once this project supports a newer macOS version, changing versions needs a new installation; an [upgrade](INSTALL.en.md#upgrade) only updates this project's own components.
 
@@ -65,7 +65,8 @@ If you cannot solve it, keep the whole `--work` directory and open an issue with
 
 Not available:
 
-- Apple Account, iCloud, the App Store and online system updates; see [above](#can-i-use-the-app-store-and-icloud) for why;
+- Apple Account, iCloud and the App Store (in development; see [above](#can-i-use-the-app-store-and-icloud));
+- online system updates;
 - FileVault disk encryption;
 - x86 apps.
 

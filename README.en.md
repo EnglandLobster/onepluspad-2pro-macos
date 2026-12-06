@@ -59,10 +59,11 @@ Demos and development updates are published on Xiaohongshu (RED) as [yzddmr6](ht
 | ✅ | Video playback | H.264 hardware decoding up to 1080p, used by default in Safari and Chrome 159 or later; HEVC (8-bit and 10-bit, up to 1080p) hardware decoding through VideoToolbox; higher resolutions, VP9, AV1 and Chrome 158 or earlier decode in software |
 | ❌ | External displays | Video output is not yet supported |
 | ❌ | Deep standby | In development |
-| ❌ | Apple Account, iCloud, App Store, online system updates, FileVault | They depend on a Mac's security chip, which this device lacks |
+| ❌ | Apple Account, iCloud, App Store | In development |
+| ❌ | Online system updates, FileVault | Not yet supported |
 | ❌ | x86 apps | Only arm64 apps are supported |
 
-**Roadmap**: deep standby; external displays, stylus charging; hardware decoding for 4K, VP9 and AV1 video.
+**Roadmap**: deep standby; Apple Account, iCloud and the App Store; external displays, stylus charging; hardware decoding for 4K, VP9 and AV1 video.
 
 ## Install
 
@@ -99,7 +100,7 @@ Multi-boot installation, upgrades and restoring Android are covered in [Install,
 - [Which devices are supported](docs/FAQ.en.md#which-devices-are-supported) (currently 512 GB OPD2413 with 12 GB or 16 GB RAM; the installer verifies model and layout)
 - [Will it erase my data, and can I go back to Android](docs/FAQ.en.md#will-it-erase-my-data-and-can-i-go-back-to-android) (erases all user data; host backups restore stock Android via `tools/install restore-android`)
 - [Why do I have to build it myself instead of downloading it](docs/FAQ.en.md#why-do-i-have-to-build-it-myself-instead-of-downloading-it) (contains Apple files and GPL/APSL-linked code, so build outputs cannot be distributed)
-- [Can I use the App Store and iCloud](docs/FAQ.en.md#can-i-use-the-app-store-and-icloud) (not supported; install arm64 apps directly from developers' websites)
+- [Can I use the App Store and iCloud](docs/FAQ.en.md#can-i-use-the-app-store-and-icloud) (in development; for now, install arm64 apps directly from developers' websites)
 - [How to upgrade](docs/INSTALL.en.md#upgrade) (build a new bundle and run `tools/install update` while keeping user files and settings)
 - [How do I rescue a broken installation](docs/FAQ.en.md#how-do-i-rescue-a-broken-installation) (stock bootloader stays intact for fastboot, with automatic fallback and resume support)
 

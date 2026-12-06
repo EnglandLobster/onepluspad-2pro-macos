@@ -37,7 +37,7 @@ Bootloader 要先解锁。安装器核对机型和 project ID，别的设备都�
 
 ## 能用 App Store 和 iCloud 吗
 
-不能。Apple 账户、iCloud、App Store 和 FileVault 都依赖 Mac 的安全芯片和 Apple 的安全启动。这台平板没有 Apple 的安全芯片，内核也是本项目自己编译的，见[安全说明](../SECURITY.md)，所以这些都用不了。
+目前还不能。Apple 账户、iCloud 和 App Store 正在开发；在那之前，应用请从开发者官网下载 Apple 芯片（arm64）版本安装。FileVault 暂不支持。
 
 系统在线更新也用不了：系统是在你的电脑上按固定的 macOS 版本组装的。本项目适配新的 macOS 版本后，需要重新安装才能换版本；[升级](INSTALL.md#升级)只更新本项目自己的组件。
 
@@ -65,7 +65,8 @@ Bootloader 要先解锁。安装器核对机型和 project ID，别的设备都�
 
 不能用：
 
-- Apple 账户、iCloud、App Store、系统在线更新，原因见[上文](#能用-app-store-和-icloud-吗)；
+- Apple 账户、iCloud、App Store（开发中，见[上文](#能用-app-store-和-icloud-吗)）；
+- 系统在线更新；
 - FileVault 磁盘加密；
 - x86 应用。
 

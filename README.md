@@ -59,10 +59,11 @@
 | ✅ | 视频播放 | H.264 硬件解码（最高 1080p），Safari 与 Chrome 159 及以上默认使用；HEVC（8 位、10 位，最高 1080p）可经 VideoToolbox 硬件解码；更高分辨率、VP9、AV1 与 Chrome 158 及更早版本使用软件解码 |
 | ❌ | 外接显示器 | 暂不支持画面输出 |
 | ❌ | 深度待机 | 开发中 |
-| ❌ | Apple 账户、iCloud、App Store、系统在线更新、FileVault | 依赖 Mac 的安全芯片，本设备不具备 |
+| ❌ | Apple 账户、iCloud、App Store | 开发中 |
+| ❌ | 系统在线更新、FileVault | 暂不支持 |
 | ❌ | x86 应用 | 仅支持 arm64 应用 |
 
-**后续计划**：深度待机；外接显示器、手写笔充电；4K、VP9 与 AV1 硬件解码。
+**后续计划**：深度待机；Apple 账户、iCloud 与 App Store；外接显示器、手写笔充电；4K、VP9 与 AV1 硬件解码。
 
 ## 安装
 
@@ -99,7 +100,7 @@
 - [支持哪些机型](docs/FAQ.md#支持哪些机型)（目前仅支持 OPD2413 512 GB 的 12 GB / 16 GB 版本；安装器会核对机型与布局）
 - [会清空数据吗，能装回 Android 吗](docs/FAQ.md#会清空数据吗能装回-android-吗)（会清空全部用户数据，可用主机备份运行 `tools/install restore-android` 恢复）
 - [为什么要自己构建，不提供下载](docs/FAQ.md#为什么要自己构建不提供下载)（含 Apple 文件与 GPL/APSL 链接限制，构建产物不可分发）
-- [能用 App Store 和 iCloud 吗](docs/FAQ.md#能用-app-store-和-icloud-吗)（不支持；应用请从开发者官网下载 arm64 版本）
+- [能用 App Store 和 iCloud 吗](docs/FAQ.md#能用-app-store-和-icloud-吗)（开发中；目前应用请从开发者官网下载 arm64 版本）
 - [如何升级到新版本](docs/INSTALL.md#升级)（构建新安装包后运行 `tools/install update`，保留用户文件与设置）
 - [装坏了怎么救](docs/FAQ.md#装坏了怎么救)（原厂引导程序不变，随时可进 fastboot，并有自动回退与续跑恢复）
 
