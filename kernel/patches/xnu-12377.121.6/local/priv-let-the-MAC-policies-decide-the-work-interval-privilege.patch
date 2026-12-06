@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
-Date: Thu, 03 Dec 2026 13:06:00 +0800
+Date: Thu, 3 Dec 2026 13:06:00 +0800
 Subject: [PATCH] priv: let the MAC policies decide the work-interval privilege
 
 The iPadOS bring-up granted PRIV_WORK_INTERVAL to every process, because
@@ -31,6 +31,3 @@ index 05e7679..88adf2d 100644
  	/*
  	 * We first evaluate policies that may deny the granting of
  	 * privilege unilaterally.
--- 
-2.43.0
-

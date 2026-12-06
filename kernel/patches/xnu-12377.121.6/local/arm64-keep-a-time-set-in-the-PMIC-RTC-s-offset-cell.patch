@@ -18,10 +18,6 @@ when piano-rtc-offset gives a fixed offset. The restart reason and the
 RTC reads on the same arbiter now share one lock with the write.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
----
- iokit/Kernel/IOPlatformExpert.cpp |  5 +++
- osfmk/arm64/machine_routines.c    | 73 +++++++++++++++++++++++++++++--
- 2 files changed, 74 insertions(+), 4 deletions(-)
 
 diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.cpp
 index c166113..1991431 100644
@@ -192,6 +188,3 @@ index 249a9e0..614cd8d 100644
  #endif /* defined(XNU_VM_GUEST) */
  
  /*
--- 
-2.43.0
-

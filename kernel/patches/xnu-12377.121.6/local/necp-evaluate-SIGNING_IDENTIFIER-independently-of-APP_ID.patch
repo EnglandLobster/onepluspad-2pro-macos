@@ -28,10 +28,11 @@ cond_signing_identifier in necp_kernel_socket_policy_is_unnecessary(), relying
 on the non-NULL invariant enforced by necp_policy_apply() (line 4535) just like
 cond_domain, cond_url, and cond_custom_entitlement.
 
----
+diff --git a/bsd/net/necp.c b/bsd/net/necp.c
+index 13e9296..4b1c57a 100644
 --- a/bsd/net/necp.c
 +++ b/bsd/net/necp.c
-@@ -5524,6 +5524,11 @@ necp_kernel_socket_policy_is_unnecessary(struct necp_k
+@@ -5524,6 +5524,11 @@ necp_kernel_socket_policy_is_unnecessary(struct necp_kernel_socket_policy *polic
  			continue;
  		}
  
@@ -43,7 +44,7 @@ cond_domain, cond_url, and cond_custom_entitlement.
  		if (compared_policy->condition_mask & NECP_KERNEL_CONDITION_REAL_APP_ID &&
  		    compared_policy->cond_real_app_id != policy->cond_real_app_id) {
  			continue;
-@@ -9204,30 +9209,30 @@ necp_socket_check_policy(struct necp_kernel_socket_pol
+@@ -9204,29 +9209,29 @@ necp_socket_check_policy(struct necp_kernel_socket_policy *kernel_policy,
  			}
  		}
  
@@ -87,11 +88,10 @@ cond_domain, cond_url, and cond_custom_entitlement.
 +		if (kernel_policy->condition_negated_mask & NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER) {
 +			if (matched == necp_boolean_state_true) {
 +				return FALSE;
- 			}
++			}
 +		} else {
 +			if (matched != necp_boolean_state_true) {
 +				return FALSE;
-+			}
+ 			}
  		}
  	}
- 

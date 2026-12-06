@@ -32,11 +32,11 @@ Implement discover-only probe semantics in bsd/kern/kern_event.c:
   that do not rediscover the owner, or confirm it on a regular
   NOTE_WL_DISCOVER_OWNER update.
 
----
 diff --git a/bsd/kern/kern_event.c b/bsd/kern/kern_event.c
---- a/bsd/kern/kern_event.c	2026-12-05 17:12:26.900318638 +0800
-+++ b/bsd/kern/kern_event.c	2026-12-05 17:12:26.900414870 +0800
-@@ -1998,6 +1998,15 @@ SECURITY_READ_ONLY_EARLY(static struct f
+index a7b2742..3b94880 100644
+--- a/bsd/kern/kern_event.c
++++ b/bsd/kern/kern_event.c
+@@ -1998,6 +1998,15 @@ SECURITY_READ_ONLY_EARLY(static struct filterops) user_filtops = {
  #pragma mark workloop_filtops
  
  #define EPREEMPTDISABLED (-1)
@@ -52,7 +52,7 @@ diff --git a/bsd/kern/kern_event.c b/bsd/kern/kern_event.c
  
  static inline void
  filt_wllock(struct kqworkloop *kqwl)
-@@ -2072,6 +2081,10 @@ filt_wlupdate(struct kqworkloop *kqwl, s
+@@ -2072,6 +2081,10 @@ filt_wlupdate(struct kqworkloop *kqwl, struct knote *kn,
  	uint64_t udata = 0;
  	struct turnstile *ts = TURNSTILE_NULL;
  
@@ -126,7 +126,7 @@ diff --git a/bsd/kern/kern_event.c b/bsd/kern/kern_event.c
  	return error;
  }
  
-@@ -2429,6 +2465,10 @@ filt_wlattach(struct knote *kn, struct k
+@@ -2429,6 +2465,10 @@ filt_wlattach(struct knote *kn, struct kevent_qos_s *kev)
  	uint32_t command = (kn->kn_sfflags & NOTE_WL_COMMANDS_MASK);
  	switch (command) {
  	case NOTE_WL_THREAD_REQUEST:
@@ -137,7 +137,7 @@ diff --git a/bsd/kern/kern_event.c b/bsd/kern/kern_event.c
  		if (kn->kn_id != kqwl->kqwl_dynamicid) {
  			error = EINVAL;
  			goto out;
-@@ -2461,6 +2501,15 @@ filt_wlattach(struct knote *kn, struct k
+@@ -2461,6 +2501,15 @@ filt_wlattach(struct knote *kn, struct kevent_qos_s *kev)
  			error = EINVAL;
  			goto out;
  		}
@@ -153,7 +153,7 @@ diff --git a/bsd/kern/kern_event.c b/bsd/kern/kern_event.c
  		break;
  
  	case NOTE_WL_SYNC_IPC:
-@@ -2468,7 +2517,8 @@ filt_wlattach(struct knote *kn, struct k
+@@ -2468,7 +2517,8 @@ filt_wlattach(struct knote *kn, struct kevent_qos_s *kev)
  			error = EINVAL;
  			goto out;
  		}
@@ -163,7 +163,7 @@ diff --git a/bsd/kern/kern_event.c b/bsd/kern/kern_event.c
  			error = EINVAL;
  			goto out;
  		}
-@@ -2491,7 +2541,8 @@ filt_wlattach(struct knote *kn, struct k
+@@ -2491,7 +2541,8 @@ filt_wlattach(struct knote *kn, struct kevent_qos_s *kev)
  out:
  	if (error) {
  		/* If userland wants ESTALE to be hidden, fail the attach anyway */
@@ -173,7 +173,7 @@ diff --git a/bsd/kern/kern_event.c b/bsd/kern/kern_event.c
  			error = 0;
  		}
  		knote_set_error(kn, error);
-@@ -2653,7 +2704,8 @@ filt_wlvalidate_kev_flags(struct knote *
+@@ -2653,7 +2704,8 @@ filt_wlvalidate_kev_flags(struct knote *kn, struct kevent_qos_s *kev,
  	uint32_t new_commands = kev->fflags & NOTE_WL_COMMANDS_MASK;
  	uint32_t sav_commands = kn->kn_sfflags & NOTE_WL_COMMANDS_MASK;
  
@@ -183,7 +183,7 @@ diff --git a/bsd/kern/kern_event.c b/bsd/kern/kern_event.c
  		return EINVAL;
  	}
  	if (kev->fflags & NOTE_WL_UPDATE_QOS) {
-@@ -2733,6 +2785,9 @@ filt_wltouch(struct knote *kn, struct ke
+@@ -2733,6 +2785,9 @@ filt_wltouch(struct knote *kn, struct kevent_qos_s *kev)
  
  out:
  	if (error) {
@@ -193,7 +193,7 @@ diff --git a/bsd/kern/kern_event.c b/bsd/kern/kern_event.c
  		if (error == ESTALE && (kev->fflags & NOTE_WL_IGNORE_ESTALE)) {
  			/* If userland wants ESTALE to be hidden, do not activate */
  			return result;
-@@ -2771,7 +2826,7 @@ filt_wlallow_drop(struct knote *kn, stru
+@@ -2771,7 +2826,7 @@ filt_wlallow_drop(struct knote *kn, struct kevent_qos_s *kev)
  		error = filt_wlupdate(kqwl, kn, kev, 0, FILT_WLDROP);
  		filt_wlremember_last_update(kn, kev, error);
  	}
@@ -202,7 +202,7 @@ diff --git a/bsd/kern/kern_event.c b/bsd/kern/kern_event.c
  
  out:
  	if (error) {
-@@ -3401,6 +3456,7 @@ kqworkloop_dealloc(struct kqworkloop *kq
+@@ -3401,6 +3456,7 @@ kqworkloop_dealloc(struct kqworkloop *kqwl, bool hash_remove)
  		}
  		thread_deallocate(cur_owner);
  		kqwl->kqwl_owner = THREAD_NULL;
@@ -210,7 +210,7 @@ diff --git a/bsd/kern/kern_event.c b/bsd/kern/kern_event.c
  	}
  
  	if (kqwl->kqwl_state & KQ_HAS_TURNSTILE) {
-@@ -5645,6 +5701,7 @@ kqueue_threadreq_bind(struct proc *p, wo
+@@ -5645,6 +5701,7 @@ kqueue_threadreq_bind(struct proc *p, workq_threadreq_t kqr, thread_t thread,
  			 * owners and everything would basically go downhill from here.
  			 */
  			kqu.kqwl->kqwl_owner = THREAD_NULL;

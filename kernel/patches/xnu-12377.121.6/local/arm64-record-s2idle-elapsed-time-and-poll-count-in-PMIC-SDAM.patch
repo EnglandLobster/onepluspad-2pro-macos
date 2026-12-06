@@ -5,13 +5,9 @@ Subject: [PATCH] arm64: record s2idle elapsed time and poll count in PMIC
  SDAM2
 
 Use the serialized piano_sdam_read8 and piano_sdam_write8 helpers exported by machine_routines.c so IRQ-masked s2idle can write 8-byte little-endian (elapsed_s, poll_count) forensics to PMK8550 SDAM2 at PIANO_SLEEP_SDAM_OFFSET (default 0x68 from boards/erhai/board.toml) on entry, every 10 s Gunyah WDT feed, and exit. Align the s2idle watchdog ping cadence from 5 s to 10 s to match GH_WDT_SET_TIME(30000, 32000) and piano_wdt_tick.
----
- osfmk/arm64/piano_pm.c | 74 +++++++++++++++++++++++++++++++++++++-----
- osfmk/arm64/piano_pm.h |  3 ++
- 2 files changed, 68 insertions(+), 9 deletions(-)
 
 diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
-index 8046a1e..8d2172d 100644
+index 846f869..16d27f0 100644
 --- a/osfmk/arm64/piano_pm.c
 +++ b/osfmk/arm64/piano_pm.c
 @@ -64,6 +64,24 @@
@@ -174,6 +170,3 @@ index 66c6c8a..624c067 100644
  __END_DECLS
  
  #define PIANO_WAKE_NONE         0
--- 
-2.43.0
-

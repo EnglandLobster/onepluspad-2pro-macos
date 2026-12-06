@@ -17,10 +17,6 @@ power-off, and stops pinging, so the watchdog bites within 32 s if the
 firmware refuses. The restart reason is left as it is.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
----
- bsd/kern/kern_shutdown.c       |  7 +++++++
- osfmk/arm64/machine_routines.c | 32 ++++++++++++++++++++++++++++++++
- 2 files changed, 39 insertions(+)
 
 diff --git a/bsd/kern/kern_shutdown.c b/bsd/kern/kern_shutdown.c
 index 433e88a..ceafab4 100644
@@ -111,6 +107,3 @@ index 614cd8d..f87eb1e 100644
  	if (!PE_parse_boot_argn("piano-boot-guard", &secs, sizeof(secs)) || secs == 0) {
  		return;
  	}
--- 
-2.43.0
-

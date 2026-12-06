@@ -3,10 +3,6 @@ From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
 Date: Thu, 26 Nov 2026 23:13:47 +0800
 Subject: [PATCH] libkern: resolve virtual thunks in OSMetaClassBase::_ptmf2ptf
 
----
- iokit/Kernel/IOWorkLoop.cpp |  9 -------
- libkern/c++/OSMetaClass.cpp | 52 ++++++++++++++++++++++++++++++++++++-
- 2 files changed, 51 insertions(+), 10 deletions(-)
 
 diff --git a/iokit/Kernel/IOWorkLoop.cpp b/iokit/Kernel/IOWorkLoop.cpp
 index e8e8de3..45d5426 100644
@@ -105,6 +101,3 @@ index b7ce8ca..cf0f758 100644
  	return pfn;
  #else
  	if (map.pTMF.delta & 1) {
--- 
-2.43.0
-

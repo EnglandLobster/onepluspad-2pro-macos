@@ -18,7 +18,7 @@ hidden. Directories that the user or other software installs into are not
 covered, because the view makes the directory itself read-only.
 
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index 5d02523..1071297 100644
+index 5d02523..37d567f 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
 @@ -8432,6 +8432,165 @@ native_owner_firmlinks_prepare(void)

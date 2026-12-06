@@ -11,7 +11,7 @@ piano-sleep-max is unset; installed runs (--reset-after 0) keep
 unlimited s2idle sleep.
 
 diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
-index ba4a170..8c3e91a 100644
+index ba4a170..8b08979 100644
 --- a/osfmk/arm64/piano_pm.c
 +++ b/osfmk/arm64/piano_pm.c
 @@ -1765,7 +1765,9 @@ piano_sleep_init(void)

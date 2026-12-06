@@ -1,3 +1,4 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
 Date: Sat, 28 Nov 2026 09:00:00 +0800
 Subject: [PATCH] vm: bound opt-in shared-region unnest backtraces
@@ -7,6 +8,8 @@ SPDX-License-Identifier: APSL-2.0
 Log at most four suspect unnest call stacks when the existing diagnostic
 control is set to 4. Keep the mapping behavior unchanged.
 
+diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
+index 0b3cc71..643d96b 100644
 --- a/bsd/vm/vm_unix.c
 +++ b/bsd/vm/vm_unix.c
 @@ -42,6 +42,7 @@
@@ -17,7 +20,7 @@ control is set to 4. Keep the mapping behavior unchanged.
  #include <kern/extmod_statistics.h>
  #include <mach/mach_traps.h>
  #include <mach/port.h>
-@@ -847,6 +848,18 @@
+@@ -847,6 +848,18 @@ log_unnest_badness(
  		}
  	}
  

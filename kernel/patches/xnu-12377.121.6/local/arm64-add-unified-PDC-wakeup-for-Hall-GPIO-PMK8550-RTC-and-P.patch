@@ -5,11 +5,6 @@ Subject: [PATCH] arm64: add unified PDC wakeup for Hall GPIO, PMK8550 RTC, and
  PON
 
 Register INTID 643 (Hall GPIO 97) and INTID 778 (SPMI periph_irq) exclusively via ArmCpu armcpu_spi_attach/armcpu_spi_set_enabled with no direct GICD MMIO, verify PDC v3.2, set TLMM intr_wakeup_enable bit 7 only when bit 6 is set, handle RTC wraparound retry and ALARM_CTRL2 BIT(0) clear merged into piano-sleep-max, dispatch SPMI IRQ by owned APID without touching foreign APIDs, and skip 100 ms PON_RT_STS polling when PON IRQ is armed.
----
- osfmk/arm64/piano_pdc.h | 248 ++++++++++++++++++++++
- osfmk/arm64/piano_pm.c  | 442 ++++++++++++++++++++++++++++++++++++++--
- 2 files changed, 677 insertions(+), 13 deletions(-)
- create mode 100644 osfmk/arm64/piano_pdc.h
 
 diff --git a/osfmk/arm64/piano_pdc.h b/osfmk/arm64/piano_pdc.h
 new file mode 100644
@@ -266,7 +261,7 @@ index 0000000..14e2a60
 +
 +#endif /* _ARM64_PIANO_PDC_H_ */
 diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
-index 369da64..8046a1e 100644
+index d39ec80..846f869 100644
 --- a/osfmk/arm64/piano_pm.c
 +++ b/osfmk/arm64/piano_pm.c
 @@ -62,6 +62,11 @@
@@ -832,6 +827,3 @@ index 369da64..8046a1e 100644
  	if (n < len) {
  		piano_append_fmt(&n, len, snprintf(buf + n, len - n, "\n"));
  	}
--- 
-2.43.0
-

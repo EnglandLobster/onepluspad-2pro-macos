@@ -5,14 +5,9 @@ Subject: [PATCH] arm64: add unified SM8750 RPMh transport, sleep cache, and
  TCS flush
 
 Export sm8750_rpmh_drv2_owner, piano_rpmh_write, piano_rpmh_write_batch, and piano_rpmh_adsp_handover. Map aop-cmd-db@81c60000 with VM_WIMG_WCOMB (Linux MEMREMAP_WC) and parse via 32-bit aligned volatile loads, align PIANO_RSC_NCPT_SHIFT with Linux DRV_NCPT_SHIFT (27), and flush VCD-grouped SLEEP/WAKE TCSes without touching CMD_WAIT_FOR_CMPL.
----
- osfmk/arm64/piano_pm.c   | 409 ++++++++++++++++++++++++-
- osfmk/arm64/piano_rpmh.h | 640 +++++++++++++++++++++++++++++++++++++++
- 2 files changed, 1048 insertions(+), 1 deletion(-)
- create mode 100644 osfmk/arm64/piano_rpmh.h
 
 diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
-index 90adf7a..369da64 100644
+index 791c41c..d39ec80 100644
 --- a/osfmk/arm64/piano_pm.c
 +++ b/osfmk/arm64/piano_pm.c
 @@ -61,6 +61,7 @@
@@ -1117,6 +1112,3 @@ index 0000000..7a3e388
 +}
 +
 +#endif /* _ARM64_PIANO_RPMH_H_ */
--- 
-2.43.0
-
