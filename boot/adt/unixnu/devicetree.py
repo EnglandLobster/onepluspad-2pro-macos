@@ -5,7 +5,6 @@ import os
 import re
 import struct
 import uuid
-import zlib
 
 from .util import Error, run, tool
 
@@ -21,25 +20,34 @@ def node(name, properties=(), children=()):
     return result + b''.join(children)
 
 
-def empty_nvram_proxy():
-    """Encode the volatile CHRP bank consumed by IODTNVRAM."""
-    def header(name, size):
-        raw = bytearray(struct.pack('<BBH12s', 0x70, 0, size // 16, name))
-        checksum = sum(raw)
-        while checksum > 255:
-            checksum = (checksum & 255) + (checksum >> 8)
-        raw[1] = checksum
-        return raw
+NVRAM_V3_SIGNATURE = 0x4E565633  # 'NVV3' (IONVRAMV3Handler.cpp:31)
+NVRAM_V3_VERSION = 1
+NVRAM_V3_BANK_SIZE = 0x10000
+NVRAM_V3_SYSTEM_SIZE = 0x4000
+NVRAM_V3_COMMON_SIZE = 0xC000
 
-    image = bytearray(8192)
-    image[:16] = header(b'nvram', 32)
-    image[32:48] = header(b'common', 16 + 2048)
-    free_at = 32 + 16 + 2048
-    image[free_at:free_at + 16] = header(b'free', len(image) - free_at)
-    struct.pack_into('<I', image, 16, zlib.adler32(image[20:]))
+
+def empty_nvram_proxy():
+    """Encode an empty Apple Silicon V3 NVRAM bank consumed by IODTNVRAM."""
+    image = bytearray(b'\xff' * NVRAM_V3_BANK_SIZE)
+    struct.pack_into(
+        '<IIIBBBBII',
+        image,
+        0,
+        NVRAM_V3_SIGNATURE,
+        NVRAM_V3_BANK_SIZE,
+        1,  # generation
+        0,  # state
+        0,  # flags
+        NVRAM_V3_VERSION,
+        0,  # reserved1
+        NVRAM_V3_SYSTEM_SIZE,
+        NVRAM_V3_COMMON_SIZE,
+    )
     return [('nvram-bank-size', struct.pack('<I', len(image))),
             ('nvram-bank-count', struct.pack('<I', 1)),
             ('nvram-current-bank', struct.pack('<I', 0)),
+            ('nvram-raw', struct.pack('<I', 0)),
             ('nvram-proxy-data', bytes(image))]
 
 
