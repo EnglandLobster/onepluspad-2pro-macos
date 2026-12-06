@@ -41,6 +41,7 @@ def build(work):
         'CFBundleExecutable': 'ErhaiStatus',
         'CFBundleName': 'ErhaiStatus',
         'CFBundlePackageType': 'APPL',
+        'CFBundleIconFile': 'AppIcon',
         'CFBundleDevelopmentRegion': 'en',
         'CFBundleLocalizations': ['en', 'zh-Hans'],
         'LSMinimumSystemVersion': '14.0',
@@ -50,6 +51,10 @@ def build(work):
     }
     bundle(info, APP_CONFIG)
     (contents / 'Info.plist').write_bytes(plistlib.dumps(info))
+
+    resources.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(source / 'AppIcon.icns', resources / 'AppIcon.icns')
+    (resources / 'AppIcon.icns').chmod(0o644)
 
     for lang in ('en', 'zh-Hans'):
         lproj = resources / f'{lang}.lproj'

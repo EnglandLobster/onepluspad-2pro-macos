@@ -1,4 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
+"bar.cpu" = "CPU %@";
+"bar.memory" = "内存 %@";
+
 "cpu.header" = "CPU\t%d%%";
 "cpu.headerUnknown" = "CPU\t--";
 "cpu.usage" = "用户 %d%% · 系统 %d%%";

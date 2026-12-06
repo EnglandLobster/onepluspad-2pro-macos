@@ -176,9 +176,8 @@ static void limitedPowerCallback(void *context);
     CFRunLoopSourceRef _limitedPowerSource;
 
     NSFont *_barFont;
-    NSImage *_cpuIcon;
-    NSImage *_memIcon;
     NSImage *_boltIcon;
+    NSImage *_gaugeIcon;
 
     NSMenuItem *_cpuHeaderItem;
     NSMenuItem *_cpuUsageItem;
@@ -233,14 +232,6 @@ static void limitedPowerCallback(void *context);
         [weakSelf refreshUpdateItem];
     };
 
-    // The app's icon in its alerts and About panel; a template symbol would vanish on a dark alert.
-    NSImageSymbolConfiguration *iconCfg = [[NSImageSymbolConfiguration configurationWithPointSize:64.0
-                                                                                           weight:NSFontWeightRegular]
-        configurationByApplyingConfiguration:[NSImageSymbolConfiguration
-                                                 configurationWithHierarchicalColor:[NSColor controlAccentColor]]];
-    NSApp.applicationIconImage = [[NSImage imageWithSystemSymbolName:@"gauge.with.dots.needle.33percent"
-                                            accessibilityDescription:nil] imageWithSymbolConfiguration:iconCfg];
-
     [self prepareBarResources];
     [self buildStatusMenu];
 
@@ -286,15 +277,12 @@ static void limitedPowerCallback(void *context);
         [NSImageSymbolConfiguration configurationWithPointSize:barSize
                                                         weight:NSFontWeightRegular
                                                          scale:NSImageSymbolScaleMedium];
-    _cpuIcon = [[NSImage imageWithSystemSymbolName:@"cpu" accessibilityDescription:@"CPU"]
-                imageWithSymbolConfiguration:symCfg];
-    _cpuIcon.template = YES;
-    _memIcon = [[NSImage imageWithSystemSymbolName:@"memorychip" accessibilityDescription:@"Memory"]
-                imageWithSymbolConfiguration:symCfg];
-    _memIcon.template = YES;
     _boltIcon = [[NSImage imageWithSystemSymbolName:@"bolt" accessibilityDescription:@"Power"]
                  imageWithSymbolConfiguration:symCfg];
     _boltIcon.template = YES;
+    _gaugeIcon = [[NSImage imageWithSystemSymbolName:@"gauge.with.dots.needle.33percent"
+                            accessibilityDescription:@"ErhaiStatus"] imageWithSymbolConfiguration:symCfg];
+    _gaugeIcon.template = YES;
 }
 
 - (NSMenuItem *)makeInfoItem {
@@ -575,11 +563,11 @@ static void limitedPowerCallback(void *context);
     NSMutableAttributedString *title = [[NSMutableAttributedString alloc] init];
     if (_showCpu) {
         NSString *t = cpuPct >= 0 ? [NSString stringWithFormat:@"%d%%", cpuPct] : @"--";
-        [self appendSymbol:_cpuIcon text:t to:title];
+        [self appendSymbol:nil text:[NSString stringWithFormat:L(@"bar.cpu"), t] to:title];
     }
     if (_showMemory) {
         NSString *t = memPct >= 0 ? [NSString stringWithFormat:@"%d%%", memPct] : @"--";
-        [self appendSymbol:_memIcon text:t to:title];
+        [self appendSymbol:nil text:[NSString stringWithFormat:L(@"bar.memory"), t] to:title];
     }
     if (showPowerNow) {
         NSString *t = deciwatts < 100 ? [NSString stringWithFormat:@"%.1f W", deciwatts / 10.0]
@@ -587,7 +575,7 @@ static void limitedPowerCallback(void *context);
         [self appendSymbol:_boltIcon text:t to:title];
     }
     if (title.length == 0) {
-        [self appendSymbol:_cpuIcon text:@"" to:title];
+        [self appendSymbol:_gaugeIcon text:@"" to:title];
     }
     self.statusItem.button.attributedTitle = title;
 }

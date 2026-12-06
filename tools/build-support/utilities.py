@@ -21,6 +21,7 @@ BINARIES = ('usr/local/bin/gop-shot', 'usr/local/bin/piano-torch', 'usr/local/bi
 DEV_BINARIES = ('usr/local/bin/erhai-bt-probe',)
 REQUIRED = (*BINARIES, *DEV_BINARIES, 'Applications/ErhaiCamera.app/Contents/Info.plist',
             'Applications/ErhaiStatus.app/Contents/Info.plist',
+            'Applications/ErhaiStatus.app/Contents/Resources/AppIcon.icns',
             'Applications/ErhaiStatus.app/Contents/Resources/en.lproj/Localizable.strings',
             'Applications/ErhaiStatus.app/Contents/Resources/zh-Hans.lproj/Localizable.strings',
             'Library/LaunchDaemons/com.unixnu.pianousb-shell.plist',
