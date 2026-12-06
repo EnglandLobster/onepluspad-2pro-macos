@@ -409,6 +409,28 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         tool2 = build_mod['ensure_rcodesign'](out, inputs)
         self.assertEqual(tool2.read_bytes(), b'rcodesign-v2')
 
+    def test_checkout_failed_fetch_leaves_nothing_at_destination(self):
+        build_mod = runpy.run_path(str(REPO / 'tools/build'))
+        upstream = self.root / 'upstream'
+        subprocess.run(['git', 'init', '-q', upstream], check=True)
+        (upstream / 'a.txt').write_text('pinned')
+        subprocess.run(['git', '-C', upstream, 'add', 'a.txt'], check=True)
+        subprocess.run(['git', '-C', upstream, '-c', 'user.name=t', '-c', 'user.email=t@t',
+                        'commit', '-q', '-m', 'pin'], check=True)
+        commit = subprocess.check_output(['git', '-C', upstream, 'rev-parse', 'HEAD'], text=True).strip()
+        inputs = self.root / 'inputs'
+        destination = self.root / 'sources/drivers/Lib'
+        # The remote is unreachable: the fetch fails and must not leave an empty repository behind.
+        unreachable = {'url': str(self.root / 'missing'), 'commit': commit, 'path': 'drivers/Lib'}
+        with self.assertRaises(subprocess.CalledProcessError):
+            build_mod['checkout']('Lib', unreachable, inputs, destination)
+        self.assertFalse(destination.exists())
+        # The next run, with the remote back, checks out the pin.
+        build_mod['checkout']('Lib', dict(unreachable, url=f'file://{upstream}'), inputs, destination)
+        self.assertEqual((destination / 'a.txt').read_text(), 'pinned')
+        self.assertFalse(destination.with_name('Lib.partial').exists())
+        build_mod['checkout']('Lib', dict(unreachable, url=f'file://{upstream}'), inputs, destination)
+
     def test_ensure_native_checkout_checks_head_when_git_exists(self):
         build_mod = runpy.run_path(str(REPO / 'tools/build'))
         out = self.root / 'out'

@@ -101,13 +101,19 @@ def checkout(name, pin, inputs, destination, *, objects_only=False):
         if head != pin['commit']:
             sys.exit(f'{destination}: expected {pin["commit"]}, found {head}')
         return
-    run('git', 'init', '-q', destination)
+    # Fetch into a sibling and rename it into place, so a fetch that fails (the network) leaves no empty
+    # repository at destination for the next run to trip over; the next run discards the sibling.
+    partial = destination.with_name(destination.name + '.partial')
+    shutil.rmtree(partial, ignore_errors=True)
+    git = ['git', '-C', partial]
+    run('git', 'init', '-q', partial)
     run(*git, 'remote', 'add', 'origin', pin['url'])
     # A local cache made for an earlier pin may lack the commit: then fetch it from the pinned URL.
     if not source.is_dir() or subprocess.run(git + ['fetch', '-q', '--depth=1', source, pin['commit']],
                                              stderr=subprocess.DEVNULL).returncode:
         run(*git, 'fetch', '-q', '--depth=1', 'origin', pin['commit'])
     run(*git, 'checkout', '-q', '--detach', pin['commit'])
+    partial.rename(destination)
 
 
 def reset_checkout(name, pin, inputs, destination, *, clean_excludes=()):
