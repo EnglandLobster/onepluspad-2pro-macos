@@ -4003,6 +4003,102 @@ diff -ruN a/package/PianoWifi/WifiDp.h b/package/PianoWifi/WifiDp.h
  constexpr uint32_t kDpReoErrQueueAddrZero = 0;   // the reorder unit's error 0: no queue descriptor for the frame's TID
  constexpr uint32_t kDpLinkDescBytes = 128;
  // An MSDU link descriptor (the exception ring's entries name these): a 4-byte header, the next descriptor's address info (8),
+@@ -115,16 +121,6 @@
+ }
+ inline uint32_t get16(const uint8_t *at) { return uint32_t(at[0] | at[1] << 8); }
+ 
+-// The stores into the window (a descriptor, a buffer) are seen by the chip before the pointer write that publishes them.
+-inline void publishBarrier()
+-{
+-#if defined(__aarch64__)
+-  __asm__ volatile("dmb oshst" ::: "memory");
+-#else
+-  __atomic_thread_fence(__ATOMIC_RELEASE);
+-#endif
+-}
+-
+ inline void write(Dp &dp, const ChipIo &io, uint32_t address, uint32_t value)
+ {
+   ++dp.writes;
+@@ -190,10 +186,17 @@
+ {
+   if (!at) return 0;
+   const uint32_t v = *at;
+-  __atomic_thread_fence(__ATOMIC_ACQUIRE);
++  dmaRmb();
+   return v;
+ }
+ 
++// Linux ath12k/hal.c ath12k_hal_srng_access_end: mb() completes DMA reads before releasing destination slots via MMIO.
++inline void publishTail(Dp &dp, const ChipIo &io, CeRing &r)
++{
++  mb();
++  write(dp, io, r.r2 + 4, r.ours * r.words);
++}
++
+ // The cookie of a buffer address info (bits 31:12 of its second word), and its address.
+ inline uint32_t cookieOf(const uint8_t *e) { return get32(e + 4) >> 12; }
+ inline uint64_t addrOf(const uint8_t *e) { return uint64_t(get32(e)) | uint64_t(get32(e + 4) & 0xffu) << 32; }
+@@ -319,7 +322,7 @@
+         put32(e + 4, uint32_t((bus >> 32) & 0xffu) | kDpRbmIdleDescDev0 << 8 | (i & 0xfffffu) << 12);
+       }
+       dp.idle.ours = dp.linkDescs;
+-      publishBarrier();
++      dmaWmb();
+       write(dp, io, dp.idle.r2, dp.idle.ours * dp.idle.words);
+       break;
+     }
+@@ -446,7 +449,7 @@
+   put32(e + 24, dp.searchIndex | dp.cacheSet << kDpTclCacheSetShift);
+   put32(e + 28, 0);
+   r.ours = (r.ours + 1) % r.entries;
+-  publishBarrier();
++  dmaWmb();
+   write(dp, io, r.r2, r.ours * r.words);
+   ++dp.st.txFrames;
+   dp.st.txBytes += length;
+@@ -534,7 +537,7 @@
+       moved = true;
+       ++seen;
+     }
+-    if (moved) write(dp, io, r.r2 + 4, r.ours * r.words);
++    if (moved) publishTail(dp, io, r);
+   }
+   // ---- received MSDUs
+   {
+@@ -565,10 +568,7 @@
+       if (httRefillPost(*rx, cookie)) ++dp.st.rxRecycled;
+       else ++dp.st.rxRecycleFull;
+     }
+-    if (moved) {
+-      publishBarrier();
+-      write(dp, io, r.r2 + 4, r.ours * r.words);
+-    }
++    if (moved) publishTail(dp, io, r);
+   }
+   // ---- the reorder unit's exceptions (2026-11-20, WIFI-RX-STALL.md): the frames are dropped, their receive buffers are not.
+   // An entry names an MSDU link descriptor (one of ours: its cookie is its index in the bank, its address that slot's) whose MSDU
+@@ -615,7 +615,7 @@
+         takeBack(info);
+       }
+     }
+-    if (moved) write(dp, io, r.r2 + 4, r.ours * r.words);
++    if (moved) publishTail(dp, io, r);
+   }
+   // ---- released receive buffers (ring 3, this chip's host's receive error ring)
+   {
+@@ -673,10 +673,7 @@
+       else
+         ++dp.st.relOther;
+     }
+-    if (moved) {
+-      publishBarrier();
+-      write(dp, io, r.r2 + 4, r.ours * r.words);
+-    }
++    if (moved) publishTail(dp, io, r);
+   }
+   return seen;
+ }
 diff -ruN a/package/PianoWifi/tests/dp_host.cpp b/package/PianoWifi/tests/dp_host.cpp
 --- a/package/PianoWifi/tests/dp_host.cpp
 +++ b/package/PianoWifi/tests/dp_host.cpp
@@ -4079,3 +4175,95 @@ diff -ruN a/package/PianoWifi/tests/dp_host.cpp b/package/PianoWifi/tests/dp_hos
      Dp d2;
      CHECK(dpPlan(d2, a2, &rx));
      Chip c2;
+diff -ruN a/package/PianoWifi/WifiHtt.h b/package/PianoWifi/WifiHtt.h
+--- a/package/PianoWifi/WifiHtt.h
++++ b/package/PianoWifi/WifiHtt.h
+@@ -69,6 +69,41 @@
+   uint32_t announced = 0;
+ };
+ 
++// Linux ath12k/hal.c SRNG pointer barriers on ARM64: dma_rmb() after reading head/tail, dma_wmb() before writing LMAC
++// SRNG head, dma_mb() before writing LMAC DST tail, and mb() (dsb sy) before non-LMAC DST MMIO tail writes.
++inline void dmaRmb()
++{
++#if defined(__aarch64__)
++  __asm__ volatile("dmb oshld" ::: "memory");
++#else
++  __atomic_thread_fence(__ATOMIC_ACQUIRE);
++#endif
++}
++inline void dmaWmb()
++{
++#if defined(__aarch64__)
++  __asm__ volatile("dmb oshst" ::: "memory");
++#else
++  __atomic_thread_fence(__ATOMIC_RELEASE);
++#endif
++}
++inline void dmaMb()
++{
++#if defined(__aarch64__)
++  __asm__ volatile("dmb osh" ::: "memory");
++#else
++  __atomic_thread_fence(__ATOMIC_SEQ_CST);
++#endif
++}
++inline void mb()
++{
++#if defined(__aarch64__)
++  __asm__ volatile("dsb sy" ::: "memory");
++#else
++  __atomic_thread_fence(__ATOMIC_SEQ_CST);
++#endif
++}
++
+ namespace httdetail {
+ 
+ inline void put32(uint8_t *at, uint32_t v)
+@@ -81,7 +116,13 @@
+   for (unsigned i = 0; i < 4; ++i) v |= uint32_t(at[i]) << (8 * i);
+   return v;
+ }
+-inline uint32_t load(volatile uint32_t *p) { return p ? *p : 0; }
++inline uint32_t load(volatile uint32_t *p)
++{
++  if (!p) return 0;
++  const uint32_t v = *p;
++  dmaRmb();
++  return v;
++}
+ inline void store(volatile uint32_t *p, uint32_t v)
+ {
+   if (p) *p = v;
+@@ -171,6 +212,7 @@
+     ++rx.refillPosted;
+   }
+   refill.ours = refill.entries - 1;
++  dmaWmb();
+   store(refill.head, refill.ours * refill.entryWords);
+   for (uint32_t radio = 0; radio < kRxRadios; ++radio) {
+     HttRing &status = rx.ring[kHttStatus0 + radio];
+@@ -180,6 +222,7 @@
+       rx.statusSlotBuffer[radio][i] = i;
+     }
+     status.ours = status.entries - 1;
++    dmaWmb();
+     store(status.head, status.ours * status.entryWords);
+   }
+ }
+@@ -332,6 +375,7 @@
+       if (moved == status.entries) break;
+     }
+     if (moved) {
++      dmaWmb();
+       store(status.head, status.ours * status.entryWords);
+       rx.statusRecycled += moved;
+     }
+@@ -342,6 +386,7 @@
+     if (head != errors.ours) {
+       rx.errorsSeen += (head + errors.entries - errors.ours) % errors.entries;
+       errors.ours = head;
++      dmaMb();
+       store(errors.tail, errors.ours * errors.entryWords);
+     }
+   }
