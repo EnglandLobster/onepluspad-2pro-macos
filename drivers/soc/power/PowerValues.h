@@ -23,13 +23,57 @@ struct ChargeView {
     ChargePath path = PathBase;
     bool svooc = false;     // the adapter answered SUPERVOOC during this attachment
 };
+// How the source is classified for macOS: Description in AdapterDetails and
+// FamilyCode (IOPM.h kIOPSFamilyCode*) both come from this one value.
+enum class AdapterKind : uint8_t {
+    None, UsbHost, UsbCdp, Dedicated, QuickCharge, TypeC, UsbPd, UsbPdPps, Supervooc
+};
+struct UsbHvcEntry {
+    uint32_t maxMv, maxMa;
+};
+static constexpr unsigned kMaxHvcEntries = 7;
+
+// USB Power Delivery 3.0 specification section 6.4.1.2 (Source_Capabilities):
+// decode fixed (00b), variable (10b) and PPS APDO (1100b) PDOs into HVC entries,
+// mapping the 1-based RDO object position to the compressed output index.
+inline unsigned decodeUsbHvcMenu(const uint32_t *pdos, unsigned count,
+                                 UsbHvcEntry out[kMaxHvcEntries],
+                                 uint32_t selectedObject = 0, uint32_t *selectedIndex = nullptr) {
+    unsigned n = 0;
+    if (selectedIndex) *selectedIndex = 0;
+    if (!pdos) return 0;
+    for (unsigned i = 0; i < count && i < kMaxHvcEntries; ++i) {
+        const uint32_t pdo = pdos[i];
+        uint32_t mv = 0, ma = 0;
+        if ((pdo >> 30) == 0u) {
+            mv = ((pdo >> 10) & 0x3ffu) * 50u;
+            ma = (pdo & 0x3ffu) * 10u;
+        } else if ((pdo >> 30) == 2u) {
+            mv = ((pdo >> 20) & 0x3ffu) * 50u;
+            ma = (pdo & 0x3ffu) * 10u;
+        } else if ((pdo >> 28) == 0xcu) {
+            mv = ((pdo >> 17) & 0xffu) * 100u;
+            ma = (pdo & 0x7fu) * 50u;
+        }
+        if (mv && ma) {
+            if (selectedIndex && selectedObject == i + 1u) *selectedIndex = n;
+            out[n++] = {mv, ma};
+        }
+    }
+    return n;
+}
+
 struct PowerValues {
     int64_t percent, fullMah, designMah, rawMah, voltageMv;
     int amperageMa;
     bool valid, online, charging, full, contractKnown;
     unsigned toEmpty, toFull;
     uint32_t mv, ma, watts;
+    AdapterKind adapterKind;
     const char *description;
+    unsigned hvcCount;
+    uint32_t hvcIndex;
+    UsbHvcEntry hvcMenu[kMaxHvcEntries];
     // Live measurements for Apple's PowerTelemetryData dictionary:
     // SystemVoltageIn (mV), SystemCurrentIn (mA), SystemPowerIn (mW),
     // BatteryPower (mW, signed: charging positive, discharging negative),

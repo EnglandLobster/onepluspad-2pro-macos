@@ -97,10 +97,41 @@ static void firmwareTimeRemaining() {
     puts("firmware time remaining conversion PASS");
 }
 
+static void usbHvcMenu() {
+    // Fixed 5V/3A, Fixed 9V/3A, Fixed 20V/3.25A, PPS 3.3-11V/5A.
+    const uint32_t pdos[] = {
+        (100u << 10) | 300u,
+        (180u << 10) | 300u,
+        (400u << 10) | 325u,
+        (0xcu << 28) | (110u << 17) | (33u << 8) | 100u,
+    };
+    UsbHvcEntry menu[kMaxHvcEntries]{};
+    uint32_t idx = 99;
+    const unsigned n = decodeUsbHvcMenu(pdos, 4, menu, 3, &idx);
+    assert(n == 4 && idx == 2);
+    assert(menu[0].maxMv == 5000 && menu[0].maxMa == 3000);
+    assert(menu[1].maxMv == 9000 && menu[1].maxMa == 3000);
+    assert(menu[2].maxMv == 20000 && menu[2].maxMa == 3250);
+    assert(menu[3].maxMv == 11000 && menu[3].maxMa == 5000);
+    // Skipped Battery Supply PDO (01b) before selected Fixed 9V (object 3) must yield compressed index 1.
+    const uint32_t withBattery[] = {
+        (100u << 10) | 300u,
+        (1u << 30) | (180u << 20) | (100u << 10) | 100u,
+        (180u << 10) | 300u,
+        (300u << 10) | 300u,
+    };
+    assert(decodeUsbHvcMenu(withBattery, 4, menu, 3, &idx) == 3 && idx == 1);
+    assert(menu[1].maxMv == 9000 && menu[1].maxMa == 3000);
+    assert(decodeUsbHvcMenu(withBattery, 4, menu, 2, &idx) == 3 && idx == 0);
+    assert(decodeUsbHvcMenu(nullptr, 4, menu, 1, &idx) == 0 && idx == 0);
+    puts("USB HVC PDO menu PASS");
+}
+
 int main() {
     onBattery();
     weakSource();
     plugAtCritical();
     firmwareTimeRemaining();
+    usbHvcMenu();
     return 0;
 }
