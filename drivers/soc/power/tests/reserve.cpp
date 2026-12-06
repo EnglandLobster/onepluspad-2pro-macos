@@ -83,9 +83,24 @@ static void plugAtCritical() {
     puts("plugged at 1 %: a charger clears critical, a weak source keeps it after 30 s");
 }
 
+static void firmwareTimeRemaining() {
+    assert(firmwareMinutes(false, 21600) == 65535);
+    assert(firmwareMinutes(true, -1) == 65535);
+    assert(firmwareMinutes(true, 0) == 65535);
+    assert(firmwareMinutes(true, 1) == 1);
+    assert(firmwareMinutes(true, 29) == 1);
+    assert(firmwareMinutes(true, 30) == 1);
+    assert(firmwareMinutes(true, 90) == 2);
+    assert(firmwareMinutes(true, 21600) == 360);
+    assert(firmwareMinutes(true, 65534 * 60) == 65534);
+    assert(firmwareMinutes(true, 0x7fffffff) == 65534);
+    puts("firmware time remaining conversion PASS");
+}
+
 int main() {
     onBattery();
     weakSource();
     plugAtCritical();
+    firmwareTimeRemaining();
     return 0;
 }
