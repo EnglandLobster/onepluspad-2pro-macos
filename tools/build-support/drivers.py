@@ -207,6 +207,7 @@ def graphics():
                      'hang-containment',
                      'gmu-cold-recovery',
                      'rscc-dump',
+                     'sleep-drop-display-floor',
                      ):
             run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', stage,
                 '-i', PROJECT / 'drivers/soc/gpu' / (name + '.patch'))
@@ -266,12 +267,13 @@ def backlight():
             'flip-no-black-flash.patch',
             'display-hold.patch',
             'dpu/sleep-scanout-status.patch',
+            'dpu-sleep-scanout.patch',
         ):
             run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', stage,
                 '-i', DRIVERS / 'soc/display' / name)
         dpu = stage / 'package/PianoDpu'
         compile_driver('PianoDpu', [dpu / n for n in ('PianoDpu.cpp', 'DpuFlip.cpp', 'DpuSlices.cpp')],
-                       [INCLUDE], ['PIANO_DPU_IOSURFACE_CACHE_MODE=1'], descriptor=adapter / 'PianoDpu.json')
+                       [INCLUDE, adapter], ['PIANO_DPU_IOSURFACE_CACHE_MODE=1'], descriptor=adapter / 'PianoDpu.json')
         compile_driver('NativeGopDisplay', [stage / 'package/NativeGopDisplay/NativeGopDisplay.cpp'],
                        [INCLUDE], ['NATIVE_GOP_IOMFB_ABI=2'])
 

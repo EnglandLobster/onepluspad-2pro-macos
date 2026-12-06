@@ -33,7 +33,8 @@ for p in \
   frame-trace.patch \
   flip-no-black-flash.patch \
   display-hold.patch \
-  dpu/sleep-scanout-status.patch
+  dpu/sleep-scanout-status.patch \
+  dpu-sleep-scanout.patch
 do
   if [ -f "drivers/soc/display/$p" ]; then
     patch -s --batch --forward --fuzz=0 -p1 -d "$OUT/src" -i "$PWD/drivers/soc/display/$p"
@@ -129,6 +130,12 @@ done
 $CXX_BIN -std=c++20 -O1 $FLAGS -I"$OUT/host-contract" -I"$OUT" -I"$OUT/src/package/include" -I"$OUT/src/package/PianoDpu" \
   drivers/soc/display/tests/display-scanout.cpp -o "$OUT/display-scanout"
 "$OUT/display-scanout"
+
+if [ -f "drivers/soc/display/tests/sleep-scanout.cpp" ]; then
+  $CXX_BIN -std=c++20 -O1 $FLAGS -Idrivers/soc/display/dpu \
+    drivers/soc/display/tests/sleep-scanout.cpp -o "$OUT/sleep-scanout"
+  "$OUT/sleep-scanout"
+fi
 
 if [ -f "drivers/soc/display/tests/scale-policy.cpp" ]; then
   $CXX_BIN -std=c++20 -O1 $FLAGS -I"$OUT/src/package/NativeGopDisplay" \
