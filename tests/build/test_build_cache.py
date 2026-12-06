@@ -564,7 +564,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
             p.write_text(orig)
         self.assertEqual(build_mod['storage_version'](), st0)
 
-    def test_bm3_firmware_and_mailbox_keys_track_inputs(self):
+    def test_boot_manager_firmware_and_mailbox_keys_track_inputs(self):
         repo = cloned_repo(self.root, ['boards', 'boot', 'drivers', 'firmware', 'image', 'pins', 'tools'])
         build_mod = runpy.run_path(str(repo / 'tools/build'))
         util_mod = runpy.run_path(str(repo / 'tools/build-support/utilities.py'))

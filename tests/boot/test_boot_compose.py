@@ -174,7 +174,7 @@ class Compose(unittest.TestCase):
             board_path=self.board, gop_path=self.gop,
         )
         self.assertFalse(ok)
-        self.assertIn('does not carry BM3 Stage 0', reason)
+        self.assertIn('does not carry the unified Stage 0 boot image', reason)
 
         ram_v2 = self.root / 'ram.img'
         H['seal_boot_image'](H['write_v2_boot'](arm64_image(b'ram'), b'rd', dtb, b'rdinit=/init', 0,
@@ -217,7 +217,7 @@ class Compose(unittest.TestCase):
             bytes(corrupt), stage0_path=self.stage0, uefi_path=uefi_path, board_path=self.board, gop_path=self.gop,
         )
         self.assertFalse(ok)
-        self.assertIn('not a valid BM3 Stage 0 image', reason)
+        self.assertIn('not a valid Stage 0 boot image', reason)
 
     def test_splash_reservation(self):
         """The bootloader finds /reserved-memory/splash_region; the range is reserved once."""

@@ -249,7 +249,7 @@ class Installer:
         return backup
 
     def validate_bundle(self):
-        need(self.manifest and self.manifest.get('format') == 2, 'Expected BM3 installer bundle format 2')
+        need(self.manifest and self.manifest.get('format') == 2, 'Expected installer bundle format 2')
         need(self.manifest.get('layout') in LAYOUTS, 'Bundle layout is missing or unsupported')
         need(self.manifest['data_bytes'] > 0, 'Invalid logical Data size')
         need(logical_size(self.file('root')) == self.manifest['root_bytes'], 'Root logical size differs')

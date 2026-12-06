@@ -113,7 +113,7 @@ python3 tools/install --serial DEVICE_SERIAL --bundle /path/to/build/bundle-maco
 
 安装器按已装的 `VERSION` 判断能不能升级，不能就拒绝，什么都不写：
 
-- `boot_a` 须带有与本安装包一致的 Stage 0 与板级 UEFI；旧版非 BM3 安装或 `stage0` / `uefi-esp` 已变化时拒绝升级并提示重装。
+- `boot_a` 须带有与本安装包一致的 Stage 0 与板级 UEFI；未启用统一启动管理器的旧安装或 `stage0` / `uefi-esp` 已变化时拒绝升级并提示重装。
 - 新安装包的系统卷和 Data 容量要和已装的一样。安装器核对系统卷的代码身份（全部程序的代码签名哈希）、构建输入（Apple 系统映像、系统卷里的文件和组装脚本）和 Data 长度，不要求镜像逐字节相同，所以重新克隆仓库、换目录重建之后照样能升级。换系统卷或者改 Data 容量要重新安装。
 - ESP 上没有可识别的 `VERSION` 时拒绝，不猜兼容性。
 

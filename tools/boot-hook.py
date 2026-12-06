@@ -333,9 +333,9 @@ def matches_stage0_and_uefi(boot_data, *, stage0_path, uefi_path, board_path=DEF
     try:
         info = inspect_hooked_boot(boot_data)
     except (ValueError, zlib.error) as exc:
-        return False, f'boot_a is not a valid BM3 Stage 0 image: {exc}'
+        return False, f'boot_a is not a valid Stage 0 boot image: {exc}'
     if info is None:
-        return False, 'boot_a does not carry BM3 Stage 0'
+        return False, 'boot_a does not carry the unified Stage 0 boot image'
     board = load_board_config(board_path, gop_path)
     stage0 = read_regular(stage0_path, STAGE0_LIMIT)
     meta_pos = validate_stage0_template(stage0)

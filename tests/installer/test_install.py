@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Offline acceptance: real geometry, complete BM3 transactions across all four layouts, no physical device IO."""
+"""Offline acceptance: real geometry, complete unified boot-manager transactions across all four layouts, no physical device IO."""
 import argparse
 import base64
 import contextlib
@@ -958,7 +958,7 @@ class Acceptance(unittest.TestCase):
         self.assertNotIn('/run/esp/EFI/UniXNU/unixnu.toml', app2.channel.files)
         self.assertNotIn('menu config added', self.log.getvalue())
 
-    def test_update_refuses_non_bm3_or_mismatched_boot_a(self):
+    def test_update_refuses_legacy_or_mismatched_boot_a(self):
         # Stock unhooked Android v4 boot_a, legacy direct v2 boot_a, mismatched stage0 and mismatched UEFI are refused.
         legacy_v2_path = self.root / 'legacy-v2.img'
         HOOK['seal_boot_image'](
@@ -973,7 +973,7 @@ class Acceptance(unittest.TestCase):
                 app.args.work = app.work = self.root / f'refuse-{label}'
                 app.channel.live['boot_a'] = live_boot
                 app.channel.files['/dev/disk/by-partlabel/boot_a'] = live_boot
-                with self.assertRaisesRegex(ValueError, 'does not carry BM3 Stage 0; reinstall'):
+                with self.assertRaisesRegex(ValueError, 'does not carry the unified Stage 0 boot image; reinstall'):
                     self.run_app(app)
                 self.assertFalse(self.writes(app))
 

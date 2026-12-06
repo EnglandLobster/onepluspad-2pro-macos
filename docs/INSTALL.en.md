@@ -113,7 +113,7 @@ The project's own components (graphics plugin, Wi‑Fi and Bluetooth services, c
 
 The installer decides from the installed `VERSION` whether an upgrade applies; if not, it refuses and writes nothing:
 
-- `boot_a` must carry the same Stage 0 binary and board UEFI as this bundle; pre-BM3 installations or a changed `stage0` / `uefi-esp` are refused with a prompt to reinstall.
+- `boot_a` must carry the same Stage 0 binary and board UEFI as this bundle; installations without the unified boot manager or a changed `stage0` / `uefi-esp` are refused with a prompt to reinstall.
 - The new bundle's system volume and Data capacity must match the installed ones. The installer checks the system volume's code identity (the code-signing hashes of all its programs), its build inputs (the Apple system images, the files on the volume and the scripts that assemble it) and the Data length, not the image bytes, so a fresh clone or a rebuild in another directory still upgrades in place. Changing the system volume or the Data capacity needs a new installation.
 - Without a recognizable `VERSION` on the ESP it refuses rather than guess compatibility.
 

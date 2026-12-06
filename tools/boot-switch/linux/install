@@ -4,7 +4,7 @@
 # and the 50-erhai-uefi kernel staging hook.
 #
 # Required live installation order (do NOT run before step 1):
-#   1. Write the BM3 Stage 0 image to boot_a (removing any legacy erhai.boot=mainline
+#   1. Write the Stage 0 image to boot_a (removing any legacy erhai.boot=mainline
 #      coexistence image so subsequent apt kernel upgrades never rewrite boot_a).
 #   2. Run `install [--ext4-dxe Ext4Dxe.efi]` on Ubuntu to stage Ext4Dxe.efi onto
 #      macos_esp (if not already placed by the installer bundle), install boot-switch
@@ -60,7 +60,7 @@ fi
 if [ -z "$root" ] && command -v erhai-switch >/dev/null 2>&1; then
   case "$(erhai-switch status 2>/dev/null || true)" in
     *'erhai marker in boot: yes'*)
-      echo 'install: boot_a still holds a legacy erhai.boot=mainline image; write the BM3 boot_a image first' >&2
+      echo 'install: boot_a still holds a legacy erhai.boot=mainline image; write the Stage 0 boot_a image first' >&2
       exit 1 ;;
   esac
 fi
