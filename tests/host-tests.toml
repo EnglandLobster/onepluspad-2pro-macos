@@ -366,6 +366,11 @@ paths = ["tests/tools/test_apple_sdk.py", "tools/apple-sdk"]
 run = "python3 tests/tools/test_apple_sdk.py"
 
 [[test]]
+name = "pr-check"
+paths = ["tests/tools/test_pr_check.py", "tools/pr-check"]
+run = "python3 tests/tools/test_pr_check.py"
+
+[[test]]
 name = "build-cache"
 paths = ["tests/build/", "tools/build", "tools/build-support/", "tools/boot-build-kc.py", "tools/boot-switch/", "tools/installer-pack", "tools/installer/sparse.py", "tools/project_identity.py", "boards/erhai/board.toml", "boot/stage0/handoff.h", "image/org.erhai.boot-healthy.plist"]
 run = "python3 tests/build/test_build_cache.py"

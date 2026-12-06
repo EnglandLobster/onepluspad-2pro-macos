@@ -4,9 +4,8 @@
 
 For every X.md with an X.en.md, both must have the same heading levels, link targets, images and table row
 counts. Every relative link and image in every Markdown file must exist inside the repository, and every
-anchor must match a heading of the target file (GitHub's slug rules). CONTRIBUTING.md, CONTRIBUTING.en.md and
-AGENTS.md must number the same count of design principles and prohibitions, and AGENTS.md must give each design
-principle the bold lead CONTRIBUTING.en.md gives it.
+anchor must match a heading of the target file (GitHub's slug rules). CONTRIBUTING.md and CONTRIBUTING.en.md must
+number the same count of questions and hard rules.
 
 Review markers (comments that start with "核对" or "Check:", or hold only an identifier) and image files that
 are still missing are listed as pending; with --release they fail the check as well.
@@ -27,8 +26,8 @@ HTML_ATTR = re.compile(r'<(img|a)\b[^>]*?\b(src|href)\s*=\s*"([^"]*)"', re.I)
 HTML_ID = re.compile(r'<a\b[^>]*?\b(?:id|name)\s*=\s*"([^"]*)"', re.I)
 COMMENT = re.compile(r'<!--(.*?)-->', re.S)
 MARKER = re.compile(r'^\s*(?:核对|Check:)|^\s*/?[A-Za-z]+-?\d+\s*$')
-RULES = {'CONTRIBUTING.en.md': ('Design principles', 'Prohibited'), 'AGENTS.md': ('Design principles', 'Prohibited'),
-         'CONTRIBUTING.md': ('设计原则', '禁止事项')}
+RULES = {'CONTRIBUTING.en.md': ('Four questions', 'Hard rules'),
+         'CONTRIBUTING.md': ('四个问题', '硬性规则')}
 TABLE_RULE = re.compile(r'^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$')
 
 
@@ -127,20 +126,15 @@ def numbered(path, title):
 
 
 def rule_errors():
-    """The rule lists that CONTRIBUTING.md, CONTRIBUTING.en.md and AGENTS.md each restate must agree."""
+    """CONTRIBUTING.md and CONTRIBUTING.en.md must agree on the counts of numbered questions and hard rules."""
     found = {name: [numbered(ROOT / name, title) for title in titles] for name, titles in RULES.items()}
     if any(None in lists for lists in found.values()):
         return []
     errors = []
-    for index, kind in enumerate(('design principles', 'prohibitions')):
+    for index, kind in enumerate(('questions', 'hard rules')):
         counts = {name: len(lists[index]) for name, lists in found.items()}
         if len(set(counts.values())) > 1:
             errors.append(f'numbered {kind} differ: ' + ', '.join(f'{n} has {c}' for n, c in counts.items()))
-    leads = [[re.match(r'\d+\.\s+(\*\*.*?\*\*)?', item)[1] for item in found[name][0]]
-             for name in ('CONTRIBUTING.en.md', 'AGENTS.md')]
-    for number, (ours, theirs) in enumerate(zip(*leads), 1):
-        if ours != theirs:
-            errors.append(f'CONTRIBUTING.en.md / AGENTS.md: design principle {number} leads differ: {ours} vs {theirs}')
     return errors
 
 

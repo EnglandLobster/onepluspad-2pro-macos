@@ -4,6 +4,7 @@
 
   tools/pr-check [--base REF] [--pr-body FILE] [--no-tests]
   tools/pr-check --review [--base REF] [--pr-body FILE]
+  tools/pr-check --plan FILE [--base REF]
 
 The first form checks the commits in merge-base(BASE, HEAD)..HEAD (BASE: upstream/main if it exists, else
 origin/main). A "FAIL <gate> <where>: <what is wrong>; <what to do>" line is a rule broken in a way that always has
@@ -16,6 +17,9 @@ The second form prints the prompt of the adversarial self-review: the rules of C
 .github/review-prompt.md, the pull request description, the CHECK lines, the commits and the diff. Give its whole
 output to a model in a new session with no other context, and address every objection before you open the pull
 request. The rule files are read from BASE, so a branch cannot change the rules it is checked against.
+
+The third form checks that a pre-code plan file answers all four questions of CONTRIBUTING.en.md and prints a prompt
+to challenge the plan in a fresh session before writing code.
 """
 import argparse
 from collections import defaultdict
@@ -29,11 +33,13 @@ import sys
 import tempfile
 import tomllib
 
-GATES = ('merge', 'message', 'hygiene', 'dead', 'template', 'tests', 'source', 'history', 'pins', 'board', 'size')
+GATES = ('merge', 'message', 'hygiene', 'dead', 'template', 'tests', 'source', 'history', 'pins', 'board', 'size', 'plan')
 LEVELS = ('FAIL', 'NOTE', 'CHECK')
 CODE = {'.c', '.cc', '.cpp', '.h', '.hpp', '.m', '.mm', '.py', '.sh', '.S', '.swift'}
 HASH_COMMENT = {'.py', '.sh'}
-REVIEW_SECTIONS = ('What the maintainer expects', 'Design principles', 'Prohibited')
+REVIEW_SECTIONS = ('Goal and references', 'Four questions', 'Hard rules')
+LEGACY_REVIEW_SECTIONS = ('What the maintainer expects', 'Design principles', 'Prohibited')
+PLAN_SECTIONS = ('Goal and references', 'Four questions', 'Workflow', 'Hard rules')
 TEST_DIRS = {'tests', 'Test', 'test'}
 
 SUBJECT = re.compile(r'[a-z][a-z0-9_.+-]*(?:(?:/|, )[a-z][a-z0-9_.+-]*)*: \S')
@@ -60,6 +66,34 @@ ASSERTION = re.compile(r'assert|EXPECT|REQUIRE|CHECK[(]')
 LONG_HEX = re.compile(r'\b0[xX][0-9a-fA-F]{5,}\b')
 URL = re.compile(r'https?://[^\s"\'<>()\[\]{}`\\]+')
 COMMENT_BLOCK = re.compile(r'<!--.*?-->', re.S)
+DESIGN_ISSUE_LINE = re.compile(r'^(?:设计\s*issue\s*/\s*Design issue|设计\s*issue|Design issue)\s*[:：][ \t]*(.*)$',
+                               re.M | re.I)
+BARE_NA = re.compile(r'^(?:n/?a|none|no|无|不适用|-+)\.?$', re.I)
+PLAN_NUMBER = re.compile(r'^(?:(?:Q|问)\s*)?([1-4])(?:[.)、．\s]|$)', re.I)
+PLAN_QUESTIONS = (
+    (1, 'Q1 (gap & value)', re.compile(r'差异是什么|值不值得|\bgap\b', re.I)),
+    (2, 'Q2 (origin & layer)', re.compile(r'从哪里开始|起点|根因|\borigin\b|\bbegin\b|\broot cause\b', re.I)),
+    (3, 'Q3 (least mechanism)', re.compile(r'最少要多少|最少机制|\bleast\b|\bminimal\b', re.I)),
+    (4, 'Q4 (verification)', re.compile(r'怎么知道成了|验收|验证|\bhow do we know\b|\bverif|\bvalidat', re.I)),
+)
+PLAN_PROMPT = """You are this project's maintainer reviewing a pre-code plan. Challenge every assumption before any code is
+written. No praise, no summary, no optional polish; name what is missing or wrong.
+
+Default remedies are evidence or deletion. Before suggesting any recovery, retry, fallback, timer or guard, state how
+the failure it addresses actually occurs in the real system.
+
+1. Gap and value (Q1). Is a real user loss shown with concrete evidence, and will the result work end-to-end?
+2. Origin and layer (Q2). Does the plan change the first point where our system diverges from the reference (real Mac
+   or hardware spec / Linux driver), or translate, emulate or work around above it? Are other symptoms from the same
+   cause covered?
+3. Least mechanism (Q3). Can an existing OS, tool or repository mechanism be reused instead? What planned flags,
+   modes, delays, retries, margins or wrappers can be deleted?
+4. Evidence and scope (Q4). Is the validation matched to how the problem arises? If any question is uncertain, the
+   change exceeds ~300 non-test lines or >2 modules, or it relaxes a security/containment boundary, stop and require a
+   design issue first.
+
+End with one verdict line, PROCEED, REVISE or OPEN DESIGN ISSUE, then the objections most important first.
+"""
 
 ROOT = Path(subprocess.run(['git', 'rev-parse', '--show-toplevel'], capture_output=True, text=True).stdout.strip()
             or Path(__file__).resolve().parents[1])
@@ -346,6 +380,13 @@ def check_hygiene(base, head, files_added):
             report('FAIL', 'hygiene', where, f'{what}; fix the Markdown until tools/check-docs.py passes')
 
 
+def design_issue_value(text):
+    """Value on the design-issue line after stripping HTML comments, or None if the line is absent."""
+    cleaned = COMMENT_BLOCK.sub('', text.replace('\r\n', '\n'))
+    match = DESIGN_ISSUE_LINE.search(cleaned)
+    return ' '.join(match[1].split()) if match else None
+
+
 def check_template(base, body_path):
     template = rule_file(base, '.github/pull_request_template.md')
     if template is None:
@@ -355,6 +396,15 @@ def check_template(base, body_path):
     placeholder = {sections[i].strip(): ' '.join(COMMENT_BLOCK.sub('', sections[i + 1]).split())
                    for i in range(1, len(sections) - 1, 2)}
     body = Path(body_path).read_text(encoding='utf-8', errors='replace').replace('\r\n', '\n')
+    if DESIGN_ISSUE_LINE.search(template):
+        val = design_issue_value(body)
+        empty = design_issue_value(template)
+        if val is None:
+            report('FAIL', 'template', '设计 issue / Design issue', 'line missing from the pull request description; '
+                   'copy the line from .github/pull_request_template.md and fill in a link or why it is not needed')
+        elif not val or val == empty:
+            report('FAIL', 'template', '设计 issue / Design issue', 'line is empty; give the design issue link or '
+                   'explain why a design issue is not needed')
     parts = re.split(r'^(#{1,2} .*?)[ \t]*$', body, flags=re.M)
     given = {parts[i].strip(): ' '.join(COMMENT_BLOCK.sub('', parts[i + 1]).split()) for i in range(1, len(parts) - 1, 2)}
     for heading, empty in placeholder.items():
@@ -447,12 +497,22 @@ def check(base, head, merge_base, body_path, tests):
     check_hygiene(merge_base, head, [(f.new, f.binary) for f in whole if f.status == 'A'])
     if body_path:
         check_template(base, body_path)
+    design_val = design_issue_value(Path(body_path).read_text(encoding='utf-8', errors='replace')) if body_path else None
+    has_design = bool(design_val) and not BARE_NA.fullmatch(design_val)
+    oversized = []
     total = sum(1 for f in whole if not is_test(f.new) for k, _, _, _ in f.lines if k != ' ')
     if total > 300:
-        report('CHECK', 'size', f'{merge_base[:7]}..{head[:7]}', f'{total} changed non-test lines')
+        oversized.append(f'{total} changed non-test lines')
     modules = sorted({'/'.join(f.new.split('/')[:-1][:2]) for f in whole if '/' in f.new and not is_test(f.new)})
     if len(modules) > 2:
-        report('CHECK', 'size', f'{merge_base[:7]}..{head[:7]}', f'changes {len(modules)} modules ({", ".join(modules)})')
+        oversized.append(f'changes {len(modules)} modules ({", ".join(modules)})')
+    for reason in oversized:
+        if body_path and not has_design:
+            report('FAIL', 'size', f'{merge_base[:7]}..{head[:7]}',
+                   f'{reason} without a design issue link or reason in the pull request description; '
+                   'open a design issue first or explain why none is needed on the "设计 issue / Design issue:" line')
+        else:
+            report('CHECK', 'size', f'{merge_base[:7]}..{head[:7]}', reason)
     if tests:
         check_tests(info, diffs)
     return len(commits) + len(merges)
@@ -463,18 +523,64 @@ def lines(level=None):
             if level in (None, lv)]
 
 
-def review(base, head, merge_base, body_path):
-    rules = rule_file(base, 'CONTRIBUTING.en.md') or sys.exit('pr-check: CONTRIBUTING.en.md not found')
-    prompt = rule_file(base, '.github/review-prompt.md') or sys.exit('pr-check: .github/review-prompt.md not found')
+def rule_sections(rules, primary, fallback=None):
     parts = re.split(r'^(## .*?)[ \t]*$', rules, flags=re.M)
     sections = {parts[i][3:].strip(): parts[i] + parts[i + 1] for i in range(1, len(parts) - 1, 2)}
-    text = re.search(r'^```text\n(.*?)^```', prompt, re.S | re.M) or sys.exit('pr-check: no ```text block in '
-                                                                            '.github/review-prompt.md')
+    titles = fallback if (fallback and not all(t in sections for t in primary)
+                          and all(t in sections for t in fallback)) else primary
     out = []
-    for title in REVIEW_SECTIONS:
+    for title in titles:
         if title not in sections:
             sys.exit(f'pr-check: CONTRIBUTING.en.md has no "## {title}" section')
         out.append(re.split(r'^# ', sections[title], flags=re.M)[0].rstrip() + '\n')
+    return out
+
+
+def check_plan(plan_path, base=None):
+    path = Path(plan_path)
+    if not path.is_file():
+        sys.exit(f'pr-check: plan file not found: {plan_path}')
+    raw = path.read_text(encoding='utf-8', errors='replace').replace('\r\n', '\n')
+    parts = re.split(r'^(#{1,3} .*?)[ \t]*$', raw, flags=re.M)
+    answered = {}
+    for i in range(1, len(parts) - 1, 2):
+        title = re.sub(r'^#{1,3}\s+', '', parts[i]).strip()
+        content = ' '.join(COMMENT_BLOCK.sub('', parts[i + 1]).split())
+        match = PLAN_NUMBER.match(title)
+        qnum = int(match[1]) if match else next((n for n, _, pat in PLAN_QUESTIONS if pat.search(title)), None)
+        if qnum is not None:
+            answered[qnum] = f'{answered[qnum]} {content}'.strip() if qnum in answered else content
+    for qnum, label, _ in PLAN_QUESTIONS:
+        if qnum not in answered:
+            report('FAIL', 'plan', label, f'section missing from {plan_path}; answer all four questions from '
+                   'CONTRIBUTING.en.md')
+        elif not answered[qnum] or BARE_NA.fullmatch(answered[qnum]):
+            report('FAIL', 'plan', label, f'section is empty in {plan_path}; write a concrete answer before reviewing '
+                   'the plan')
+    failed = lines('FAIL')
+    if failed:
+        for line in failed:
+            print(line)
+        print(f'pr-check: {len(failed)} FAIL in plan {plan_path}; answer all four questions and run '
+              'tools/pr-check --plan again')
+        sys.exit(1)
+    rules = rule_file(base, 'CONTRIBUTING.en.md') if base else next(
+        (p.read_text(encoding='utf-8') for p in (ROOT / 'CONTRIBUTING.en.md',
+         Path(__file__).resolve().parents[1] / 'CONTRIBUTING.en.md') if p.is_file()), None)
+    if not rules:
+        sys.exit('pr-check: CONTRIBUTING.en.md not found')
+    out = rule_sections(rules, PLAN_SECTIONS, LEGACY_REVIEW_SECTIONS)
+    out.append(PLAN_PROMPT.rstrip() + '\n')
+    out.append('## Plan\n\n' + raw.strip() + '\n')
+    sys.stdout.write('\n'.join(out))
+
+
+def review(base, head, merge_base, body_path):
+    rules = rule_file(base, 'CONTRIBUTING.en.md') or sys.exit('pr-check: CONTRIBUTING.en.md not found')
+    prompt = rule_file(base, '.github/review-prompt.md') or sys.exit('pr-check: .github/review-prompt.md not found')
+    text = re.search(r'^```text\n(.*?)^```', prompt, re.S | re.M) or sys.exit('pr-check: no ```text block in '
+                                                                            '.github/review-prompt.md')
+    out = rule_sections(rules, REVIEW_SECTIONS, LEGACY_REVIEW_SECTIONS)
     out.append(text[1].rstrip() + '\n')
     body = Path(body_path).read_text(encoding='utf-8', errors='replace').strip() if body_path else '(not given)'
     out.append('## Pull request description\n\n' + body + '\n')
@@ -492,7 +598,10 @@ def main():
     parser.add_argument('--pr-body', help='file with the pull request description')
     parser.add_argument('--no-tests', action='store_true', help='skip the host tests')
     parser.add_argument('--review', action='store_true', help='print the self-review prompt instead of checking')
+    parser.add_argument('--plan', help='check a four-question plan file and print a plan-review prompt')
     args = parser.parse_args()
+    if args.plan:
+        return check_plan(args.plan, args.base)
     base = args.base or next((r for r in ('upstream/main', 'origin/main')
                               if git('rev-parse', '--verify', '-q', r + '^{commit}', check=False)), None)
     if base is None:
