@@ -6,12 +6,20 @@
 //   - mailbox-size (u64, optional, default 4096)
 //
 // Actions via IORegistryEntrySetCFProperties:
-//   - "request-next" = "macos" | "linux" | "android" | "menu"
-//     (kIOClientPrivilegeAdministrator): writes the Stage 0 one-shot request
-//     at +0x00 (magic written last + read-back verified) and clears +0x80.
+//   - "request-next" = "macos" | "linux" | "android" | "menu" | "none"
+//     (kIOClientPrivilegeAdministrator or "console"): writes the Stage 0
+//     one-shot request at +0x00 (magic written last + read-back verified) and
+//     clears +0x80, or clears +0x00 when given "none".
 //   - "clear-attempts" = true (kIOClientPrivilegeAdministrator or "console"
 //     for the LoginWindow/Aqua LaunchAgent, matching Nt36536.cpp): clears the
 //     +0x80 attempt counters once macOS reaches the login window or desktop.
+//
+// Read-only IORegistry properties:
+//   - "have-android" (boolean): STAGE0_HF_HAVE_ANDROID from the validated
+//     Stage 0 handoff record at +0x40 (accepts both unconsumed magic and the
+//     UEFI-consumed zeroed magic verified against the record's CRC-32).
+//   - "pending-next" (string, present only while a valid +0x00 request exists):
+//     "macos" | "linux" | "android" | "menu".
 
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IODeviceTreeSupport.h>
@@ -39,6 +47,40 @@ unsigned parseTargetName(const char *s)
     return STAGE0_ID_NONE;
 }
 
+const char *targetName(unsigned id)
+{
+    switch (id) {
+    case STAGE0_ID_ANDROID: return "android";
+    case STAGE0_ID_MACOS:   return "macos";
+    case STAGE0_ID_LINUX:   return "linux";
+    case STAGE0_ID_MENU:    return "menu";
+    default:                return nullptr;
+    }
+}
+
+bool readHaveAndroid(const volatile void *mailbox)
+{
+    if (!mailbox) return false;
+    const volatile stage0_u32 *src =
+        reinterpret_cast<const volatile stage0_u32 *>(
+            reinterpret_cast<const volatile stage0_u8 *>(mailbox) + STAGE0_HANDOFF_OFFSET);
+    struct stage0_record rec;
+    stage0_record_zero(&rec);
+    for (unsigned i = 0; i < STAGE0_RECORD_BYTES / 4u; ++i) {
+        reinterpret_cast<stage0_word_a *>(&rec)[i] = src[i];
+    }
+    // ErhaiBootBridge.c consumes the Stage 0 handoff via stage0_handoff_consume(),
+    // which zeroes only the 8-byte magic at +0x40..+0x47 and leaves +0x48..+0x7F
+    // (including the CRC-32 computed over STAGE0_HANDOFF_MAGIC) intact.
+    if (rec.magic == 0ULL) {
+        rec.magic = STAGE0_HANDOFF_MAGIC;
+    } else if (rec.magic != STAGE0_HANDOFF_MAGIC) {
+        return false;
+    }
+    if (!stage0_record_valid(&rec, STAGE0_HANDOFF_MAGIC)) return false;
+    return (rec.flags & STAGE0_HF_HAVE_ANDROID) != 0u;
+}
+
 bool readDtU64(IORegistryEntry *node, const char *name, uint64_t &out)
 {
     auto *data = OSDynamicCast(OSData, node->getProperty(name));
@@ -60,6 +102,8 @@ private:
     IOLock        *fLock;
     IOMemoryMap   *fMap;
     volatile void *fMailbox;
+
+    void publishPendingLocked();
 
 public:
     IOService *probe(IOService *provider, SInt32 *score) override;
@@ -111,8 +155,23 @@ bool ErhaiBootMailbox::start(IOService *provider)
         return false;
     }
     fMailbox = reinterpret_cast<volatile void *>(fMap->getVirtualAddress());
+    setProperty("have-android", readHaveAndroid(fMailbox) ? kOSBooleanTrue : kOSBooleanFalse);
+    IOLockLock(fLock);
+    publishPendingLocked();
+    IOLockUnlock(fLock);
     registerService();
     return true;
+}
+
+void ErhaiBootMailbox::publishPendingLocked()
+{
+    unsigned target = STAGE0_ID_NONE;
+    const char *name = (fMailbox && stage0_request_read(fMailbox, &target)) ? targetName(target) : nullptr;
+    if (name) {
+        setProperty("pending-next", name);
+    } else {
+        removeProperty("pending-next");
+    }
 }
 
 void ErhaiBootMailbox::free()
@@ -134,24 +193,36 @@ IOReturn ErhaiBootMailbox::setProperties(OSObject *properties)
 
     const bool isAdmin =
         IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
+    const bool isConsole =
+        isAdmin || IOUserClient::clientHasPrivilege(current_task(), "console") == kIOReturnSuccess;
 
     if (OSObject *reqObj = dict->getObject("request-next")) {
-        if (!isAdmin) return kIOReturnNotPrivileged;
+        if (!isConsole) return kIOReturnNotPrivileged;
         auto *str = OSDynamicCast(OSString, reqObj);
-        const unsigned target = str ? parseTargetName(str->getCStringNoCopy()) : STAGE0_ID_NONE;
+        const char *name = str ? str->getCStringNoCopy() : nullptr;
+        if (!name) return kIOReturnBadArgument;
+
+        if (strcasecmp(name, "none") == 0) {
+            IOLockLock(fLock);
+            const int cleared = stage0_request_clear(fMailbox);
+            publishPendingLocked();
+            IOLockUnlock(fLock);
+            return cleared ? kIOReturnSuccess : kIOReturnIOError;
+        }
+
+        const unsigned target = parseTargetName(name);
         if (!stage0_id_is_request_target(target)) return kIOReturnBadArgument;
 
         IOLockLock(fLock);
         const int wrote = stage0_request_write(fMailbox, target);
         if (wrote == 0) (void)stage0_guard_clear(fMailbox);
+        publishPendingLocked();
         IOLockUnlock(fLock);
         return wrote == 0 ? kIOReturnSuccess : kIOReturnIOError;
     }
 
     if (OSObject *clearObj = dict->getObject("clear-attempts")) {
-        if (!isAdmin && IOUserClient::clientHasPrivilege(current_task(), "console") != kIOReturnSuccess) {
-            return kIOReturnNotPrivileged;
-        }
+        if (!isConsole) return kIOReturnNotPrivileged;
         auto *b = OSDynamicCast(OSBoolean, clearObj);
         if (!b || !b->isTrue()) return kIOReturnBadArgument;
 
