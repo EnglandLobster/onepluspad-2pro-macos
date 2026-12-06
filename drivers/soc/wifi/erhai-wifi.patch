@@ -236,7 +236,7 @@ diff -ruN a/package/PianoWifi/PianoWifi80211.h b/package/PianoWifi/PianoWifi8021
  
  // Every open logged, whoever asks and whatever it asks for: that is the question wm3 answers.
 diff --git a/package/PianoWifi/PianoWifi.cpp b/package/PianoWifi/PianoWifi.cpp
-index 78df5f4..e10cba4 100644
+index 78df5f4..a6dc2b8 100644
 --- a/package/PianoWifi/PianoWifi.cpp
 +++ b/package/PianoWifi/PianoWifi.cpp
 @@ -74,6 +74,7 @@
@@ -1019,6 +1019,15 @@ index 78df5f4..e10cba4 100644
    const uint32_t terminal = gJoinRequest.result(now);
    IOLockUnlock(gProfileLock);
    if (done) note("PianoWifiAppleJoinV1 terminal generation %u result %u", generation, terminal);
+@@ -3866,7 +3950,7 @@ bool baEvent(uint32_t id, const uint8_t *payload, uint32_t length)
+   if (what == kBaAddbaRequest) {
+     ++gBa.requests;
+     const uint32_t mode = __atomic_load_n(&gRxbaWanted, __ATOMIC_ACQUIRE);
+-    const BaAnswer a = baDecide(r, mode);
++    const BaAnswer a = baDecide(r, mode, gSta.phy.kind == kPhyHe);
+     if (gBa.noted < 8) {
+       ++gBa.noted;
+       note("level 8: the access point asks for a block-ack agreement (request %u of this association): TID %u, window %u, "
 @@ -3921,8 +4005,9 @@ void staReport(void *, uint32_t what, uint32_t a, uint32_t b)
    case kStaRepChosen: {
      const StaChoice &c = gSta.choice;
@@ -5820,3 +5829,89 @@ index 02e1a28..35c4a2f 100644
 +}
  
  }  // namespace pianowifi
+diff --git a/package/PianoWifi/WifiBa.h b/package/PianoWifi/WifiBa.h
+index 3955af8..0ed4f22 100644
+--- a/package/PianoWifi/WifiBa.h
++++ b/package/PianoWifi/WifiBa.h
+@@ -31,7 +31,10 @@ constexpr uint8_t kBaCategory = 3;                  // block ack
+ constexpr uint8_t kBaAddbaRequest = 0, kBaAddbaResponse = 1, kBaDelba = 2;
+ constexpr uint8_t kBaNone = 0xff;                   // baParse: not a block-ack frame of ours
+ constexpr uint16_t kDot11StatusDeclined = 37;       // "the request has been declined"
+-constexpr uint32_t kBaWindowMax = 64;               // HT and VHT's largest buffer (HE's 256 is not spoken)
++constexpr uint32_t kBaWindowHt = 64;                // HT and VHT maximum buffer
++constexpr uint32_t kBaWindowHe = 256;               // HE BA256 window (ath12k hal_rx_reo_qdesc_size)
++static_assert(kReoQueueQosBytes == 512 && kReoQueueExtCount == 3,
++              "BA256 requires base + 3 REO queue ext descriptors (512 bytes)");
+ constexpr uint32_t kBaTids = 8;                     // the QoS user priorities an agreement can name
+ constexpr uint32_t kBaRequestBody = 9, kBaResponseBody = 9, kBaDelbaBody = 6;
+ constexpr uint32_t kBaFrameSlot = 128;              // one response frame per TID in the action frame buffer
+@@ -122,7 +125,7 @@ struct BaAnswer {
+   const char *why = "";
+ };
+ 
+-inline BaAnswer baDecide(const BaRequest &r, uint32_t mode)
++inline BaAnswer baDecide(const BaRequest &r, uint32_t mode, bool he = false)
+ {
+   BaAnswer a;
+   if (mode == kBaModeOff || mode > kBaModeAcceptAmsdu) {
+@@ -145,8 +148,9 @@ inline BaAnswer baDecide(const BaRequest &r, uint32_t mode)
+     a.why = "a delayed block ack";
+     return a;
+   }
++  const uint32_t limit = he ? kBaWindowHe : kBaWindowHt;
+   a.accept = true;
+-  a.window = uint16_t(r.window == 0 || r.window > kBaWindowMax ? kBaWindowMax : r.window);
++  a.window = uint16_t(r.window == 0 || r.window > limit ? limit : r.window);
+   a.amsdu = mode == kBaModeAcceptAmsdu && r.amsdu;
+   return a;
+ }
+diff --git a/package/PianoWifi/tests/ba_host.cpp b/package/PianoWifi/tests/ba_host.cpp
+index 7631e95..f233b71 100644
+--- a/package/PianoWifi/tests/ba_host.cpp
++++ b/package/PianoWifi/tests/ba_host.cpp
+@@ -177,6 +177,45 @@ int main()
+   ReoPool empty;
+   CHECK(!reoPoolTake(empty, 512, &va, &bus, &wrapped));
+ 
++  // ---- HE BA256: 256-frame ADDBA, 512-byte REO descriptor (base + 3 ext), WMI setup
++  BaRequest heReq;
++  heReq.dialog = 9;
++  heReq.tid = 0;
++  heReq.immediate = true;
++  heReq.timeout = 0;
++  heReq.ssn = 0x321;
++  heReq.window = 256;
++  CHECK(baDecide(heReq, kBaModeAccept, false).window == 64);
++  CHECK(baDecide(heReq, kBaModeAccept, true).window == 256);
++  heReq.window = 0;
++  CHECK(baDecide(heReq, kBaModeAccept, true).window == 256);
++  heReq.window = 512;
++  CHECK(baDecide(heReq, kBaModeAccept, true).window == 256);
++  heReq.window = 128;
++  CHECK(baDecide(heReq, kBaModeAccept, true).window == 128);
++
++  heReq.window = 256;
++  const BaAnswer heAns = baDecide(heReq, kBaModeAccept, true);
++  uint8_t heResp[kBaFrameSlot];
++  CHECK(baBuildResponse(heResp, sizeof heResp, kOwn, kAp, 99, heReq, heAns) == 33);
++  const uint32_t heParams = uint32_t(heResp[29] | heResp[30] << 8);
++  CHECK(((heParams >> 6) & 0x3ffu) == 256u);
++
++  alignas(512) static uint8_t q256[kReoQueueQosBytes];
++  reoQueueInit(q256, 0, 256, 0x321);
++  CHECK((wmiGet(q256, 0) >> 8) == kReoQueueMagic0);
++  CHECK((wmiGet(q256, 32) >> 8) == kReoQueueMagic1);
++  CHECK((wmiGet(q256, 64) >> 8) == kReoQueueMagic2);
++  CHECK((wmiGet(q256, 96) >> 8) == kReoQueueMagic3);
++  CHECK(((wmiGet(q256, 2) >> kReoQueueBaWindowShift) & kReoQueueBaWindowMask) == 255u);
++  CHECK(((wmiGet(q256, 3) >> kReoQueueSsnShift) & kReoQueueSsnMask) == 0x321u);
++
++  n = assocBuildReorderQueueSetup(w, cmd, sizeof cmd, 0, kAp, 0, 0x12345800ull, 256);
++  CHECK(n > kWmiCmdHeaderBytes);
++  c = wmiFind(cmd + kWmiCmdHeaderBytes, n - kWmiCmdHeaderBytes, kWmiTagReorderQueueSetupCmd, &size);
++  CHECK(c && size >= kWmiReorderQueueSetupWords * 4);
++  if (c) CHECK(wmiGet(c, 8) == 256u);
++
+   if (failures) return 1;
+   std::printf("ba_host: all checks passed\n");
+   return 0;
