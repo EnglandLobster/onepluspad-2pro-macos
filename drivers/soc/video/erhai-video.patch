@@ -1646,7 +1646,7 @@
      if (!capacity || used >= kSlots || end > arenaLimit())
        return false;
      Buffer &b = buf[used++];
-@@ -71,42 +76,85 @@
+@@ -71,42 +76,81 @@
    }
    bool init()
    {
@@ -1682,25 +1682,21 @@
 -  {
 +
 +    // Determine target DPB/RAW capacities matching Linux iris_vpu_buffer.c:
-+    // - VP9: dpb >= 9 (output_min_count / split mode, no clamping below 9)
-+    // - AV1: dpb = 11, raw = 4 (iris_vpu_dpb_count / output_min_count)
-+    // - AVC/HEVC: dpb fits up to 16 down to max(4, minDpb) within kArenaBytes;
-+    //   linear RAW pool uses Linux output_min_count() = 4 (iris_vpu_buffer.c:2375).
-+    unsigned wantDpb = 16, floorDpb = 4, wantRaw = 4, floorRaw = 4;
-+    if (id == caps::CodecId::Vp9) {
-+      wantDpb = (minDpb >= 9 && minDpb <= 16) ? minDpb : 9u;
-+      floorDpb = 9u;
-+      wantRaw = wantDpb < 4u ? wantDpb : 4u;
-+      floorRaw = 2u;
-+    } else if (id == caps::CodecId::Av1) {
++    // - AV1: fixed 11 DPB (iris_vpu_dpb_count:2585-2586), 4 linear RAW (output_min_count:2379-2382)
++    // - AVC/HEVC/VP9: firmware-driven DPB up to 16 (iris_vpu_dpb_count:2588-2590), floored at
++    //   11 for VP9 (venus/hfi_plat_bufs_v6.c:1166-1167, venus/vdec.c:1515-1516) and max(4, minDpb)
++    //   for AVC/HEVC; linear RAW pool capped at 4 (output_min_count:2375,2379-2382).
++    unsigned wantDpb = 16u, floorDpb = 4u, wantRaw = 4u, floorRaw = 4u;
++    if (id == caps::CodecId::Av1) {
 +      wantDpb = 11u;
 +      floorDpb = 11u;
-+      wantRaw = 4u;
 +      floorRaw = 2u;
 +    } else {
-+      const unsigned need = minDpb ? (minDpb > 16u ? 16u : minDpb) : 4u;
++      const unsigned codecFloor = (id == caps::CodecId::Vp9) ? 11u : 4u;
++      const unsigned need = minDpb ? (minDpb > 16u ? 16u : minDpb) : codecFloor;
 +      wantDpb = 16u;
-+      floorDpb = need < 4u ? 4u : need;
++      floorDpb = need < codecFloor ? codecFloor : need;
++      if (id == caps::CodecId::Vp9) floorRaw = 2u;
 +    }
 +
 +    for (unsigned d = wantDpb; d >= floorDpb; --d) {
@@ -2580,7 +2576,7 @@
    diagnostic::History *history = nullptr; // storage belongs to the native owner, never the kernel stack
    void (*timeoutObserver)(void *, const SelfTest &) = nullptr;
    void *observerContext = nullptr;
-@@ -202,27 +245,32 @@
+@@ -202,27 +245,30 @@
      for(unsigned i=0;i<layout.used;++i){const auto &b=layout.buf[i];s.queued+=b.queued;s.releasing+=b.pendingRelease;s.readonly+=b.readonly;}
      return s;
    }
@@ -2602,9 +2598,7 @@
 -      (!(psc.returned & (1u << 7)) || (expectedProfile == 0 ? psc.profile <= 1 : psc.profile == expectedProfile)) && (!(psc.returned & (1u << 8)) || psc.level == expectedLevel);
 +    if (!layout.general)
 +      return pscGeometry() && psc.depth == 0x00080008 && psc.coded == 1 && psc.n && psc.n <= layout.maxN();
-+    uint32_t required = (1u << 1) | (1u << 3) | (1u << 5);
-+    if (layout.codec == caps::CodecId::Hevc)
-+      required |= (1u << 2);
++    const uint32_t required = (1u << 1) | (1u << 3) | (1u << 5);
 +    return (psc.returned & required) == required && pscGeometry() && psc.n && psc.n <= layout.maxN() &&
 +      psc.depth == ((expectedDepth << 16) | expectedDepth) &&
 +      (!(psc.returned & (1u << 4)) || psc.coded == 1);
@@ -2627,7 +2621,7 @@
      return true;
    }
    void stage(Stage s)
-@@ -234,6 +282,10 @@
+@@ -234,6 +280,10 @@
    int fail(int code, uint32_t type = 0, uint32_t flags = 0, uint32_t port = 0, uint32_t id = 0, uint32_t header = 0)
    {
      ++errorSerial;
@@ -2638,7 +2632,7 @@
      if (!r.error) {
        r.error = code;
        r.failedStage = r.stage;
-@@ -252,8 +304,10 @@
+@@ -252,8 +302,10 @@
    int tx(uint32_t type, uint32_t flags, uint32_t port, uint32_t payload, const uint32_t *data = nullptr, unsigned words = 0,
           bool systemOpen = false)
    {
@@ -2650,7 +2644,7 @@
      hfi::begin(o.tx, systemOpen ? 0 : sessionId, o.ids);
      hfi::add(o.tx, type, flags, payload, data, words, o.ids, port);
      // Keep the reviewed OPB/output-START proof without formatting every command
-@@ -263,7 +317,11 @@
+@@ -263,7 +315,11 @@
                o.tx[13], type, port, flags, payload, words);
      if(streaming&&history)history->commands.add(o.tx,o.tx[0],o.hw.nowUs());
      const int rc = o.send(o.tx[0], "V4-session");
@@ -2663,7 +2657,7 @@
    }
    int property(uint32_t id, uint32_t value, uint32_t port, uint32_t payload = 1)
    {
-@@ -278,12 +336,18 @@
+@@ -278,12 +334,18 @@
    }
    int subscribe(unsigned port, bool properties)
    {
@@ -2686,7 +2680,7 @@
      } else
        for (unsigned i = 0; i < pscCount(); ++i)
          if(pscField(i))v[count++] = pscId(i);
-@@ -291,8 +355,13 @@
+@@ -291,8 +353,13 @@
    }
    int buffer(Buffer &b, bool release = false, uint32_t dataSize = 0)
    {
@@ -2702,7 +2696,7 @@
        return fail(kErrHfi);
      uint32_t v[16] = {b.type, b.index, b.iova(), 0, 0, b.size, 0, dataSize, dataSize ? uint32_t(token) : 0, dataSize ? uint32_t(token >> 32) : 0, release ? 0x201u : 0x200u,
                        0,      0,       0,        0, 0};
-@@ -303,8 +372,9 @@
+@@ -303,8 +370,9 @@
        b.queued = true;
        b.released = false;
      }
@@ -2714,7 +2708,7 @@
      const int rc = tx(Buffers, release ? 3u : 1u, b.port, 5, v, 16);
      if (rc) {
        if (release)
-@@ -366,41 +436,54 @@
+@@ -366,41 +434,59 @@
    {
      if(streaming&&history)history->messages.add(b,bytes,o.hw.nowUs());
      const uint32_t before = errorSerial;
@@ -2763,7 +2757,12 @@
 -      if(streaming){psc.poc=expectedPoc;psc.profile=expectedProfile;psc.level=expectedLevel;}
 +      } else {
 +        psc = streaming ? initialPsc : Psc{};
-+        if(streaming){psc.poc=expectedPoc;psc.profile=expectedProfile;psc.level=expectedLevel;psc.tier=expectedTier;}
++        if (streaming) {
++          psc.poc = expectedPoc; psc.profile = expectedProfile; psc.level = expectedLevel; psc.tier = expectedTier;
++          // prepareInput() sent zero crop for layout.general (iris_vdec.c:271-274, iris_hfi_gen2_command.c:273-274);
++          // omitted HFI_PROP_CROP_OFFSETS in PSC therefore means zero crop (iris_hfi_gen2_response.c:610-615,866-869).
++          if (layout.general) { psc.crop[0] = 0; psc.crop[1] = 0; }
++        }
 +      }
      }
      picture = 0;
@@ -2777,7 +2776,7 @@
          fail(kErrHfi, p[1], p[2], p[4], p[5], b[2]);
      }
      for (unsigned pass = 0; pass < 4; ++pass)
-@@ -408,7 +491,7 @@
+@@ -408,7 +494,7 @@
          const uint32_t *p = b + at / 4;
          const uint32_t type = p[1], flags = p[2], port = p[4];
          if (pass == 0) {
@@ -2786,7 +2785,7 @@
              fail(kErrHfi, type, flags, port, p[5], b[2]);
            continue;
          }
-@@ -420,6 +503,8 @@
+@@ -420,6 +506,8 @@
          if (qualificationTrace()) o.hw.note("V4 RX pass %u stage %u session %08x header %u packet %u type %08x port %u flags %08x bytes %u", pass, r.stage, b[1],
                    b[2], p[5], type, port, flags, p[0]);
          if (pass == 1) {
@@ -2795,7 +2794,7 @@
            if (type == 0x06000001 || type == 0x06000002 || type == 0x06000004) {
              frameError = true;
              fail(kErrHfi, type, flags, port, p[5], b[2]);
-@@ -437,8 +522,12 @@
+@@ -437,8 +525,12 @@
          } else if (pass == 2) {
            if (flags & 2)
              continue;
@@ -2809,7 +2808,7 @@
              continue;
            }
            if (hasPsc && port == 1) {
-@@ -481,6 +570,12 @@
+@@ -481,6 +573,12 @@
                  case 10:
                    psc.tier = p[8];
                    break;
@@ -2822,7 +2821,7 @@
                  }
                }
            }
-@@ -490,16 +585,21 @@
+@@ -490,16 +588,21 @@
            if (r.error && !cleanup)
              continue;
            if (type == Settings) {
@@ -2849,7 +2848,7 @@
              ++r.psc;
              o.hw.note("V4 PSC FIRST_IPSC 1 input-pause 1 returned %08x N %u", psc.returned, psc.n);
              for (unsigned i = 1; i < pscCount(); ++i)
-@@ -509,6 +609,8 @@
+@@ -509,6 +612,8 @@
            } else if (type == Buffers)
              completion(p, b[2]);
            else if (type == Drain) {
@@ -2858,7 +2857,7 @@
              if (!drainSent || port != 1 || !(flags & 1))
                fail(kErrHfi, type, flags, port, p[5], b[2]);
              else {
-@@ -516,7 +618,14 @@
+@@ -516,7 +621,14 @@
                o.hw.note("V4 drain ACK success 1");
              }
            } else if (type == Stop) {
@@ -2874,7 +2873,7 @@
                fail(kErrHfi, type, flags, port, p[5], b[2]);
              else {
                if (port == 2)
-@@ -527,7 +636,7 @@
+@@ -527,7 +639,7 @@
                o.hw.note("V4 STOP port %u success 1", port);
              }
            } else if (type == Close) {
@@ -2883,7 +2882,7 @@
                fail(kErrHfi, type, flags, port, p[5], b[2]);
              else {
                r.closed = true;
-@@ -537,14 +646,15 @@
+@@ -537,14 +649,15 @@
            // OPEN/START/RESUME and subscriptions have no mandatory standalone ACK in the reference protocol.
          }
        }
@@ -2903,7 +2902,7 @@
      Buffer *b = layout.find(v[0], v[1]);
      if (!b || !b->queued || b->port != p[4] || v[2] != b->iova() || v[3] || v[4] || v[5] > b->size || v[6] > b->size ||
          v[7] > b->size - v[6]) {
-@@ -553,7 +663,7 @@
+@@ -553,7 +666,7 @@
      }
  
      if (b->pendingRelease) {
@@ -2912,7 +2911,7 @@
          fail(kErrHfi, Buffers);
          return;
        }
-@@ -566,17 +676,36 @@
+@@ -566,17 +679,36 @@
        return;
      }
      if (v[10] & 1) {
@@ -2952,7 +2951,7 @@
          return;
        }
        if (++r.ebd != 1) {
-@@ -597,6 +726,8 @@
+@@ -597,6 +729,8 @@
      }
      b->queued = false;
      ++r.rawReturns;
@@ -2961,7 +2960,7 @@
      if (v[10] & 0x20000000) {
        fail(kErrHfi, Buffers);
        return;
-@@ -609,26 +740,67 @@
+@@ -609,26 +743,67 @@
        r.last = true;
        o.hw.note("V4 drain LAST raw index %u empty %u", b->index, unsigned(!v[7]));
      }
@@ -3038,7 +3037,7 @@
        return;
      }
      if (cleanup || !rawStarted || v[6] || v[8] != uint32_t(token) || v[9] != uint32_t(token >> 32) || frameError || !(picture & 1) || (picture & 0x40) ||
-@@ -660,6 +832,7 @@
+@@ -660,6 +835,7 @@
        if (read == 1)
          break;
        if (read) {
@@ -3046,7 +3045,7 @@
          fail(kErrHfi);
          rc = kErrHfi;
          break;
-@@ -698,7 +871,8 @@
+@@ -698,7 +874,8 @@
        const int rc = pump();
        if (rc && (!cleanup || failClosedCleanup))
          return rc;
@@ -3056,7 +3055,7 @@
        if (done())
          return 0;
        if (o.hw.nowUs() >= until)
-@@ -713,16 +887,21 @@
+@@ -713,16 +890,21 @@
    }
    int scratch(unsigned set, unsigned n)
    {
@@ -3085,7 +3084,7 @@
      return 0;
    }
    // Format/layout-only control path. No AU, frame credit or output port is
-@@ -739,21 +918,38 @@
+@@ -739,21 +921,38 @@
      openSent = true;
      if (consumed())
        return r.error;
@@ -3131,7 +3130,7 @@
          subscribe(1, false) || subscribe(1, true))
        return r.error;
      stage(Input);
-@@ -779,7 +975,7 @@
+@@ -779,7 +978,7 @@
      for (unsigned i = 0; i < accessUnitBytes; ++i)
        o.dma.arena[input.off + i] = accessUnit[i];
      o.hw.barrier();
@@ -3140,7 +3139,7 @@
      ++r.etb;
      stage(FirstPsc); // RX may arrive immediately after ETB; the next pump sees this phase
      if (buffer(input, false, accessUnitBytes) || wait([this] { return r.psc == 1; }))
-@@ -791,9 +987,10 @@
+@@ -791,9 +990,10 @@
          pair(0x03000104, (rawPixelStride()<<16)|rawScanlines(), (rawPixelStride()<<16)|((rawScanlines()/2+15)&~15u), 2))
        return r.error;
      for (unsigned i = 0; i < layout.scratchCount(); ++i)
@@ -3154,7 +3153,7 @@
        return r.error;
      const uint32_t cause = Settings;
      if (tx(Resume, 3, 1, 1, &cause, 1) || subscribe(2, false))
-@@ -812,15 +1009,14 @@
+@@ -812,15 +1012,14 @@
      rawStarted = true;
      if (tx(Start, 3, 2, 0) || consumed())
        return r.error;
@@ -3175,7 +3174,7 @@
        if (streaming && layout.general) { o.hw.barrier(); if (buffer(b)) return r.error; continue; }
        for (unsigned j = 0; j < layout.rawBytes(); ++j)
          o.dma.arena[b.off + j] = 0xa5;
-@@ -836,47 +1032,71 @@
+@@ -836,47 +1035,71 @@
      }
      if (streaming) {
        accessUnit = nullptr; accessUnitBytes = 0;
@@ -3258,7 +3257,7 @@
      return 0;
    }
    int beginDrain() {
-@@ -899,19 +1119,25 @@
+@@ -899,19 +1122,25 @@
      if(!ledger.drainReady()||!f||f->phase!=stream::Phase::Submitted)return -22;
      return ledger.retire(t)?0:-22;
    }
@@ -3287,7 +3286,7 @@
        stage(StopRaw);
        stopPending = 2;
        int got = tx(Stop, 7, 2, 0);
-@@ -919,9 +1145,10 @@
+@@ -919,9 +1148,10 @@
          got = wait([this] { return r.stopRaw; });
        if (got && !rc)
          rc = got;
@@ -3300,7 +3299,7 @@
        stage(StopInput);
        stopPending = 1;
        int got = tx(Stop, 7, 1, 0);
-@@ -929,9 +1156,10 @@
+@@ -929,9 +1159,10 @@
          got = wait([this] { return r.stopInput; });
        if (got && !rc)
          rc = got;
@@ -3313,7 +3312,7 @@
        stage(Closing);
        closeSent = true;
        int got = tx(Close, 7, 0, 0);
-@@ -939,15 +1167,22 @@
+@@ -939,15 +1170,22 @@
          got = wait([this] { return r.closed; });
        if (got && !rc)
          rc = got;
@@ -3338,7 +3337,7 @@
      unsigned queued = 0, refs = 0, pending = 0;
      for (unsigned i = 0; i < layout.used; ++i) {
        Buffer &b = layout.buf[i];
-@@ -958,7 +1193,7 @@
+@@ -958,7 +1196,7 @@
          o.hw.note("V4 ledger type %u index %u iova %08x queued %u readonly %u pending-release %u %s", b.type, b.index,
                    b.iova(), unsigned(b.queued), unsigned(b.readonly), unsigned(b.pendingRelease),
                    released ? "released-on-close 1" : "retained-until-PAS 1");
@@ -4267,7 +4266,7 @@
    std::vector<uint64_t> words(tableCount * 512), pages(pageCount), uc(vsmmu::kUcPages);
    for (unsigned i = 0; i < pages.size(); ++i)
      pages[i] = kXnuDramBase + 0x100000000ull + uint64_t((i * 149u) % pageCount) * 4096;
-@@ -80,186 +77,193 @@
+@@ -80,186 +77,198 @@
    CHECK(mapped && unmapped >= l.used * 4);
    CHECK(vsmmu::walk(t, kArenaBase - 1) == kXnuDramBase + 0x3000fff);
    CHECK(!vsmmu::walk(t, kArenaBase + l.arenaBytes()));
@@ -4429,21 +4428,26 @@
 +    verifyLayout(l);
 +    verifyArena(l);
 +  }
-+  // 4K HEVC Main10 fits up to N=16 within kIovaLimit.
++  // 4K HEVC Main10 (3840x2176 coded, minDpb=5) fits with N=16 DPB, 4 RAW within kIovaLimit (576.00 MiB).
 +  {
 +    Layout l;
-+    CHECK(l.initCodec(caps::CodecId::Hevc, 3840, 2176, 10));
-+    CHECK(l.codec == caps::CodecId::Hevc && l.dpbCount == 16);
-+    CHECK(l.find(Partial, 0) && l.arenaBytes() <= kArenaBytes);
-+    CHECK(l.rawCount == 4);
++    CHECK(l.initCodec(caps::CodecId::Hevc, 3840, 2176, 10, 5));
++    CHECK(l.codec == caps::CodecId::Hevc && l.dpbCount == 16 && l.rawCount == 4);
++    CHECK(l.inputBytes() == 8388608u && l.persistBytes() == 422144u);
++    CHECK(l.rawBytes() == 25067520u && l.dpbBytes() == 16818176u);
++    CHECK(l.scratchSize(0, 16, 1) == 50135040u && l.scratchSize(1, 16, 1) == 133693952u &&
++          l.scratchSize(2, 16, 1) == 1766144u && l.scratchSize(3, 16, 1) == 5960192u &&
++          l.scratchSize(4, 16, 1) == 16818176u);
++    CHECK(l.bytes == 603963392u && l.arenaBytes() == 603979776u && l.arenaBytes() <= kArenaBytes);
++    CHECK(l.find(Partial, 0));
 +    verifyLayout(l);
 +  }
-+  // VP9 Profile 0 (8-bit) and Profile 2 (10-bit) up to 4K: 9 DPB / 4 RAW, PARTIAL present, no COMV/NON_COMV.
++  // VP9 Profile 0 (8-bit) and Profile 2 (10-bit) up to 4K: 16 DPB / 4 RAW, PARTIAL present, no COMV/NON_COMV.
 +  for (uint32_t depth : {8u, 10u}) {
 +    for (auto dim : {std::pair<uint32_t,uint32_t>{1920,1088}, {3840,2160}}) {
 +      Layout l;
 +      CHECK(l.initCodec(caps::CodecId::Vp9, dim.first, dim.second, depth));
-+      CHECK(l.codec == caps::CodecId::Vp9 && l.dpbCount == 9 && l.rawCount == 4);
++      CHECK(l.codec == caps::CodecId::Vp9 && l.dpbCount == 16 && l.rawCount == 4);
 +      CHECK(l.inputBytes() == 14155776u);
 +      CHECK(l.persistBytes() == 9268992u); // hfi_buffer_persist_vp9d()
 +      CHECK(l.find(Bin, 0) && l.find(Line, 0) && l.find(Partial, 0));
@@ -4908,8 +4912,8 @@
    CHECK(tx.pscSupported());
 -  for(unsigned bit:{1u,2u,3u,5u,7u,8u,10u}) {tx.psc.returned^=1u<<bit;CHECK(!tx.pscSupported());tx.psc.returned^=1u<<bit;}
 -  tx.psc.n=11;CHECK(!tx.pscSupported());tx.psc.n=10;
-+  for(unsigned bit:{1u,2u,3u,5u}) {tx.psc.returned^=1u<<bit;CHECK(!tx.pscSupported());tx.psc.returned^=1u<<bit;}
-+  for(unsigned bit:{7u,8u,10u}) {tx.psc.returned^=1u<<bit;CHECK(tx.pscSupported());tx.psc.returned^=1u<<bit;}
++  for(unsigned bit:{1u,3u,5u}) {tx.psc.returned^=1u<<bit;CHECK(!tx.pscSupported());tx.psc.returned^=1u<<bit;}
++  for(unsigned bit:{2u,7u,8u,10u}) {tx.psc.returned^=1u<<bit;CHECK(tx.pscSupported());tx.psc.returned^=1u<<bit;}
 +  tx.psc.n=layout.maxN()+1;CHECK(!tx.pscSupported());tx.psc.n=layout.maxN();
    tx.psc.depth=0x00080008;CHECK(!tx.pscSupported());tx.psc.depth=0x000a000a;
 -  tx.psc.tier=0;CHECK(!tx.pscSupported());tx.psc.tier=1;
@@ -4922,7 +4926,7 @@
    rejected.streaming=true;rejected.activeWidth=320;rejected.activeHeight=256;
    rejected.r.stage=FirstPsc;rejected.deadline=UINT64_MAX;
    bad.reply({Peer::packet(Settings,0,1,0),Peer::packet(0x03000103,0,1,1,{0x01400100}),
-@@ -575,13 +583,227 @@
+@@ -575,13 +583,264 @@
      Peer::packet(0x03000124,0,1,1,{6}),Peer::packet(0x03000107,0,1,9,{0}),
      Peer::packet(0x03000108,0,1,9,{4}),Peer::packet(kHevcTier,0,1,9,{0})},rejected.sessionId);
    CHECK(rejected.pump()==kErrHfi && rejected.r.psc==0);
@@ -4932,7 +4936,7 @@
  }
 +static void vp9AndAv1SessionTests() {
 +  // 1. VP9: verify HFI codec ID 5, STAGE_2 for iris_res_is_less_than(...,1280,720)==false (even 1280x540),
-+  //    PARTIAL queued, 9 DPB / 4 RAW, NOSHOW FBD drops+requeues RAW keeping caller token, and EBD NO_OUTPUT.
++  //    PARTIAL queued, 16 DPB / 4 RAW, NOSHOW FBD drops+requeues RAW keeping caller token, and EBD NO_OUTPUT.
 +  {
 +    Peer p; p.generalArena = true; p.expectedReleases = 3;
 +    Layout layout; CHECK(layout.initCodec(caps::CodecId::Vp9, 1280, 540, 8));
@@ -4988,6 +4992,43 @@
 +    CHECK(tx.pump() == 0);
 +    CHECK(tx.popOutput(out) && out.token == visTok && out.index == ~0u && out.bytes == 0);
 +    CHECK(tx.ledger.retire(visTok));
++  }
++  // 1b. VP9 4K PSC from run-d49 (codec 3 port 1 returned 000001ae res 0f000870 crop 0/0 depth 00080008 N 11)
++  //     and VP9 1080p PSC with omitted CROP_OFFSETS (returned 000001aa) when coded 1920x1088 -> active 1920x1080.
++  {
++    Peer p; p.generalArena = true;
++    Layout layout; CHECK(layout.initCodec(caps::CodecId::Vp9, 3840, 2160, 8, 9));
++    SelfTest<Peer> tx(p, layout);
++    tx.streaming = true; tx.activeWidth = 3840; tx.activeHeight = 2160; tx.expectedDepth = 8;
++    tx.expectedProfile = 0; tx.expectedLevel = 8; tx.expectedTier = 0; tx.checkGolden = false;
++    tx.r.stage = FirstPsc; tx.deadline = UINT64_MAX;
++    p.reply({Peer::packet(Settings, 0, 1, 0),
++             Peer::packet(0x03000103, 0, 1, 1, {0x0f000870u}),
++             Peer::packet(0x03000105, 0, 1, 13, {0u, 0u}),
++             Peer::packet(0x0300010f, 0, 1, 1, {0x00080008u}),
++             Peer::packet(0x03000124, 0, 1, 1, {11u}),
++             Peer::packet(0x03000107, 0, 1, 9, {0u}),
++             Peer::packet(0x03000108, 0, 1, 9, {8u})}, tx.sessionId);
++    CHECK(tx.pump() == 0 && tx.r.psc == 1);
++    CHECK(tx.psc.returned == 0x000001aeu && tx.psc.n == 11u);
++    CHECK(tx.adoptPscGeometry() && tx.dpbQueueCount() == 11u && tx.rawQueueCount() == 4u);
++
++    Peer p1080; p1080.generalArena = true;
++    Layout l1080; CHECK(l1080.initCodec(caps::CodecId::Vp9, 1920, 1088, 8, 9));
++    SelfTest<Peer> tx1080(p1080, l1080);
++    tx1080.streaming = true; tx1080.activeWidth = 1920; tx1080.activeHeight = 1080; tx1080.expectedDepth = 8;
++    tx1080.expectedProfile = 0; tx1080.expectedLevel = 6; tx1080.expectedTier = 0; tx1080.checkGolden = false;
++    tx1080.initialPsc.crop[0] = 0; tx1080.initialPsc.crop[1] = 8; // stale coded-height padding from prepare
++    tx1080.r.stage = FirstPsc; tx1080.deadline = UINT64_MAX;
++    p1080.reply({Peer::packet(Settings, 0, 1, 0),
++                 Peer::packet(0x03000103, 0, 1, 1, {(1920u << 16) | 1080u}),
++                 Peer::packet(0x0300010f, 0, 1, 1, {0x00080008u}),
++                 Peer::packet(0x03000124, 0, 1, 1, {11u}),
++                 Peer::packet(0x03000107, 0, 1, 9, {0u}),
++                 Peer::packet(0x03000108, 0, 1, 9, {6u})}, tx1080.sessionId);
++    CHECK(tx1080.pump() == 0 && tx1080.r.psc == 1);
++    CHECK(tx1080.psc.returned == 0x000001aau && tx1080.psc.crop[0] == 0u && tx1080.psc.crop[1] == 0u);
++    CHECK(tx1080.adoptPscGeometry() && tx1080.dpbQueueCount() == 11u && tx1080.rawQueueCount() == 4u);
 +  }
 +  // 2. AV1: verify HFI codec ID 7, STAGE_1 for <1280x720, DRAP & OP_POINT props, WORST_* output sub, 11 DPB / 4 RAW, PARTIAL buf,
 +  //    post-PSC COMV uses fw_min_count (psc.n), and AV1 NOSHOW FBD shares the exact VP9 drop/requeue rule.
@@ -7073,7 +7114,7 @@
 +  uint32_t codedWidth = 0, codedHeight = 0;
 +  uint32_t profile = 0, level = 0, bitDepth = 8;
 +  uint32_t color = 0x14000003; // unspecified video-signal, limited range
-+  uint32_t maxDpb = 9;
++  uint32_t maxDpb = 11;
 +
 +  bool valid() const { return rawBytes >= 12 && caps::dimensionsSupported(width, height); }
 +  bool same(const Config &c) const {
@@ -7128,7 +7169,7 @@
 +  c.profile = profile;
 +  c.level = level;
 +  c.bitDepth = bitDepth;
-+  c.maxDpb = 9;
++  c.maxDpb = 11;
 +  const uint32_t primaries = p[7], transfer = p[8], matrix = p[9];
 +  c.color = matrix | (transfer << 8) | (primaries << 16) | (1u << 24) | (5u << 26) | (fullRange ? 0u : (1u << 29));
 +  memcpy(c.raw, p, n);
