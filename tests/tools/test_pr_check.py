@@ -71,7 +71,9 @@ def init_sample_repo(tmp):
     run_git(repo, 'config', 'user.name', 'Test User')
     run_git(repo, 'config', 'user.email', 'test@example.invalid')
     (repo / '.github').mkdir()
+    (repo / 'docs').mkdir()
     shutil.copy2(REPO / 'CONTRIBUTING.en.md', repo / 'CONTRIBUTING.en.md')
+    shutil.copy2(REPO / 'docs/contributing-examples.en.md', repo / 'docs/contributing-examples.en.md')
     shutil.copy2(REPO / '.github/pull_request_template.md', repo / '.github/pull_request_template.md')
     shutil.copy2(REPO / '.github/review-prompt.md', repo / '.github/review-prompt.md')
     (repo / 'pins').mkdir()
@@ -104,7 +106,8 @@ class PrCheckTests(unittest.TestCase):
                 plan.write_text(text, encoding='utf-8')
                 res = self.run_check(REPO, '--plan', str(plan))
                 self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-                self.assertIn('## Four questions', res.stdout)
+                self.assertIn('## Before writing code', res.stdout)
+                self.assertIn('## Examples', res.stdout)
                 self.assertIn('PROCEED, REVISE or OPEN DESIGN ISSUE', res.stdout)
                 self.assertIn('## Plan', res.stdout)
 
@@ -164,10 +167,11 @@ class PrCheckTests(unittest.TestCase):
 
             rev = self.run_check(repo, '--review', '--base', 'main', '--pr-body', str(body))
             self.assertEqual(rev.returncode, 0, rev.stdout + rev.stderr)
-            self.assertIn('## Goal and references', rev.stdout)
-            self.assertIn('## Four questions', rev.stdout)
-            self.assertIn('## Hard rules', rev.stdout)
-            self.assertIn('Default remedies are evidence or deletion.', rev.stdout)
+            self.assertIn('## Purpose and method', rev.stdout)
+            self.assertIn('## Design rules', rev.stdout)
+            self.assertIn('### Hard rules', rev.stdout)
+            self.assertIn('## Examples', rev.stdout)
+            self.assertIn('Fill in every table below', rev.stdout)
 
 
 if __name__ == '__main__':

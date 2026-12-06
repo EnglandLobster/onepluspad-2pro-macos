@@ -5,8 +5,8 @@ For AI agents preparing a change on behalf of a contributor. [CONTRIBUTING.en.md
 
 ## Before writing code
 
-1. Read [CONTRIBUTING.en.md](CONTRIBUTING.en.md) and the relevant layout and subsystem rows in [docs/ARCHITECTURE.en.md](docs/ARCHITECTURE.en.md). Trace the real call path and every consumer of anything you add, change or rename.
-2. Write your answers to the four questions from [CONTRIBUTING.en.md](CONTRIBUTING.en.md) into a short plan file (`## 1. ...` through `## 4. ...`).
+1. Read [CONTRIBUTING.en.md](CONTRIBUTING.en.md), its [examples](docs/contributing-examples.en.md) and the relevant layout and subsystem rows in [docs/ARCHITECTURE.en.md](docs/ARCHITECTURE.en.md). Trace the real call path and every consumer of anything you add, change or rename.
+2. Do the three steps under "Before writing code" in [CONTRIBUTING.en.md](CONTRIBUTING.en.md) (reference, overlap, existing code), then write your answers to the four questions, with those references as file and line, into a short plan file (`## 1. ...` through `## 4. ...`).
 3. Run `tools/pr-check --plan <plan file>` and hand its complete output to a fresh session (no prior context) to challenge the plan before editing any code.
 4. Stop and help the contributor write a [design issue](.github/ISSUE_TEMPLATE/design.yml) instead of writing code whenever:
    - any of the four questions cannot be answered with concrete evidence;
@@ -23,7 +23,7 @@ For AI agents preparing a change on behalf of a contributor. [CONTRIBUTING.en.md
 
 1. Run `tools/pr-check --pr-body <description file>` and fix every FAIL, rewriting commits cleanly until none remain; confirm each commit builds.
 2. Give the whole output of `tools/pr-check --review --pr-body <description file>` to a fresh session; revise until ACCEPT, or record each unaddressed objection with its reason in the pull request description.
-3. Fill out the [pull request template](.github/pull_request_template.md) completely, naming the AI tools and models used to match the `Co-Authored-By:` trailers.
+3. Fill out the [pull request template](.github/pull_request_template.md) completely, pasting the final review tables into its Self-review section and naming the AI tools and models used to match the `Co-Authored-By:` trailers.
 
 ## Never
 

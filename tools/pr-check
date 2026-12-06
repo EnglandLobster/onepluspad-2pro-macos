@@ -37,9 +37,9 @@ GATES = ('merge', 'message', 'hygiene', 'dead', 'template', 'tests', 'source', '
 LEVELS = ('FAIL', 'NOTE', 'CHECK')
 CODE = {'.c', '.cc', '.cpp', '.h', '.hpp', '.m', '.mm', '.py', '.sh', '.S', '.swift'}
 HASH_COMMENT = {'.py', '.sh'}
-REVIEW_SECTIONS = ('Goal and references', 'Four questions', 'Hard rules')
-LEGACY_REVIEW_SECTIONS = ('What the maintainer expects', 'Design principles', 'Prohibited')
-PLAN_SECTIONS = ('Goal and references', 'Four questions', 'Workflow', 'Hard rules')
+REVIEW_SECTIONS = ('Purpose and method', 'Design rules', 'What is not merged', 'Process')
+PLAN_SECTIONS = ('Purpose and method', 'Before writing code', 'Design rules', 'What is not merged')
+EXAMPLES = 'docs/contributing-examples.en.md'
 TEST_DIRS = {'tests', 'Test', 'test'}
 
 SUBJECT = re.compile(r'[a-z][a-z0-9_.+-]*(?:(?:/|, )[a-z][a-z0-9_.+-]*)*: \S')
@@ -523,17 +523,25 @@ def lines(level=None):
             if level in (None, lv)]
 
 
-def rule_sections(rules, primary, fallback=None):
+def rule_sections(rules, titles, examples=None):
     parts = re.split(r'^(## .*?)[ \t]*$', rules, flags=re.M)
     sections = {parts[i][3:].strip(): parts[i] + parts[i + 1] for i in range(1, len(parts) - 1, 2)}
-    titles = fallback if (fallback and not all(t in sections for t in primary)
-                          and all(t in sections for t in fallback)) else primary
     out = []
     for title in titles:
         if title not in sections:
             sys.exit(f'pr-check: CONTRIBUTING.en.md has no "## {title}" section')
         out.append(re.split(r'^# ', sections[title], flags=re.M)[0].rstrip() + '\n')
+    if examples:
+        out.append('## Examples\n\n' + examples.split('\n## ', 1)[-1].split('\n', 1)[-1].strip() + '\n')
     return out
+
+
+def plan_rule_file(base, path):
+    """A rule file from BASE, or for a plan written outside a checkout, the copy beside this script."""
+    if base:
+        return rule_file(base, path)
+    return next((p.read_text(encoding='utf-8') for p in (ROOT / path, Path(__file__).resolve().parents[1] / path)
+                 if p.is_file()), None)
 
 
 def check_plan(plan_path, base=None):
@@ -564,12 +572,8 @@ def check_plan(plan_path, base=None):
         print(f'pr-check: {len(failed)} FAIL in plan {plan_path}; answer all four questions and run '
               'tools/pr-check --plan again')
         sys.exit(1)
-    rules = rule_file(base, 'CONTRIBUTING.en.md') if base else next(
-        (p.read_text(encoding='utf-8') for p in (ROOT / 'CONTRIBUTING.en.md',
-         Path(__file__).resolve().parents[1] / 'CONTRIBUTING.en.md') if p.is_file()), None)
-    if not rules:
-        sys.exit('pr-check: CONTRIBUTING.en.md not found')
-    out = rule_sections(rules, PLAN_SECTIONS, LEGACY_REVIEW_SECTIONS)
+    rules = plan_rule_file(base, 'CONTRIBUTING.en.md') or sys.exit('pr-check: CONTRIBUTING.en.md not found')
+    out = rule_sections(rules, PLAN_SECTIONS, plan_rule_file(base, EXAMPLES))
     out.append(PLAN_PROMPT.rstrip() + '\n')
     out.append('## Plan\n\n' + raw.strip() + '\n')
     sys.stdout.write('\n'.join(out))
@@ -580,7 +584,7 @@ def review(base, head, merge_base, body_path):
     prompt = rule_file(base, '.github/review-prompt.md') or sys.exit('pr-check: .github/review-prompt.md not found')
     text = re.search(r'^```text\n(.*?)^```', prompt, re.S | re.M) or sys.exit('pr-check: no ```text block in '
                                                                             '.github/review-prompt.md')
-    out = rule_sections(rules, REVIEW_SECTIONS, LEGACY_REVIEW_SECTIONS)
+    out = rule_sections(rules, REVIEW_SECTIONS, rule_file(base, EXAMPLES))
     out.append(text[1].rstrip() + '\n')
     body = Path(body_path).read_text(encoding='utf-8', errors='replace').strip() if body_path else '(not given)'
     out.append('## Pull request description\n\n' + body + '\n')

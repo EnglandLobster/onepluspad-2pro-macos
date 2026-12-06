@@ -26,8 +26,9 @@ HTML_ATTR = re.compile(r'<(img|a)\b[^>]*?\b(src|href)\s*=\s*"([^"]*)"', re.I)
 HTML_ID = re.compile(r'<a\b[^>]*?\b(?:id|name)\s*=\s*"([^"]*)"', re.I)
 COMMENT = re.compile(r'<!--(.*?)-->', re.S)
 MARKER = re.compile(r'^\s*(?:核对|Check:)|^\s*/?[A-Za-z]+-?\d+\s*$')
-RULES = {'CONTRIBUTING.en.md': ('Four questions', 'Hard rules'),
-         'CONTRIBUTING.md': ('四个问题', '硬性规则')}
+RULES = {'CONTRIBUTING.en.md': ('Purpose and method', 'Before writing code', 'Design rules',
+                                 'Self-review before opening a pull request', 'Hard rules', 'Sources, data and storage'),
+         'CONTRIBUTING.md': ('目的与方法', '动手之前', '设计规则', '提交前自审', '硬性规则', '来源、数据与存储')}
 TABLE_RULE = re.compile(r'^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$')
 
 
@@ -112,13 +113,15 @@ def normal(doc, target):
 
 
 def numbered(path, title):
-    """The top-level numbered items under "## title", or None when the file has no such heading."""
+    """The top-level numbered items under the "##" or "###" heading title, or None when the file has no such heading."""
     lines = path.read_text(encoding='utf-8').splitlines() if path.is_file() else []
-    if '## ' + title not in lines:
+    start = next((i for i, line in enumerate(lines) if re.fullmatch(r'#{2,3} ' + re.escape(title), line)), None)
+    if start is None:
         return None
+    level = len(lines[start].split(' ', 1)[0])
     items = []
-    for line in lines[lines.index('## ' + title) + 1:]:
-        if re.match(r'#{1,2}\s', line):
+    for line in lines[start + 1:]:
+        if re.match(r'#{1,%d}\s' % level, line):
             break
         if re.match(r'\d+\.\s', line):
             items.append(line)
@@ -126,15 +129,16 @@ def numbered(path, title):
 
 
 def rule_errors():
-    """CONTRIBUTING.md and CONTRIBUTING.en.md must agree on the counts of numbered questions and hard rules."""
+    """CONTRIBUTING.md and CONTRIBUTING.en.md must agree on the number of items in each numbered list of RULES."""
     found = {name: [numbered(ROOT / name, title) for title in titles] for name, titles in RULES.items()}
     if any(None in lists for lists in found.values()):
         return []
     errors = []
-    for index, kind in enumerate(('questions', 'hard rules')):
+    for index, kind in enumerate(RULES['CONTRIBUTING.en.md']):
         counts = {name: len(lists[index]) for name, lists in found.items()}
         if len(set(counts.values())) > 1:
-            errors.append(f'numbered {kind} differ: ' + ', '.join(f'{n} has {c}' for n, c in counts.items()))
+            errors.append(f'numbered items under "{kind}" differ: '
+                          + ', '.join(f'{n} has {c}' for n, c in counts.items()))
     return errors
 
 

@@ -13,7 +13,7 @@ Fill in every section (CONTRIBUTING.en.md); write "N/A" with a reason where a se
 
 ## 自审 / Self-review
 
-<!-- 硬性检查的结果；新会话自审用的模型与结论；未采纳的意见及理由（若相对上一版新增了机制，注明原因） / Result of hard checks; reviewing model and verdict in a fresh session; objections not taken with reasons (if a revision adds a mechanism, state why) -->
+<!-- 硬性检查的结果；新会话自审用的模型、最终的 T1–T6 表与结论；未采纳的意见及理由（若相对上一版新增了机制，注明原因） / Result of hard checks; reviewing model, final T1–T6 tables and verdict from a fresh session; objections not taken with reasons (if a revision adds a mechanism, state why) -->
 
 ## 验证 / Validation
 
