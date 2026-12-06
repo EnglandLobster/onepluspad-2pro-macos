@@ -74,40 +74,59 @@ def sync(tree, reference=None):
     print(f'{tree}: {commit[:12]} + {len(names)} patches')
 
 
+def matches_patch(tree, sha, patch_path, index_file):
+    # Some upstream patches omit diff/index headers. Compare their
+    # resulting trees, rather than a formatting-dependent patch ID.
+    index_file.unlink(missing_ok=True)
+    env = dict(os.environ, GIT_INDEX_FILE=str(index_file))
+    command = ['git', '-C', str(tree)]
+    subprocess.run(command + ['read-tree', sha + '^'], env=env, check=True)
+    applied = subprocess.run(
+        command + ['apply', '--cached', '--whitespace=nowarn', str(patch_path)],
+        env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    if applied.returncode != 0:
+        return False
+    result = subprocess.check_output(command + ['write-tree'], env=env, text=True).strip()
+    return result == git(tree, 'rev-parse', sha + '^{tree}', capture=True)
+
+
 def export(tree):
     _, commit, patches = pin()
     if git(tree, 'status', '--porcelain', capture=True):
         sys.exit(f'{tree}: uncommitted changes; commit them first')
     old = series(patches)
+    imports = [name for name in old if imported(name)]
+    next_import = 0
     hashes = git(tree, 'rev-list', '--reverse', f'{commit}..HEAD', capture=True).split()
     names = []
-    for index, sha in enumerate(hashes):
-        text = git(tree, 'format-patch', '-1', '--stdout', '--no-signature',
-                   '--zero-commit', '--no-stat', sha, capture=True, strip=False)
-        if index < len(old) and imported(old[index]):
-            expected = patches / old[index]
-            # Some upstream patches omit diff/index headers. Compare their
-            # resulting trees, rather than a formatting-dependent patch ID.
-            with tempfile.TemporaryDirectory() as temporary:
-                env = dict(os.environ, GIT_INDEX_FILE=str(Path(temporary) / 'index'))
-                command = ['git', '-C', str(tree)]
-                subprocess.run(command + ['read-tree', sha + '^'], env=env, check=True)
-                subprocess.run(command + ['apply', '--cached', '--whitespace=nowarn', str(expected)],
-                               env=env, check=True)
-                result = subprocess.check_output(command + ['write-tree'], env=env, text=True).strip()
-            if result != git(tree, 'rev-parse', sha + '^{tree}', capture=True):
-                sys.exit(f'{old[index]}: imported patch changed; keep imports and add a local fix')
-            names.append(old[index])
-            continue
-        layer = Path(old[index]).parent if index < len(old) else Path('local')
-        subject = git(tree, 'show', '-s', '--format=%f', sha, capture=True)[:60]
-        name = Path(old[index]) if index < len(old) else layer / f'{index + 1:04d}-{subject}.patch'
-        (patches / name).parent.mkdir(parents=True, exist_ok=True)
-        (patches / name).write_text(text)
-        license_path = patches / (str(name) + '.license')
+    local_outputs = {}
+    seen_local = {}
+    with tempfile.TemporaryDirectory() as temporary:
+        index_file = Path(temporary) / 'index'
+        for sha in hashes:
+            if next_import < len(imports) and matches_patch(tree, sha, patches / imports[next_import], index_file):
+                names.append(imports[next_import])
+                next_import += 1
+                continue
+            subject = git(tree, 'show', '-s', '--format=%f', sha, capture=True)[:60]
+            name = f'local/{subject}.patch'
+            if name in seen_local:
+                sys.exit(f'{name}: duplicate local patch name for {seen_local[name][:12]} and {sha[:12]}; '
+                         'make commit subjects distinct')
+            seen_local[name] = sha
+            local_outputs[name] = git(tree, 'format-patch', '-1', '--stdout', '--no-signature',
+                                      '--zero-commit', '--no-stat', sha, capture=True, strip=False)
+            names.append(name)
+    if next_import < len(imports):
+        sys.exit(f'{imports[next_import]}: imported patch changed or missing; keep imports and add a local fix')
+    for name, text in local_outputs.items():
+        path = patches / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        license_path = patches / (name + '.license')
         if not license_path.exists():
             license_path.write_text('SPDX-License-Identifier: APSL-2.0\n')
-        names.append(str(name))
     for stale in set(old) - set(names):
         (patches / stale).unlink(missing_ok=True)
         (patches / (stale + '.license')).unlink(missing_ok=True)
