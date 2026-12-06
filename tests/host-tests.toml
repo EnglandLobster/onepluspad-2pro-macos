@@ -128,7 +128,7 @@ patch -s --batch --fuzz=0 -p1 -d "$OUT" -i "$PWD/drivers/soc/wifi/erhai-wifi.pat
 python3 drivers/soc/wifi/board-header.py boards/erhai/board.toml "$OUT/ErhaiWifiBoard.h"
 wifi="$OUT/package/PianoWifi"
 for test in drivers/soc/wifi/tests/datapath.cpp drivers/soc/wifi/tests/he.cpp \
-            "$wifi/tests/net_host.cpp" "$wifi/tests/dp_host.cpp" \
+            drivers/soc/wifi/tests/he_assoc.cpp "$wifi/tests/net_host.cpp" "$wifi/tests/dp_host.cpp" \
             "$wifi/tests/wmi_host.cpp" "$wifi/tests/phy_host.cpp" \
             "$wifi/tests/assoc_host.cpp" "$wifi/tests/sta_host.cpp" \
             "$wifi/tests/ba_host.cpp"; do

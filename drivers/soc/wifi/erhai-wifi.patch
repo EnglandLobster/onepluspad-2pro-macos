@@ -236,7 +236,7 @@ diff -ruN a/package/PianoWifi/PianoWifi80211.h b/package/PianoWifi/PianoWifi8021
  
  // Every open logged, whoever asks and whatever it asks for: that is the question wm3 answers.
 diff --git a/package/PianoWifi/PianoWifi.cpp b/package/PianoWifi/PianoWifi.cpp
-index 78df5f4..090eb8f 100644
+index 78df5f4..e10cba4 100644
 --- a/package/PianoWifi/PianoWifi.cpp
 +++ b/package/PianoWifi/PianoWifi.cpp
 @@ -74,6 +74,7 @@
@@ -266,7 +266,7 @@ index 78df5f4..090eb8f 100644
  #include "WifiSta.h"
  #include "WifiAssocSnapshot.h"
  #include "WifiUserControl.h"
-@@ -132,13 +138,17 @@
+@@ -132,13 +138,17 @@ struct Args {
    uint32_t rddm, defer, wake;
    uint32_t deadlineMs;
    uint32_t l7, l7wait, l7hold, l7tries, l7scans, l7frame, l7step, l7file, l7cands;
@@ -285,7 +285,7 @@ index 78df5f4..090eb8f 100644
  
  uint32_t bootArg(const char *name, uint32_t fallback)
  {
-@@ -164,8 +174,8 @@
+@@ -164,8 +174,8 @@ void readArgs()
    if (!gArgs.gen || gArgs.gen > kMaxGen) gArgs.gen = kDefaultGen;
    gArgs.physeq = bootArg("piano-wifi-physeq", 1);
    gArgs.rcg = bootArg("piano-wifi-rcg", 1);
@@ -296,7 +296,7 @@ index 78df5f4..090eb8f 100644
    gArgs.stop = bootArg("piano-wifi-stop", 0);
    // Level 5 needs the firmware's regions, the two microcodes and the router's buffers in the same window as level 4's image.
    const uint32_t dmaDefault = (gArgs.level >= 5 ? kDmaWindowBytesL5 : kDmaWindowBytes) >> 20;
-@@ -244,6 +254,8 @@
+@@ -244,6 +254,8 @@ void readArgs()
    // Daily Wi-Fi starts from airportd's SET20. The file is still available to
    // the userland helper and to kernel-only RAM probes.
    gArgs.nativeBoot = bootArg("piano-wifi-native-boot", 0) != 0;
@@ -305,7 +305,16 @@ index 78df5f4..090eb8f 100644
    gArgs.l7file = !gArgs.nativeBoot && bootArg("piano-wifi-l7file", 1);
    gArgs.l7cands = bootArg("piano-wifi-l7cands", 4);
    if (!gArgs.l7cands || gArgs.l7cands > kStaCandidatesMax) gArgs.l7cands = 4;
-@@ -339,6 +351,14 @@
+@@ -323,7 +335,7 @@ void readArgs()
+   // rate's ceiling), 1 HT, 2 HT and VHT; what the network offers decides the rest (WifiHtVht.h). The root-only sysctl
+   // machdep.piano_wifi_phy changes it at run time and makes the station join again with it.
+   gArgs.phy = bootArg("piano-wifi-phy", 0);
+-  if (gArgs.phy > 2) gArgs.phy = 0;
++  if (gArgs.phy > kPhyHe) gArgs.phy = 0;
+   // piano-wifi-rxba=N (boot 10s, WifiBa.h): the access point's block-ack requests (it asks for them on an HT or VHT association,
+   // none on a legacy one): 0 not answered (boot 10r), 1 accepted without A-MSDUs (the default), 2 declined, 3 accepted with
+   // A-MSDUs as asked; machdep.piano_wifi_rxba changes it at run time (the station joins again). piano-wifi-reopool=0: every
+@@ -339,6 +351,14 @@ void readArgs()
    gArgs.bgScanS = bootArg("piano-wifi-bgscan", gArgs.apple80211 ? 120 : 0);
    if (gArgs.bgScanS && gArgs.bgScanS < 30) gArgs.bgScanS = 30;
    if (gArgs.sleepOff == 2 && !(gArgs.level >= 8 && gArgs.restart)) gArgs.sleepOff = 1;   // no restart: nothing brings it back
@@ -320,7 +329,7 @@ index 78df5f4..090eb8f 100644
  }
  
  uint64_t nowMs();
-@@ -674,9 +694,6 @@
+@@ -674,9 +694,6 @@ void reportSpmiLock(const char *when)
  }
  void spmiDelay(void *, unsigned us) { IODelay(us); }
  const Io gSpmi = {nullptr, spmiRd, spmiWr, spmiDelay};
@@ -330,7 +339,7 @@ index 78df5f4..090eb8f 100644
  
  // ------------------------------------------------------------------------------------------------------------- the report
  const char *onOff(bool on) { return on ? "on" : "off"; }
-@@ -767,6 +784,7 @@
+@@ -767,6 +784,7 @@ void reportSmmu()
  // survey, which also settles the LDO page rule). 0 means "not found", and a rail without both is never voted.
  uint32_t gRailAddress[kRailCount];
  uint16_t gRailPpid[kRailCount];
@@ -338,7 +347,7 @@ index 78df5f4..090eb8f 100644
  // The PCIe NoC's bus clock manager (WifiHw.h, kNocBcmName): its RPMh address and aux data from cmd-db, and whether our vote stands.
  struct NocBcm {
    uint32_t address = 0, vote = 0;
-@@ -820,7 +838,7 @@
+@@ -820,7 +838,7 @@ void reportCmdDb()
           gNoc.rc == -4 ? "no aux data (unit, width): a vote would be the smallest one" : "not found", gNoc.rc);
  }
  
@@ -347,7 +356,7 @@ index 78df5f4..090eb8f 100644
  // A rail with no regulator although the arbiter maps one of its pages: its reads failed, or its identity read as another kind (the
  // 01:19 probe, v34p: ldof3's TYPE 0x00 and smpi7's 0x04 with an "ok" status), so the survey found no regulator for that rail.
  static bool railUnread(const PmicSurvey &s)
-@@ -838,6 +856,7 @@
+@@ -838,6 +856,7 @@ static bool railUnread(const PmicSurvey &s)
  void reportPmic()
  {
    PmicSurvey s;
@@ -355,7 +364,7 @@ index 78df5f4..090eb8f 100644
    if (!spmiObserverMapped()) {
      note("SPMI: the observer window %#llx does not map: no regulator read", (unsigned long long)kSpmiObsv);
      return;
-@@ -857,8 +876,6 @@
+@@ -857,8 +876,6 @@ void reportPmic()
    if (again)
      note("SPMI: the regulator survey taken %u more time(s), 100 ms apart: %s", again,
           railUnread(s) ? "a mapped regulator is still unreadable or of another kind" : "every mapped regulator read");
@@ -364,7 +373,7 @@ index 78df5f4..090eb8f 100644
    if (!s.arbiter.v7) {
      note("SPMI: arbiter version %08x, %u peripherals: not v7, not read", s.arbiter.version, s.arbiter.count);
      return;
-@@ -873,7 +890,14 @@
+@@ -873,7 +890,14 @@ void reportPmic()
             r.ldo ? (st.alternate.present ? ", alternate present" : ", alternate absent") : "");
        continue;
      }
@@ -379,7 +388,7 @@ index 78df5f4..090eb8f 100644
      note("rail %s %s (%s): ppid %03x apid %d owner %u type %02x/%02x status %02x (%s) %u mV mode %02x en %02x (%s), DT %u mV%s",
           r.supply, r.regulator, r.cmdDb, p->ppid, p->apid, p->owner, p->type, p->subtype, p->status, p->ready() ? "ready" : "not ready",
           p->millivolts(), p->regs40[5], p->regs40[6], p->enabled() ? "enabled" : "disabled", r.millivolts,
-@@ -1038,9 +1062,12 @@
+@@ -1038,9 +1062,12 @@ void hwStep(void *, int step, const char *what)
  extern "C" {
  extern volatile uint32_t sm8750_gcc_vote_owner;
  extern volatile uint32_t sm8750_rpmh_drv2_owner;
@@ -393,7 +402,7 @@ index 78df5f4..090eb8f 100644
  
  bool lockAcquire(volatile uint32_t *word, uint32_t *waits, unsigned steps)
  {
-@@ -1096,20 +1123,10 @@
+@@ -1096,20 +1123,10 @@ constexpr RscLayout rscLayoutFor(uint32_t drvId)
    return ((drvId >> 16) & 0xff) >= 3 ? RscLayout{672, 24, 0x04, 0x08, 0x20, 0x24, 0x28, 0x2c, 0x34, 0x38, 0x3c}
                                       : RscLayout{672, 20, 0x04, 0x08, 0x10, 0x14, 0x18, 0x1c, 0x30, 0x34, 0x38};
  }
@@ -414,7 +423,7 @@ index 78df5f4..090eb8f 100644
  
  bool mapRsc()
  {
-@@ -1130,13 +1147,6 @@
+@@ -1130,13 +1147,6 @@ bool mapRsc()
    return true;
  }
  
@@ -428,16 +437,13 @@ index 78df5f4..090eb8f 100644
  uint64_t nowUs()
  {
    uint64_t ns = 0;
-@@ -1144,102 +1154,97 @@
+@@ -1144,102 +1154,97 @@ uint64_t nowUs()
    return ns / 1000;
  }
  
 -// The caller holds the DRV-2 lock; nothing here sleeps or logs.
 -int tcsLocked(uint32_t base, const VrmCmd *cmds, unsigned count, TcsOutcome &out)
-+// The survey has mapped the observer and verified each APID's peripheral identity.
-+// All callers run under the PMU lock. This function may also run under the DRV lock.
-+int hwPmic(void *, uint16_t ppid, uint8_t *status, uint8_t *enable, uint8_t *mode, uint16_t *millivolts)
- {
+-{
 -  const RscLayout &l = gRsc;
 -  static const unsigned kOrder[3] = {2, 1, 0};
 -  out = TcsOutcome();
@@ -481,6 +487,10 @@ index 78df5f4..090eb8f 100644
 -    rscWr(at + l.control, 0);
 -  } else {
 -    gTcsStuck[out.tcs] = true;
++// The survey has mapped the observer and verified each APID's peripheral identity.
++// All callers run under the PMU lock. This function may also run under the DRV lock.
++int hwPmic(void *, uint16_t ppid, uint8_t *status, uint8_t *enable, uint8_t *mode, uint16_t *millivolts)
++{
 +  if (!ppid) return -19;
 +  for (unsigned i = 0; i < kRailCount; ++i) {
 +    if (gRailPpid[i] != ppid) continue;
@@ -595,7 +605,7 @@ index 78df5f4..090eb8f 100644
  }
  
  // The PCIe NoC's bus clock manager (WifiHw.h): voted before level 3's clocks, as pcie-qcom votes its "pcie-mem" path, at the
-@@ -1268,26 +1273,6 @@
+@@ -1268,26 +1273,6 @@ void nocVote(bool on)
    }
  }
  
@@ -622,7 +632,7 @@ index 78df5f4..090eb8f 100644
  const Hw gHw = {nullptr, hwRead, hwWrite, hwUdelay, hwMsleep, hwNow, hwVoteLock, hwVrm, hwPmic, hwStep};
  
  // The rails helper both radios run (PianoWcnRails.h; its words are PianoA830's): this driver's own VRM transaction (hwVrm, under
-@@ -1526,7 +1511,47 @@
+@@ -1526,7 +1511,47 @@ bool iovaWindow()
    }
    cleanToPoc(words, size_t(iova::kTableBytes));
    gIovaTable = table;
@@ -671,7 +681,7 @@ index 78df5f4..090eb8f 100644
    note("iova: window %#x + %u MiB -> %#llx in %u blocks of 2 MiB, table at %#llx; SMMU groups %u banks %u pages %u: %s slot %u "
         "bank %u (output %u bits)",
         gIovaWindow.base, gIovaWindow.bytes >> 20, (unsigned long long)gDmaPa, gIovaWindow.blocks,
-@@ -1536,34 +1561,16 @@
+@@ -1536,34 +1561,16 @@ bool iovaWindow()
      note("iova: no context bank for stream %#x: %s", kStreamEndpoint, gIovaPlan.error);
      return false;
    }
@@ -709,7 +719,7 @@ index 78df5f4..090eb8f 100644
    return true;
  }
  
-@@ -1834,7 +1841,7 @@
+@@ -1834,7 +1841,7 @@ void imageHash(const char *when, bool whole)
    note("firmware: %s: boot loader sha256 %02x%02x%02x%02x... (%s), the file as the window holds it, %u bytes, sha256 "
         "%02x%02x%02x%02x... (%s)",
         when, sbl[0], sbl[1], sbl[2], sbl[3], sblStock ? "the stock file's first 512 KiB" : "NOT the stock boot loader", gImage.bytes,
@@ -718,7 +728,7 @@ index 78df5f4..090eb8f 100644
  }
  
  // After a failed level 4: where the chip's DMA went. The PCI status and AER words of both ends (a request the root complex
-@@ -2321,7 +2328,7 @@
+@@ -2321,7 +2328,7 @@ void wlfwStepNote(void *, int step, const char *what)
    // What each download step sends (names and sizes only: nothing of a file is ever printed).
    auto file = [&](const char *name, const char *kind) {
      const uint32_t bytes = wlfwFileSize(nullptr, name);
@@ -727,7 +737,7 @@ index 78df5f4..090eb8f 100644
      note("step %d: %s: %s, %u bytes, %u segment(s) of at most %u, file identifier %#x", step, kind, name, bytes,
           (bytes + kWlfwMaxDataBytes - 1) / kWlfwMaxDataBytes, kWlfwMaxDataBytes, gClient.boardId);
    };
-@@ -2653,13 +2660,6 @@
+@@ -2653,13 +2660,6 @@ int level5(PowerState &power, const Options &opt)
      }
      if (nowMs() > deadline || levelLate()) {
        if (levelLate()) note("level 5: the level's hard deadline (%u ms) passed during %s", gArgs.deadlineMs, wlfwStepName(last));
@@ -741,7 +751,7 @@ index 78df5f4..090eb8f 100644
        wlfwTimedOut(gClient);
        break;
      }
-@@ -2680,10 +2680,6 @@
+@@ -2680,10 +2680,6 @@ int level5(PowerState &power, const Options &opt)
         gClient.haveCapBoard ? "" : "gave none, so ", gClient.haveCapBoard ? gClient.capBoardId : kBoardIdDefault,
         gClient.havePhyBoard ? "" : "gave none: ", gClient.havePhyBoard ? gClient.phyBoardId : kBoardIdDefault,
         wlfwBoardFile(gClient.boardId, nullptr));
@@ -752,7 +762,7 @@ index 78df5f4..090eb8f 100644
    note("level 5: the firmware: version %#x built %s, capabilities %#llx, status %#llx, %u MAC(s), %u mV", gClient.fwVersion,
         gClient.buildTimestamp[0] ? gClient.buildTimestamp : "?", (unsigned long long)gClient.fwCaps,
         (unsigned long long)gClient.fwStatus, gClient.macs, gClient.voltageMv);
-@@ -2827,6 +2823,11 @@
+@@ -2827,6 +2823,11 @@ void publishScan(IOService *owner, const ScanList &list, bool full)
    snprintf(line, sizeof line, "%u network(s), %u frame(s) (%u beacon, %u probe), %u ignored, %u dropped", list.count,
             list.frames, list.beacons, list.probes, list.ignored, list.dropped);
    owner->setProperty("piano-wifi-scan-summary", line);
@@ -764,7 +774,7 @@ index 78df5f4..090eb8f 100644
    for (uint32_t i = 0; i < list.count; ++i) {
      const ScanEntry &entry = list.entries[i];
      char bssid[24] = {};
-@@ -2894,6 +2895,61 @@
+@@ -2894,6 +2895,61 @@ void linkTeardown()
         idle ? "" : " (the chip had not taken everything: the rings were disabled anyway)");
  }
  
@@ -826,7 +836,7 @@ index 78df5f4..090eb8f 100644
  int level6(IOService *owner, PowerState &power, const Options &opt)
  {
    stage(600, "level 6: the copy engine, the host transport and the firmware's messages");
-@@ -2943,12 +2999,20 @@
+@@ -2943,12 +2999,20 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
    if (options.noScan)
      note("level 6: a fast restart: no scan (the last network is joined directly; piano-wifi-fastrestart=0 scans as the boot)");
    if (gArgs.level >= 7) options.ownMacSet = profileOwnMac(options.ownMac);
@@ -851,7 +861,7 @@ index 78df5f4..090eb8f 100644
    note("level 6: before the virtual device (piano-wifi-l6pre=%#x): hardware mode %u, the radio's parameters %u, the channel "
         "list %u (the regulatory event waited for %u, up to %u ms), a usable device address %u, paced %u ms, no scan %u",
         gArgs.l6pre, (gArgs.l6pre & kPreHwMode) ? 1u : 0u, (gArgs.l6pre & kPrePdevParams) ? 1u : 0u,
-@@ -2963,7 +3027,7 @@
+@@ -2963,7 +3027,7 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
    gLinkRunning = true;
    // Six message steps, the four of the radio's set-up (P22) and the scan — or the hold instead of it.
    // P23 adds the data interface's connection, two statistics waits, its version, the rings and a second scan.
@@ -860,7 +870,7 @@ index 78df5f4..090eb8f 100644
                             ((gArgs.l6pre & kPreNoScan) ? gArgs.l6hold : gArgs.scanWaitMs) +
                             ((gArgs.l6pre & kPreRxRings) ? gArgs.scanWaitMs + 4000u : 0u) +
                             ((gArgs.l6pre & kPreDiag) ? 2000u : 0u);
-@@ -3047,24 +3111,20 @@
+@@ -3047,24 +3111,20 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
           "5 GHz band",
           gLink.chanList.count, gLink.chanList.passive, gLink.chanList.radar, gLink.chanList.left24, gLink.chanList.left5);
    if (gLink.reg.seen)
@@ -896,7 +906,7 @@ index 78df5f4..090eb8f 100644
    if (gLink.unknownEvents) {
      char ids[120] = {};
      uint32_t at = 0;
-@@ -3128,6 +3188,8 @@
+@@ -3128,6 +3188,8 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
         gLink.scanCompleted ? wmiScanReasonName(gLink.scanReason) : "it did not report an end",
         gLink.scanTimedOut ? " (after this driver stopped waiting for it)" : "");
    if (!gPass.fast) publishScan(owner, gLink.scan, gArgs.bssid != 0);   // a fast pass keeps the last scan's list
@@ -905,7 +915,7 @@ index 78df5f4..090eb8f 100644
    note("level 6: %u commands, %u events (%u extended capability), %u management frames (%u refused by the firmware's own "
         "checks, %u unreadable), %u unexpected messages, %u messages dropped, %u credit waits; the copy engine: %u out "
         "(%u bytes), %u in (%u bytes), %u completions, %u refused claims, %u dropped",
-@@ -3242,6 +3304,7 @@
+@@ -3242,6 +3304,7 @@ bool gProfileSet;
  piano_wifi_profile_stamp gProfileStamp;   // the file's at the last read (profileFileCheck)
  bool gProfileStampValid, gProfileFromFile, gProfileFromMenu, gProfileReadOnce;
  WifiJoinRequest gJoinRequest;  // under gProfileLock
@@ -913,7 +923,7 @@ index 78df5f4..090eb8f 100644
  
  WifiJoinRequest joinRequest()
  {
-@@ -3321,6 +3384,9 @@
+@@ -3321,6 +3384,9 @@ int sysctlJoin(struct sysctl_oid *, void *, int, struct sysctl_req *req)
  // Filled in at run time rather than by SYSCTL_OID's static initializer: its parent and handler are signed pointers on arm64e
  // (the same pattern as PianoPolicy's).
  struct sysctl_oid gOidJoin;
@@ -923,7 +933,25 @@ index 78df5f4..090eb8f 100644
  
  extern volatile uint32_t gPsWanted;   // (level 8's, below)
  volatile uint32_t gPhyWanted, gPhyRejoinAsked;   // boot 10r: machdep.piano_wifi_phy (read at each join)
-@@ -3469,7 +3535,7 @@
+@@ -3374,7 +3440,7 @@ int sysctlLinkDrop(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+   if (req->newlen != sizeof incoming) return EINVAL;
+   err = SYSCTL_IN(req, &incoming, sizeof incoming);
+   if (err) return err;
+-  if (incoming < 0 || incoming > 2) return EINVAL;   // 2 (T-18): the loss handled as one not ours (a beacon miss)
++  if (incoming < 0 || incoming > int(kPhyHe)) return EINVAL;   // 2 (T-18): the loss handled as one not ours (a beacon miss)
+   if (gArgs.level < 8 || !gArgs.rejoin) return ENOTSUP;
+   if (incoming) {
+     struct piano_wifi_assoc_snapshot snapshot = {};
+@@ -3400,7 +3466,7 @@ int sysctlPhy(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+   if (req->newlen != sizeof incoming) return EINVAL;
+   err = SYSCTL_IN(req, &incoming, sizeof incoming);
+   if (err) return err;
+-  if (incoming < 0 || incoming > 2) return EINVAL;
++  if (incoming < 0 || incoming > int(kPhyHe)) return EINVAL;
+   const uint32_t before = __atomic_exchange_n(&gPhyWanted, uint32_t(incoming), __ATOMIC_ACQ_REL);
+   if (before != uint32_t(incoming)) __atomic_store_n(&gPhyRejoinAsked, 1u, __ATOMIC_RELEASE);
+   IOLog("PianoWifi: machdep.piano_wifi_phy=%d (%s)%s\n", incoming, phyKindName(uint32_t(incoming)),
+@@ -3469,7 +3535,7 @@ extern "C" int piano_wifi_net_menu_join_profile(const struct piano_wifi_profile
    gProfileFromFile = false;
    gProfileFromMenu = true;
    const uint32_t generation = ++gProfileGeneration;
@@ -932,7 +960,7 @@ index 78df5f4..090eb8f 100644
    IOLockUnlock(gProfileLock);
    note("PianoWifiBootJoinReceiptV1: SET20 accepted; PianoWifiSET20Generation=%u", generation);
    note("PianoWifiMenuJoinProfile: menu join profile set (generation %u): a network name of %u byte(s), %s%s, the access point %s (none of it is logged)",
-@@ -3585,6 +3651,14 @@
+@@ -3585,6 +3651,14 @@ void registerPsSysctl()
    note("PianoWifiBootPowerGuardV1 piano-wifi-boot-on=%u: unarmed OFF %s; only explicit root arm enables physical OFF",
         gBootPower.enabled ? 1u : 0u, gBootPower.enabled ? "refused" : "unrestricted");
    __atomic_store_n(&gPsWanted, gArgs.ps, __ATOMIC_RELEASE);
@@ -947,7 +975,7 @@ index 78df5f4..090eb8f 100644
    gOidPs.oid_parent = &sysctl__machdep_children;
    gOidPs.oid_number = OID_AUTO;
    gOidPs.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
-@@ -3617,6 +3691,16 @@
+@@ -3617,6 +3691,16 @@ void registerJoinSysctl()
    gOidJoin.oid_version = SYSCTL_OID_VERSION;
    gOidJoin.oid_refcnt = 0;
    sysctl_register_oid(&gOidJoin);
@@ -964,7 +992,7 @@ index 78df5f4..090eb8f 100644
  }
  
  // ============================================================================================ level 7: the join (WifiSta.h)
-@@ -3632,7 +3716,7 @@
+@@ -3632,7 +3716,7 @@ StaDma gReoPoolMem;
  ReoPool gReoPool;
  bool gL7EndedOnRequest;
  bool gStaPlanned;
@@ -973,7 +1001,7 @@ index 78df5f4..090eb8f 100644
  uint64_t gRestartBegan;
  const char *gRestartWhy = "";
  bool gLinkPublished, gDropDone, gCrashTestDone;
-@@ -3663,7 +3747,7 @@
+@@ -3663,7 +3747,7 @@ bool profileToSta(Sta &s, uint32_t &generationSeen, uint64_t now)
      generationSeen = gProfileGeneration;
      if (handed) {
        gStaProfileGeneration = gProfileGeneration;
@@ -982,7 +1010,7 @@ index 78df5f4..090eb8f 100644
      }
    }
    IOLockUnlock(gProfileLock);
-@@ -3674,7 +3758,7 @@
+@@ -3674,7 +3758,7 @@ void recordAppleJoin(uint32_t generation, uint32_t result, uint64_t now)
  {
    if (!generation || !gProfileLock) return;
    IOLockLock(gProfileLock);
@@ -991,7 +1019,7 @@ index 78df5f4..090eb8f 100644
    const uint32_t terminal = gJoinRequest.result(now);
    IOLockUnlock(gProfileLock);
    if (done) note("PianoWifiAppleJoinV1 terminal generation %u result %u", generation, terminal);
-@@ -3921,8 +4005,9 @@
+@@ -3921,8 +4005,9 @@ void staReport(void *, uint32_t what, uint32_t a, uint32_t b)
    case kStaRepChosen: {
      const StaChoice &c = gSta.choice;
      note("level 7: the network: entry %u of the scan list (%u access point(s) carry the profile's name, %u tried in turn, %u "
@@ -1003,7 +1031,7 @@ index 78df5f4..090eb8f 100644
           c.passive ? ", passive" : "", c.radar ? ", radar" : "", int(c.rssi));
      if (c.net.offChannel)
        note("level 7: its frames were heard while the radio was on %u MHz: the channel the network names (%u) is the one joined",
-@@ -4023,9 +4108,69 @@
+@@ -4023,9 +4108,69 @@ IOLock *gNetCallLock;    // held while a callback of en0's client runs: a detach
  IOLock *gTxLock;         // the frame queue
  IOLock *gPortLock;       // the 802.1X port: its client's unit, its requests, the keys
  piano_wifi_net_client gNetClient;
@@ -1073,7 +1101,7 @@ index 78df5f4..090eb8f 100644
  // The association as the other threads may read it (under gNetLock): what EAPOL_TX's frame needs and what a request must name.
  struct NetLink {
    uint32_t state = PIANO_WIFI_8021X_STATE_IDLE, generation = 0;
-@@ -4068,6 +4213,32 @@
+@@ -4068,6 +4213,32 @@ struct Level8 {
  Level8 gL8;
  uint8_t gL8Out[kStaOutBytes + 64];   // a command of level 8's own (a key is 25 words and its bytes)
  
@@ -1106,7 +1134,7 @@ index 78df5f4..090eb8f 100644
  // The apple80211 personality consumes the station's state through this fixed
  // snapshot instead of reaching into the supplicant's mutable objects.  It is
  // intentionally a read-only, best-effort view: the front end polls it and
-@@ -4108,10 +4279,7 @@
+@@ -4108,10 +4279,7 @@ extern "C" int piano_wifi_assoc_snapshot(struct piano_wifi_assoc_snapshot *out)
    // ASSOCIATE_RESULT is a public progress/result code: 0 while the station or
    // its WPA2 port is still running, 1 only after authorization, 9 for a
    // timeout/no-answer, and 2 for every other completed failure.
@@ -1118,7 +1146,7 @@ index 78df5f4..090eb8f 100644
    out->associated = live && gSta.vdevUp;
    out->authorized = out->associated && gSta.authorized && (!request.nativeOwner || nativeResult == 1);
    if (out->associate_result == 1 && !out->authorized) out->associate_result = 2;
-@@ -4128,6 +4296,45 @@
+@@ -4128,6 +4296,45 @@ extern "C" int piano_wifi_assoc_snapshot(struct piano_wifi_assoc_snapshot *out)
    out->cipher = gSta.rsn ? (gSta.pairwise ? uint8_t(gSta.pairwise) : 4) : 0;
    return 0;
  }
@@ -1164,7 +1192,7 @@ index 78df5f4..090eb8f 100644
  // Boot 10q: the station's power save (wanted: the boot argument, then the sysctl; applied: what the firmware was told for the
  // association of `generation`), the firmware's device counters (the last answer) and the rates over a status interval.
  volatile uint32_t gPsWanted;
-@@ -4232,6 +4439,7 @@
+@@ -4232,6 +4439,7 @@ errno_t portSend(kern_ctl_ref, u_int32_t unit, void *, mbuf_t m, int)
        const uint32_t length = netEapolFrame(frame, sizeof frame, link.own, link.bssid, r.pdu, r.pduLength);
        IOLockLock(gTxLock);
        const bool queued = length && netQueuePut(gTxQueue, frame, length, true);
@@ -1172,22 +1200,23 @@ index 78df5f4..090eb8f 100644
        IOLockUnlock(gTxLock);
        status = queued ? 0 : ENOBUFS;
      }
-@@ -4331,8 +4539,13 @@
+@@ -4330,9 +4538,14 @@ void netTellLink(bool up)
+ }  // namespace
  
  extern "C" int piano_wifi_net_attach(const struct piano_wifi_net_client *client)
- {
++{
 +  return piano_wifi_net_attach_queue(client, nullptr);
 +}
 +
 +extern "C" int piano_wifi_net_attach_queue(const struct piano_wifi_net_client *client, piano_wifi_queue_handler handler)
-+{
+ {
    if (!client || client->version != PIANO_WIFI_NET_VERSION || !client->input || !client->link) return EINVAL;
 -  if (!gNetLock || !gNetCallLock) return ENODEV;
 +  if (!gTxLock || !gNetLock || !gNetCallLock) return ENODEV;
    IOLockLock(gNetCallLock);
    IOLockLock(gNetLock);
    if (gNetAttached) {
-@@ -4340,6 +4553,7 @@
+@@ -4340,6 +4553,7 @@ extern "C" int piano_wifi_net_attach(const struct piano_wifi_net_client *client)
      IOLockUnlock(gNetCallLock);
      return EBUSY;
    }
@@ -1195,7 +1224,7 @@ index 78df5f4..090eb8f 100644
    gNetClient = *client;
    gNetAttached = true;
    const bool up = gNetLink.txData;
-@@ -4357,6 +4571,7 @@
+@@ -4357,6 +4571,7 @@ extern "C" void piano_wifi_net_detach(void *ctx)
    IOLockLock(gNetCallLock);   // no callback runs once this is held
    IOLockLock(gNetLock);
    if (gNetAttached && gNetClient.ctx == ctx) {
@@ -1203,7 +1232,7 @@ index 78df5f4..090eb8f 100644
      gNetAttached = false;
      gNetClient = piano_wifi_net_client{};
    }
-@@ -4364,25 +4579,48 @@
+@@ -4364,25 +4579,48 @@ extern "C" void piano_wifi_net_detach(void *ctx)
    IOLockUnlock(gNetCallLock);
  }
  
@@ -1264,7 +1293,7 @@ index 78df5f4..090eb8f 100644
  }
  
  namespace {
-@@ -4802,10 +5040,7 @@
+@@ -4802,10 +5040,7 @@ void level8Follow(uint64_t now)
    // Live from the association's answer on: the access point sends message 1 of the handshake right after it, before the
    // peer's association and the station's up have gone out, and the port must have the association's generation by then. The
    // transmit side waits for the station's up (a frame before it is the firmware's to drop): EAPOL_TX frames wait in the queue.
@@ -1276,7 +1305,7 @@ index 78df5f4..090eb8f 100644
    const bool up = live && gSta.vdevUp;
    if (live && !gL8.live) {
      gL8.live = true;
-@@ -4871,8 +5106,10 @@
+@@ -4871,8 +5106,10 @@ void level8Follow(uint64_t now)
        dpTxStop(gDp);
        gL8.txUp = false;
        IOLockLock(gTxLock);
@@ -1287,7 +1316,7 @@ index 78df5f4..090eb8f 100644
        return;
      }
      if (gUserControl.allowed(gUserControl.read()) && gL8.disconnectGraceUntil && now < gL8.disconnectGraceUntil) return;
-@@ -5019,42 +5256,69 @@
+@@ -5019,42 +5256,69 @@ void level8Requests(uint64_t now)
  }
  
  // The frames waiting to go out: EAPOL ones once associated, the rest once the port is open.
@@ -1376,7 +1405,7 @@ index 78df5f4..090eb8f 100644
    if (gL8.live && gL8.nextPointers && now >= gL8.nextPointers) {
      level8Pointers(now, "after the association");
      gL8.nextPointers = now - gL8.associatedAt < 1000 ? now + 50 : now - gL8.associatedAt < 10000 ? now + 1000 : 0;
-@@ -5066,6 +5330,7 @@
+@@ -5066,6 +5330,7 @@ void level8Turn(uint64_t now)
      level8Status(now, "while associated");
      if (gArgs.l8stats) level8AskCounters();   // printed with the next status
    }
@@ -1384,7 +1413,25 @@ index 78df5f4..090eb8f 100644
  }
  
  void level8End(IOService *owner, uint64_t now)
-@@ -5437,7 +5702,7 @@
+@@ -5282,11 +5547,15 @@ __attribute__((noinline)) void phyTurn(uint64_t now, bool stopping)
+     note("level 7: the PHY: %s (wanted %s%s%s), mode %u, %s (centre %u MHz), %u stream(s), %u HT rate(s), peer flags %#x, rate "
+          "caps %#x",
+          phyKindName(c.kind), phyKindName(gSta.options.phy), c.why[0] ? ": " : "", c.why, c.phyMode,
+-         c.bw80 ? "80 MHz" : c.bw40 ? (c.ht40Above ? "40 MHz above" : "40 MHz below") : "20 MHz",
+-         c.centerFreq ? c.centerFreq : gSta.choice.freq, c.nss, c.htRateCount, c.peerFlags, c.rateCaps);
++         c.bw160 ? "160 MHz" : c.bw80 ? "80 MHz" : c.bw40 ? (c.ht40Above ? "40 MHz above" : "40 MHz below") : "20 MHz",
++         c.bw160 && c.centerFreq2 ? c.centerFreq2 : (c.centerFreq ? c.centerFreq : gSta.choice.freq),
++         c.nss, c.htRateCount, c.peerFlags, c.rateCaps);
+     if (c.kind != kPhyLegacy)
+       note("level 7: the PHY's peer: HT caps %#x, VHT caps %#x, A-MPDU up to %u bytes, spacing %u us, VHT maps rx %#x tx %#x",
+            c.htCaps, c.vhtCaps, c.maxMpdu, c.mpduDensity, c.vhtRxMcs, c.vhtTxMcs);
++    if (c.kind == kPhyHe)
++      note("level 7: the PHY's HE: ops %#x, mu_mode %#x, bw_nss_ovr %#x, mcs_cnt %u (rx0 %#x tx0 %#x)",
++           c.heOpParams, c.heMuMode, c.heBwRxNssOverride, c.peerHeMcsCount, c.peerHe.rx[0], c.peerHe.tx[0]);
+   }
+   if (__atomic_load_n(&gRxbaRejoinAsked, __ATOMIC_ACQUIRE) && !stopping && gSta.step == kStaAssociated) {
+     __atomic_store_n(&gRxbaRejoinAsked, 0u, __ATOMIC_RELEASE);
+@@ -5437,7 +5706,7 @@ void chipDown(PowerState &power, const Options &opt)
    if (gWin[kWinTlmm].va) safeOff(gHw, power, opt);
    const bool held = gChipHeld;
    if (held) chipPut();
@@ -1393,7 +1440,7 @@ index 78df5f4..090eb8f 100644
    gLinkRunning = false;
    note("restart: the radio is powered down (WLAN_EN low, PERST# asserted%s)",
         held ? "; the PCIe NoC's vote and the rails' owner bit given back" : "");
-@@ -5475,7 +5740,7 @@
+@@ -5475,7 +5744,7 @@ __attribute__((noinline)) void ladderReset()
    gHttPlanned = false;
    renew(gDp);
    gDpPlanned = false;
@@ -1402,7 +1449,7 @@ index 78df5f4..090eb8f 100644
    gLinkRunning = false;
    renew(gSta);
    for (StaDma &f : gStaFrames) renew(f);
-@@ -5501,7 +5766,9 @@
+@@ -5501,7 +5770,9 @@ __attribute__((noinline)) void ladderReset()
  
  // The rejoin's back-off: the transport and the data path kept running (their turns) until it ends, a stop is asked for, the
  // link stops or the chip dies. Not inlined into level7, whose frame stays small (the ladder's 16 KiB stack).
@@ -1413,7 +1460,7 @@ index 78df5f4..090eb8f 100644
  {
    const uint64_t until = nowMs() + waitMs;
    while (nowMs() < until) {
-@@ -5513,6 +5780,7 @@
+@@ -5513,6 +5784,7 @@ __attribute__((noinline)) const char *rejoinWait(uint32_t waitMs, bool &stoppedO
      if (!gUserControl.allowed(gUserControl.read())) return nullptr;
      linkRun(gLink, now);
      if (gLink.step == kLinkStopped) return linkErrorName(gLink.error);
@@ -1421,7 +1468,7 @@ index 78df5f4..090eb8f 100644
      if (gArgs.level >= 8) level8Turn(now);
      if (mhiHealth(gMhiIo, gBoot.bhi).dead()) {
        gChipDead = true;
-@@ -5551,6 +5819,51 @@
+@@ -5551,6 +5823,51 @@ __attribute__((noinline)) void userStopScans()
    gBgScanNext = 0;
  }
  
@@ -1473,7 +1520,16 @@ index 78df5f4..090eb8f 100644
  int level7(IOService *owner)
  {
    using namespace stadetail;
-@@ -5620,6 +5933,10 @@
+@@ -5598,6 +5915,8 @@ int level7(IOService *owner)
+   env.ownMac = gLink.vdevMac;
+   env.scan = &gLink.scan;
+   env.reg = &gLink.reg;
++  env.heRadio = &gLink.caps.heRadio;
++  env.svc11ax = gLink.caps.he;
+   env.chanList = &gLink.chanList;
+   env.htt = (gHttPlanned && gLink.httEndpoint > 0) ? &gHtt : nullptr;
+   for (unsigned i = 0; i < kAssocFrameBuffers; ++i) env.frame[i] = gStaFrames[i];
+@@ -5620,6 +5939,10 @@ int level7(IOService *owner)
    gSta.note = staNote;
    gSta.report = staReport;
    gSta.ctx = nullptr;
@@ -1484,7 +1540,7 @@ index 78df5f4..090eb8f 100644
    const uint64_t started = nowMs();
    if (gArgs.level >= 8) level8Begin(started);
    // The rejoin (level 8, piano-wifi-rejoin): one join per pass of this loop; after an association ends, the next pass waits
-@@ -5640,7 +5957,7 @@
+@@ -5640,7 +5963,7 @@ int level7(IOService *owner)
    gBgScanIdle = gBgSuspectSet = false;
    gBgScanQuickUntil = 0;
    if (!gPass.level7At) gPass.level7At = nowMs();
@@ -1493,7 +1549,7 @@ index 78df5f4..090eb8f 100644
      // the fast restart: the last network as the only entry of the list (level 6 did not scan)
      gLink.scan.entries[0] = gLastNet;
      gLink.scan.entries[0].heardRound = gLink.scan.round;
-@@ -5667,6 +5984,7 @@
+@@ -5667,6 +5990,7 @@ int level7(IOService *owner)
      if (request.nativeOwner && !request.terminal && request.result(now) == 9)
        recordAppleJoin(request.generation, 9, now);
      linkRun(gLink, now);
@@ -1501,7 +1557,7 @@ index 78df5f4..090eb8f 100644
      if (gArgs.level >= 8) level8Turn(now);
      if (request.nativeOwner && gArgs.bgScanS) {
        if (gBgScan == kBgScanNone) gBgScan = kBgScanArmed;
-@@ -5805,9 +6123,10 @@
+@@ -5805,9 +6129,10 @@ int level7(IOService *owner)
        why = linkErrorName(gLink.error);
        break;
      }
@@ -1513,7 +1569,7 @@ index 78df5f4..090eb8f 100644
      // The root-only profile file, read by the kext itself while the join waits (a RAM probe's Data may have no helper): when
      // there is one, it is the profile's source (§13.2); the sysctl is the way in without one.
      if (!gSta.profileSet && gArgs.l7file && gSta.step == kStaProfileWait && now >= nextFileTry && gProfileLock) {
-@@ -5847,7 +6166,9 @@
+@@ -5847,7 +6172,9 @@ int level7(IOService *owner)
        why = "the chip died";
        break;
      }
@@ -1524,7 +1580,7 @@ index 78df5f4..090eb8f 100644
    }
    const uint64_t finishedAt = nowMs();
    recordAppleJoin(generation, 2, finishedAt);
-@@ -5887,8 +6208,20 @@
+@@ -5887,8 +6214,20 @@ int level7(IOService *owner)
    }
    gLink.hook = nullptr;
    if (!why && !stoppedOnRequest && joinRequest().nativeOwner) {
@@ -1547,7 +1603,7 @@ index 78df5f4..090eb8f 100644
    }
    // ---- the rejoin's decision: only an association that ended or a join that failed, never a stop, a dead chip, a dead link
    // or a missing profile
-@@ -5910,7 +6243,7 @@
+@@ -5910,7 +6249,7 @@ int level7(IOService *owner)
                                                      : wasUp ? "the station left (a stop or the 802.1X client's LEAVE)"
                                                              : staErrorName(gSta.error),
           waitMs / 1000);
@@ -1556,7 +1612,7 @@ index 78df5f4..090eb8f 100644
      if (!why && !stoppedOnRequest) continue;
    }
    break;
-@@ -6040,6 +6373,10 @@
+@@ -6040,6 +6379,10 @@ constexpr int kPassEnd = 0, kPassUnmap = 1;   // how a pass of the ladder ended
  
  class PianoWifi : public IOService {
    OSDeclareDefaultStructors(PianoWifi)
@@ -1567,7 +1623,7 @@ index 78df5f4..090eb8f 100644
    void run();
    bool runSurvey();
    int runPass(uint32_t pass, PowerState &power, const Options &opt);
-@@ -6052,6 +6389,7 @@
+@@ -6052,6 +6395,7 @@ class PianoWifi : public IOService {
   public:
    IOService *probe(IOService *provider, SInt32 *score) override;
    bool start(IOService *provider) override;
@@ -1575,7 +1631,7 @@ index 78df5f4..090eb8f 100644
    IOReturn setPowerState(unsigned long state, IOService *device) override;
    void systemWillShutdown(IOOptionBits specifier) override;
  };
-@@ -6068,6 +6406,9 @@
+@@ -6068,6 +6412,9 @@ IOService *PianoWifi::probe(IOService *provider, SInt32 *score)
  bool PianoWifi::start(IOService *provider)
  {
    if (!IOService::start(provider)) return false;
@@ -1585,7 +1641,7 @@ index 78df5f4..090eb8f 100644
    note("start: piano-wifi=%u spmi=%u smmu=%u cmddb=%u hwcg=%u delay=%u repeat=%u samples=%u (WCN7860 %04x:%04x on PCIe0 %#llx)",
         gArgs.level, gArgs.spmi, gArgs.smmu, gArgs.cmddb, gArgs.hwcg, gArgs.delay, gArgs.repeat, gArgs.samples, kEndpointVendor,
         kEndpointDevice, (unsigned long long)kParf);
-@@ -6094,7 +6435,7 @@
+@@ -6094,7 +6441,7 @@ bool PianoWifi::start(IOService *provider)
           "wake), deadline %u ms (each level's hard deadline)",
           gArgs.rddm, gArgs.defer, gArgs.wake, gArgs.deadlineMs);
    if (gArgs.level > 8) note("piano-wifi=%u: levels above 8 are not implemented; running up to level 8", gArgs.level);
@@ -1594,7 +1650,7 @@ index 78df5f4..090eb8f 100644
                                                                                 : "");
    setProperty("piano-wifi", gArgs.level, 32);
    // Level 7's join profile has a way in from level 6 on (the scan's list is what a join picks from); nothing reads it below.
-@@ -6113,22 +6454,55 @@
+@@ -6113,22 +6460,55 @@ bool PianoWifi::start(IOService *provider)
    // Registered so that a lookup by class finds it: PianoWifiEthernet copies the scan list and the virtual device's address from
    // this driver's properties (boot 10a: unregistered, it found nothing and kept its own default address).
    registerService();
@@ -1657,7 +1713,7 @@ index 78df5f4..090eb8f 100644
  }
  
  // The power contract: kOff stops the radio (below level 8, and with piano-wifi-sleepoff=1, nothing comes back on the wake,
-@@ -6138,6 +6512,7 @@
+@@ -6138,6 +6518,7 @@ void PianoWifi::thread(void *self, wait_result_t)
  // (docs/power.md §4), and the waiting happens on a thread of its own.
  IOReturn PianoWifi::setPowerState(unsigned long state, IOService *)
  {
@@ -1665,7 +1721,7 @@ index 78df5f4..090eb8f 100644
    // piano-wifi-sleepoff=0 (boot 10k's way; its firmware died during a 60 s sleep): the radio stays on. Nothing is
    // stopped; the ladder's thread is frozen with every other while the system is suspended, and at the wake it finds the
    // association as the firmware kept it, or ended (then the rejoin takes it up again).
-@@ -6202,6 +6577,10 @@
+@@ -6202,6 +6583,10 @@ void PianoWifi::parkThread(void *self, wait_result_t)
  
  void PianoWifi::systemWillShutdown(IOOptionBits specifier)
  {
@@ -1676,7 +1732,7 @@ index 78df5f4..090eb8f 100644
    uint32_t idle = 0;
    if (gArgs.haltWatch && (specifier == kIOMessageSystemWillPowerOff || specifier == kIOMessageSystemWillRestart) &&
        __atomic_compare_exchange_n(&sHaltWatching, &idle, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-@@ -6243,7 +6622,7 @@
+@@ -6243,7 +6628,7 @@ __attribute__((noinline)) bool PianoWifi::runSurvey()
      stage(4, "SMMU streams 0x1400/0x1401 (read only)");
      reportSmmu();
    }
@@ -1685,7 +1741,7 @@ index 78df5f4..090eb8f 100644
    if (gArgs.cmddb || gArgs.level >= 2) {
      stage(5, "AOP command database: the supplies' RPMh resources (read only)");
      reportCmdDb();
-@@ -6252,8 +6631,10 @@
+@@ -6252,8 +6637,10 @@ __attribute__((noinline)) bool PianoWifi::runSurvey()
      stage(6, "the supplies' PMIC regulators and the BT_EN / sleep clock pins over SPMI (observer reads)");
      // Under the PMU lock: PianoBluetooth reads the same peripherals through the same observer channel.
      const bool held = !piano_wcn_pmu_lock(&gWcn.rails, 1);
@@ -1698,7 +1754,7 @@ index 78df5f4..090eb8f 100644
    }
    char line[200];
    summary(s, line, sizeof line);
-@@ -6358,18 +6739,25 @@
+@@ -6358,18 +6745,25 @@ int PianoWifi::runPass(uint32_t pass, PowerState &power, const Options &opt)
    if (stopAsked()) return 0;
    reportStack("level 2 begins");
    note("level 2: the six PMU rails, PERST# low, WLAN_EN; the PHY's two LDOs are read only (one is the UFS PHY's PLL)");
@@ -1728,7 +1784,7 @@ index 78df5f4..090eb8f 100644
        rc = powerUp(power, gHw, opt);
        if (rc) wcnPut();
      }
-@@ -6379,7 +6767,8 @@
+@@ -6379,7 +6773,8 @@ int PianoWifi::runPass(uint32_t pass, PowerState &power, const Options &opt)
      power.error = kErrRailVote;
      note("level 2: the PMU lock stayed held by %#x (PianoBluetooth): nothing written", piano_wcn_load(&piano_wcn_pmu_owner));
    }
@@ -1738,7 +1794,7 @@ index 78df5f4..090eb8f 100644
    reportSpmiLock("level 2");
    writeSummary("level 2");
    e.level = 2;
-@@ -6704,11 +7093,18 @@
+@@ -6704,11 +7099,18 @@ bool PianoWifi::restartWait(uint32_t pass, PowerState &power, const Options &opt
      return false;
    }
    // The restart.
@@ -2846,10 +2902,11 @@ diff -ruN a/package/PianoWifi/WifiApple80211.h b/package/PianoWifi/WifiApple8021
        return a;
      }
      case kLocale:
-diff -ruN a/package/PianoWifi/WifiAssoc.h b/package/PianoWifi/WifiAssoc.h
+diff --git a/package/PianoWifi/WifiAssoc.h b/package/PianoWifi/WifiAssoc.h
+index 90d70cc..144602e 100644
 --- a/package/PianoWifi/WifiAssoc.h
 +++ b/package/PianoWifi/WifiAssoc.h
-@@ -106,6 +106,31 @@
+@@ -106,6 +106,31 @@ inline bool regParse(RegDomain &out, const uint8_t *payload, uint32_t length, bo
    return true;
  }
  
@@ -2881,6 +2938,128 @@ diff -ruN a/package/PianoWifi/WifiAssoc.h b/package/PianoWifi/WifiAssoc.h
  // A channel the regulatory event allows, and how: the rule that covers it (its whole 20 MHz, start to end) decides. Returns
  // false when no rule covers it, which is how a channel is left out of the list.
  struct RegChannel {
+@@ -136,6 +161,45 @@ inline bool regChannel(const RegDomain &reg, uint32_t freq, RegChannel &out)
+   return false;
+ }
+ 
++// Firmware 5 GHz regulatory rules may split one contiguous band at a DFS boundary
++// (ath12k/reg.c): validate every 20 MHz subchannel and enforce bandwidth/radiation flags.
++inline bool regBondedBand(const RegDomain &reg, unsigned center, unsigned width, bool allowRadar,
++                          RegChannel &limits, bool ofdm = true)
++{
++  const uint32_t maximum = center >= 4900 ? reg.maxBw5 : reg.maxBw24;
++  if (!center || !reg.seen || reg.rulesDropped || (maximum < width && (maximum || width > 20))) return false;
++  RegChannel result;
++  result.freq = center;
++  result.powerDbm = 127;
++  const unsigned low = center - width / 2, high = center + width / 2;
++  const unsigned forbidden = kRegRuleFlagDisabled | (ofdm ? kRegRuleFlagNoOfdm : 0u) |
++                             (width >= 40 ? kRegRuleFlagNoHt40 : 0u) |
++                             (width >= 80 ? kRegRuleFlagNo80Mhz : 0u) |
++                             kRegRuleFlagNo20Mhz |
++                             (width == 160 ? kRegRuleFlagNo160Mhz : 0u);
++  for (unsigned freq = low + 10; freq < high; freq += 20) {
++    bool covered = false;
++    for (uint32_t i = 0; i < reg.ruleCount; ++i) {
++      const RegRule &r = reg.rule[i];
++      if (r.startKhz > freq - 10 || r.endKhz < freq + 10) continue;
++      const unsigned start = r.startKhz > low ? r.startKhz : low;
++      const unsigned end = r.endKhz < high ? r.endKhz : high;
++      if (r.maxBwMhz < end - start) return false;
++      if ((r.flags & forbidden) || (!allowRadar && (r.flags & kRegRuleFlagRadar))) return false;
++      result.passive = result.passive || (r.flags & (kRegRuleFlagRadar | kRegRuleFlagNoIr)) != 0;
++      result.radar = result.radar || (r.flags & kRegRuleFlagRadar) != 0;
++      if (r.powerDbm < result.powerDbm) result.powerDbm = r.powerDbm;
++      covered = true;
++      break;
++    }
++    if (!covered) return false;
++  }
++  result.allowed = true;
++  result.maxBwMhz = width;
++  limits = result;
++  return true;
++}
++
+ // ------------------------------------------------------------------------------------------------- 702: the channel list
+ struct ChanListEntry {
+   uint32_t freq = 0, info = 0, reg1 = 0, reg2 = 0;
+@@ -307,7 +371,8 @@ inline void chanListFallback(ChanList &list, bool with5GHz)
+ struct VdevStart {
+   uint32_t vdevId = 0, freq = 0, mode = kWmiModeLegacy5;
+   uint32_t centerFreq = 0;                 // boot 10r: the operating width's centre (0: the channel's own)
+-  bool allowHt = false, allowVht = false, ht40Above = false;
++  uint32_t centerFreq2 = 0, heOps = 0;
++  bool allowHt = false, allowVht = false, allowHe = false, ht40Above = false;
+   uint32_t beaconIntervalTu = 100, dtimPeriod = 1;
+   uint32_t txStreams = 1, rxStreams = 1;
+   int32_t maxPowerDbm = 20;
+@@ -326,6 +391,7 @@ inline uint32_t assocBuildVdevStart(WmiWriter &w, uint8_t *buffer, uint32_t capa
+     wmiPut(cmd, 5, 0);                     // a station sends no network name here
+     wmiPut(cmd, 18, start.txStreams);
+     wmiPut(cmd, 19, start.rxStreams);
++    wmiPut(cmd, 20, start.heOps);
+     wmiPut(cmd, 24, kWmiMbssidNonMbssidAp);
+     // The puncturing bitmap goes out as the complement of the device's own, which is all ones for an unpunctured channel:
+     // the bytes this firmware's own host sends.
+@@ -339,11 +405,12 @@ inline uint32_t assocBuildVdevStart(WmiWriter &w, uint8_t *buffer, uint32_t capa
+     if (start.radar) info |= kWmiChanInfoDfs;
+     if (start.allowHt) info |= kWmiChanInfoAllowHt;
+     if (start.allowVht) info |= kWmiChanInfoAllowVht;
++    if (start.allowHe) info |= kWmiChanInfoAllowHe;
+     if (start.ht40Above && (start.mode == kWmiModeHt40 || start.mode == kWmiModeHt40G)) info |= kWmiChanInfoHt40Plus;
+     const uint32_t power = uint32_t(uint8_t(start.maxPowerDbm));
+     wmiPut(channel, 0, start.freq);
+     wmiPut(channel, 1, start.centerFreq ? start.centerFreq : start.freq);
+-    wmiPut(channel, 2, 0);
++    wmiPut(channel, 2, start.centerFreq2);
+     wmiPut(channel, 3, info);
+     wmiPut(channel, 4, power << 8 | power << 16);   // a started device's powers are whole dBm
+     wmiPut(channel, 5, power << 8);
+@@ -555,6 +622,10 @@ struct PeerAssoc {
+   uint32_t htRateCount = 0;
+   bool vht = false;
+   uint32_t vhtRxMaxRate = 0, vhtRxMcs = 0, vhtTxMaxRate = 0, vhtTxMcs = 0;
++  bool he = false;
++  uint32_t bwRxNssOverride = 0, ppetNssM1 = 0, ppetRuMask = 0, ppet[8] = {};
++  uint32_t heCapInfo = 0, heOps = 0, heCapPhy[3] = {}, heMcsCount = 0, heCapInfoExt = 0;
++  uint32_t heRxMcs[2] = {}, heTxMcs[2] = {};
+ };
+ 
+ // The command: the fixed structure, the legacy rates as bytes, an empty HT rate array, the VHT rate set structure (all zero
+@@ -591,6 +662,17 @@ inline uint32_t assocBuildPeerAssoc(WmiWriter &w, uint8_t *buffer, uint32_t capa
+     wmiPut(cmd, 14, assoc.phyMode);
+     wmiPut(cmd, 17, assoc.legacyRateCount);
+     wmiPut(cmd, 18, assoc.htRateCount);
++    if (assoc.qos && assoc.he) {
++      wmiPut(cmd, 19, assoc.bwRxNssOverride);
++      wmiPut(cmd, 20, assoc.ppetNssM1);
++      wmiPut(cmd, 21, assoc.ppetRuMask);
++      for (unsigned i = 0; i < 8; ++i) wmiPut(cmd, 22 + i, assoc.ppet[i]);
++      wmiPut(cmd, 30, assoc.heCapInfo);
++      wmiPut(cmd, 31, assoc.heOps);
++      for (unsigned i = 0; i < 3; ++i) wmiPut(cmd, 32 + i, assoc.heCapPhy[i]);
++      wmiPut(cmd, 35, assoc.heMcsCount <= 2 ? assoc.heMcsCount : 2u);
++      wmiPut(cmd, 36, assoc.heCapInfoExt);
++    }
+   }
+   const uint32_t padded = (assoc.legacyRateCount + 3u) & ~3u;
+   uint8_t *rates = wmiTlv(w, kWmiTagArrayByte, padded);
+@@ -606,7 +688,13 @@ inline uint32_t assocBuildPeerAssoc(WmiWriter &w, uint8_t *buffer, uint32_t capa
+     wmiPut(vht, 2, assoc.vhtTxMaxRate);
+     wmiPut(vht, 3, assoc.vhtTxMcs);
+   }
+-  (void)wmiTlv(w, kWmiTagArrayStruct, 0);                            // no HE rate sets
++  const uint32_t heMaps = (assoc.qos && assoc.he) ? (assoc.heMcsCount <= 2 ? assoc.heMcsCount : 2u) : 0u;
++  uint8_t *heSets = wmiTlv(w, kWmiTagArrayStruct, 12u * heMaps);
++  for (uint32_t i = 0; heSets && i < heMaps; ++i) {
++    wmiPut(heSets, 3u * i + 0, (uint32_t(kWmiTagHeRateSet) << kWmiTlvTagShift) | 8u);
++    wmiPut(heSets, 3u * i + 1, assoc.heRxMcs[i]);
++    wmiPut(heSets, 3u * i + 2, assoc.heTxMcs[i]);
++  }
+   (void)wmiTlv(w, kWmiTagArrayStruct, 0);                            // no multi-link parameters
+   (void)wmiTlv(w, kWmiTagArrayStruct, 0);                            // no EHT rate sets
+   (void)wmiTlv(w, kWmiTagArrayStruct, 0);                            // no multi-link partners
 diff -ruN a/package/PianoWifi/WifiAssocSnapshot.h b/package/PianoWifi/WifiAssocSnapshot.h
 --- a/package/PianoWifi/WifiAssocSnapshot.h
 +++ b/package/PianoWifi/WifiAssocSnapshot.h
@@ -2972,7 +3151,7 @@ diff -ruN a/package/PianoWifi/WifiBringup.h b/package/PianoWifi/WifiBringup.h
    p.wlanEnIo = rd(hw, kWinTlmm, kPins[kPinWlanEn].gpio * kTlmmStride + 4);
    p.swCtrlIo = rd(hw, kWinTlmm, kPins[kPinSwCtrl].gpio * kTlmmStride + 4);
 diff --git a/package/PianoWifi/WifiHw.h b/package/PianoWifi/WifiHw.h
-index 3406aed..1d3ec2b 100644
+index 3406aed..13bea33 100644
 --- a/package/PianoWifi/WifiHw.h
 +++ b/package/PianoWifi/WifiHw.h
 @@ -16,6 +16,7 @@
@@ -3122,9 +3301,14 @@ index 3406aed..1d3ec2b 100644
  constexpr uint32_t kRxBufferBytes = 2048, kRxRadios = 2;
  // The scan's diagnostics: the firmware's channel-information event (one at the start and one at the end of every channel visit:
  // its counters of busy and receiving cycles and its noise floor say whether the radio hears anything at all), and its radio
-@@ -817,6 +815,16 @@ constexpr uint32_t kRegRuleWords = 3, kRegRuleExtWords = 4;
+@@ -815,8 +813,20 @@ enum WmiStaTag : uint32_t {
+ constexpr uint32_t kRegEventWords = 14, kRegExtEventWords = 78;
+ constexpr uint32_t kRegRuleWords = 3, kRegRuleExtWords = 4;
  constexpr uint32_t kRegRuleFlagDisabled = 1u << 0, kRegRuleFlagNoIr = 1u << 1, kRegRuleFlagRadar = 1u << 3,
-                    kRegRuleFlagNoOfdm = 1u << 6, kRegRuleFlagIndoorOnly = 1u << 9;
+-                   kRegRuleFlagNoOfdm = 1u << 6, kRegRuleFlagIndoorOnly = 1u << 9;
++                   kRegRuleFlagNoHt40 = 1u << 4, kRegRuleFlagNoOfdm = 1u << 6, kRegRuleFlagNo80Mhz = 1u << 7,
++                   kRegRuleFlagNo160Mhz = 1u << 8, kRegRuleFlagIndoorOnly = 1u << 9, kRegRuleFlagNo20Mhz = 1u << 11;
++constexpr uint32_t kRegPhyBitmapNo11ax = 1u << 5;
  constexpr unsigned kRegRulesMax = 16;             // per band; a country has a handful
 +// The event's status word: 0 the country asked for is set; 1 that country is not in the firmware's database, 2 neither is its
 +// initial one, 3 a change is not allowed, 4 no memory, 5 another failure. Whatever the status, a refused change leaves the
@@ -3139,6 +3323,32 @@ index 3406aed..1d3ec2b 100644
  // The channel list (WMI_SCAN_CHAN_LIST): the fixed structure (channel count, flags, radio), then an array of channel
  // structures, each its header and six words: frequency, the two centre frequencies, the information word, and two of
  // regulatory power. The information word: the radio mode (5:0), passive (7), radar (10), HT (11), VHT (12), HE (17). The first
+@@ -833,10 +843,12 @@ constexpr uint32_t kWmiModeLegacy5 = 0, kWmiModeLegacy24 = 1, kWmiModeLegacy24Cc
+ // rate's): the firmware's modes for them (its list counts on from the legacy ones), its peer flags, the rate-control
+ // capabilities of a peer, the channel's HT40-above bit, and 802.11's elements and fields.
+ constexpr uint32_t kWmiModeHt20 = 4, kWmiModeHt20G = 5, kWmiModeHt40 = 6, kWmiModeHt40G = 7, kWmiModeVht20 = 8,
+-                   kWmiModeVht40 = 9, kWmiModeVht80 = 10;
+-constexpr uint32_t kWmiPeerFlagHt = 0x1000, kWmiPeerFlag40 = 0x2000, kWmiPeerFlagStbc = 0x8000, kWmiPeerFlagLdpc = 0x10000,
+-                   kWmiPeerFlagDynMimoPs = 0x20000, kWmiPeerFlagStaticMimoPs = 0x40000, kWmiPeerFlagSpatialMux = 0x200000,
+-                   kWmiPeerFlagVht = 0x02000000, kWmiPeerFlag80 = 0x04000000;
++                   kWmiModeVht40 = 9, kWmiModeVht80 = 10, kWmiModeHe20 = 16, kWmiModeHe40 = 17, kWmiModeHe80 = 18,
++                   kWmiModeHe160 = 20;
++constexpr uint32_t kWmiPeerFlagHe = 0x400, kWmiPeerFlagHt = 0x1000, kWmiPeerFlag40 = 0x2000, kWmiPeerFlagStbc = 0x8000,
++                   kWmiPeerFlagLdpc = 0x10000, kWmiPeerFlagDynMimoPs = 0x20000, kWmiPeerFlagStaticMimoPs = 0x40000,
++                   kWmiPeerFlagSpatialMux = 0x200000, kWmiPeerFlagVht = 0x02000000, kWmiPeerFlag80 = 0x04000000,
++                   kWmiPeerFlag160Mhz = 0x40000000;
+ constexpr uint32_t kWmiRcDs = 0x01, kWmiRcCw40 = 0x02, kWmiRcSgi = 0x04, kWmiRcHt = 0x08, kWmiRcTxStbc = 0x20,
+                    kWmiRcRxStbcShift = 6, kWmiRcTs = 0x200;
+ constexpr uint32_t kWmiChanInfoHt40Plus = 1u << 6;
+@@ -873,7 +885,7 @@ constexpr uint32_t kWmiVdevStartOk = 0;
+ // (2: 0 a start, 1 a restart), the status (3: 0 taken), the chain mask (4) and the stream mode (5).
+ constexpr uint32_t kWmiVdevUpWords = 8, kWmiVdevStartRespWords = 6;
+ // A device parameter (WMI_VDEV_SET_PARAM): device, parameter, value. The one this level sets is the stream count.
+-constexpr uint32_t kWmiVdevParamNss = 0x22;
++constexpr uint32_t kWmiVdevParamNss = 0x22, kWmiVdevParamSetHeMuMode = 0x8002;
+ // The station's power save (WMI_STA_POWERSAVE_MODE): device, mode (0 off). Off at this level: the radio stays awake.
+ constexpr uint32_t kWmiStaPsOff = 0, kWmiStaPsOn = 1;
+ // A peer (WMI_PEER_CREATE): device, the peer's address (two words), its type (0 default); then an array holding one
 diff --git a/package/PianoWifi/WifiLink.h b/package/PianoWifi/WifiLink.h
 index 71cd2e8..60eff72 100644
 --- a/package/PianoWifi/WifiLink.h
@@ -3703,10 +3913,20 @@ diff -ruN a/package/PianoWifi/WifiProfile.h b/package/PianoWifi/WifiProfile.h
  #define PIANO_WIFI_PROFILE_PATH "/private/var/db/piano-wifi/profile"
  
  enum { PianoWifiSecOpen = 0, PianoWifiSecWpa2Psk = 1 };
-diff -ruN a/package/PianoWifi/WifiSta.h b/package/PianoWifi/WifiSta.h
+diff --git a/package/PianoWifi/WifiSta.h b/package/PianoWifi/WifiSta.h
+index 8a4f50e..0f06463 100644
 --- a/package/PianoWifi/WifiSta.h
 +++ b/package/PianoWifi/WifiSta.h
-@@ -211,7 +211,7 @@
+@@ -203,6 +203,8 @@ struct StaEnv {
+   const uint8_t *ownMac = nullptr;
+   const ScanList *scan = nullptr;
+   const RegDomain *reg = nullptr;
++  const HeRadio *heRadio = nullptr;
++  bool svc11ax = false;
+   const ChanList *chanList = nullptr;
+   const HttRx *htt = nullptr;           // null: the data interface is not connected (no peer map to wait for)
+   StaDma frame[kAssocFrameBuffers];
+@@ -211,7 +213,7 @@ struct StaEnv {
  
  struct StaChoice {
    bool found = false;
@@ -3715,7 +3935,16 @@ diff -ruN a/package/PianoWifi/WifiSta.h b/package/PianoWifi/WifiSta.h
    uint32_t freq = 0, channel = 0;
    int32_t rssi = 0;
    bool band5 = false, passive = false, radar = false;
-@@ -334,7 +334,8 @@
+@@ -256,7 +258,7 @@ struct Sta {
+   uint32_t tries = 0, descId = 0, lastFrameCheck = 0;
+   uint16_t seq = 0;
+   bool frameOut = false;                // the current frame went out (its answer is waited for)
+-  bool authAnswered = false, assocAnswered = false, peerAssocConf = false;
++  bool authAnswered = false, assocAnswered = false, heMuSent = false, peerAssocSent = false, peerAssocConf = false;
+   uint16_t authStatus = 0, assocStatus = 0, aid = 0, assocCapability = 0;
+   Dot11Answer assocAnswer;
+   uint32_t authMs = 0, assocMs = 0;
+@@ -334,7 +336,8 @@ inline bool post(Sta &s, Build build)
  }
  
  // The band, the channel and its regulatory facts of a frequency.
@@ -3725,7 +3954,7 @@ diff -ruN a/package/PianoWifi/WifiSta.h b/package/PianoWifi/WifiSta.h
  {
    c.band5 = c.freq >= 4900;
    c.channel = c.band5 ? (c.freq - 5000) / 5 : (c.freq == 2484 ? 14u : (c.freq - 2407) / 5);
-@@ -343,16 +344,16 @@
+@@ -343,16 +346,16 @@ inline void channelFacts(const Sta &s, StaChoice &c)
    c.powerDbm = 20;
    if (s.env.reg && s.env.reg->seen) {
      RegChannel rc;
@@ -3748,7 +3977,7 @@ diff -ruN a/package/PianoWifi/WifiSta.h b/package/PianoWifi/WifiSta.h
  }
  
  // The class a candidate is tried in (StaClass): a 5 GHz one weaker than minRssi5 goes after the 2.4 GHz ones.
-@@ -371,6 +372,7 @@
+@@ -371,6 +374,7 @@ inline uint32_t classOf(const Sta &s, const StaChoice &c)
  inline uint32_t chooseAll(const Sta &s, StaChoice *out, uint32_t capacity, uint32_t &total, uint32_t &radar, uint32_t &hidden)
  {
    total = radar = hidden = 0;
@@ -3756,7 +3985,7 @@ diff -ruN a/package/PianoWifi/WifiSta.h b/package/PianoWifi/WifiSta.h
    if (!s.env.scan || !out || !capacity) return 0;
    const ScanList &list = *s.env.scan;
    uint32_t kept = 0;
-@@ -392,7 +394,10 @@
+@@ -392,7 +396,10 @@ inline uint32_t chooseAll(const Sta &s, StaChoice *out, uint32_t capacity, uint3
      c.freq = e.freq;
      c.rssi = e.rssi;
      c.net = e;
@@ -3768,7 +3997,7 @@ diff -ruN a/package/PianoWifi/WifiSta.h b/package/PianoWifi/WifiSta.h
      if (c.radar && !(s.options.flags & kStaFlagRadarOk)) {
        ++radar;
        continue;
-@@ -416,6 +421,7 @@
+@@ -416,6 +423,7 @@ inline uint32_t chooseAll(const Sta &s, StaChoice *out, uint32_t capacity, uint3
    for (uint32_t i = 0; i < kept; ++i) {
      out[i].candidates = total;
      out[i].excludedRadar = radar;
@@ -3776,7 +4005,104 @@ diff -ruN a/package/PianoWifi/WifiSta.h b/package/PianoWifi/WifiSta.h
    }
    return kept;
  }
-@@ -939,6 +945,13 @@
+@@ -566,7 +574,8 @@ inline bool postAssoc(Sta &s)
+   r.firstChannel = uint8_t(s.choice.channel >= 149 ? 149 : s.choice.channel >= 100 ? 100 : s.choice.channel >= 52 ? 52 : 36);
+   r.channelCount = uint8_t(s.choice.channel >= 149 ? 5 : s.choice.channel >= 100 ? 12 : 4);
+   r.ht = s.phy.kind != kPhyLegacy;
+-  r.vht = s.phy.kind == kPhyVht;
++  r.vht = s.phy.kind >= kPhyVht && s.choice.net.vhtCapSeen;
++  r.he = s.phy.kind == kPhyHe ? &s.phy.ownHe : nullptr;
+   r.wmm = s.phy.qos;
+   const uint32_t length = dot11BuildAssocRequest(d.va, d.bytes, r);
+   return length && postFrame(s, kStaFrameAssoc, length, kDot11AssocRequest);
+@@ -611,11 +620,37 @@ inline bool postPeerAssoc(Sta &s)
+     a.vhtCaps = s.phy.vhtCaps;
+     for (uint32_t i = 0; i < s.phy.htRateCount && i < sizeof a.htRates; ++i) a.htRates[i] = s.phy.htRates[i];
+     a.htRateCount = s.phy.htRateCount;
+-    a.vht = s.phy.kind == kPhyVht;
++    a.vht = s.phy.kind >= kPhyVht && s.choice.net.vhtCapSeen;
+     a.vhtRxMaxRate = s.phy.vhtRxMaxRate;
+     a.vhtRxMcs = s.phy.vhtRxMcs;
+     a.vhtTxMaxRate = s.phy.vhtTxMaxRate;
+     a.vhtTxMcs = s.phy.vhtTxMcs;
++    if (s.phy.kind == kPhyHe) {
++      HeCaps peer = s.phy.peerHe;
++      if (s.assocAnswer.he.seen) {
++        peer = s.assocAnswer.he;
++        for (unsigned i = 0; i < 2; ++i) {
++          peer.rx[i] = phydetail::vhtLimit(peer.rx[i], s.phy.ownHe.tx[i]);
++          peer.tx[i] = phydetail::vhtLimit(peer.tx[i], s.phy.ownHe.rx[i]);
++        }
++        peer.phy[0] &= ~kHePhyCap0Bw80p80;
++        if (!s.phy.bw160) peer.phy[0] &= ~kHePhyCap0Bw160;
++      }
++      a.he = true;
++      a.bwRxNssOverride = s.phy.heBwRxNssOverride;
++      hePpeToWmi(peer.ppe, peer.ppeBytes, a.ppetNssM1, a.ppetRuMask, a.ppet);
++      a.heCapInfo = heGet32(peer.mac);
++      a.heCapInfoExt = heGet16(peer.mac + 4);
++      a.heOps = (s.assocAnswer.heOp.seen ? s.assocAnswer.heOp.params : s.phy.heOpParams) & 0x00ffffffu;
++      a.heCapPhy[0] = heGet32(peer.phy);
++      a.heCapPhy[1] = heGet32(peer.phy + 4);
++      a.heCapPhy[2] = uint32_t(peer.phy[8]) | uint32_t(peer.phy[9]) << 8 | uint32_t(peer.phy[10]) << 16;
++      a.heMcsCount = s.phy.peerHeMcsCount;
++      for (unsigned i = 0; i < a.heMcsCount && i < 2; ++i) {
++        a.heRxMcs[i] = peer.rx[i];
++        a.heTxMcs[i] = peer.tx[i];
++      }
++    }
+   }
+   a.needPtk4Way = s.rsn;
+   a.needGtk2Way = false;
+@@ -627,14 +662,18 @@ inline bool postPeerAssoc(Sta &s)
+ inline bool postVdevStart(Sta &s)
+ {
+   // boot 10r: the candidate's HT/VHT choice, made here (its first use) and kept for the association and the peer's
+-  s.phy = phyChoose(s.choice.net, s.options.phy, s.options.chains, s.choice.band5, s.choice.freq);
++  s.phy = phyChoose(s.choice.net, s.options.phy, s.options.chains, s.choice.band5, s.choice.freq,
++                    s.env.heRadio, s.env.svc11ax, s.env.reg, (s.options.flags & kStaFlagRadarOk) != 0);
+   VdevStart v;
+   v.vdevId = s.options.vdevId;
+   v.freq = s.choice.freq;
+   v.mode = phyMode(s);
+   v.centerFreq = s.phy.centerFreq;
++  v.centerFreq2 = s.phy.centerFreq2;
++  v.heOps = s.phy.heOpParams;
+   v.allowHt = s.phy.kind != kPhyLegacy;
+-  v.allowVht = s.phy.kind == kPhyVht;
++  v.allowVht = s.phy.kind >= kPhyVht && s.choice.net.vhtCapSeen;
++  v.allowHe = s.phy.kind == kPhyHe;
+   v.ht40Above = s.phy.ht40Above;
+   v.beaconIntervalTu = s.choice.net.beaconInterval ? s.choice.net.beaconInterval : 100;
+   v.dtimPeriod = s.choice.net.dtimPeriod ? s.choice.net.dtimPeriod : 1;
+@@ -672,7 +711,7 @@ inline void resetJoin(Sta &s)
+   renew(s.startResp);
+   s.tries = 0;
+   s.frameOut = false;
+-  s.authAnswered = s.assocAnswered = s.peerAssocConf = false;
++  s.authAnswered = s.assocAnswered = s.heMuSent = s.peerAssocSent = s.peerAssocConf = false;
+   s.authStatus = s.assocStatus = s.aid = s.assocCapability = 0;
+   renew(s.assocAnswer);
+   s.authMs = s.assocMs = 0;
+@@ -934,11 +973,30 @@ inline bool staOnEvent(Sta &s, uint32_t id, const uint8_t *payload, uint32_t len
+       s.aid = a.aid;
+       s.assocCapability = a.capability;
+       enter(s, kStaPeerAssoc, nowMs, s.options.stepMs);
+-      if (!postPeerAssoc(s)) fail(s, kStaErrBuild, nowMs);
++      if (s.phy.kind == kPhyHe) {
++        // Set HE MU mode before WMI_PEER_ASSOC (ath12k_bss_assoc, mac.c:3728-3787, 3988-3995).
++        s.heMuSent = true;
++        s.peerAssocSent = false;
++        const uint32_t vdev = s.options.vdevId, mu = s.phy.heMuMode;
++        if (!post(s, [&](WmiWriter &w, uint8_t *b, uint32_t c) {
++              return assocBuildVdevSetParam(w, b, c, vdev, kWmiVdevParamSetHeMuMode, mu);
++            }))
++          fail(s, kStaErrBuild, nowMs);
++      } else {
++        s.peerAssocSent = true;
++        if (!postPeerAssoc(s)) fail(s, kStaErrBuild, nowMs);
++      }
+       return true;
      }
      if ((a.kind == kDot11AnsDeauth || a.kind == kDot11AnsDisassoc) && (a.toUs || a.broadcast)) {
        ++s.mgmtOurs;
@@ -3790,6 +4116,19 @@ diff -ruN a/package/PianoWifi/WifiSta.h b/package/PianoWifi/WifiSta.h
        if (s.disconnect) return true;
        s.disconnect = a.kind == kDot11AnsDeauth ? kStaDiscDeauth : kStaDiscDisassoc;
        s.disconnectReason = a.reason;
+@@ -1210,6 +1268,12 @@ inline int staRun(Sta &s, uint64_t nowMs)
+     break;
+   }
+   case kStaPeerAssoc:
++    if (!s.peerAssocSent) {
++      if (!paced) break;
++      s.peerAssocSent = true;
++      if (!postPeerAssoc(s)) fail(s, kStaErrBuild, nowMs);
++      break;
++    }
+     if (s.peerAssocConf || nowMs > s.deadline) {
+       if (!s.peerAssocConf) say(s, kStaRepPeerAssocConf, 0, uint32_t(nowMs - s.sentAt));
+       enter(s, kStaVdevUp, nowMs, s.options.stepMs);
 diff -ruN a/package/PianoWifi/WifiUserControl.h b/package/PianoWifi/WifiUserControl.h
 --- a/package/PianoWifi/WifiUserControl.h
 +++ b/package/PianoWifi/WifiUserControl.h
@@ -3943,7 +4282,7 @@ diff -ruN a/package/PianoWifi/WifiWlfw.h b/package/PianoWifi/WifiWlfw.h
  
  }  // namespace pianowifi
 diff --git a/package/PianoWifi/WifiWmi.h b/package/PianoWifi/WifiWmi.h
-index 7a891db..82d8de5 100644
+index 7a891db..8facb0d 100644
 --- a/package/PianoWifi/WifiWmi.h
 +++ b/package/PianoWifi/WifiWmi.h
 @@ -26,6 +26,7 @@
@@ -4100,7 +4439,13 @@ index 7a891db..82d8de5 100644
  // ------------------------------------------------------------------------------------- 602: the host's initialisation
  // The resource configuration is written as a whole: every word of this chip's entry that has a value, and zero for the rest (a
  // firmware of another build may read further into the structure, and a zero is what its own host would send there).
-@@ -477,7 +601,10 @@ struct ScanEntry {
+@@ -473,11 +597,16 @@ struct ScanEntry {
+   // first two bytes, the VHT operation's first three), and whether the network speaks WMM (QoS: HT needs it)
+   uint8_t htCap[26] = {}, htOp[2] = {}, vhtCap[12] = {}, vhtOp[3] = {};
+   bool htCapSeen = false, htOpSeen = false, vhtCapSeen = false, vhtOpSeen = false, wmm = false;
++  HeCaps he;
++  HeOperation heOp;
+   uint32_t heardRound = 0;          // the list's round when a frame of the network last came (scanExpire)
  };
  
  struct ScanList {
@@ -4112,7 +4457,17 @@ index 7a891db..82d8de5 100644
    uint32_t count = 0;
    // 2026-11-23 (scanExpire): the full scan rounds since the list began, and the frames the current round put in
    uint32_t round = 0, roundFrames = 0;
-@@ -652,6 +779,18 @@ inline bool wmiParseBeacon(ScanEntry &out, const uint8_t *frame, uint32_t length
+@@ -637,6 +766,9 @@ inline bool wmiParseBeacon(ScanEntry &out, const uint8_t *frame, uint32_t length
+     } else if (id == kDot11ElementVhtOperation && bytes >= 3) {
+       for (uint32_t i = 0; i < 3; ++i) out.vhtOp[i] = body[i];
+       out.vhtOpSeen = true;
++    } else if (id == kHeExtensionId && bytes) {
++      if (body[0] == kHeExtCapId) heParseCap(out.he, body, bytes);
++      else if (body[0] == kHeExtOpId) heParseOp(out.heOp, body, bytes);
+     } else if (id == kDot11ElementVendor && bytes >= 4 && body[0] == 0x00 && body[1] == 0x50 && body[2] == 0xf2 &&
+                body[3] == 0x01) {
+       out.security.wpa1 = true;
+@@ -652,6 +784,18 @@ inline bool wmiParseBeacon(ScanEntry &out, const uint8_t *frame, uint32_t length
  // A frame into the list: a network already there is updated (the strongest signal and the counters), a new one is added while
  // there is room. Returns the entry, or null when the list is full, the frame did not pass the firmware's own checks, or it is
  // not a scan result.
@@ -4131,7 +4486,7 @@ index 7a891db..82d8de5 100644
  inline ScanEntry *scanAdd(ScanList &list, const WmiMgmtRx &rx)
  {
    ++list.frames;
-@@ -738,11 +877,14 @@ inline ScanEntry *scanAdd(ScanList &list, const WmiMgmtRx &rx)
+@@ -738,11 +882,14 @@ inline ScanEntry *scanAdd(ScanList &list, const WmiMgmtRx &rx)
      return &have;
    }
    ScanEntry *slot = nullptr;
@@ -4149,7 +4504,7 @@ index 7a891db..82d8de5 100644
      ScanEntry *victim = nullptr;
      for (uint32_t i = 0; i < list.count; ++i) {
        ScanEntry &e = list.entries[i];
-@@ -751,7 +893,7 @@ inline ScanEntry *scanAdd(ScanList &list, const WmiMgmtRx &rx)
+@@ -751,7 +898,7 @@ inline ScanEntry *scanAdd(ScanList &list, const WmiMgmtRx &rx)
        if (keep) continue;
        if (!victim || e.heardRound < victim->heardRound || (e.heardRound == victim->heardRound && e.rssi < victim->rssi)) victim = &e;
      }
@@ -5217,3 +5572,251 @@ index 0000000..f0bdfcb
 +}
 +
 +}  // namespace pianowifi
+diff --git a/package/PianoWifi/WifiDot11.h b/package/PianoWifi/WifiDot11.h
+index 336bf99..0326e6a 100644
+--- a/package/PianoWifi/WifiDot11.h
++++ b/package/PianoWifi/WifiDot11.h
+@@ -115,6 +115,7 @@ struct AssocRequest {
+   uint8_t firstChannel = 36, channelCount = 0;
+   // boot 10r: this station's HT and VHT capability elements and WMM's information element (what WifiHtVht.h chose)
+   bool ht = false, vht = false, wmm = false;
++  const HeCaps *he = nullptr;
+ };
+ 
+ // The capability field a station sends: an ESS station, privacy when the network has it, short preamble and short slot time
+@@ -140,7 +141,7 @@ inline uint32_t dot11BuildAssocRequest(uint8_t *f, uint32_t capacity, const Asso
+   const bool spectrum = r.band5 && (r.net->capability & kDot11CapSpectrumMgmt) && r.channelCount;
+   uint32_t bytes = kDot11HeaderBytes + 4 + 2 + r.ssidLength + 2 + supported + (extended ? 2 + extended : 0) +
+                    (r.rsn ? 2 + 20 : 0) + (spectrum ? 4 + 4 : 0) + (r.ht ? 2 + kDot11HtCapBytes : 0) +
+-                   (r.vht ? 2 + kDot11VhtCapBytes : 0) + (r.wmm ? 2 + 7 : 0);
++                   (r.vht ? 2 + kDot11VhtCapBytes : 0) + (r.wmm ? 2 + 7 : 0) + (r.he ? 2 + heIeSize(*r.he) : 0);
+   if (capacity < bytes) return 0;
+   header(f, kDot11AssocRequest, r.bssid, r.own, r.bssid, r.seq);
+   uint32_t at = kDot11HeaderBytes;
+@@ -216,6 +217,12 @@ inline uint32_t dot11BuildAssocRequest(uint8_t *f, uint32_t capacity, const Asso
+     put16(body + 10, 0);
+     at += kDot11VhtCapBytes;
+   }
++  if (r.he) {
++    f[at++] = kHeExtensionId;
++    f[at++] = uint8_t(heIeSize(*r.he));
++    heWriteCap(f + at, *r.he);
++    at += heIeSize(*r.he);
++  }
+   if (r.wmm) {
+     const uint8_t wmm[9] = {uint8_t(kDot11ElementVendor), 7, 0x00, 0x50, 0xf2, 0x02, 0x00, 0x01, 0x00};   // version 1, no U-APSD
+     for (uint8_t b : wmm) f[at++] = b;
+@@ -235,6 +242,10 @@ struct Dot11Answer {
+   uint8_t rates[16] = {};
+   uint8_t rateCount = 0;
+   bool qos = false;     // the answer carries a WMM element (we never ask for QoS, so this is noted only)
++  uint8_t htOp[2] = {}, vhtOp[3] = {};
++  bool htOpSeen = false, vhtOpSeen = false;
++  HeCaps he;
++  HeOperation heOp;
+ };
+ 
+ // A management frame the firmware passed up while a join runs: which of the join's answers it is, if any, and whether it
+@@ -276,7 +287,17 @@ inline Dot11Answer dot11Classify(const uint8_t *f, uint32_t length, const uint8_
+       if (at + 2 + bytes > bodyBytes) break;
+       if (id == kDot11ElementRates || id == kDot11ElementExtRates)
+         for (uint32_t i = 0; i < bytes && a.rateCount < sizeof a.rates; ++i) a.rates[a.rateCount++] = body[at + 2 + i];
+-      else if (id == kDot11ElementVendor && bytes >= 4 && body[at + 2] == 0x00 && body[at + 3] == 0x50 &&
++      else if (id == kDot11ElementHtOperation && bytes >= 2) {
++        a.htOp[0] = body[at + 2];
++        a.htOp[1] = body[at + 3];
++        a.htOpSeen = true;
++      } else if (id == kDot11ElementVhtOperation && bytes >= 3) {
++        for (unsigned i = 0; i < 3; ++i) a.vhtOp[i] = body[at + 2 + i];
++        a.vhtOpSeen = true;
++      } else if (id == kHeExtensionId && bytes) {
++        if (body[at + 2] == kHeExtCapId) heParseCap(a.he, body + at + 2, bytes);
++        else if (body[at + 2] == kHeExtOpId) heParseOp(a.heOp, body + at + 2, bytes);
++      } else if (id == kDot11ElementVendor && bytes >= 4 && body[at + 2] == 0x00 && body[at + 3] == 0x50 &&
+                body[at + 4] == 0xf2 && body[at + 5] == 0x02)
+         a.qos = true;
+       at += 2 + bytes;
+diff --git a/package/PianoWifi/WifiHtVht.h b/package/PianoWifi/WifiHtVht.h
+index 02e1a28..35c4a2f 100644
+--- a/package/PianoWifi/WifiHtVht.h
++++ b/package/PianoWifi/WifiHtVht.h
+@@ -13,6 +13,7 @@
+ #include <stdint.h>
+ #include "WifiHw.h"
+ #include "WifiWmi.h"
++#include "WifiAssoc.h"
+ 
+ namespace pianowifi {
+ 
+@@ -25,7 +26,7 @@ constexpr uint8_t kOwnAmpduParams = 0x03;   // the largest A-MPDU 2^(13+3)-1 byt
+ constexpr uint32_t kOwnVhtCap = kDot11VhtCapRxLdpc | kDot11VhtCapSgi80 | kDot11VhtCapRxStbc1 | (3u << kDot11VhtCapAmpduShift);
+ constexpr uint16_t kOwnVhtMcsMap = 0xfffa;  // streams 1 and 2: MCS 0-9; 3-8: none
+ 
+-enum PhyKind : uint32_t { kPhyLegacy = 0, kPhyHt = 1, kPhyVht = 2 };
++enum PhyKind : uint32_t { kPhyLegacy = 0, kPhyHt = 1, kPhyVht = 2, kPhyHe = 3 };
+ 
+ struct PhyChoice {
+   uint32_t kind = kPhyLegacy;       // what is used (the wish limited by the network and the band)
+@@ -37,6 +38,11 @@ struct PhyChoice {
+   uint32_t htRateCount = 0;
+   // the VHT rate set as the firmware reads it (its "receive" is the peer's transmit: the field names are the wire's)
+   uint32_t vhtRxMaxRate = 0, vhtRxMcs = 0, vhtTxMaxRate = 0, vhtTxMcs = 0;
++  // HE negotiation (level 7 piano-wifi-phy=3)
++  bool bw160 = false;
++  uint32_t centerFreq2 = 0, heOpParams = 0, heMuMode = 0, heBwRxNssOverride = 0;
++  uint32_t peerHeMcsCount = 0, wideNss = 0;
++  HeCaps ownHe, peerHe;
+   const char *why = "";             // why the wish was cut down (the log says it)
+ };
+ 
+@@ -171,6 +177,149 @@ inline PhyChoice phyChoose(const ScanEntry &net, uint32_t wish, uint32_t chains,
+   return c;
+ }
+ 
+-inline const char *phyKindName(uint32_t kind) { return kind == kPhyVht ? "VHT" : kind == kPhyHt ? "HT" : "legacy"; }
++inline const char *phyKindName(uint32_t kind)
++{
++  return kind == kPhyHe ? "HE" : kind == kPhyVht ? "VHT" : kind == kPhyHt ? "HT" : "legacy";
++}
++
++inline unsigned heCommonNss(uint16_t rx, uint16_t tx)
++{
++  unsigned n = 0;
++  while (n < 8 && ((rx >> (2 * n)) & 3u) != 3u && ((tx >> (2 * n)) & 3u) != 3u) ++n;
++  return n;
++}
++
++// Negotiates 5 GHz HE80/HE160 (or HE40/HE20 when narrower) on top of HT/VHT choice, falling back to VHT/HT/legacy
++// when wish < kPhyHe, firmware lacks 11ax/EXT caps, regulatory forbids 11ax, or the AP does not speak HE.
++inline PhyChoice phyChoose(const ScanEntry &net, uint32_t wish, uint32_t chains, bool band5, uint32_t freq,
++                           const HeRadio *heRadio, bool svc11ax, const RegDomain *reg, bool allowRadar)
++{
++  PhyChoice c = phyChoose(net, wish, chains, band5, freq);
++  if (wish < kPhyHe || !band5 || !svc11ax || !heRadio || !heRadio->caps.seen || !c.qos) return c;
++  if (!net.he.seen || !net.heOp.seen) {
++    c.why = "the network sends no HE capability or operation element";
++    return c;
++  }
++  if (reg && reg->seen && (reg->phyBitmap & kRegPhyBitmapNo11ax)) {
++    c.why = "the regulatory domain disables 11ax";
++    return c;
++  }
++  const uint32_t primaryCh = (freq >= 5000) ? (freq - 5000) / 5 : 0;
++  if (net.htPrimary && net.htPrimary != primaryCh) {
++    c.why = "AP HT primary channel disagrees with BSS frequency";
++    return c;
++  }
++
++  HeCenters centers = net.vhtOpSeen ? heCenters(freq, net.vhtOp) : HeCenters{};
++  if (net.heOp.params & (1u << 14)) {
++    const HeCenters emb = heCenters(freq, net.heOp.vht);
++    if (!net.vhtOpSeen) centers = emb;
++    else if (centers.primary80 != emb.primary80 || centers.wide != emb.wide) {
++      c.why = "HE and VHT operation centres disagree";
++      return c;
++    }
++  }
++
++  const uint32_t streams = chains >= 2 ? 2 : 1;
++  HeCaps own = heRadio->caps;
++  own.rx[0] = wmiHeMcs(own.rx[0], streams);
++  own.tx[0] = wmiHeMcs(own.tx[0], streams);
++  own.rx[1] = wmiHeMcs(own.rx[1], streams);
++  own.tx[1] = wmiHeMcs(own.tx[1], streams);
++
++  HeCaps peer = net.he;
++  for (unsigned i = 0; i < 2; ++i) {
++    peer.rx[i] = phydetail::vhtLimit(peer.rx[i], own.tx[i]);
++    peer.tx[i] = phydetail::vhtLimit(peer.tx[i], own.rx[i]);
++  }
++  // Verify BSS Basic HE-MCS and NSS Set in both directions (IEEE 802.11ax 27.1).
++  for (unsigned i = 0; i < 8; ++i) {
++    const unsigned req = (net.heOp.basic >> (2 * i)) & 3u;
++    const unsigned rx = (peer.rx[0] >> (2 * i)) & 3u, tx = (peer.tx[0] >> (2 * i)) & 3u;
++    if (req != 3u && (rx == 3u || tx == 3u || rx < req || tx < req)) {
++      c.why = "station does not meet BSS basic HE MCS";
++      return c;
++    }
++  }
++  const uint32_t nss80 = heCommonNss(peer.rx[0], peer.tx[0]);
++  if (!nss80) {
++    c.why = "no common HE MCS streams";
++    return c;
++  }
++
++  RegChannel regLim;
++  auto regOk = [&](unsigned center, unsigned width) {
++    return !reg || !reg->seen || regBondedBand(*reg, center, width, allowRadar, regLim);
++  };
++
++  // Preserve 40 MHz center from HT op before narrowing if 80/160 MHz is selected or unavailable.
++  const uint32_t ht40Center = c.bw40 ? (c.ht40Above ? freq + 10 : freq - 10) : 0;
++  const uint32_t wideNss = heCommonNss(peer.rx[1], peer.tx[1]);
++  const bool htPairOk = !c.bw80 || (c.bw40 && ht40Center == (freq < centers.primary80 ? centers.primary80 - 20 : centers.primary80 + 20));
++  bool picked = false;
++  if (c.bw80 && centers.primary80 && htPairOk && centers.wide && wideNss &&
++      (own.phy[0] & peer.phy[0] & kHePhyCap0Bw160) &&
++      heRadio->covers(centers.wide, 160) && regOk(centers.wide, 160)) {
++    c.bw160 = true;
++    c.phyMode = kWmiModeHe160;
++    c.centerFreq = centers.primary80;
++    c.centerFreq2 = centers.wide;
++    c.peerFlags |= kWmiPeerFlagHe | kWmiPeerFlag80 | kWmiPeerFlag160Mhz;
++    c.wideNss = wideNss;
++    c.peerHeMcsCount = 2;
++    c.heBwRxNssOverride = (1u << 31) | ((wideNss - 1u) & 7u);
++    picked = true;
++  } else if (c.bw80 && centers.primary80 && htPairOk && (own.phy[0] & peer.phy[0] & kHePhyCap0Bw80) &&
++             heRadio->covers(centers.primary80, 80) && regOk(centers.primary80, 80)) {
++    c.bw160 = false;
++    c.phyMode = kWmiModeHe80;
++    c.centerFreq = centers.primary80;
++    c.centerFreq2 = 0;
++    c.peerFlags |= kWmiPeerFlagHe | kWmiPeerFlag80;
++    c.peerHeMcsCount = 1;
++    picked = true;
++  } else if (c.bw40 && ht40Center && heRadio->covers(ht40Center, 40) && regOk(ht40Center, 40)) {
++    c.bw80 = false;
++    c.bw160 = false;
++    c.peerFlags = (c.peerFlags & ~kWmiPeerFlag80) | kWmiPeerFlagHe;
++    c.phyMode = kWmiModeHe40;
++    c.centerFreq = ht40Center;
++    c.centerFreq2 = 0;
++    c.peerHeMcsCount = 1;
++    picked = true;
++  } else if (heRadio->covers(freq, 20) && regOk(freq, 20)) {
++    c.bw40 = false;
++    c.bw80 = false;
++    c.bw160 = false;
++    c.peerFlags = (c.peerFlags & ~(kWmiPeerFlag40 | kWmiPeerFlag80)) | kWmiPeerFlagHe;
++    c.phyMode = kWmiModeHe20;
++    c.centerFreq = 0;
++    c.centerFreq2 = 0;
++    c.peerHeMcsCount = 1;
++    picked = true;
++  }
++  if (!picked) {
++    c.why = "radio or regulatory domain excludes 5 GHz HE channels";
++    return c;
++  }
++
++  c.kind = kPhyHe;
++  c.nss = nss80;
++  // ath12k/mac.c:2714-2724: Max A-MPDU Exponent Extension scales above VHT (20+ext) or HT (16+ext).
++  const uint32_t ext = (peer.mac[3] >> 3) & 3u;
++  if (ext) c.maxMpdu = (1u << ((net.vhtCapSeen ? 20u : 16u) + ext)) - 1u;
++
++  peer.phy[0] &= ~kHePhyCap0Bw80p80;
++  own.phy[0] &= ~kHePhyCap0Bw80p80;
++  if (!c.bw160) {
++    peer.phy[0] &= ~kHePhyCap0Bw160;
++    own.phy[0] &= ~kHePhyCap0Bw160;
++  }
++  c.heOpParams = net.heOp.params & 0x00ffffffu;
++  c.heMuMode = heComputeMuMode(own.phy, peer.phy);
++  c.ownHe = own;
++  c.peerHe = peer;
++  return c;
++}
+ 
+ }  // namespace pianowifi
