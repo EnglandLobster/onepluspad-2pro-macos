@@ -116,3 +116,4 @@ local/arm64-add-unified-SM8750-RPMh-transport-sleep-cache-and-TCS-.patch
 local/arm64-add-unified-PDC-wakeup-for-Hall-GPIO-PMK8550-RTC-and-P.patch
 local/arm64-record-s2idle-elapsed-time-and-poll-count-in-PMIC-SDAM.patch
 local/arm64-wait-for-fresh-IRQ-and-order-cleanup-in-RPMh-active-TC.patch
+local/arm64-withdraw-non-keepalive-BCMs-on-sleep-and-dump-RPMh-TCS.patch

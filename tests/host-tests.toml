@@ -548,6 +548,7 @@ name = "kernel-rpmh-cache"
 paths = [
   "kernel/patches/xnu-12377.121.6/local/arm64-add-unified-SM8750-RPMh-transport-sleep-cache-and-TCS-.patch",
   "kernel/patches/xnu-12377.121.6/local/arm64-wait-for-fresh-IRQ-and-order-cleanup-in-RPMh-active-TC.patch",
+  "kernel/patches/xnu-12377.121.6/local/arm64-withdraw-non-keepalive-BCMs-on-sleep-and-dump-RPMh-TCS.patch",
   "tests/kernel/test_rpmh_cache.c",
 ]
 run = '''
@@ -556,6 +557,8 @@ git -C "$OUT/xnu" apply --include=osfmk/arm64/piano_rpmh.h \
   "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-add-unified-SM8750-RPMh-transport-sleep-cache-and-TCS-.patch"
 git -C "$OUT/xnu" apply --include=osfmk/arm64/piano_rpmh.h \
   "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-wait-for-fresh-IRQ-and-order-cleanup-in-RPMh-active-TC.patch"
+git -C "$OUT/xnu" apply --include=osfmk/arm64/piano_rpmh.h \
+  "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-withdraw-non-keepalive-BCMs-on-sleep-and-dump-RPMh-TCS.patch"
 ! grep -qE '^\+.*(PIANO_RSC_TCS_CMD_WAIT|0x20u.*wr32|mxa\.lvl)' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-add-unified-SM8750-RPMh-transport-sleep-cache-and-TCS-.patch"
 ! grep -qE '^\+.*(PIANO_RSC_TCS_CMD_WAIT|0x20u.*wr32|PIANO_RSC_CMD_STATUS_COMPL)' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-wait-for-fresh-IRQ-and-order-cleanup-in-RPMh-active-TC.patch"
 ! grep -q '__builtin_memcpy' "$OUT/xnu/osfmk/arm64/piano_rpmh.h"

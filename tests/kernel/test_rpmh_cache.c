@@ -12,6 +12,7 @@
 struct synthetic_cmddb {
 	struct piano_cmddb_header hdr;
 	struct piano_cmddb_entry  arcs[8];
+	struct piano_cmddb_entry  vrms[8];
 	struct piano_cmddb_entry  bcms[24];
 	uint8_t                   aux[24 * 8];
 };
@@ -400,17 +401,258 @@ test_amc_timeout_marks_stuck_and_preserves_inflight_state(void)
 	assert(diag.tcs == 1u && diag.waited_us == 10u);
 }
 
+static void
+test_non_keepalive_bcm_sleep_and_tcs_decode(void)
+{
+	struct synthetic_cmddb db;
+	memset(&db, 0, sizeof(db));
+	db.hdr.version = 1u;
+	db.hdr.magic[0] = 0xdbu;
+	db.hdr.magic[1] = 0x30u;
+	db.hdr.magic[2] = 0x03u;
+	db.hdr.magic[3] = 0x0cu;
+
+	db.hdr.header[0].slv_id = PIANO_CMD_DB_SLV_ARC;
+	db.hdr.header[0].header_offset = (uint16_t)(offsetof(struct synthetic_cmddb, arcs) - sizeof(struct piano_cmddb_header));
+	db.hdr.header[0].cnt = 2u;
+	set_name8(db.arcs[0].id, "cx.lvl");
+	db.arcs[0].addr = 0x30030u;
+	set_name8(db.arcs[1].id, "mx.lvl");
+	db.arcs[1].addr = 0x30034u;
+
+	db.hdr.header[1].slv_id = PIANO_CMD_DB_SLV_VRM;
+	db.hdr.header[1].header_offset = (uint16_t)(offsetof(struct synthetic_cmddb, vrms) - sizeof(struct piano_cmddb_header));
+	db.hdr.header[1].cnt = 1u;
+	set_name8(db.vrms[0].id, "ldof3");
+	db.vrms[0].addr = 0x40100u;
+
+	db.hdr.header[2].slv_id = PIANO_CMD_DB_SLV_BCM;
+	db.hdr.header[2].header_offset = (uint16_t)(offsetof(struct synthetic_cmddb, bcms) - sizeof(struct piano_cmddb_header));
+	db.hdr.header[2].data_offset = (uint16_t)(offsetof(struct synthetic_cmddb, aux) - sizeof(struct piano_cmddb_header));
+	db.hdr.header[2].cnt = 3u;
+	set_name8(db.bcms[0].id, "SH0");
+	db.bcms[0].addr = 0x50000u; db.bcms[0].len = 8u; db.bcms[0].offset = 0u; db.aux[6] = 1u;
+	set_name8(db.bcms[1].id, "ACV");
+	db.bcms[1].addr = 0x50004u; db.bcms[1].len = 8u; db.bcms[1].offset = 8u; db.aux[14] = 2u;
+	set_name8(db.bcms[2].id, "MM1");
+	db.bcms[2].addr = 0x50008u; db.bcms[2].len = 8u; db.bcms[2].offset = 16u; db.aux[22] = 3u;
+
+	struct piano_rpmh_cache cache;
+	memset(&cache, 0, sizeof(cache));
+	assert(piano_rpmh_seed_from_cmddb(&cache, &db, sizeof(db)));
+
+	/* Active vote on non-keepalive BCM (ACV) must seed sleep_val = 0 so SLEEP TCS withdraws it. */
+	assert(piano_rpmh_cache_update(&cache, PIANO_RPMH_STATE_ACTIVE, 0x50004u,
+	    PIANO_BCM_TCS_CMD(1u, 1u, 0u, 8u)));
+	assert(piano_rpmh_cache_update(&cache, PIANO_RPMH_STATE_ACTIVE, 0x50008u,
+	    PIANO_BCM_TCS_CMD(1u, 1u, 0u, 1u)));
+
+	struct piano_rpmh_flush_plan plan;
+	assert(piano_rpmh_plan_flush(&cache, 16u, &plan) == KERN_SUCCESS);
+	uint32_t data = 0u;
+	bool resp = false;
+	assert(plan_count_addr(plan.sleep, 0x50004u, &data, &resp) == 1u &&
+	    (data & ~PIANO_BCM_COMMIT_BIT) == 0u && !resp);
+	assert(plan_count_addr(plan.wake, 0x50004u, &data, &resp) == 1u &&
+	    (data & ~PIANO_BCM_COMMIT_BIT) == PIANO_BCM_TCS_CMD(0u, 1u, 0u, 8u) && resp);
+	assert(plan_count_addr(plan.sleep, 0x50008u, &data, &resp) == 1u &&
+	    (data & ~PIANO_BCM_COMMIT_BIT) == 0u && !resp);
+
+	/* Once MM1 is withdrawn to 0 in active state, neither SLEEP nor WAKE TCS emits it. */
+	assert(piano_rpmh_cache_update(&cache, PIANO_RPMH_STATE_ACTIVE, 0x50008u, PIANO_BCM_COMMIT_BIT));
+	assert(piano_rpmh_plan_flush(&cache, 16u, &plan) == KERN_SUCCESS);
+	assert(plan_count_addr(plan.sleep, 0x50008u, NULL, NULL) == 0u);
+	assert(plan_count_addr(plan.wake, 0x50008u, NULL, NULL) == 0u);
+
+	/* Recorded TCS command decoding against cmd-db fragment. */
+	const struct piano_rpmh_cmd recorded[] = {
+		{ 0x30030u, 0x7u, 1u },
+		{ 0x50004u, 0x40000000u, 0u },
+		{ 0x40104u, 0x1u, 1u },
+		{ 0x60000u, 0x123u, 0u },
+	};
+	const char *expected[] = {
+		"cx.lvl(0x30030)=0x7",
+		"ACV(0x50004)=0x40000000",
+		"ldof3+0x4(0x40104)=0x1",
+		"?(0x60000)=0x123",
+	};
+	char buf[64];
+	for (size_t i = 0; i < 4; i++) {
+		piano_rpmh_format_cmd(&cache, recorded[i].addr, recorded[i].data, buf, sizeof(buf));
+		assert(strcmp(buf, expected[i]) == 0);
+	}
+}
+
+struct captured_lines {
+	char     lines[128][512];
+	uint32_t count;
+};
+
+static void
+capture_emitted_line(void *ctx, const char *line)
+{
+	struct captured_lines *cap = (struct captured_lines *)ctx;
+	const size_t len = strlen(line);
+	assert(len > 0u && len <= PIANO_PRINTF_LINE_MAX);
+	assert(cap->count < 128u);
+	assert(len < sizeof(cap->lines[cap->count]));
+	memcpy(cap->lines[cap->count], line, len + 1u);
+	cap->count++;
+}
+
+static uint32_t
+count_csv_items(const char *payload)
+{
+	if (payload == NULL || *payload == '\0') {
+		return 0u;
+	}
+	uint32_t n = 1u;
+	for (const char *p = payload; *p != '\0'; p++) {
+		if (p[0] == ',' && p[1] == ' ') {
+			n++;
+		}
+	}
+	return n;
+}
+
+static void
+test_tcs_snap_dump_bounded_and_complete(bool emit_stdout)
+{
+	struct piano_rpmh_cache cache;
+	struct piano_rpmh_suspend_snap snap;
+	memset(&cache, 0, sizeof(cache));
+	memset(&snap, 0, sizeof(snap));
+
+	static const char *const arc_names[16] = {
+		"cx.lvl", "mx.lvl", "lcx.lvl", "lmx.lvl", "mxc.lvl", "mmcx.lvl", "xo.lvl", "gmxc.lvl",
+		"nsp2.lvl", "ARC00009", "ARC00010", "ARC00011", "ARC00012", "ARC00013", "ARC00014", "ARC00015",
+	};
+	for (uint32_t i = 0u; i < 16u; i++) {
+		uint8_t id[8];
+		set_name8(id, arc_names[i]);
+		const uint32_t addr = 0x30000u + i * 4u;
+		piano_rpmh_record_name(&cache, addr, PIANO_CMD_DB_SLV_ARC, id);
+		snap.sleep_slots[i] = (struct piano_rpmh_tcs_slot_snap){
+			3u, (uint8_t)i, addr, (i == 0u) ? 0x3u : (i == 1u) ? 0x4u : 0x0u
+		};
+		snap.wake_slots[i] = (struct piano_rpmh_tcs_slot_snap){ 5u, (uint8_t)i, addr, 0x6u };
+	}
+	for (uint32_t i = 0u; i < 16u; i++) {
+		char name[9];
+		snprintf(name, sizeof(name), i == 0u ? "BCM01234" : "BCM%05u", i);
+		uint8_t id[8];
+		set_name8(id, name);
+		const uint32_t addr = 0x50000u + i * 4u;
+		piano_rpmh_record_name(&cache, addr, PIANO_CMD_DB_SLV_BCM, id);
+		const uint32_t sdata = (i == 0u) ? 0xffffffffu : (i == 1u) ? 0x20000001u :
+		    (i % 2u == 0u) ? PIANO_BCM_COMMIT_BIT : 0x0u;
+		snap.sleep_slots[16u + i] = (struct piano_rpmh_tcs_slot_snap){ 4u, (uint8_t)i, addr, sdata };
+		snap.wake_slots[16u + i] = (struct piano_rpmh_tcs_slot_snap){ 6u, (uint8_t)i, addr, 0x66a65a99u };
+	}
+	snap.sleep_count = PIANO_RPMH_SLEEP_SLOTS_MAX;
+	snap.wake_count = PIANO_RPMH_WAKE_TCS_CNT * PIANO_RPMH_MAX_NCPT;
+
+	for (uint32_t i = 0u; i < PIANO_RPMH_MAX_CACHE; i++) {
+		char name[9];
+		snprintf(name, sizeof(name), i == 16u ? "vrm12345" : "VRM%05u", i);
+		uint8_t id[8];
+		set_name8(id, name);
+		const uint32_t addr = 0x40000u + i * 0x10u;
+		piano_rpmh_record_name(&cache, addr, PIANO_CMD_DB_SLV_VRM, id);
+		snap.cache[i] = (struct piano_rpmh_cache_snap){
+			addr + 0xcu,
+			i < 16u ? UINT32_MAX : (0x12345678u + i),
+			(i % 2u == 0u) ? UINT32_MAX : 0xffffffffu,
+		};
+	}
+	snap.cache_count = PIANO_RPMH_MAX_CACHE;
+
+	struct captured_lines cap;
+	memset(&cap, 0, sizeof(cap));
+	piano_rpmh_format_tcs_snap(&cache, &snap, 99u, capture_emitted_line, &cap);
+
+	uint32_t sleep_items = 0u, wake_items = 0u, cache_items = 0u;
+	uint32_t sleep_chunk = 0u, wake_chunk = 0u, cache_chunk = 0u;
+	bool saw_max_vrm = false;
+	for (uint32_t i = 0u; i < cap.count; i++) {
+		const char *line = cap.lines[i];
+		uint32_t total = 0u, chunk = 0u;
+		int off = 0;
+		if (sscanf(line, "piano-rpmh: suspend 99 sleep-tcs (%u.%u): %n", &total, &chunk, &off) == 2 && off > 0) {
+			assert(total == 32u && chunk == sleep_chunk++);
+			sleep_items += count_csv_items(line + off);
+		} else if (sscanf(line, "piano-rpmh: suspend 99 wake-tcs (%u.%u): %n", &total, &chunk, &off) == 2 && off > 0) {
+			assert(total == 32u && chunk == wake_chunk++);
+			wake_items += count_csv_items(line + off);
+		} else if (sscanf(line, "piano-rpmh: suspend 99 cache (%u.%u): %n", &total, &chunk, &off) == 2 && off > 0) {
+			assert(total == 112u && chunk == cache_chunk++);
+			cache_items += count_csv_items(line + off);
+			if (strstr(line, "vrm12345+0xc(") != NULL) {
+				saw_max_vrm = true;
+			}
+		} else {
+			assert(false && "unexpected TCS snap line prefix");
+		}
+		if (emit_stdout) {
+			puts(line);
+		}
+	}
+	assert(sleep_items == 32u);
+	assert(wake_items == 32u);
+	assert(cache_items == 112u);
+	assert(saw_max_vrm);
+
+	static const char *const smem_items[15] = {
+		"apss 1234/56789.012s", "adsp 5678/12345.678s*", "adsp_island 230/21.160s",
+		"cdsp 11/2.345s", "soccp 22/3.456s", "modem 33/4.567s", "gpu 44/5.678s",
+		"display 55/6.789s", "wpss 66/7.890s", "slpi 77/8.901s", "slpi_island 88/9.012s",
+		"cdsp1 99/10.123s", "gpdsp0 100/11.234s", "gpdsp1 101/12.345s", "dcp 102/13.456s",
+	};
+	static const char *const absent_names[15] = {
+		"apss", "adsp", "adsp_island", "cdsp", "soccp", "modem", "gpu", "display",
+		"wpss", "slpi", "slpi_island", "cdsp1", "gpdsp0", "gpdsp1", "dcp",
+	};
+	memset(&cap, 0, sizeof(cap));
+	piano_rpmh_emit_sleep_status(99u, "entry",
+	    "aosd 0 entries 0.000 s, cxsd 0 entries 0.000 s, ddr  0 entries 0.000 s",
+	    smem_items, 15u, "none", capture_emitted_line, &cap);
+	piano_rpmh_emit_smem_absent(absent_names, 15u, true, capture_emitted_line, &cap);
+	assert(cap.count >= 3u);
+	uint32_t matched_smem = 0u;
+	for (uint32_t i = 0u; i < 15u; i++) {
+		for (uint32_t j = 0u; j < cap.count; j++) {
+			if (strncmp(cap.lines[j], "piano-sleep: suspend 99 entry smem: ", 36) == 0 &&
+			    strstr(cap.lines[j], smem_items[i]) != NULL) {
+				matched_smem++;
+				break;
+			}
+		}
+	}
+	assert(matched_smem == 15u);
+	if (emit_stdout) {
+		for (uint32_t j = 0u; j < cap.count; j++) {
+			puts(cap.lines[j]);
+		}
+	}
+}
+
 int
-main(void)
+main(int argc, char **argv)
 {
 	/* Linux drivers/soc/qcom/rpmh-rsc.c: DRV_NCPT_SHIFT = 27. */
 	uint32_t cfg = (16u << 27) | (3u << 20);
 	assert(((cfg >> PIANO_RSC_NCPT_SHIFT) & PIANO_RSC_NCPT_MASK) == 16u);
+	const bool emit_stdout = (argc > 1 && strcmp(argv[1], "--emit-snap") == 0);
 	test_cmddb_arc_keepalive_and_handover();
 	test_vcd_no_split_across_tcs();
 	test_amc_ignores_stale_cmd_status_and_orders_cleanup();
 	test_amc_skips_pending_irq_and_preserves_other_irq_bits();
 	test_amc_timeout_marks_stuck_and_preserves_inflight_state();
-	puts("test_rpmh_cache: OK");
+	test_non_keepalive_bcm_sleep_and_tcs_decode();
+	test_tcs_snap_dump_bounded_and_complete(emit_stdout);
+	if (!emit_stdout) {
+		puts("test_rpmh_cache: OK");
+	}
 	return 0;
 }
