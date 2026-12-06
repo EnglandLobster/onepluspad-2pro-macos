@@ -47,7 +47,7 @@ def run(*args, **kwargs):
 def stage_common_headers():
     INCLUDE.mkdir(parents=True, exist_ok=True)
     for src in (DRIVERS / 'common/smmu/Sm8750SmmuLock.h', DRIVERS / 'common/smmu/DramStage1.h',
-                DRIVERS / 'soc/frametrace/FrameTrace.h'):
+                DRIVERS / 'soc/frametrace/FrameTrace.h', DRIVERS / 'soc/gpu/DisplayHold.h'):
         dst = INCLUDE / src.name
         if not dst.is_file() or dst.read_bytes() != src.read_bytes():
             dst.write_bytes(src.read_bytes())
@@ -203,7 +203,7 @@ def graphics():
         with tarfile.open(archive) as files:
             files.extractall(stage, filter='data')
         for name in ('a830-board', 'smoothness', 'irq-platform', 'fault-report', 'diagnostics-sysctl', 'frame-trace',
-                     'hangcheck-timeout'):
+                     'hangcheck-timeout', 'display-hold'):
             run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', stage,
                 '-i', PROJECT / 'drivers/soc/gpu' / (name + '.patch'))
         compile_graphics(stage / 'package/PianoA830')

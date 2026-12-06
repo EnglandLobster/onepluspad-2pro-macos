@@ -26,7 +26,8 @@ enum {
                                   // 1 fired (a: fence, b: target MHz, c: old level << 8 | new level << 16 | bus << 24),
                                   // 2 expired (b: MHz handed back to, c: boost level << 8 | next level << 16)
   kErhaiTraceGpuIdleExit = 8,     // a: submit-to-vote us, b: idle window ms, c: old level | new level << 8 | bus << 16 | closed window << 24
-  // 9..15: free for GPU kinds
+  kErhaiTraceGpuDisplayHold = 9,  // a: op (1 take, 2 full, 3 end, 4 abandon, 5 sync), b: ticket or pid, c: count or seqno
+  // 10..15: free for GPU kinds
   // Display ring (NativeGopDisplay, 16..31)
   kErhaiTraceSwapSubmit = 16,   // a: swap id (IOMobileFramebuffer swap_submit, before the family's fence gate)
   kErhaiTraceSwapProgram = 17,  // a: swap id, b: GPU fence the frame waits for (0: none), c: content generation (low 32 bits)
