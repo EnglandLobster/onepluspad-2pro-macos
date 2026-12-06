@@ -131,7 +131,7 @@ tools/build graphics --inputs /path/to/inputs --output /path/to/build
 python3 tools/xnu-tree sync /path/to/xnu
 ```
 
-The kernel lock defines the Apple revision and the patch series every patch and its order. Use `--reference /path/to/xnu-git` to reuse an existing XNU checkout. Run `python3 tools/xnu-tree export /path/to/xnu` to export commits from the generated tree.
+The kernel lock defines the Apple revision; local patches are named by topic, and order comes solely from `series`. Use `--reference /path/to/xnu-git` to reuse an existing XNU checkout. Run `python3 tools/xnu-tree export /path/to/xnu` to export local commits by subject and update `series`.
 
 After appending implementation-only XNU patches, `tools/build kernel-update --inputs /path/to/inputs --output /path/to/build` fast-forwards the clean generated tree and rebuilds changed kernel objects. Re-run `boot` or `desktop` to relink its collection. Changes to the storage driver sources and shared storage headers trigger a rebuild of their objects. Use a fresh output when changing toolchain pins, kernel headers, graphics sources or the account/volume recipe.
 

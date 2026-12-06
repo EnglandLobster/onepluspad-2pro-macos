@@ -131,7 +131,7 @@ tools/build graphics --inputs /path/to/inputs --output /path/to/build
 python3 tools/xnu-tree sync /path/to/xnu
 ```
 
-内核锁文件确定 Apple 提交，补丁序列确定全部补丁及其顺序。已有 XNU 检出时，加 `--reference /path/to/xnu-git` 复用。在生成的树里修改并提交后，运行 `python3 tools/xnu-tree export /path/to/xnu` 导出提交。
+内核锁文件确定 Apple 提交，补丁按主题命名，顺序只看 `series`。已有 XNU 检出时，加 `--reference /path/to/xnu-git` 复用。在生成的树里修改并提交后，运行 `python3 tools/xnu-tree export /path/to/xnu` 按提交主题导出本地补丁并更新 `series`。
 
 追加仅修改实现的 XNU 补丁后，可运行 `tools/build kernel-update --inputs /path/to/inputs --output /path/to/build`，将干净的派生树快进并增量编译改动的内核对象。再运行 `boot` 或 `desktop` 重链集合。存储驱动源码及共用存储头文件的改动会触发对应对象重编。更换工具链、内核头文件、图形源码或账户及卷配方时，使用新的输出目录。
 

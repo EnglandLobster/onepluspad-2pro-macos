@@ -35,7 +35,7 @@ The stock boot chain (XBL / TZ / Gunyah → unlocked ABL) stays unmodified; Guny
 | Board UEFI and boot menu | `firmware/` | Board UEFI patches and the `UniXNU.efi` boot manager; stock XBL/TZ/Gunyah/ABL are untouched |
 | Bootloader and device tree | `boot/` | Stage 0, DarwinBoot and Apple device-tree generation from board parameters |
 | Board parameters | `boards/<board>/board.toml` | Single source of truth for fixed addresses, GPIOs, buses, voltages and timings; never constants in shared code |
-| XNU kernel (EL1, 4 KiB pages) | `kernel/patches/<xnu version>/` | One patch per change and one line in its `series` |
+| XNU kernel (EL1, 4 KiB pages) | `kernel/patches/<xnu version>/` | One topic-named patch per change; order comes solely from `series` |
 | SoC drivers and shared infrastructure | `drivers/soc/`, `drivers/common/` | `drivers/soc/` depends only on SM8750; cross-driver shared helpers live in `drivers/common/` |
 | Board-specific device drivers | `drivers/board/<board>/` | Drivers for parts present on one board only |
 | macOS userland and project image | `userland/`, `image/` | Userland tools, graphics stack patches and the read-only project overlay image |
