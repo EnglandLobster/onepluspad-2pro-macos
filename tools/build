@@ -25,6 +25,10 @@ def product_cache_tools():
     return runpy.run_path(str(REPO / 'tools/build-support/product_cache.py'))
 
 
+def compile_cache_args(inputs):
+    return runpy.run_path(str(REPO / 'tools/build-support/compile_cache.py'))['docker_args'](inputs)
+
+
 def ensure_native_checkout(output, inputs):
     target = output / 'driver-inputs/native'
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -106,6 +110,26 @@ def checkout(name, pin, inputs, destination, *, objects_only=False):
     run(*git, 'checkout', '-q', '--detach', pin['commit'])
 
 
+def reset_checkout(name, pin, inputs, destination, *, clean_excludes=()):
+    """Ensure destination is a clean checkout at pin['commit'], reusing an existing git tree when possible."""
+    git = ['git', '-C', destination]
+    if (destination / '.git').exists():
+        if subprocess.run(git + ['cat-file', '-e', pin['commit'] + '^{commit}'],
+                          stderr=subprocess.DEVNULL).returncode == 0:
+            run(*git, 'reset', '-q', '--hard', pin['commit'])
+            if clean_excludes:
+                run(*git, 'clean', '-q', '-fd', *(v for p in clean_excludes for v in ('-e', p)))
+            else:
+                run(*git, 'clean', '-q', '-fdx')
+            return
+    if destination.exists() or destination.is_symlink():
+        if destination.is_symlink() or destination.is_file():
+            destination.unlink()
+        else:
+            shutil.rmtree(destination)
+    checkout(name, pin, inputs, destination)
+
+
 def gpu_source(output, inputs):
     # The GPU driver's own pin: package/PianoA830, its package/include headers and Turnip's ABI header (drivers.py graphics).
     pin = tomllib.loads((REPO / 'pins/gpu.lock.toml').read_text())['source']
@@ -118,11 +142,11 @@ def build_jobs():
     return str(max(1, int(os.environ.get('ERHAI_BUILD_JOBS') or os.cpu_count() or 8)))
 
 
-def in_container(output, image, script, *args):
+def in_container(output, inputs, image, script, *args):
     jobs = build_jobs()
     run('docker', 'run', '--rm', '--platform', 'linux/amd64', '--network', 'none',
         '--user', f'{os.getuid()}:{os.getgid()}', '--memory', '14g', '--memory-swap', '20g', '--cpus', jobs,
-        '-v', f'{output}:/build', '-v', f'{REPO}:/project:ro', '-w', '/build/builder',
+        '-v', f'{output}:/build', '-v', f'{REPO}:/project:ro', *compile_cache_args(inputs), '-w', '/build/builder',
         '-e', 'HOME=/build', '-e', 'PYTHONDONTWRITEBYTECODE=1', '-e', 'SOURCE_DATE_EPOCH=1794009600',
         '-e', 'ZERO_AR_DATE=1', '-e', f'JOBS={jobs}', image, 'python3', str(Path('/project/tools/build-support') / script), *args)
 
@@ -191,7 +215,7 @@ def ensure_display_abi(output, inputs, *, need_header=True):
                 '--source', member['source'], '--only', member['file'])
         if digest(target) != member['sha256']:
             sys.exit(f'Wrong {member["file"]} digest. Supply the pinned input at {local}')
-    in_container(output, PIN['container']['image'], 'drivers.py', '--prepare-only')
+    in_container(output, inputs, PIN['container']['image'], 'drivers.py', '--prepare-only')
     stamp.write_text(key)
     pc['store_tree'](cache_root, 'display-abi', key, mapping,
                      hardlink_items=('desktop_collection.bin', 'display_reference.bin'),
@@ -394,7 +418,9 @@ def policy_version():
 
 def video_version():
     board = tomllib.loads((REPO / 'boards/erhai/board.toml').read_text())['video']
-    state = hashlib.sha256(json.dumps(board, sort_keys=True).encode())
+    pins = tomllib.loads((REPO / 'pins/vendor-firmware.lock.toml').read_text())['file']
+    fw_pin = next(entry for entry in pins if entry['path'] == board['firmware_path'])
+    state = hashlib.sha256(json.dumps([board, fw_pin], sort_keys=True).encode())
     state.update(audio_tools()['compiler_inputs']())
     video = REPO / 'drivers/soc/video'
     for path in (REPO / 'pins/video.lock.toml', video / 'erhai-video.patch', video / 'PianoVideo.json',
@@ -626,19 +652,19 @@ def ensure_driver_groups(output, inputs, groups, versions, persistent=False):
                        'video', 'sensors', 'bluetooth', 'torch', 'dp', 'camera'):
             drivers_py_groups.append(group)
     if drivers_py_groups:
-        in_container(output, image, 'drivers.py', '--groups', ','.join(drivers_py_groups))
+        in_container(output, inputs, image, 'drivers.py', '--groups', ','.join(drivers_py_groups))
     if 'wifi' in missing:
         if not wifi_staged:
             wifi['stage'](output, wifi['source'](output, inputs, checkout), True)
-        in_container(output, image, 'wifi-kexts.py')
+        in_container(output, inputs, image, 'wifi-kexts.py')
     if 'keyboard' in missing:
-        in_container(output, image, '/project/drivers/board/erhai/keyboard/compile.py')
+        in_container(output, inputs, image, '/project/drivers/board/erhai/keyboard/compile.py')
     if 'audio' in missing:
-        in_container(output, image, '/project/drivers/soc/audio/compile.py')
-        in_container(output, image, '/project/drivers/soc/audio-output/compile.py')
+        in_container(output, inputs, image, '/project/drivers/soc/audio/compile.py')
+        in_container(output, inputs, image, '/project/drivers/soc/audio-output/compile.py')
     if 'power' in missing:
-        in_container(output, image, '/project/drivers/soc/power/compile.py')
-        in_container(output, image, '/project/drivers/soc/power/pump/compile.py')
+        in_container(output, inputs, image, '/project/drivers/soc/power/compile.py')
+        in_container(output, inputs, image, '/project/drivers/soc/power/pump/compile.py')
 
     for group in missing:
         ver = versions[group]
@@ -698,7 +724,7 @@ def collection(output, inputs, persistent):
     ensure_driver_groups(output, inputs, DRIVER_GROUPS, versions, persistent)
 
     ensure_collection_env(output, inputs)
-    in_container(output, image, 'collection.py', *mode)
+    in_container(output, inputs, image, 'collection.py', *mode)
     if driver_versions() != versions or collection_link_version(persistent, kernel_sha, versions) != link_ver:
         sys.exit('Driver inputs changed during compilation. Run the collection build again.')
     pc['store_tree'](cache_root, 'collection', link_ver, coll_items,
@@ -872,6 +898,27 @@ def ensure_kernel_sdk(output, inputs):
     build_kernel_fresh(output, inputs, replace=True)
 
 
+def kernel_tools_version():
+    """Inputs of the host Linux Darwin toolchain (mig, cctools, runtime) reused across XNU builds."""
+    meta = {k: PIN[k] for k in ('builder', 'container', 'cltools', 'sdk')}
+    state = hashlib.sha256(json.dumps(meta, sort_keys=True).encode())
+    for path in (
+        REPO / 'tools/build-support/kernel.py',
+        REPO / 'tools/build-support/openstep_parser-2.0.3-py3-none-any.whl',
+    ):
+        state.update(path.relative_to(REPO).as_posix().encode() + b'\0' + path.read_bytes() + b'\0')
+    return state.hexdigest()
+
+
+def kernel_kdk_version():
+    """Inputs of the extracted KDK header subset reused across XNU builds."""
+    meta = {k: PIN[k] for k in ('container', 'kdk')}
+    state = hashlib.sha256(json.dumps(meta, sort_keys=True).encode())
+    path = REPO / 'tools/build-support/kdk-headers.py'
+    state.update(path.relative_to(REPO).as_posix().encode() + b'\0' + path.read_bytes() + b'\0')
+    return state.hexdigest()
+
+
 def build_kernel_fresh(output, inputs, *, replace=False):
     kver = kernel_version()
     if not replace and restore_kernel_cache(output, inputs, kver):
@@ -889,10 +936,26 @@ def build_kernel_fresh(output, inputs, *, replace=False):
     sources = output / 'builder'
     checkout('builder', PIN['builder'], inputs, sources)
     lock = json.loads((sources / 'configs/env.lock.json').read_text())
-    recipes = sources / 'compat/xnu-linux'
-    tool_sources = json.loads((recipes / 'linux/sources.json').read_text())
-    for name in ('bootstrap_cmds-linux', 'cctools-port-linux'):
-        checkout(name, tool_sources[name], inputs, sources / 'toolchains/linux-sources' / name)
+    pc = product_cache_tools()
+    cache_root = pc['resolve'](inputs)
+    linux = sources / 'toolchains/linux'
+    tools_key = kernel_tools_version()
+    cctools = linux / 'cctools-work/cctools'
+    tools_items = [
+        *((n, linux / n) for n in ('toolchain', 'appleclang', 'python-deps', 'bin', 'bin26')),
+        ('cctools/include', cctools / 'include'),
+        ('cctools/libmacho.a', cctools / 'libmacho/.libs/libmacho.a'),
+        ('cctools/libstuff.a', cctools / 'libstuff/.libs/libstuff.a'),
+    ]
+    tools_hit = pc['restore_tree'](cache_root, 'kernel-tools', tools_key, tools_items, private=True) is not None
+    if not tools_hit:
+        recipes = sources / 'compat/xnu-linux'
+        tool_sources = json.loads((recipes / 'linux/sources.json').read_text())
+        for name in ('bootstrap_cmds-linux', 'cctools-port-linux'):
+            checkout(name, tool_sources[name], inputs, sources / 'toolchains/linux-sources' / name)
+    kdk_key = kernel_kdk_version()
+    kdk_items = [('kdk', sources / 'out/x12377/kdk')]
+    kdk_hit = pc['restore_tree'](cache_root, 'kernel-kdk', kdk_key, kdk_items, private=True) is not None
     for name in ('refer-libdispatch', 'refer-libplatform', 'refer-AvailabilityVersions', 'ArmCpu', 'ArmDTPlatform'):
         pin = lock['git'][name]
         checkout(name, pin, inputs, sources / pin['path'])
@@ -908,12 +971,17 @@ def build_kernel_fresh(output, inputs, *, replace=False):
 
     downloads = output / 'downloads'
     downloads.mkdir()
-    for name in ('cltools', 'kdk'):
-        pin = PIN[name]
-        stage_file(pin, inputs, downloads / pin['filename'])
+    for name, hit in (('cltools', tools_hit), ('kdk', kdk_hit)):
+        if not hit:
+            pin = PIN[name]
+            stage_file(pin, inputs, downloads / pin['filename'])
 
     image = container_image(inputs, downloads)
-    in_container(output, image, 'kernel.py')
+    in_container(output, inputs, image, 'kernel.py')
+    if not tools_hit:
+        pc['store_tree'](cache_root, 'kernel-tools', tools_key, tools_items, private=True)
+    if not kdk_hit:
+        pc['store_tree'](cache_root, 'kernel-kdk', kdk_key, kdk_items, private=True)
     (xnu.parent / 'kernel.from-cache').unlink(missing_ok=True)
     (xnu.parent / 'kernel.inputs.sha256').write_text(kver)
     (xnu.parent / 'kernel.local-sdk.sha256').write_text(kver)
@@ -956,7 +1024,7 @@ def update_kernel(output, inputs):
         # incremental.
         run(*git, 'reset', '-q', '--hard', 'FETCH_HEAD')
         run(*git, 'update-ref', 'refs/xnu-tree/applied', 'HEAD')
-    in_container(output, PIN['container']['image'], 'kernel.py', '--incremental')
+    in_container(output, inputs, PIN['container']['image'], 'kernel.py', '--incremental')
     (output / 'builder/out/k27/kernel.from-cache').unlink(missing_ok=True)
     (output / 'builder/out/k27/kernel.inputs.sha256').write_text(kver)
     (output / 'builder/out/k27/kernel.local-sdk.sha256').write_text(kver)
@@ -1214,10 +1282,10 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
                  f' piano-sleep-hall-gpio={sleep_cfg["hall_gpio"]} piano-sleep-kbd-gpio={sleep_cfg["kbd_gpio"]}'
                  f' piano-gpu-suspend=1 piano-gpu-cohtest=1 native-ufs-suspend=1 piano-wifi-sleepoff=2 piano-bt=5')
         args += ' piano-dpu=2 piano-dpu-flip=4 native-gop-display-flip=1 native-gop-display-flip-lossless=1 native-gop-display-120=1 piano-dpu-pcc=1 piano-dpu-ahb-vote=1 piano-dpu-clean-skip=1 native-gop-display-night-shift=1 native-gop-display-shot=1 erhai-port-events=1 piano-torch=2 piano-dp=1'
-        # The hardware decoder stays out of VideoToolbox until its output is checked frame by frame against a
-        # software reference on this tablet. piano-video-vt=1 at boot enables it (its sysctl and the decoder's 256 MiB
-        # arena exist only then).
-        args += ' piano-video=6 piano-video-vt=0 piano-sensors=4'
+        # Publish the SM8750 Iris VPU 3.5 decoder to VideoToolbox at boot (reserves the 256 MiB DMA arena and registers
+        # the read/one-way-publish kern.piano_video_vt sysctl at stage 2). Set piano-video-vt=0 to stay on software
+        # decode and skip the 256 MiB reservation.
+        args += ' piano-video=6 piano-video-vt=1 piano-sensors=4'
         args += ' piano-usb-handoff=1 piano-usb-smmu=2 piano-usbhost=4 piano-usbhost-handoff=6 piano-usbhost-a2=1'
     else:
         config = firmware_lock['erhai']
@@ -1270,33 +1338,36 @@ def metal(output, inputs):
         (output / 'metal.inputs.sha256').write_text(key)
         return
     directory = output / 'metal'
-    shutil.rmtree(directory, ignore_errors=True)
-    directory.mkdir(parents=True)
+    directory.mkdir(parents=True, exist_ok=True)
+    # Remove any read-only cached artifacts before rebuilding in place while preserving Cargo's target dir.
+    for stale in (directory / 'plugin.o', directory / 'frontend.o', directory / 'reporter.o',
+                  directory / 'builder/out/metal/bridge/libnative_metal_bridge.a'):
+        stale.unlink(missing_ok=True)
     builder = directory / 'builder'
-    checkout('builder', PIN['builder'], inputs, builder)
+    reset_checkout('builder', PIN['builder'], inputs, builder, clean_excludes=('sources', 'toolchains', 'out'))
     env = json.loads((builder / 'configs/env.lock.json').read_text())
     for name in ('NativeMetal', 'metal2vulkan'):
         pin = env['git'][name]
-        checkout(name, pin, inputs, builder / pin['path'])
+        reset_checkout(name, pin, inputs, builder / pin['path'])
     native = tomllib.loads((REPO / 'pins/image-tools.lock.toml').read_text())['native-desktop-recipe']
-    checkout('native', {'url': native['git'], 'commit': native['commit']}, inputs, directory / 'native')
-    sdk = inputs / PIN['mac_sdk']['directory']
+    reset_checkout('native', {'url': native['git'], 'commit': native['commit']}, inputs, directory / 'native')
+    sdk = (inputs / PIN['mac_sdk']['directory']).resolve()
     if not (sdk / 'SDKSettings.json').is_file() or digest(sdk / 'SDKSettings.json') != PIN['mac_sdk']['settings_sha256']:
         sys.exit(f'Copy the macOS 26.1 SDK from Xcode to {sdk}')
-    shutil.copytree(sdk, builder / 'toolchains/sdks' / sdk.name, symlinks=True)
-    # A pre-fetched toolchain and Cargo registry are optional download caches.
+    # Mount the pinned SDK and optional offline Rust toolchain read-only instead of copying them on every rebuild.
+    mounts = ['-v', f'{sdk}:/macos-sdk:ro']
     offline = all((inputs / name).is_dir() for name in ('rustup', 'cargo'))
     if offline:
-        for name in ('rustup', 'cargo'):
-            shutil.copytree(inputs / name, directory / name, symlinks=True)
+        mounts += ['-v', f"{(inputs / 'rustup').resolve()}:/rustup:ro",
+                   '-v', f"{(inputs / 'cargo').resolve()}:/cargo-ro:ro"]
     image = container_image(inputs, directory)
     jobs = build_jobs()
     network = ['--network', 'none', '-e', 'CARGO_NET_OFFLINE=true'] if offline else []
     run('docker', 'run', '--rm', '--platform', 'linux/amd64', *network, '--user', f'{os.getuid()}:{os.getgid()}',
         '--memory', '14g', '--memory-swap', '20g', '--cpus', jobs, '-v', f'{output}:/build',
-        '-v', f'{REPO}:/project:ro', '-w', '/build/metal/builder', '-e', 'HOME=/build/metal',
-        '-e', 'PYTHONDONTWRITEBYTECODE=1', '-e', 'ZERO_AR_DATE=1', '-e', f'JOBS={jobs}', image,
-        'python3', '/project/tools/build-support/metal.py')
+        '-v', f'{REPO}:/project:ro', *mounts, *compile_cache_args(inputs), '-w', '/build/metal/builder',
+        '-e', 'HOME=/build/metal', '-e', 'PYTHONDONTWRITEBYTECODE=1', '-e', 'ZERO_AR_DATE=1', '-e', f'JOBS={jobs}',
+        image, 'python3', '/project/tools/build-support/metal.py')
     (output / 'metal.inputs.sha256').write_text(key)
     pc['store_tree'](cache_root, 'metal', key, items, hardlink_items=('libnative_metal_bridge.a',))
 
@@ -1305,12 +1376,12 @@ def turnip_sources(output, inputs):
     directory = output / 'turnip'
     directory.mkdir(parents=True, exist_ok=True)
     mesa = directory / 'mesa'
-    checkout('mesa', PIN['mesa'], inputs, mesa)
+    reset_checkout('mesa', PIN['mesa'], inputs, mesa)
     builder = directory / 'builder'
-    checkout('builder', PIN['builder'], inputs, builder)
+    reset_checkout('builder', PIN['builder'], inputs, builder)
     native = directory / 'native'
     pin = tomllib.loads((REPO / 'pins/image-tools.lock.toml').read_text())['native-desktop-recipe']
-    checkout('native', {'url': pin['git'], 'commit': pin['commit']}, inputs, native)
+    reset_checkout('native', {'url': pin['git'], 'commit': pin['commit']}, inputs, native)
     # One series against the pinned Mesa: the imported darwin backend and its fixes, then this project's own. Each file names its origin.
     patches = sorted((REPO / 'userland/turnip/patches').glob('*.patch'))
     for patch in patches:
@@ -1321,6 +1392,7 @@ def turnip_sources(output, inputs):
         build_id.update(patch.read_bytes())
     (directory / 'build-id').write_text(build_id.hexdigest()[:40] + '\n')
     abi = directory / 'abi'
+    shutil.rmtree(abi, ignore_errors=True)
     abi.mkdir()
     versioned = abi / 'NativeAdrenoABI.v2.h'
     # The ABI header of the kernel driver this image carries: the same commit as the driver (pins/gpu.lock.toml).
@@ -1349,7 +1421,7 @@ def graphics_compile(output, inputs, script):
         run('docker', 'run', '--rm', '--network', 'none', '--platform', 'linux/amd64',
             '--memory', '14g', '--memory-swap', '20g', '--cpus', jobs, '--user', f'{os.getuid()}:{os.getgid()}',
             '-v', f'{output}:/build', '-v', f'{REPO}:/project:ro', '-v', f'{link_service}:/link-service',
-            '-w', '/build/turnip', '-e', 'HOME=/build', '-e', 'TMPDIR=/build/graphics-tmp',
+            *compile_cache_args(inputs), '-w', '/build/turnip', '-e', 'HOME=/build', '-e', 'TMPDIR=/build/graphics-tmp',
             '-e', 'MACOS_SDK=/build/' + str(sdk.relative_to(output)), '-e', 'PYTHONDONTWRITEBYTECODE=1',
             '-e', 'PYTHONHASHSEED=1', '-e', 'ZERO_AR_DATE=1', '-e', f'JOBS={jobs}', image,
             'python3', str(Path('/project/tools/build-support') / script))
@@ -1398,9 +1470,7 @@ def turnip(output, inputs):
         (output / 'turnip.inputs.sha256').write_text(key)
         print(result)
         return
-    # The series is applied to the Mesa checkout in place: a changed series or ABI needs a fresh tree.
-    for name in ('mesa', 'abi', 'compile'):
-        shutil.rmtree(output / 'turnip' / name, ignore_errors=True)
+    # Reset Mesa in place when present; turnip.py reuses the Meson build directory via meson configure when flags match.
     result.unlink(missing_ok=True)
     turnip_sources(output, inputs)
     graphics_compile(output, inputs, 'turnip.py')
@@ -1561,7 +1631,7 @@ def main():
                         help='size Data to fill the macOS share of this install layout (desktop, volumes); bundle for it')
     parser.add_argument('--memory-map', type=Path, help='target ABL/DDR map from tools/erhai-memory.py')
     parser.add_argument('--serial', help='bundle: read a missing memory map from this tablet in bootloader fastboot')
-    parser.add_argument('--esp-files', type=Path, help='bundle: extra ESP file tree (video firmware, sensor pack)')
+    parser.add_argument('--esp-files', type=Path, help='bundle: extra shared ESP file tree')
     parser.add_argument('--dry-run', action='store_true', help='bundle: print the steps without running them')
     args = parser.parse_args()
     if args.persistent_data and (args.target not in ('boot', 'desktop', 'collection', 'wifi', 'rotate') or

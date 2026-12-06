@@ -7,7 +7,7 @@
 
 一加平板 2 Pro 直接运行 macOS，支持触控、压感手写笔和磁吸键盘，骁龙 8 至尊版的 CPU 性能介于 Apple M2 与 M3 之间。
 
-[![release](https://img.shields.io/badge/release-v0.4.0_preview-orange)](CHANGELOG.md) ![macOS](https://img.shields.io/badge/macOS-27.3-lightgrey) [![license](https://img.shields.io/badge/license-BSD--2--Clause--Patent-blue)](LICENSES/)
+[![release](https://img.shields.io/badge/release-v0.5.0_preview-orange)](CHANGELOG.md) ![macOS](https://img.shields.io/badge/macOS-27.3-lightgrey) [![license](https://img.shields.io/badge/license-BSD--2--Clause--Patent-blue)](LICENSES/)
 
 [亮点](#亮点) · [支持状态](#支持状态) · [安装](#安装) · [常见问题](#常见问题) · [工作原理](#工作原理) · [赞助](#赞助) · [English](README.en.md)
 
@@ -56,7 +56,7 @@
 | ✅ | 多系统 | 可与 Ubuntu、Android 共存；通过 UniXNU 启动菜单或 `boot-switch` 切换 |
 | ✅ | USB-C 外设 | 支持外接 USB 设备与扩展坞（键盘、鼠标、U 盘等），支持 5 V OTG 供电与带独立供电的扩展坞 |
 | ✅ | 蓝牙 | 支持经典蓝牙与低功耗蓝牙，可配对键盘、鼠标与耳机，配对信息在重启后保留 |
-| 🟡 | 视频播放 | 硬件解码默认关闭，由 CPU 软件解码，可正常播放但功耗较高 |
+| ✅ | 视频播放 | H.264 硬件解码（最高 1080p），Safari 与 Chrome 159 及以上默认使用；HEVC（8 位、10 位，最高 1080p）可经 VideoToolbox 硬件解码；更高分辨率与 Chrome 158 及更早版本使用软件解码 |
 | ❌ | 外接显示器 | 暂不支持画面输出 |
 | ❌ | 深度待机 | 开发中 |
 | ❌ | Apple 账户、iCloud、App Store、系统在线更新、FileVault | 依赖 Mac 的安全芯片，本设备不具备 |

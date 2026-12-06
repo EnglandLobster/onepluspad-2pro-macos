@@ -318,8 +318,8 @@ WCN7860 Wi-Fi and macOS network services
 
 OnePlus stock firmware and configuration
   firmware/vendor/erhai contains unmodified members of the OnePlus Pad 2 Pro
-  C.34 update: SecParti.cfg, four Adreno 830 files, six WCN7860 files and the
-  NT36536 touch firmware.
+  C.34 update: SecParti.cfg, four Adreno 830 files, six WCN7860 files, the
+  NT36536 touch firmware and the Iris VPU video firmware.
   pins/vendor-firmware.lock.toml records each partition, member, size, SHA-256
   and license provenance. firmware/vendor/erhai/sensors holds the 157 stock
   sensor registry configuration files from vendor.img and odm.img, recorded
@@ -529,7 +529,7 @@ USB host controller and Type-C observations
 
 SM8750 Iris video decoding
   Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro, 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
-  PianoVideo, the firmware loader and shared headers are built from Leo Zhang's
+  PianoVideo and shared headers are built from Leo Zhang's
   UniXNU-xiaomipad8pro source pinned in pins/video.lock.toml, with board changes
   in drivers/soc/video. BSD-2-Clause-Patent, except for the MIT Sm8750Scm
   client from Adreno830 (1a1321056ffc5428ae925f4680093718b46ca7c2).

@@ -104,7 +104,7 @@ Storage write rule: code that can write internal storage accepts only partitions
 | Sensors (auto-brightness and auto-rotation) | Ambient-light sensor exposed as a native HID event service to CoreBrightness for automatic brightness; accelerometer-driven four-edge screen rotation with synchronized touch coordinate mapping |
 | Sleep and wake | `s2idle` system sleep with power-key, hall-lid and timer wake, plus automatic Wi‑Fi rejoin |
 | USB-C | Type-C UCSI role notifications and xHCI host controller loan/return switching. In device mode the development configuration provides live kernel logs, a userspace serial console, keyboard and pointer input, and CDC-NCM file transfer |
-| Video decoding | Iris VPU 3.5 driver and VideoToolbox integration; VideoToolbox is not taken over by default (`piano-video-vt=0`), and 1080p H.264/HEVC playback still has problems |
+| Video decoding | Iris VPU 3.5 driver attached to VideoToolbox by default, H.264 and HEVC up to 1080p; higher resolutions, VP9 and AV1 decode in software; `piano-video-vt=0` returns to software decoding throughout |
 | External displays | USB-C port state is available; actual DP link training and external scanout remain unimplemented |
 | Cameras | Fixed-focus front/rear PNG capture through `ErhaiCamera.app` / `erhai-camera`; autofocus, recording and system-wide camera interfaces are not provided |
 | Torch | Rear four-channel on/off, 400 mA by default and up to 1000 mA; controlled with the `piano-torch` command |

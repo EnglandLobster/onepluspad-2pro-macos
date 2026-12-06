@@ -80,7 +80,7 @@ def _container_compile():
     root = work / 'install'
     (root / 'usr/local/bin').mkdir(parents=True, exist_ok=True)
     sdk = os.environ['MACOS_SDK']
-    cc = '/usr/lib/llvm-21/bin/clang'
+    cc = '/usr/lib/ccache/clang'
     ld = str(PROJECT / 'tools/build-support/darwin-ld')
     signer = '/build/graphics-tools/rcodesign'
     for name, folder, frameworks in [('gop-shot', 'gop-shot', ('CoreFoundation', 'CoreGraphics', 'ImageIO')),

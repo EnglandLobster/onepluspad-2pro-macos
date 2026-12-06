@@ -72,13 +72,13 @@ Not available:
 Known limitations:
 
 - The installer supports only the 512 GB model.
-- Video and the aerial lock-screen wallpaper are decoded in software and use a lot of power; see [the next question](#why-video-and-the-aerial-lock-screen-use-so-much-power).
+- 4K video, VP9 and AV1 video and the aerial lock-screen wallpaper are decoded in software and use a lot of power; see [the next question](#why-4k-video-and-the-aerial-lock-screen-use-so-much-power).
 
-Planned, roughly in this order, with no promised version: deep standby; external displays, pairing Bluetooth keyboards and headphones, and charging the pen.
+Planned, roughly in this order, with no promised version: deep standby; external displays and charging the pen; hardware decoding for 4K, VP9 and AV1 video.
 
-## Why video and the aerial lock screen use so much power
+## Why 4K video and the aerial lock screen use so much power
 
-Hardware video decoding still has problems and is off by default, so video is decoded in software by the CPU and uses more power than on native macOS.
+H.264 and HEVC video up to 1080p is decoded in hardware. 4K video, VP9 and AV1 video, and video in Chrome 158 or earlier are still decoded in software by the CPU and use more power than on native macOS.
 
 The aerial lock-screen wallpaper is a 4K HEVC video, also decoded in software. To save power, choose a still picture as the wallpaper in System Settings and do not pick an aerial screen saver.
 
@@ -94,7 +94,6 @@ Only what had to change:
 | SecureToken for the account | Not enabled | The tablet has no Apple security chip; with it enabled the password cannot be changed |
 | Lock delay | One extra system profile setting | Without a security chip the system locks the moment the screen turns off; with this setting, locking follows the native delay |
 | Background services watchdogd, PerfPowerServices, audiomxd, AppSSODaemon, cryptexd, apsd, msrpc.* | Off | The hardware or services they need are not on this tablet; left on they only keep failing |
-| Hardware video decoding | Off | Still has problems; see the previous question |
 
 The wallpaper, screen saver, password on wake and Spotlight are the same as on native macOS. Security differences are described in [security](../SECURITY.en.md).
 
@@ -120,7 +119,7 @@ Remove personal information such as serial numbers, Wi‑Fi network names and ac
 
 ## Where the bundled stock firmware comes from and what rights apply
 
-The repository carries some stock files, in `firmware/vendor/erhai/` and elsewhere: the UEFI configuration, Adreno GPU firmware, WCN7860 Wi‑Fi firmware, amplifier and sensor configuration, and the panel brightness configuration. They are taken unchanged from the official OnePlus Pad 2 Pro full update `OPD2413_11.C.34_1340_202607031844`; the source partition, member path and SHA-256 of every file are in [pins/stock-license-status.lock.toml](../pins/stock-license-status.lock.toml), together with the update's SHA-256 as `archive_sha256`.
+The repository carries some stock files, in `firmware/vendor/erhai/` and elsewhere: the UEFI configuration, Adreno GPU firmware, Iris VPU video firmware, WCN7860 Wi‑Fi firmware, touch firmware, amplifier and sensor configuration, and the panel brightness configuration. They are taken unchanged from the official OnePlus Pad 2 Pro full update `OPD2413_11.C.34_1340_202607031844`; the source partition, member path and SHA-256 of every file are in [pins/stock-license-status.lock.toml](../pins/stock-license-status.lock.toml), together with the update's SHA-256 as `archive_sha256`.
 
 These files are marked `LicenseRef-OnePlus-C34-Stock`. It records provenance only; it is not a license and grants no rights: the files remain the property of OnePlus, Qualcomm and their licensors, and their original terms apply. We found no license permitting redistribution, and knowing the source and hashes does not establish permission to redistribute. Adreno's `gen80000_gmu.bin` is additionally covered by Qualcomm's license distributed with linux-firmware, `LicenseRef-LICENSE.qcom`.
 

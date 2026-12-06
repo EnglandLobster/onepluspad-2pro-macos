@@ -27,6 +27,7 @@ BUNDLE = 'NativeAdrenoMetal.bundle'
 # sealed system's are listed. The Data volume itself holds the user's data and settings only.
 PROJECT_MOUNTS = (
     'Library/Application Support/onepluspad-2pro-macos',
+    'Library/Firmware/PianoVideo',
     'Library/Firmware/WCN7860',
     'Library/Firmware/novatek',
     'Library/GPUBundles',
@@ -127,6 +128,18 @@ def touch_firmware():
     return src, path
 
 
+def video_firmware():
+    """The Iris VPU firmware at the path PianoVideo reads, checked against its stock pin."""
+    member = tomllib.loads((PROJECT / 'boards/erhai/board.toml').read_text())['video']['firmware_path']
+    pins = tomllib.loads((PROJECT / 'pins/vendor-firmware.lock.toml').read_text())
+    pin, = [f for f in pins['file'] if f['path'] == member]
+    src = PROJECT / 'firmware/vendor/erhai' / member
+    data = src.read_bytes()
+    if len(data) != pin['size'] or hashlib.sha256(data).hexdigest() != pin['sha256']:
+        raise ValueError(f'Video firmware differs from its pin: {src}')
+    return src, 'Library/Firmware/' + member
+
+
 def display_override(work):
     """The built-in panel's HiDPI modes from board.toml, in the override file macOS reads for the display identity the
     driver publishes. Each mode is the 2x backing size of the panel at one scale, two big-endian 32-bit numbers."""
@@ -175,6 +188,7 @@ def desktop_recipe(output, recipe, work, development=False):
     for src, target in firmware_entries():
         add(src, target, 'SystemOS')
     add(*touch_firmware())
+    add(*video_firmware())
     for src in sorted(path for path in bundle.rglob('*') if path.is_file()):
         target = Path('Library/GPUBundles') / BUNDLE / src.relative_to(bundle)
         add(src, str(target), mode=src.stat().st_mode & 0o777)

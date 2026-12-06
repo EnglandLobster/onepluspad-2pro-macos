@@ -72,13 +72,13 @@ Bootloader 要先解锁。安装器核对机型和 project ID，别的设备都�
 已知限制：
 
 - 安装器只支持 512 GB 的机型。
-- 视频和锁屏的航拍壁纸由软件解码，比较耗电，见[下一问](#为什么看视频和锁屏航拍很耗电)。
+- 4K 视频、VP9 和 AV1 视频以及锁屏的航拍壁纸由软件解码，比较耗电，见[下一问](#为什么-4k-视频和锁屏航拍很耗电)。
 
-计划中的，按大致先后排列，不承诺具体版本：深度待机；外接显示器、配对蓝牙键盘与耳机、给手写笔充电。
+计划中的，按大致先后排列，不承诺具体版本：深度待机；外接显示器、给手写笔充电；4K、VP9 与 AV1 视频的硬件解码。
 
-## 为什么看视频和锁屏航拍很耗电
+## 为什么 4K 视频和锁屏航拍很耗电
 
-硬件视频解码还有问题，默认关闭，视频由 CPU 软件解码，所以看视频比原生 macOS 耗电。
+1080p 及以下的 H.264、HEVC 视频由硬件解码。4K 视频、VP9 和 AV1 编码的视频，以及 Chrome 158 及更早版本里的视频，目前仍由 CPU 软件解码，比原生 macOS 耗电。
 
 锁屏的航拍壁纸是 4K HEVC 视频，同样由软件解码。想省电，可以在“系统设置”里把墙纸换成静态图片，屏幕保护程序也不选航拍。
 
@@ -94,7 +94,6 @@ Bootloader 要先解锁。安装器核对机型和 project ID，别的设备都�
 | 账户的 SecureToken | 不启用 | 平板没有 Apple 的安全芯片，启用后改不了密码 |
 | 锁屏延时 | 多了一项系统配置 | 没有安全芯片时系统会一熄屏就锁屏；有了这一项，锁屏按原生的延时 |
 | 后台服务 watchdogd、PerfPowerServices、audiomxd、AppSSODaemon、cryptexd、apsd、msrpc.* | 关闭 | 这台平板上没有它们要用的硬件或服务，开着只会反复报错 |
-| 硬件视频解码 | 关闭 | 还有问题，见上一问 |
 
 壁纸、屏幕保护程序、唤醒时要不要密码和 Spotlight 都和原生一样。安全方面的不同见[安全说明](../SECURITY.md)。
 
@@ -120,7 +119,7 @@ Bootloader 要先解锁。安装器核对机型和 project ID，别的设备都�
 
 ## 随仓的原厂固件从哪来，有什么权利
 
-仓库的 `firmware/vendor/erhai/` 等处带有一些原厂文件：UEFI 配置、Adreno GPU 固件、WCN7860 Wi‑Fi 固件、功放和传感器配置、屏幕亮度配置。它们原样取自一加平板 2 Pro 的官方完整更新包 `OPD2413_11.C.34_1340_202607031844`，每个文件的来源分区、成员路径和 SHA-256 记在 [pins/stock-license-status.lock.toml](../pins/stock-license-status.lock.toml)，更新包的 SHA-256 记在同一文件的 `archive_sha256`。
+仓库的 `firmware/vendor/erhai/` 等处带有一些原厂文件：UEFI 配置、Adreno GPU 固件、Iris 视频解码固件、WCN7860 Wi‑Fi 固件、触控固件、功放和传感器配置、屏幕亮度配置。它们原样取自一加平板 2 Pro 的官方完整更新包 `OPD2413_11.C.34_1340_202607031844`，每个文件的来源分区、成员路径和 SHA-256 记在 [pins/stock-license-status.lock.toml](../pins/stock-license-status.lock.toml)，更新包的 SHA-256 记在同一文件的 `archive_sha256`。
 
 这些文件标为 `LicenseRef-OnePlus-C34-Stock`。它只记录来源，不是许可，不授予任何权利：文件仍归一加、高通和它们的许可方所有，原来的条款照旧适用。我们没有找到允许再分发的许可；知道来源和哈希也不等于有权再分发。其中 Adreno 的 `gen80000_gmu.bin` 另适用高通随 linux-firmware 发布的许可 `LicenseRef-LICENSE.qcom`。
 

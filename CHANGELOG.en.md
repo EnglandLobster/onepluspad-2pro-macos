@@ -3,6 +3,19 @@
 
 [中文](CHANGELOG.md)
 
+## 0.5.0
+
+2026-12-06
+
+Major release: hardware video decoding. H.264 and HEVC video now goes to the SM8750 hardware decoder by default and reaches apps through the system's VideoToolbox; Safari and Chrome 159 or later use it without per-app grants. Upgrading from 0.4.0 only updates the boot files on the ESP.
+
+- **Hardware decoding**: the decoder is attached to VideoToolbox by default, with H.264 and HEVC Main and Main 10 up to 1080p; its output matches the software decoder's reference frame by frame. The boot argument `piano-video-vt=0` switches back to software decoding.
+- **Browsers**: the system sandbox admits the decoder through the virtual-device rules that the WebKit and Chromium GPU process profiles already carry, replacing the previous allowlist by process name and code signature. The GPU process of Chrome 159 or later uses hardware decoding directly; Chrome 158 and earlier still decode in software.
+- **Decoder driver**: following the Linux iris driver, accepts every sample shape VideoToolbox allows, adopts the profile and level the firmware reports, and no longer disables the decoder until reboot after a single failed session. The worker is woken by the decoder's interrupt instead of polling every millisecond, and decoded frames are written to the destination IOSurface through the kernel's physical aperture instead of a new mapping per frame.
+- **Firmware**: the decoder firmware `vpu35_4v.mbn` ships in the repository and in the project image, so it no longer has to be extracted from the stock vendor image.
+- **Power**: playing 1080p60 H.264 in Safari, hardware decoding draws about 0.4–0.5 A less battery current than software decoding (same tablet on a computer USB port, two alternating boots each).
+- **Build**: adds a compile cache (ccache and sccache) beside the product cache, so changing one patch rebuilds in about a minute.
+
 ## 0.4.0
 
 2026-12-05
