@@ -26,20 +26,22 @@ OnePlus Pad 2 Pro starts
 Partitions: Android (16 GiB) │ Linux (optional) │ macOS: ESP · system volume · Data
 ```
 
-Where each layer lives in the repository:
+## Repository layout and where changes go
 
-```
-stock XBL / TZ / Gunyah → ABL (unlocked, unmodified)
-  → board UEFI (firmware/)
-  → DarwinBoot: loads the kernel collection and generates the device tree from board parameters (boot/, boards/)
-  → XNU at EL1 with 4 KiB pages (kernel/)
-  → kernel extensions (drivers/)
-  → macOS userland (userland/, image/)
-```
+The stock boot chain (XBL / TZ / Gunyah → unlocked ABL) stays unmodified; Gunyah stays at EL2, so this system runs a 4 KiB-page XNU kernel built from published source at EL1. Each layer and type of change belongs in one place:
 
-- **Gunyah stays at EL2.** EL2 is not available on this device, so Apple's own 16 KiB kernel cannot run; the kernel is built from the published XNU source instead.
-- **SoC and board are separate.** `drivers/soc/` depends only on the SM8750 SoC; board differences appear only in `boards/<board>/board.toml` and `drivers/board/<board>/`.
-- **Hardware facts come from the Linux port.** Addresses, timings and power sequences follow the mainline Linux drivers and device tree of this tablet.
+| Layer / change | Location | Boundary and notes |
+| --- | --- | --- |
+| Board UEFI and boot menu | `firmware/` | Board UEFI patches and the `UniXNU.efi` boot manager; stock XBL/TZ/Gunyah/ABL are untouched |
+| Bootloader and device tree | `boot/` | Stage 0, DarwinBoot and Apple device-tree generation from board parameters |
+| Board parameters | `boards/<board>/board.toml` | Single source of truth for fixed addresses, GPIOs, buses, voltages and timings; never constants in shared code |
+| XNU kernel (EL1, 4 KiB pages) | `kernel/patches/<xnu version>/` | One patch per change and one line in its `series` |
+| SoC drivers and shared infrastructure | `drivers/soc/`, `drivers/common/` | `drivers/soc/` depends only on SM8750; cross-driver shared helpers live in `drivers/common/` |
+| Board-specific device drivers | `drivers/board/<board>/` | Drivers for parts present on one board only |
+| macOS userland and project image | `userland/`, `image/` | Userland tools, graphics stack patches and the read-only project overlay image |
+| External inputs and host tooling | `pins/`, `tools/` | New external inputs go in `pins/` with URL, version and SHA-256; build, install and check scripts live in `tools/` |
+
+Hardware addresses, timings and power sequences follow this tablet's mainline Linux drivers and device tree as readable specifications, without carrying over vendor or Android software limits.
 
 ## Boot modes
 
@@ -87,28 +89,28 @@ Storage write rule: code that can write internal storage accepts only partitions
 
 ## How each subsystem is implemented
 
-| Subsystem | Implementation |
-| --- | --- |
-| CPU and memory | All eight CPU cores enabled; usable memory follows the target memory map, about 14.8 GiB on the 16 GB model. The memory map is read from this tablet before building. PianoThermal scales frequency with load and keeps thermal protection |
-| System root volume | macOS is read from internal UFS storage |
-| Display and graphics | Rendered by the Adreno 830 GPU (Turnip) with native DPU zero-copy flips and neutral PCC color matrix; measured panel scan rate about 119.876 Hz (not an application frame-rate claim) |
-| Applications | Command-line programs and AppKit windows, including ad-hoc signed applications; keyboard editing and saving in original CotEditor |
-| Touchscreen | Controller initialization, firmware communication and HID input driver integration |
-| Active pen | HID pen input, pressure, tilt and scan controls |
-| Keyboard cover | Keyboard, media keys, Caps state synchronization and sleep quiescing; the cover MCU's touchpad switch is turned on at each control session; a separate HID child delivers five absolute slots and mechanical clicks in MT2 USB format through AppleMultitouchTrackpadHIDEventDriver and AppleMultitouchDevice to WindowServer for gesture recognition |
-| Wi‑Fi | PianoWifi, WCN7860 firmware, supplicant, desktop toggle and CoreWLAN join program; 5 GHz WPA2, association through the system interface, DHCP, DNS and HTTPS access |
-| Bluetooth | WCN7860 firmware loaded from the stock `bluetooth_a` partition, connected through an in-kernel POSIX H4 UART compatibility shim to stock `BlueTool` and `bluetoothd` (Classic and BLE discovery, pairing and A2DP audio transport) |
-| Sound | Native system audio output, six AW88261 amplifiers; ADSP firmware loaded read-only from the stock `modem_a` partition; WCD9390 dual microphones with 48 kHz stereo recording |
-| Battery and charging | System battery level, external power connection and net charging/discharging state; a charging path chosen by source: the stock SUPERVOOC charger and PPS charge directly through the two SC8547A charge pumps, standard PD and QC at a fixed 9 V, back to 5 V with a backoff when a path fails; cell supervision: full and recharge detection, charge voltage and current by temperature, over-voltage stop; the system stays awake while it charges |
-| Backlight | System brightness control, synchronized dual backlights (two KTZ8868) and display off/on |
-| Sensors (auto-brightness and auto-rotation) | Ambient-light sensor exposed as a native HID event service to CoreBrightness for automatic brightness; accelerometer-driven four-edge screen rotation with synchronized touch coordinate mapping |
-| Sleep and wake | `s2idle` system sleep with power-key, hall-lid and timer wake, plus automatic Wi‑Fi rejoin |
-| USB-C | Type-C UCSI role notifications and xHCI host controller loan/return switching. In device mode the development configuration provides live kernel logs, a userspace serial console, keyboard and pointer input, and CDC-NCM file transfer |
-| Video decoding | Iris VPU 3.5 driver attached to VideoToolbox by default, H.264 and HEVC up to 1080p; higher resolutions, VP9 and AV1 decode in software; `piano-video-vt=0` returns to software decoding throughout |
-| External displays | USB-C port state is available; actual DP link training and external scanout remain unimplemented |
-| Cameras | Fixed-focus front/rear PNG capture through `ErhaiCamera.app` / `erhai-camera`; autofocus, recording and system-wide camera interfaces are not provided |
-| Torch | Rear four-channel on/off, 400 mA by default and up to 1000 mA; controlled with the `piano-torch` command |
-| Temperature | Hardware temperature readings |
+| Subsystem | Reference | Implementation | Code |
+| --- | --- | --- | --- |
+| CPU and memory | macOS: XNU, `IOPlatformExpert`; Linux: `scmi-cpufreq`, `tsens-v2` | All eight CPU cores enabled; usable memory follows the target memory map, about 14.8 GiB on the 16 GB model. The memory map is read from this tablet before building. PianoThermal scales frequency with load and keeps thermal protection | `kernel/`, `boot/darwin/`, `drivers/soc/thermal/` |
+| System root volume | macOS: `IOBlockStorageDevice`; Linux: `ufs-qcom` | macOS is read from internal UFS storage | `drivers/soc/ufs/`, `drivers/common/ramblock/` |
+| Display and graphics | macOS: Metal; Linux: `drm/msm`, Turnip | Rendered by the Adreno 830 GPU (Turnip) with native DPU zero-copy flips and neutral PCC color matrix; measured panel scan rate about 119.876 Hz (not an application frame-rate claim) | `drivers/soc/gpu/`, `drivers/soc/display/`, `userland/turnip/`, `userland/metal/` |
+| Applications | macOS: XNU, AppKit | Command-line programs and AppKit windows, including ad-hoc signed applications; keyboard editing and saving in original CotEditor | `kernel/`, `image/` |
+| Touchscreen | macOS: `IOHIDDevice`; Linux: `nt36536` | Controller initialization, firmware communication and HID input driver integration | `drivers/board/erhai/touch/`, `userland/osk/` |
+| Active pen | macOS: `IOHIDDevice`; Linux: `nt36536` | HID pen input, pressure, tilt and scan controls | `drivers/board/erhai/touch/`, `userland/stylus/` |
+| Keyboard cover | macOS: `IOHIDDevice`; Linux: `oneplus-pogo-keyboard`, `hid-magicmouse` | Keyboard, media keys, Caps state synchronization and sleep quiescing; the cover MCU's touchpad switch is turned on at each control session; a separate HID child delivers five absolute slots and mechanical clicks in MT2 USB format through AppleMultitouchTrackpadHIDEventDriver and AppleMultitouchDevice to WindowServer for gesture recognition | `drivers/board/erhai/keyboard/` |
+| Wi‑Fi | macOS: CoreWLAN; Linux: `ath12k` | PianoWifi, WCN7860 firmware, supplicant, desktop toggle and CoreWLAN join program; 5 GHz WPA2, association through the system interface, DHCP, DNS and HTTPS access | `drivers/soc/wifi/`, `userland/wifi-services/` |
+| Bluetooth | macOS: `IOBluetooth`; Linux: `hci_qca` | WCN7860 firmware loaded from the stock `bluetooth_a` partition, connected through an in-kernel POSIX H4 UART compatibility shim to stock `BlueTool` and `bluetoothd` (Classic and BLE discovery, pairing and A2DP audio transport) | `drivers/soc/bluetooth/`, `userland/bt-probe/` |
+| Sound | macOS: CoreAudio; Linux: `qdsp6`, `aw88261`, `wcd939x` | Native system audio output, six AW88261 amplifiers; ADSP firmware loaded read-only from the stock `modem_a` partition; WCD9390 dual microphones with 48 kHz stereo recording | `drivers/soc/adsp/`, `drivers/soc/audio/`, `drivers/soc/audio-output/`, `drivers/soc/audio-input/` |
+| Battery and charging | macOS: `IOPMPowerSource`; Linux: `qcom_battmgr`, `sc8547a` | System battery level, external power connection and net charging/discharging state; a charging path chosen by source: the stock SUPERVOOC charger and PPS charge directly through the two SC8547A charge pumps, standard PD and QC at a fixed 9 V, back to 5 V with a backoff when a path fails; cell supervision: full and recharge detection, charge voltage and current by temperature, over-voltage stop; the system stays awake while it charges | `drivers/soc/power/`, `drivers/soc/adsp/` |
+| Backlight | Linux: `ktz8866` | System brightness control, synchronized dual backlights (two KTZ8868) and display off/on | `drivers/board/erhai/backlight/` |
+| Sensors (auto-brightness and auto-rotation) | macOS: `IOHIDEventService` | Ambient-light sensor exposed as a native HID event service to CoreBrightness for automatic brightness; accelerometer-driven four-edge screen rotation with synchronized touch coordinate mapping | `drivers/soc/sensors/`, `drivers/soc/adsp/` |
+| Sleep and wake | macOS: `IOPMrootDomain`; Linux: `pm8941-pwrkey` | `s2idle` system sleep with power-key, hall-lid and timer wake, plus automatic Wi‑Fi rejoin | `kernel/`, `drivers/board/erhai/input/`, `drivers/soc/power/` |
+| USB-C | macOS: `IOUSBHostFamily`; Linux: `ucsi_glink`, `dwc3` | Type-C UCSI role notifications and xHCI host controller loan/return switching. In device mode the development configuration provides live kernel logs, a userspace serial console, keyboard and pointer input, and CDC-NCM file transfer | `drivers/soc/usb/`, `drivers/soc/power/`, `userland/usb-shell/` |
+| Video decoding | macOS: VideoToolbox; Linux: `qcom/iris` | Iris VPU 3.5 driver attached to VideoToolbox by default, H.264 and HEVC up to 1080p; higher resolutions, VP9 and AV1 decode in software; `piano-video-vt=0` returns to software decoding throughout | `drivers/soc/video/` |
+| External displays | Linux: `drm/msm/dp`, `phy-qcom-qmp-combo` | USB-C port state is available; actual DP link training and external scanout remain unimplemented | `drivers/soc/dp/` |
+| Cameras | macOS: AVFoundation; Linux: `qcom/camss`, `sc1300cs`, `sc820cs` | Fixed-focus front/rear PNG capture through `ErhaiCamera.app` / `erhai-camera`; autofocus, recording and system-wide camera interfaces are not provided | `drivers/soc/camera/`, `userland/camera/` |
+| Torch | Linux: `leds-qcom-flash` | Rear four-channel on/off, 400 mA by default and up to 1000 mA; controlled with the `piano-torch` command | `drivers/soc/torch/`, `userland/torch/` |
+| Temperature | Linux: `tsens-v2`, `qcom-spmi-adc5-gen3` | Hardware temperature readings | `drivers/soc/thermal/` |
 
 ## Where the names come from
 

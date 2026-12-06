@@ -26,20 +26,22 @@ Linux 主机
 存储分区：Android（16 GiB）│ Linux（可选）│ macOS：ESP · 系统卷 · Data
 ```
 
-各层对应仓库里的目录：
+## 仓库布局与改动位置
 
-```
-原厂 XBL / TZ / Gunyah → ABL（已解锁，不改动）
-  → 板级 UEFI（firmware/）
-  → DarwinBoot：加载内核集合，由板级参数生成设备树（boot/、boards/）
-  → XNU，EL1，4 KiB 页（kernel/）
-  → 内核扩展（drivers/）
-  → macOS 用户态（userland/、image/）
-```
+原厂引导链（XBL / TZ / Gunyah → 已解锁的 ABL）保持不变；Gunyah 留在 EL2，因此本系统在 EL1 运行从公开源码构建的 4 KiB 页 XNU 内核。各层代码与改动的归属如下：
 
-- **Gunyah 留在 EL2。** 这台设备上拿不到 EL2，所以不运行 Apple 原版的 16 KiB 页内核，而是从公开的 XNU 源码构建。
-- **芯片通用与板级分开。** `drivers/soc/` 只依赖 SM8750 这颗芯片，板级差异只出现在 `boards/<板>/board.toml` 和 `drivers/board/<板>/`。
-- **硬件事实来自 Linux 移植。** 地址、时序、上电顺序对照同设备的主线 Linux 驱动和设备树。
+| 层 / 改动类型 | 位置 | 边界与说明 |
+| --- | --- | --- |
+| 板级 UEFI 与启动菜单 | `firmware/` | 板级 UEFI 补丁与 `UniXNU.efi` 启动管理器；原厂 XBL/TZ/Gunyah/ABL 不改动 |
+| 引导与设备树 | `boot/` | Stage 0、DarwinBoot 与由板级参数生成 Apple 设备树的代码 |
+| 板级参数 | `boards/<板>/board.toml` | 固定地址、GPIO、总线、电压、时序等板级事实的唯一出处，不写成共用代码里的常量 |
+| XNU 内核（EL1，4 KiB 页） | `kernel/patches/<xnu 版本>/` | 每个改动放一个补丁并在 `series` 加一行 |
+| 芯片通用驱动与共用设施 | `drivers/soc/`、`drivers/common/` | `drivers/soc/` 只依赖 SM8750 芯片；跨驱动共用基础设施在 `drivers/common/` |
+| 板级器件驱动 | `drivers/board/<板>/` | 只在单块板子上出现的器件驱动 |
+| macOS 用户态与项目映像 | `userland/`、`image/` | 用户态工具、图形栈补丁与启动时只读叠加的项目映像 |
+| 外部输入与主机工具 | `pins/`、`tools/` | 新增外部输入在 `pins/` 写明 URL、版本与 SHA-256；构建、安装与检查工具在 `tools/` |
+
+硬件地址、时序与上电顺序以本机型的主线 Linux 驱动和设备树为可读说明，不继承厂商或 Android 的人为限制。
 
 ## 启动方式
 
@@ -87,28 +89,28 @@ fastboot -s DEVICE_SERIAL boot /path/to/macos-boot.img
 
 ## 各子系统的实现
 
-| 子系统 | 实现 |
-| --- | --- |
-| CPU 与内存 | 八个 CPU 核心启用；按目标内存图接管可用内存，16 GB 机型约 14.8 GiB。内存图在构建前从本机读出。PianoThermal 按负载调频，保留温度保护 |
-| 系统根卷 | 从内部 UFS 读取 macOS 系统 |
-| 显示与图形 | Adreno 830 GPU 渲染（Turnip），原生 DPU 零拷贝翻转与中性色彩矩阵（PCC）；面板扫描实测约 119.876 Hz（不代表应用帧率） |
-| 应用 | arm64 命令行程序与 AppKit 图形窗口，包括 ad-hoc 签名应用；支持原版 CotEditor 键盘编辑与保存 |
-| 触屏 | 控制器初始化、固件通信与 HID 输入驱动接入 |
-| 主动笔 | HID 笔输入、压感、倾斜与扫描开关 |
-| 键盘盖 | 键盘、媒体键、Caps 状态同步、睡眠停机；每次控制会话打开盖子 MCU 的触控板开关；独立 HID 子设备以 MT2 USB 格式发送五槽绝对触点和机械点击，经 AppleMultitouchTrackpadHIDEventDriver 和 AppleMultitouchDevice 交给 WindowServer 识别手势 |
-| Wi‑Fi | PianoWifi、WCN7860 固件、supplicant、桌面开关和 CoreWLAN 入网程序；5 GHz WPA2、系统接口关联、DHCP、DNS 与 HTTPS 访问 |
-| 蓝牙 | WCN7860 固件从原厂 `bluetooth_a` 分区加载，经内核 POSIX H4 串口兼容垫片接入原版 `BlueTool` 与 `bluetoothd`（经典蓝牙与 BLE 发现、配对及 A2DP 音频传输） |
-| 声音 | 系统原生音频输出、六路 AW88261 功放；ADSP 固件从原厂 `modem_a` 分区只读加载；WCD9390 双麦 48 kHz 双声道录音 |
-| 电池与充电 | 系统电量、电源接入与净充放电状态；按来源选择充电通路：原装 SUPERVOOC 与 PPS 经两颗 SC8547A 电荷泵直充，标准 PD 与 QC 固定 9 V，失败时回到 5 V 并退避重试；电芯监督：判满与再充、按温度调整充电电压与电流、过压停充；充电期间保持唤醒 |
-| 背光 | 系统亮度调节、两颗 KTZ8868 双背光同步与显示熄屏/唤醒 |
-| 传感器（自动亮度与自动旋屏） | 环境光传感器作为原生 HID 事件服务交给 CoreBrightness 自动调节亮度；加速度计驱动四方向自动旋转与触控坐标同步映射 |
-| 睡眠与唤醒 | `s2idle` 系统睡眠，支持电源键、霍尔盖与定时器唤醒，唤醒后 Wi‑Fi 自动重连 |
-| USB-C | Type-C UCSI 角色感知与 xHCI 主机控制器借还切换。设备模式下的开发配置提供实时内核日志、用户态串口、键鼠输入及 CDC-NCM 文件传输 |
-| 视频解码 | Iris VPU 3.5 驱动默认接入 VideoToolbox，H.264 与 HEVC 最高 1080p；更高分辨率、VP9 与 AV1 由软件解码；`piano-video-vt=0` 改回全部软件解码 |
-| 外接显示器 | 已接入 USB-C 端口状态；尚无实际 DP 链路训练和外屏输出 |
-| 相机 | 专用 `ErhaiCamera.app` / `erhai-camera` 前后摄固定焦点 PNG 抓帧；不含自动对焦、录像或系统通用摄像头接口 |
-| 手电筒 | 后置四通道开关，默认 400 mA，最高 1000 mA；`piano-torch` 命令行控制 |
-| 温度 | 硬件温度读数 |
+| 子系统 | 参照 | 实现 | 代码所在 |
+| --- | --- | --- | --- |
+| CPU 与内存 | macOS: XNU、`IOPlatformExpert`；Linux: `scmi-cpufreq`、`tsens-v2` | 八个 CPU 核心启用；按目标内存图接管可用内存，16 GB 机型约 14.8 GiB。内存图在构建前从本机读出。PianoThermal 按负载调频，保留温度保护 | `kernel/`、`boot/darwin/`、`drivers/soc/thermal/` |
+| 系统根卷 | macOS: `IOBlockStorageDevice`；Linux: `ufs-qcom` | 从内部 UFS 读取 macOS 系统 | `drivers/soc/ufs/`、`drivers/common/ramblock/` |
+| 显示与图形 | macOS: Metal；Linux: `drm/msm`、Turnip | Adreno 830 GPU 渲染（Turnip），原生 DPU 零拷贝翻转与中性色彩矩阵（PCC）；面板扫描实测约 119.876 Hz（不代表应用帧率） | `drivers/soc/gpu/`、`drivers/soc/display/`、`userland/turnip/`、`userland/metal/` |
+| 应用 | macOS: XNU、AppKit | arm64 命令行程序与 AppKit 图形窗口，包括 ad-hoc 签名应用；支持原版 CotEditor 键盘编辑与保存 | `kernel/`、`image/` |
+| 触屏 | macOS: `IOHIDDevice`；Linux: `nt36536` | 控制器初始化、固件通信与 HID 输入驱动接入 | `drivers/board/erhai/touch/`、`userland/osk/` |
+| 主动笔 | macOS: `IOHIDDevice`；Linux: `nt36536` | HID 笔输入、压感、倾斜与扫描开关 | `drivers/board/erhai/touch/`、`userland/stylus/` |
+| 键盘盖 | macOS: `IOHIDDevice`；Linux: `oneplus-pogo-keyboard`、`hid-magicmouse` | 键盘、媒体键、Caps 状态同步、睡眠停机；每次控制会话打开盖子 MCU 的触控板开关；独立 HID 子设备以 MT2 USB 格式发送五槽绝对触点和机械点击，经 AppleMultitouchTrackpadHIDEventDriver 和 AppleMultitouchDevice 交给 WindowServer 识别手势 | `drivers/board/erhai/keyboard/` |
+| Wi‑Fi | macOS: CoreWLAN；Linux: `ath12k` | PianoWifi、WCN7860 固件、supplicant、桌面开关和 CoreWLAN 入网程序；5 GHz WPA2、系统接口关联、DHCP、DNS 与 HTTPS 访问 | `drivers/soc/wifi/`、`userland/wifi-services/` |
+| 蓝牙 | macOS: `IOBluetooth`；Linux: `hci_qca` | WCN7860 固件从原厂 `bluetooth_a` 分区加载，经内核 POSIX H4 串口兼容垫片接入原版 `BlueTool` 与 `bluetoothd`（经典蓝牙与 BLE 发现、配对及 A2DP 音频传输） | `drivers/soc/bluetooth/`、`userland/bt-probe/` |
+| 声音 | macOS: CoreAudio；Linux: `qdsp6`、`aw88261`、`wcd939x` | 系统原生音频输出、六路 AW88261 功放；ADSP 固件从原厂 `modem_a` 分区只读加载；WCD9390 双麦 48 kHz 双声道录音 | `drivers/soc/adsp/`、`drivers/soc/audio/`、`drivers/soc/audio-output/`、`drivers/soc/audio-input/` |
+| 电池与充电 | macOS: `IOPMPowerSource`；Linux: `qcom_battmgr`、`sc8547a` | 系统电量、电源接入与净充放电状态；按来源选择充电通路：原装 SUPERVOOC 与 PPS 经两颗 SC8547A 电荷泵直充，标准 PD 与 QC 固定 9 V，失败时回到 5 V 并退避重试；电芯监督：判满与再充、按温度调整充电电压与电流、过压停充；充电期间保持唤醒 | `drivers/soc/power/`、`drivers/soc/adsp/` |
+| 背光 | Linux: `ktz8866` | 系统亮度调节、两颗 KTZ8868 双背光同步与显示熄屏/唤醒 | `drivers/board/erhai/backlight/` |
+| 传感器（自动亮度与自动旋屏） | macOS: `IOHIDEventService` | 环境光传感器作为原生 HID 事件服务交给 CoreBrightness 自动调节亮度；加速度计驱动四方向自动旋转与触控坐标同步映射 | `drivers/soc/sensors/`、`drivers/soc/adsp/` |
+| 睡眠与唤醒 | macOS: `IOPMrootDomain`；Linux: `pm8941-pwrkey` | `s2idle` 系统睡眠，支持电源键、霍尔盖与定时器唤醒，唤醒后 Wi‑Fi 自动重连 | `kernel/`、`drivers/board/erhai/input/`、`drivers/soc/power/` |
+| USB-C | macOS: `IOUSBHostFamily`；Linux: `ucsi_glink`、`dwc3` | Type-C UCSI 角色感知与 xHCI 主机控制器借还切换。设备模式下的开发配置提供实时内核日志、用户态串口、键鼠输入及 CDC-NCM 文件传输 | `drivers/soc/usb/`、`drivers/soc/power/`、`userland/usb-shell/` |
+| 视频解码 | macOS: VideoToolbox；Linux: `qcom/iris` | Iris VPU 3.5 驱动默认接入 VideoToolbox，H.264 与 HEVC 最高 1080p；更高分辨率、VP9 与 AV1 由软件解码；`piano-video-vt=0` 改回全部软件解码 | `drivers/soc/video/` |
+| 外接显示器 | Linux: `drm/msm/dp`、`phy-qcom-qmp-combo` | 已接入 USB-C 端口状态；尚无实际 DP 链路训练和外屏输出 | `drivers/soc/dp/` |
+| 相机 | macOS: AVFoundation；Linux: `qcom/camss`、`sc1300cs`、`sc820cs` | 专用 `ErhaiCamera.app` / `erhai-camera` 前后摄固定焦点 PNG 抓帧；不含自动对焦、录像或系统通用摄像头接口 | `drivers/soc/camera/`、`userland/camera/` |
+| 手电筒 | Linux: `leds-qcom-flash` | 后置四通道开关，默认 400 mA，最高 1000 mA；`piano-torch` 命令行控制 | `drivers/soc/torch/`、`userland/torch/` |
+| 温度 | Linux: `tsens-v2`、`qcom-spmi-adc5-gen3` | 硬件温度读数 | `drivers/soc/thermal/` |
 
 ## 名字的来历
 
