@@ -16,7 +16,7 @@
 
 | 用途 | 要求 |
 | --- | --- |
-| 构建安装包 | x86_64 Linux 电脑，装有 Docker、Python 3.12 以上、Git、GNU patch、dpkg-deb；组装系统卷还要 QEMU 和可访问的 `/dev/kvm`，完整清单见[构建](BUILD.md)。在支持稀疏文件的 Linux 文件系统上留出约 70 GiB；构建时要能访问 Apple 和 GitHub |
+| 构建安装包 | x86_64 Linux 电脑（至少 8 个 CPU 核），装有 Docker、Python 3.12 以上、Git、GNU patch、dpkg-deb；组装系统卷还要 QEMU 和可访问的 `/dev/kvm`，完整清单见[构建](BUILD.md)。在支持稀疏文件的 Linux 文件系统上留出约 70 GiB；构建时要能访问 Apple 和 GitHub |
 | Apple 开发者文件 | Xcode 26.5 的 iPhoneOS SDK、Xcode 26.1 的 macOS SDK 和 Kernel Debug Kit 26.5.2，从 Apple Developer 网站下载，需要登录，放法见[构建的输入](BUILD.md#输入) |
 | 安装 | Linux 或 macOS 电脑，Python 3.11 以上、fastboot，有权限访问 USB 串口。可以和构建用同一台 Linux 电脑 |
 | 连接 | 一根 USB-C 数据线 |
@@ -30,7 +30,7 @@ sudo udevadm control --reload
 
 **进 fastboot**：安装、升级和恢复都从 bootloader fastboot 开始，不要用 fastbootd。用解锁 Bootloader 时进 fastboot 的方法；已装 Ubuntu 时，也可以在 Ubuntu 里运行 `sudo reboot bootloader`。平板完全没有反应时，长按电源键强制重启。
 
-**构建安装包**：安装包含 Apple 的文件和这台平板的输入，只给这台平板用，不能分发。按[构建的输入](BUILD.md#输入)准备好输入目录，让平板停在 fastboot 并连上电脑，然后运行（`--layout` 可选 `macos`、`android-macos`、`linux-macos`、`android-linux-macos`）：
+**构建安装包**：安装包含 Apple 的文件和按内存表构建的产物，不可分发；同内存表的平板可共用（安装时按机生成身份），内存表不符须重编，见[目标平板的内存表](BUILD.md#目标平板的内存表)。按[构建的输入](BUILD.md#输入)准备好输入目录，让平板停在 fastboot 并连上电脑，然后运行（`--layout` 可选 `macos`、`android-macos`、`linux-macos`、`android-linux-macos`）：
 
 ```sh
 tools/build bundle --inputs /path/to/inputs --output /path/to/build --layout macos --serial DEVICE_SERIAL
@@ -70,7 +70,7 @@ python3 tools/install --serial DEVICE_SERIAL --bundle /path/to/build/bundle-maco
 | `linux-macos` | `userdata` 16 GiB 占位；Linux 系统 60 GiB + 数据约 162 GiB；macOS Data 约 173 GiB | 统一菜单切换 macOS 与 Ubuntu（UEFI 直启） |
 | `android-linux-macos` | Android `userdata` 16 GiB；Linux 系统 60 GiB + 数据约 162 GiB；macOS Data 约 173 GiB | 统一菜单切换 macOS、Ubuntu 与原厂 Android |
 
-每台平板的身份在安装时生成：安装器在电脑上随机生成 ECID（XNU 由它算出硬件 UUID，蓝牙地址也由它派生）和本地管理的 Wi‑Fi 地址，写进 ESP 的 `EFI/DARWIN/IDENTITY.BIN`，开机时由加载器填进设备树；`--work/identity/` 留一份。所以同一个安装包装多台平板，各台的硬件 UUID 和网络地址都不同。重新安装会生成新的身份。
+每台平板的身份在安装时生成：安装器在电脑上随机生成 ECID（XNU 由它算出硬件 UUID，蓝牙地址也由它派生）和本地管理的 Wi‑Fi 地址，写进 ESP 的 `EFI/DARWIN/IDENTITY.BIN`，开机时由加载器填进设备树；`--work/identity/` 留一份。因此同内存表的平板可共用同一安装包且各台硬件 UUID 与网络地址均不同；内存表不符须重编，见[目标平板的内存表](BUILD.md#目标平板的内存表)。重新安装会生成新的身份。
 
 自动亮度和自动旋转要用这台平板的传感器校准包：安装器在只读的 RAM 环境里读取 `persist` 里的传感器注册表和 SoC 标识，和随仓的原厂传感器配置合成，写进 ESP。读不到时给出警告、继续安装，这时没有自动亮度和自动旋转；以后用同一个安装包[升级](#升级)会再试一次。
 

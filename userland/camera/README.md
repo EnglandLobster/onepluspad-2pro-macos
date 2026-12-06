@@ -14,4 +14,4 @@ python3 build.py /path/to/output
 python3 trust.py base.trustcache /path/to/output/install merged.trustcache
 ```
 
-构建生成 `install/usr/local/bin/erhai-camera` 与 `install/Applications/ErhaiCamera.app`，采用 ad-hoc 签名并带 `com.unixnu.piano-camera.client` entitlement。将两个程序的 CodeDirectory 哈希合入启动 TrustCache，同时按原路径放入 Data 卷。无需开发者证书或 SystemExtension。
+构建生成 `install/usr/local/bin/erhai-camera` 与 `install/Applications/ErhaiCamera.app`，采用 ad-hoc 签名并带 `com.unixnu.piano-camera.client` entitlement。常规 `desktop` / `bundle` 构建会将二者装入 `BOOT.BIN` 的只读项目映像并随 `tools/install update` 升级（见[升级](../../docs/INSTALL.md#升级)）；上述独立脚本仅用于开发调试已有 Data 卷（需合并 CodeDirectory 哈希到启动 TrustCache）。无需开发者证书或 SystemExtension。

@@ -297,8 +297,8 @@ Ubuntu kernel
   build downloads the image from the URL and hash in
   pins/kernel-build.lock.toml and does not modify the kernel; the macOS boot
   images name the device tree's splash framebuffer reservation
-  splash_region. The coexistence entry is composed on the tablet from the
-  Ubuntu kernel installed there.
+  splash_region. Multi-boot entries are launched by UniXNU.efi from
+  linux_rootfs without rewriting boot_a.
 
 WCN7860 Wi-Fi and macOS network services
   lenzhang/UniXNU-xiaomipad8pro (Leo Zhang), BSD-2-Clause-Patent,

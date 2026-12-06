@@ -5,7 +5,7 @@
 
 安装、升级和恢复见[安装说明](INSTALL.md)。SDK 的 `settings_sha256` 仅校验 `SDKSettings.json`，不校验整个 SDK；获取来源为锁文件所列 Apple Developer Downloads。
 
-在 x86_64 Linux 上于本仓目录运行 `tools/build`。主机需要 Python 3.12 以上、Git、GNU patch、GNU tar、cpio、dpkg-deb、make、C 编译器和 gcc-13、静态 busybox、x86_64 QEMU 及可读写的 `/dev/kvm`、mtools、libelf 运行库，以及本用户可用的 Docker 守护进程，且它能以 SYS_ADMIN、SYS_PTRACE 和 `seccomp=unconfined` 启动容器（Apple 链接器容器；rootless Docker 和 Podman 可能拒绝）。Docker 拒绝超过主机核数的 CPU 配额，而有几个构建容器要 8 个，所以主机至少需要 8 个 CPU。Ubuntu 24.04 上：`sudo apt install git patch tar cpio dpkg make gcc gcc-13 busybox-static qemu-system-x86 mtools libelf1t64 python3-cryptography liblzfse1 docker.io fastboot`。`tools/build bundle` 在第一步之前查完这些、磁盘空间和 Apple 输入，一次列出全部问题。输入和输出目录均放在仓外。内核、驱动、板级固件在固定 Ubuntu 快照的本地 x86_64 容器里编译。复用上游源码缓存时，构建启动镜像预留约 8 GiB 工作空间。系统卷另外需要 Apple 输入和根镜像的空间。下载 IPSW 成员需要 Python cryptography 包，解密 AEA 成员还需要 liblzfse。更换源码或锁文件后使用新的输出目录。
+在 x86_64 Linux 上于本仓目录运行 `tools/build`。主机需要 Python 3.12 以上、Git、GNU patch、GNU tar、cpio、dpkg-deb、make、C 编译器和 gcc-13、静态 busybox、x86_64 QEMU 及可读写的 `/dev/kvm`、mtools、libelf 运行库，以及本用户可用的 Docker 守护进程，且它能以 SYS_ADMIN、SYS_PTRACE 和 `seccomp=unconfined` 启动容器（Apple 链接器容器；rootless Docker 和 Podman 可能拒绝）。Docker 拒绝超过主机核数的 CPU 配额，而有几个构建容器要 8 个，所以主机至少需要 8 个 CPU。Ubuntu 24.04 上：`sudo apt install git patch tar cpio dpkg make gcc gcc-13 busybox-static qemu-system-x86 mtools libelf1t64 python3-cryptography liblzfse1 docker.io fastboot`。`tools/build bundle` 在第一步之前查完这些、磁盘空间和 Apple 输入，一次列出全部问题。输入和输出目录均放在仓外。内核、驱动、板级固件在固定 Ubuntu 快照的本地 x86_64 容器里编译。复用上游源码缓存时，构建启动镜像预留约 8 GiB 工作空间。系统卷另外需要 Apple 输入和根镜像的空间。下载 IPSW 成员需要 Python cryptography 包，解密 AEA 成员还需要 liblzfse。构建产物（内核、驱动、内核集合、系统卷、Data 种子、项目映像、信任缓存等）按内容哈希缓存在输入目录的 `products/` 下，各输出目录共用，每类保留最近两份；更换源码或锁文件后使用新的输出目录，没有变化的部分直接从缓存取回。
 
 ## 目标平板的内存表
 
@@ -16,7 +16,7 @@ ssh user@tablet 'sudo -n cat /sys/firmware/fdt' | \
   python3 tools/erhai-memory.py --fdt /dev/stdin --output /path/to/inputs/erhai-memory.json
 ```
 
-平板没装 Ubuntu 时，由 `tools/build bundle --serial DEVICE_SERIAL` 通过 RAM 安装器只读取出，见[独立安装器与安装包](#独立安装器与安装包)。`firmware`、`boot`、`desktop` 和 `bundle` 目标默认读取此文件。可用 `--memory-map /path/to/map.json` 指定同一目标机的另一份内存表。不同内存容量的机型分别取图。固件和 XNU 将内核集合放在首段高位授权区，跳过跨度内的洞，并在 EFI 交接后回收可用低页。最终 EFI 图保留 Runtime 与仍在使用的设备缓冲，内核按实际接管的低页计入 VM。安装包记下构建所用内存表的摘要；安装和升级在写入之前与平板实际的内存表比对，不符就拒绝。换平板或换内存容量的机型，要重新构建安装包。
+平板没装 Ubuntu 时，由 `tools/build bundle --serial DEVICE_SERIAL` 通过 RAM 安装器只读取出，见[独立安装器与安装包](#独立安装器与安装包)。`firmware`、`boot`、`desktop` 和 `bundle` 目标默认读取此文件。可用 `--memory-map /path/to/map.json` 指定同一目标机的另一份内存表。不同内存容量的机型分别取图。固件和 XNU 将内核集合放在首段高位授权区，跳过跨度内的洞，并在 EFI 交接后回收可用低页。最终 EFI 图保留 Runtime 与仍在使用的设备缓冲，内核按实际接管的低页计入 VM。安装包记下构建所用内存表的摘要；安装和升级在写入之前与平板实际的内存表比对，不符即拒绝。内存表相同的平板可共用同一安装包（安装时按机生成身份）；内存表不同时须重新构建。
 
 ## 完整桌面构建
 
@@ -38,7 +38,7 @@ tools/build desktop --inputs /path/to/inputs --output /path/to/build --persisten
 tools/build desktop --inputs /path/to/inputs --output /path/to/build --esp --persistent-data --reset-after 0
 ```
 
-此次构建生成 `boot-esp-persistent.img` 和独立的 `BOOT.BIN`。前者包含 shim、板级 UEFI 和 ABL 设备树，后者包含 KC、Apple 设备树、Data 种子和信任缓存。省略 `--persistent-data` 时启动镜像名为 `boot-esp.img`。`tools/build boot` 同样接受 `--esp`，可传入已有的种子与信任缓存。两种 Data 配置均将本次选择的载荷写到输出目录的 `BOOT.BIN`。
+此次构建生成 `boot-esp-persistent.img` 和独立的 `BOOT.BIN`。前者包含 shim、板级 UEFI 和 ABL 设备树，后者包含 KC、Apple 设备树、Data 种子、项目映像和信任缓存。省略 `--persistent-data` 时启动镜像名为 `boot-esp.img`。`tools/build boot` 同样接受 `--esp`，可传入已有的种子、项目映像与信任缓存。两种 Data 配置均将本次选择的载荷写到输出目录的 `BOOT.BIN`。
 
 ESP 固件单独构建到 `firmware-esp/`，产物为 `erhai-esp.fd`。已有输出目录中的内核、匹配的内核集合、图形和系统卷可继续使用。UFS 读盘源码随仓在 `firmware/ufs-loader/`。UEFI 按 GPT 类型及 `macos_esp` 名称识别只读窗口，从 FAT32 文件 `EFI/DARWIN/BOOT.BIN` 读取载荷。
 
@@ -135,9 +135,9 @@ python3 tools/xnu-tree sync /path/to/xnu
 
 追加仅修改实现的 XNU 补丁后，可运行 `tools/build kernel-update --inputs /path/to/inputs --output /path/to/build`，将干净的派生树快进并增量编译改动的内核对象。再运行 `boot` 或 `desktop` 重链集合。存储驱动源码及共用存储头文件的改动会触发对应对象重编。更换工具链、内核头文件、图形源码或账户及卷配方时，使用新的输出目录。
 
-## 在现有 Data 卷上增加 Wi-Fi
+## 在现有 Data 卷上增加 Wi-Fi（开发调试）
 
-新建 `desktop` 已包含 PianoWifi、PianoWifiEthernet、WCN7860 固件、固件加载器、supplicant、桌面开关、CoreWLAN 入网程序和 launchd 服务。为已有持久 Data 单独构建内核集合和 Wi-Fi 安装文件时，传入当前使用的信任缓存：
+新建 `desktop` 已包含 PianoWifi、PianoWifiEthernet、WCN7860 固件、固件加载器、supplicant、桌面开关、CoreWLAN 入网程序和 launchd 服务；常规更新请用 `tools/install update` 更换 `BOOT.BIN`（只读项目映像），见[升级](INSTALL.md#升级)。下面的独立 `wifi` 目标仅用于开发调试已有持久 Data 时单独构建内核集合与 Wi-Fi 文件，需传入当前使用的信任缓存：
 
 ```sh
 tools/build wifi --persistent-data --inputs /path/to/inputs --output /path/to/build \
@@ -192,7 +192,7 @@ if [ "$managed" = yes ]; then sudo nmcli device set "$ncm" managed yes; fi
 
 ## 蓝牙与待机（WCN7860 / `s2idle`）
 
-桌面构建默认包含 `PianoBluetooth`（直接从原厂 `bluetooth_a` 分区加载 WCN7860 固件，在内核侧向原版未修改的 `BlueTool` 和 `bluetoothd` 提供 POSIX H4 串口兼容垫片，无须用户态补丁包）、`PianoPolicy` 及 `s2idle` 系统待机支持（`piano-sleep=1 piano-policy=2 piano-bt=5`）。更新蓝牙驱动只需重新链接内核集合（`tools/build collection`）并刷新启动包；开发构建（`--development`）额外包含命令行验证工具 `/usr/local/bin/erhai-bt-probe`。并行度默认按 `ERHAI_BUILD_JOBS` 或宿主全部 CPU 核数设置。
+桌面构建默认包含 `PianoBluetooth`（直接从原厂 `bluetooth_a` 分区加载 WCN7860 固件，在内核侧向原版未修改的 `BlueTool` 和 `bluetoothd` 提供 POSIX H4 串口兼容垫片，无须用户态补丁包）、`PianoPolicy` 及 `s2idle` 系统待机支持（`piano-sleep=1 piano-policy=2 piano-bt=5`）。更新蓝牙驱动只需重新链接内核集合（`tools/build collection`）并刷新启动包；开发构建（`--development`）额外启用的调试项（含 `/usr/local/bin/erhai-bt-probe`）见[安全说明](../SECURITY.md)。并行度默认按 `ERHAI_BUILD_JOBS` 或宿主全部 CPU 核数设置。
 
 ## 原生显示（DPU 零拷贝与 PCC）、硬件视频解码、传感器与 USB 主机
 
@@ -200,8 +200,8 @@ if [ "$managed" = yes ]; then sudo nmcli device set "$ncm" managed yes; fi
 
 - **原生显示链（`PianoDpu` + `NativeGopDisplay`）**：启用 4 条 VIG 管线零拷贝 `'&BGA'` 帧翻转（`piano-dpu=2 piano-dpu-flip=4 native-gop-display-flip-lossless=1`）与 DSPP 色彩矩阵（`piano-dpu-pcc=1`，适配 macOS 27.3 120 字节 `IOMFBColorFixedMatrix`），ADT `gop.toml` 声明面板物理尺寸 `274x193 mm`。
 - **硬件视频解码（`PianoVideo` SM8750 Iris VPU 3.5 + VideoToolbox）**：默认启用 `piano-video=6 piano-video-vt=1`，开机时保留解码器的 256 MiB DMA 缓冲并将硬件解码器发布到 VideoToolbox（`kern.piano_video_vt` 为 `2`；如需退回软件解码并跳过 256 MiB 缓冲，启动参数改用 `piano-video-vt=0`）。`vpu35_4v.mbn` 固件随仓提供（位于 `firmware/vendor/erhai/PianoVideo/vpu35_4v.mbn`，哈希钉在 `pins/vendor-firmware.lock.toml`），构建时核对哈希并打入项目映像的 `/Library/Firmware/PianoVideo/vpu35_4v.mbn`，所有启动路径自动携带，无须手工提取。
-- **传感器、自动亮度与自动旋屏（`PianoSensors` + `PianoAuto`）**：启用 `piano-sensors=4 piano-rotate=3`，将环境光传感器发布为原生 `IOHIDEventService` 交给 CoreBrightness 自动调节亮度。安装器和 `update` 会自动读取本机校准、生成私有 `erhai-sensors.pack` 并写入 `macos_esp` 的 `/EFI/DARWIN/erhai-sensors.pack`；手动生成用 `python3 drivers/soc/sensors/make-erhai-sensor-pack.py`（**切勿提交到公开仓**）。自动旋屏守护进程 `piano-rotated` 与 `ErhaiTouchHID` 四角度触控旋转默认随 `desktop` 构建；为已有持久 Data 单独生成旋屏安装包与信任缓存可执行 `tools/build rotate --persistent-data --inputs /path/to/inputs --output /path/to/build --trust-cache /path/to/current.trustcache` 并以 root 解包 `rotate/install.tar` 到 `/`。
-- **USB-C 主机角色与 Apple xHCI（`PianoUsbHost` + `PianoXhciHost`）**：启用 `piano-usb-handoff=1 piano-usb-smmu=2 piano-usbhost=4 piano-usbhost-handoff=6 piano-usbhost-a2=1`，通过 `ErhaiPower` 共享 UCSI 与端口事件在设备模式（NCM/HID）与主机模式（`AppleUSBXHCI` A2 子类）间切换。
+- **传感器、自动亮度与自动旋屏（`PianoSensors` + `PianoAuto`）**：启用 `piano-sensors=4 piano-rotate=3`，将环境光传感器发布为原生 `IOHIDEventService` 交给 CoreBrightness 自动调节亮度。安装器和 `update` 会自动读取本机校准、生成私有 `erhai-sensors.pack` 并写入 `macos_esp` 的 `/EFI/DARWIN/erhai-sensors.pack`；手动生成用 `python3 drivers/soc/sensors/make-erhai-sensor-pack.py`（**切勿提交到公开仓**）。自动旋屏守护进程 `piano-rotated` 与 `ErhaiTouchHID` 四角度触控旋转随项目映像构建并经 `tools/install update` 升级；独立 `tools/build rotate` 仅作开发调试。
+- **USB-C 主机角色与 Apple xHCI（`PianoUsbHost` + `PianoXhciHost`）**：启用 `piano-usb-handoff=1 piano-usb-smmu=2 piano-usbhost=4 piano-usbhost-handoff=6 piano-usbhost-a2=1`，通过 `ErhaiPower` 共享 UCSI 与端口事件在设备模式（NCM/HID）与主机模式（`PianoXhciHost`，`AppleUSBXHCI` 子类）间切换。
 
 ## 背光标定
 
@@ -209,7 +209,7 @@ Erhai 两颗 KTZ8868 使用随仓的 C.34 型号亮度表及同机原厂寄存�
 
 ## 键盘盖
 
-桌面构建自动包含键盘盖驱动及其共享 ADSP 依赖。键盘盖自身的 MCU 固件保留在外设中，无须用户提取或另外刷写；ADSP 通用固件已随仓提供。升级已有 Data 时，按上面的内置扬声器固件说明安装同一组 ADSP 文件即可。驱动处理固件服务启动、键盘连接与控制应答，分别发布键盘（含媒体键与 Caps 状态）和五槽多点触控板 HID 端点。
+桌面构建自动包含键盘盖驱动及其共享 ADSP 依赖。键盘盖自身的 MCU 固件保留在外设中，无须用户提取或另外刷写；键盘盖与扬声器共用 `ErhaiAdsp` 的运行时加载链，见[内置扬声器与 ADSP 固件](#内置扬声器与-adsp-固件)。驱动处理固件服务启动、键盘连接与控制应答，分别发布键盘（含媒体键与 Caps 状态）和五槽多点触控板 HID 端点。
 
 ## 版本标识
 
@@ -226,7 +226,7 @@ tools/build bundle --inputs /path/to/inputs --output /path/to/build \
   --layout linux-macos --serial DEVICE_SERIAL
 ```
 
-`--layout` 支持四种形态：`macos`（单系统）、`android-macos`、`linux-macos` 和 `android-linux-macos`。命令在第一步之前检查主机程序和库、Docker 及 Apple 链接器容器的权限、`/dev/kvm`、输出目录和 Docker 所在文件系统的剩余空间、内存表或 `--serial`，以及 Apple 输入及其 SHA-256，一次列出全部问题后退出，不开始构建。随后先构建 XNU 内核：这一步用到 iPhoneOS SDK 和 KDK，Apple 输入有问题时几分钟内就停下。然后构建 `stage0.bin` 和带发布的 Linux 内核的 RAM 安装器；然后构建桌面，固定为安装所用的配置（`--esp --persistent-data --reset-after 0`）；最后将 `UniXNU.efi`（含 Linux 布局另加 `Ext4Dxe.efi`）、`unixnu.toml`、`stage0.bin`、`boot-esp-persistent.img` 和系统映像打包到输出目录的 `bundle-<layout>/`，并打印安装预览命令。Data 容量按布局和 root 实际长度自动计算：同一次构建先组装 root，再生成相应容量的 Data 种子。安装包不带任何一台平板的身份：设备树里的 ECID（XNU 由它算出硬件 UUID，蓝牙地址也由它派生）和 Wi‑Fi 地址是占位值，安装时由安装器为每台平板生成，见[安装](INSTALL.md#安装)；同一个安装包可以装多台平板。
+`--layout` 支持四种形态：`macos`（单系统）、`android-macos`、`linux-macos` 和 `android-linux-macos`。命令在第一步之前检查主机程序和库、Docker 及 Apple 链接器容器的权限、`/dev/kvm`、输出目录和 Docker 所在文件系统的剩余空间、内存表或 `--serial`，以及 Apple 输入及其 SHA-256，一次列出全部问题后退出，不开始构建。随后先构建 XNU 内核：这一步用到 iPhoneOS SDK 和 KDK，Apple 输入有问题时几分钟内就停下。然后构建 `stage0.bin` 和带发布的 Linux 内核的 RAM 安装器；然后构建桌面，固定为安装所用的配置（`--esp --persistent-data --reset-after 0`）；最后将 `UniXNU.efi`（含 Linux 布局另加 `Ext4Dxe.efi`）、`unixnu.toml`、`stage0.bin`、`boot-esp-persistent.img` 和系统映像打包到输出目录的 `bundle-<layout>/`，并打印安装预览命令。Data 容量按布局和 root 实际长度自动计算：同一次构建先组装 root，再生成相应容量的 Data 种子。安装包不带任何一台平板的身份：设备树里的 ECID（XNU 由它算出硬件 UUID，蓝牙地址也由它派生）和 Wi‑Fi 地址是占位值，安装时由安装器为每台平板生成，见[安装](INSTALL.md#安装)；同内存表的平板可共用同一安装包，内存表不符须重编，见[目标平板的内存表](#目标平板的内存表)。
 
 `--inputs` 里没有内存表 `erhai-memory.json` 时，`--serial` 让命令在 RAM 安装器构建好之后、桌面构建开始之前，临时启动平板一次，只读取出内存表存入 `--inputs`，平板随后回到 fastboot。为此在开始前把平板置于 bootloader fastboot 并接好 USB，主机按[准备](INSTALL.md#准备)装好串口规则。已有内存表（例如按[上文](#目标平板的内存表)从 Ubuntu 取得）时可以省略 `--serial`，命令不碰平板。
 
@@ -234,7 +234,7 @@ tools/build bundle --inputs /path/to/inputs --output /path/to/build \
 
 `--esp-files /path/to/esp-files` 把其他各机共用的 ESP 文件按相对路径放入安装包。安装包里的文件每台平板都一样：传感器包和身份文件由安装器按每台平板生成，不要放进这里，否则装的每台平板都会用同一台的校准。`--recipe` 的用法与 `desktop` 相同。
 
-`--development` 打开 USB 调试通道：不需认证的 root shell 和远程 HID 输入，供开发者调试自己的测试机，主机通过 USB 读日志、截图、执行命令。默认关闭；它对插上 USB 线的任何人都开放，日常使用的设备不要打开。
+默认构建已包含 USB NCM 网络与内核日志；`--development` 额外开启无认证 USB root shell、远程 HID / 触控 / 键盘注入并打入 `erhai-bt-probe`，仅用于开发者调试测试机，日常使用不要打开，完整边界见[安全说明](../SECURITY.md)。
 
 安装包可能很大，且含 Apple 文件和本机输入，始终留在本地。使用方法见[安装](INSTALL.md#安装)。离线回归不触碰设备：
 
@@ -253,7 +253,7 @@ python3 tests/installer/test_transport.py -v
 python3 tools/installer-build --inputs /path/to/inputs --output /path/to/ram-installer
 ```
 
-输出 `installer.img`、`initramfs.cpio.gz`、`initramfs.list`、`root/init` 和 `build.json`。RAM 环境通过 ACM 串口通信，不自动挂载内部文件系统；磁盘先设为只读。主机 900 秒没有发来命令，或一条命令运行满 900 秒时，它普通复位回到 fastboot（可用 `--session-seconds` 调整）；它还带、Gunyah 看门狗喂狗和明确的 `RESTART2("bootloader")` 回程工具。短时维护启动禁用深 idle，避免 hypervisor 在全机 idle 时冻结看门狗。首次用只读检查入口，必要时同时提取本机内存授权图：
+输出 `installer.img`、`initramfs.cpio.gz`、`initramfs.list`、`root/init` 和 `build.json`。RAM 环境通过 ACM 串口通信，不自动挂载内部文件系统；磁盘先设为只读。主机 900 秒没有发来命令，或一条命令运行满 900 秒时，它普通复位回到 fastboot（可用 `--session-seconds` 调整）；它还带 Gunyah 看门狗喂狗和明确的 `RESTART2("bootloader")` 回程工具。短时维护启动禁用深 idle，避免 hypervisor 在全机 idle 时冻结看门狗。首次用只读检查入口，必要时同时提取本机内存授权图：
 
 ```sh
 python3 tools/install inspect --serial DEVICE_SERIAL \
@@ -280,7 +280,7 @@ python3 tools/installer-pack --inputs /path/to/inputs \
   --root /path/to/build/desktop/volumes/root.img --payload /path/to/build/BOOT.BIN \
   --stage0 /path/to/build/stage0.bin --uefi-esp /path/to/build/boot-esp-persistent.img \
   --esp-files /path/to/esp-files \
-  --layout linux-macos --data-size-mib "$data_mib" --version 0.4.0 --output /path/to/bundle
+  --layout linux-macos --data-size-mib "$data_mib" --version <version> --output /path/to/bundle
 ```
 
 单系统或含 Android 的布局改传对应 `--layout` 分别查询和打包。`--data-size-mib` 必须与生成 BOOT.BIN 的 Data 逻辑容量一致。用 `--esp-files /path/to/esp-files` 传入 `EFI/UniXNU/` 及其他各机共用的 ESP 文件，保持它们在 ESP 中的相对路径；传感器包和身份文件由安装器按每台平板写入，不放进安装包。打包生成 sparse root、1 GiB FAT ESP、BOOT.BIN、VERSION、`stage0.bin`、`uefi-esp.img`、`UniXNU.efi`、`unixnu.toml`（Linux 布局另含 `Ext4Dxe.efi`）与格式版本 2 的 `install.json`；安装时按计算的 ESP LBA 修正 FAT hidden-sector 字段并转换为 sparse。VERSION 保存版本、原始 root 内容标识和 Data 长度，升级据此确认兼容性。原始 root 的零区域以 sparse FILL 表达，不能让旧文件系统内容残留在应为零的块中。

@@ -31,7 +31,7 @@ The build outputs (`BOOT.BIN`, the kernel collection, the system volumes and the
 
 - They contain Apple files. You obtain the macOS system files, the SDKs and the Kernel Debug Kit from Apple yourself, under Apple's software license agreements; this repository neither contains nor distributes Apple files, and whether your use complies with Apple's licenses is for you to confirm.
 - They link together code under incompatible licenses. Several drivers taken from Linux are GPL-2.0-only; compiled into the kernel collection, they are linked with the APSL-2.0 XNU kernel and Apple's own kernel extensions, and such a combination cannot be redistributed. The files are listed in [NOTICE](../NOTICE).
-- A bundle is built for one tablet's memory map, and installation and upgrades compare it with the tablet's actual memory map and refuse a mismatch.
+- A bundle is built for a target memory map, and installation and upgrades compare it with the tablet's actual memory map and refuse a mismatch; tablets with the same memory map can share one bundle (identity is generated per tablet at installation), while a different memory map requires rebuilding, see [Target memory map](BUILD.en.md#target-memory-map).
 
 So this repository distributes only source code and model-wide stock firmware; everyone builds on their own computer for their own tablet; the requirements are under [preparation](INSTALL.en.md#preparation).
 

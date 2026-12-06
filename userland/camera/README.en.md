@@ -14,4 +14,4 @@ python3 build.py /path/to/output
 python3 trust.py base.trustcache /path/to/output/install merged.trustcache
 ```
 
-The build produces `install/usr/local/bin/erhai-camera` and `install/Applications/ErhaiCamera.app`, ad-hoc signed with the `com.unixnu.piano-camera.client` entitlement. Merge both CodeDirectory hashes into the boot TrustCache and install both clients at their original paths on Data. No developer certificate or SystemExtension is required.
+The build produces `install/usr/local/bin/erhai-camera` and `install/Applications/ErhaiCamera.app`, ad-hoc signed with the `com.unixnu.piano-camera.client` entitlement. Standard `desktop` and `bundle` builds stage both into the read-only project image inside `BOOT.BIN`, updated via `tools/install update` (see [Upgrade](../../docs/INSTALL.en.md#upgrade)); the standalone scripts above are only for developer testing against an existing Data volume (requiring the merged CodeDirectory hashes in the boot TrustCache). No developer certificate or SystemExtension is required.

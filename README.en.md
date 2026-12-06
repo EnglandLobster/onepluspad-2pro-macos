@@ -56,20 +56,20 @@ Demos and development updates are published on Xiaohongshu (RED) as [yzddmr6](ht
 | ✅ | Multi-boot | Coexists with Ubuntu and Android; switches via the UniXNU boot menu or `boot-switch` |
 | ✅ | USB-C peripherals | External USB devices and docks (keyboards, mice, flash drives), including 5 V OTG power and powered docks |
 | ✅ | Bluetooth | Classic and LE Bluetooth; pairs with keyboards, mice and headphones, and keeps pairings across restarts |
-| ✅ | Video playback | H.264 hardware decoding up to 1080p, used by default in Safari and Chrome 159 or later; HEVC (8-bit and 10-bit, up to 1080p) hardware decoding through VideoToolbox; higher resolutions and Chrome 158 or earlier decode in software |
+| ✅ | Video playback | H.264 hardware decoding up to 1080p, used by default in Safari and Chrome 159 or later; HEVC (8-bit and 10-bit, up to 1080p) hardware decoding through VideoToolbox; higher resolutions, VP9, AV1 and Chrome 158 or earlier decode in software |
 | ❌ | External displays | Video output is not yet supported |
 | ❌ | Deep standby | In development |
 | ❌ | Apple Account, iCloud, App Store, online system updates, FileVault | They depend on a Mac's security chip, which this device lacks |
 | ❌ | x86 apps | Only arm64 apps are supported |
 
-**Roadmap**: deep standby; external displays, stylus charging.
+**Roadmap**: deep standby; external displays, stylus charging; hardware decoding for 4K, VP9 and AV1 video.
 
 ## Install
 
 **Requirements**
 
 - A OnePlus Pad 2 Pro (OPD2413), 512 GB (12 GB or 16 GB of RAM), with an unlocked bootloader
-- An x86_64 Linux host with Docker and about 70 GiB of free disk space
+- An x86_64 Linux host (at least 8 CPUs) with Docker and about 70 GiB of free disk space; full requirements in [Build](docs/BUILD.en.md)
 - An Apple Account (a free one suffices) to download the Xcode SDKs and the Kernel Debug Kit (KDK) from Apple's developer site; where to place them is described in [Build](docs/BUILD.en.md)
 - A USB-C data cable
 

@@ -56,20 +56,20 @@
 | ✅ | 多系统 | 可与 Ubuntu、Android 共存；通过 UniXNU 启动菜单或 `boot-switch` 切换 |
 | ✅ | USB-C 外设 | 支持外接 USB 设备与扩展坞（键盘、鼠标、U 盘等），支持 5 V OTG 供电与带独立供电的扩展坞 |
 | ✅ | 蓝牙 | 支持经典蓝牙与低功耗蓝牙，可配对键盘、鼠标与耳机，配对信息在重启后保留 |
-| ✅ | 视频播放 | H.264 硬件解码（最高 1080p），Safari 与 Chrome 159 及以上默认使用；HEVC（8 位、10 位，最高 1080p）可经 VideoToolbox 硬件解码；更高分辨率与 Chrome 158 及更早版本使用软件解码 |
+| ✅ | 视频播放 | H.264 硬件解码（最高 1080p），Safari 与 Chrome 159 及以上默认使用；HEVC（8 位、10 位，最高 1080p）可经 VideoToolbox 硬件解码；更高分辨率、VP9、AV1 与 Chrome 158 及更早版本使用软件解码 |
 | ❌ | 外接显示器 | 暂不支持画面输出 |
 | ❌ | 深度待机 | 开发中 |
 | ❌ | Apple 账户、iCloud、App Store、系统在线更新、FileVault | 依赖 Mac 的安全芯片，本设备不具备 |
 | ❌ | x86 应用 | 仅支持 arm64 应用 |
 
-**后续计划**：深度待机；外接显示器、手写笔充电。
+**后续计划**：深度待机；外接显示器、手写笔充电；4K、VP9 与 AV1 硬件解码。
 
 ## 安装
 
 **准备**
 
 - 一加平板 2 Pro（OPD2413）512 GB 版本（内存 12 GB 或 16 GB），已解锁 Bootloader
-- x86_64 Linux 主机，已安装 Docker，约 70 GiB 可用磁盘空间
+- x86_64 Linux 主机（至少 8 核 CPU），已安装 Docker，约 70 GiB 可用磁盘空间，完整要求见[构建](docs/BUILD.md)
 - Apple 账户（免费账户即可），用于从 Apple 开发者网站下载 Xcode SDK 与内核调试套件（KDK），存放位置见[构建](docs/BUILD.md)
 - USB-C 数据线
 

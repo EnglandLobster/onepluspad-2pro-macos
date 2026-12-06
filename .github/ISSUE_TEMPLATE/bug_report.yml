@@ -13,7 +13,7 @@ body:
     attributes:
       label: 版本 / Version
       description: 终端运行 `ioreg -p IODeviceTree -n chosen -r -l`，复制 `system-firmware-version` 一行 / Run `ioreg -p IODeviceTree -n chosen -r -l` in Terminal and copy the `system-firmware-version` line
-      placeholder: onepluspad-2pro-macos 0.1.0 (0123456789ab)
+      placeholder: onepluspad-2pro-macos <version> (0123456789ab)
     validations:
       required: true
   - type: input
@@ -29,8 +29,10 @@ body:
     attributes:
       label: 安装方式 / Installation method
       options:
-        - 只装 macOS / macOS only
-        - Linux 与 macOS 双系统 / Linux and macOS dual boot
+        - 只装 macOS（macos）/ macOS only (macos)
+        - Android 与 macOS 双系统（android-macos）/ Android and macOS dual boot (android-macos)
+        - Linux 与 macOS 双系统（linux-macos）/ Linux and macOS dual boot (linux-macos)
+        - Android、Linux 与 macOS 三系统（android-linux-macos）/ Android, Linux and macOS triple boot (android-linux-macos)
         - 临时启动（fastboot boot）/ Temporary boot (fastboot boot)
     validations:
       required: true

@@ -16,7 +16,7 @@ This page covers the first installation, moving to a new version, and getting ba
 
 | Purpose | Requirements |
 | --- | --- |
-| Building the bundle | An x86_64 Linux computer with Docker, Python 3.12 or later, Git, GNU patch and dpkg-deb; assembling the system volume also needs QEMU with access to `/dev/kvm`; the full list is in [building](BUILD.en.md). About 70 GiB free on a Linux file system that supports sparse files; the build needs access to Apple and GitHub |
+| Building the bundle | An x86_64 Linux computer (at least 8 CPUs) with Docker, Python 3.12 or later, Git, GNU patch and dpkg-deb; assembling the system volume also needs QEMU with access to `/dev/kvm`; the full list is in [building](BUILD.en.md). About 70 GiB free on a Linux file system that supports sparse files; the build needs access to Apple and GitHub |
 | Apple developer files | The iPhoneOS SDK from Xcode 26.5, the macOS SDK from Xcode 26.1 and Kernel Debug Kit 26.5.2, downloaded from the Apple Developer website, which requires signing in; where to put them is in [build inputs](BUILD.en.md#inputs) |
 | Installing | A Linux or macOS computer with Python 3.11 or later, fastboot and permission to access USB serial devices. It can be the same Linux computer as the build host |
 | Connection | A USB-C data cable |
@@ -30,7 +30,7 @@ sudo udevadm control --reload
 
 **Entering fastboot**: installation, upgrades and recovery all start from bootloader fastboot, not fastbootd. Use the same method you used to enter fastboot when unlocking the bootloader; with Ubuntu installed you can also run `sudo reboot bootloader` in Ubuntu. If the tablet does not respond at all, hold the power key to force a restart.
 
-**Building the bundle**: the bundle contains Apple files and inputs from this tablet; it is for this tablet only and cannot be distributed. Prepare the inputs directory as [build inputs](BUILD.en.md#inputs) describes, put the tablet in fastboot connected to the computer, then run (`--layout` accepts `macos`, `android-macos`, `linux-macos` or `android-linux-macos`):
+**Building the bundle**: the bundle contains Apple files and outputs tied to a memory map and cannot be distributed; tablets with the same memory map can share one bundle (identity is generated per tablet at installation), while a different memory map requires rebuilding, see [Target memory map](BUILD.en.md#target-memory-map). Prepare the inputs directory as [build inputs](BUILD.en.md#inputs) describes, put the tablet in fastboot connected to the computer, then run (`--layout` accepts `macos`, `android-macos`, `linux-macos` or `android-linux-macos`):
 
 ```sh
 tools/build bundle --inputs /path/to/inputs --output /path/to/build --layout macos --serial DEVICE_SERIAL
@@ -70,7 +70,7 @@ The installer accepts the known 512 GB stock layout and existing single-, dual- 
 | `linux-macos` | 16 GiB `userdata` placeholder; 60 GiB Linux system + about 162 GiB Linux data; about 173 GiB macOS Data | Unified menu switches between macOS and Ubuntu (UEFI direct) |
 | `android-linux-macos` | 16 GiB Android `userdata`; 60 GiB Linux system + about 162 GiB Linux data; about 173 GiB macOS Data | Unified menu switches across macOS, Ubuntu and stock Android |
 
-Each tablet's identity is generated at installation: on the computer the installer generates a random ECID (XNU derives the hardware UUID from it, and the Bluetooth address follows from it) and a locally administered Wi‑Fi address, writes them to `EFI/DARWIN/IDENTITY.BIN` on the ESP, and at startup the loader puts them into the device tree; a copy stays in `--work/identity/`. One bundle therefore installs on several tablets with different hardware UUIDs and network addresses. A reinstallation generates a new identity.
+Each tablet's identity is generated at installation: on the computer the installer generates a random ECID (XNU derives the hardware UUID from it, and the Bluetooth address follows from it) and a locally administered Wi‑Fi address, writes them to `EFI/DARWIN/IDENTITY.BIN` on the ESP, and at startup the loader puts them into the device tree; a copy stays in `--work/identity/`. Tablets with the same memory map can therefore share one bundle with distinct hardware UUIDs and network addresses, while a different memory map requires rebuilding; see [Target memory map](BUILD.en.md#target-memory-map). A reinstallation generates a new identity.
 
 Auto-brightness and auto-rotation use this tablet's sensor calibration pack: in the read-only RAM environment the installer reads the sensor registry from `persist` and the SoC identity, combines them with the bundled stock sensor configuration and writes the pack to the ESP. If they cannot be read, it warns and carries on without auto-brightness and auto-rotation; a later [upgrade](#upgrade) with the same bundle tries again.
 
