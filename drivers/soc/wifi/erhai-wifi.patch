@@ -4066,19 +4066,34 @@ diff -ruN a/package/PianoWifi/WifiDp.h b/package/PianoWifi/WifiDp.h
    }
    // ---- received MSDUs
    {
-@@ -565,10 +568,7 @@
-       if (httRefillPost(*rx, cookie)) ++dp.st.rxRecycled;
-       else ++dp.st.rxRecycleFull;
-     }
+@@ -561,14 +564,10 @@
+       const uint8_t *va = rx->refillVa[cookie];
+       if (va)
+         deliverBuffer(dp, va, (msdu & kDpMsduFirst) != 0, (msdu & kDpMsduLast) != 0, (msdu & kDpMsduContinuation) != 0, deliver);
+-      // the buffer goes back into the refill ring whatever its frame was
+-      if (httRefillPost(*rx, cookie)) ++dp.st.rxRecycled;
+-      else ++dp.st.rxRecycleFull;
+-    }
 -    if (moved) {
 -      publishBarrier();
 -      write(dp, io, r.r2 + 4, r.ours * r.words);
--    }
++      // Retain completed buffers until all synchronous deliver callbacks finish; flush once at end of poll.
++      if (httRefillReturn(*rx, cookie, rx->refillBus[cookie])) ++dp.st.rxRecycled;
+     }
 +    if (moved) publishTail(dp, io, r);
    }
    // ---- the reorder unit's exceptions (2026-11-20, WIFI-RX-STALL.md): the frames are dropped, their receive buffers are not.
    // An entry names an MSDU link descriptor (one of ours: its cookie is its index in the bank, its address that slot's) whose MSDU
-@@ -615,7 +615,7 @@
+@@ -593,7 +592,7 @@
+       auto takeBack = [&](const uint8_t *info) {
+         const uint64_t bus = addrOf(info);
+         const uint32_t cookie = cookieOf(info);
+-        if (rx && bus && cookie + 1 < kRxRefillEntries && bus == rx->refillBus[cookie] && httRefillPost(*rx, cookie))
++        if (rx && httRefillReturn(*rx, cookie, bus))
+           ++dp.st.excBufRecycled;
+         else if (bus)
+           ++dp.st.excBufOther;
+@@ -615,7 +614,7 @@
          takeBack(info);
        }
      }
@@ -4087,7 +4102,13 @@ diff -ruN a/package/PianoWifi/WifiDp.h b/package/PianoWifi/WifiDp.h
    }
    // ---- released receive buffers (ring 3, this chip's host's receive error ring)
    {
-@@ -673,10 +673,7 @@
+@@ -668,15 +667,17 @@
+         if (deliverBuffer(dp, va, (info5 & kRxDescFirstMsdu) != 0, (info5 & kRxDescLastMsdu) != 0, false, deliver))
+           ++dp.st.relDelivered;
+       }
+-      if (ours && httRefillPost(*rx, cookie))
++      if (ours && httRefillReturn(*rx, cookie, rx->refillBus[cookie]))
+         ++dp.st.relRecycled;
        else
          ++dp.st.relOther;
      }
@@ -4096,6 +4117,11 @@ diff -ruN a/package/PianoWifi/WifiDp.h b/package/PianoWifi/WifiDp.h
 -      write(dp, io, r.r2 + 4, r.ours * r.words);
 -    }
 +    if (moved) publishTail(dp, io, r);
++  }
++  if (dp.rx && dp.rx->returnCount) {
++    bool deferred = false;
++    httRefillFlush(*dp.rx, &deferred);
++    if (deferred) ++dp.st.rxRecycleFull;
    }
    return seen;
  }
@@ -4142,7 +4168,23 @@ diff -ruN a/package/PianoWifi/tests/dp_host.cpp b/package/PianoWifi/tests/dp_hos
    CHECK(chip.regs[kDpIdleLinkR0 + kRingMisc] == (kRingMiscEnable | kRingMiscLoopCountDisable | kRingMiscNoRingId));
    CHECK(!written(chip, kDpIdleLinkR0 + kSrcRingTpAddrLo) && !written(chip, kDpIdleLinkR0 + kSrcRingTpAddrHi));
    CHECK(chip.regs[kDpIdleLinkR0 + kRingId] == 2);
-@@ -242,7 +249,7 @@
+@@ -201,10 +208,14 @@
+     std::vector<uint8_t> bytes;
+   };
+   std::vector<Got> got;
++  const uint32_t postedBefore = rx.refillPosted;
+   auto deliver = [&](uint32_t kind, const uint8_t *frame, uint32_t length) {
+     got.push_back({kind, length, std::vector<uint8_t>(frame, frame + length)});
+   };
+-  CHECK(dpPoll(dp, io, deliver) == 2);
++  CHECK(dpPoll(dp, io, [&](uint32_t kind, const uint8_t *frame, uint32_t length) {
++    CHECK(rx.refillPosted == postedBefore && *refill.head == refillBefore * refill.entryWords);
++    deliver(kind, frame, length);
++  }) == 2);
+   CHECK(got.size() == 2);
+   CHECK(got[0].kind == kDpRxEapol && got[0].length == 99 && got[0].bytes == eapol);
+   CHECK(got[1].kind == kDpRxEthernet && got[1].length == ip.size() && got[1].bytes == ip);
+@@ -242,7 +253,7 @@
    // the refill ring full: a buffer that comes back while there is no room is counted
    *refill.tail = refill.ours * refill.entryWords;       // the firmware has taken everything up to our head: all free
    CHECK(httRefillFree(rx) == refill.entries - 1);
@@ -4151,7 +4193,30 @@ diff -ruN a/package/PianoWifi/tests/dp_host.cpp b/package/PianoWifi/tests/dp_hos
    {
      got.clear();
      dp.reo.ours = kDpReoEntries - 1;
-@@ -433,7 +440,11 @@
+@@ -255,17 +266,19 @@
+     CHECK(got.size() == 2 && got[0].kind == kDpRxEthernet && got[1].kind == kDpRxEapol && dp.st.rxEapol == 2);
+     CHECK(dp.reo.ours == 1 && chip.regs[kDpReo2Sw1R2 + 4] == 8);
+   }
+-  // no room in the refill ring: the buffer is counted, not posted
++  // no room in the refill ring: the buffer is retained and published once firmware advances tail
+   {
+     *refill.tail = ((refill.ours + 1) % refill.entries) * refill.entryWords;   // the firmware has taken nothing new
+     CHECK(httRefillFree(rx) == 0);
+     fillRx(rx, 16, ip, 0);
+     reoEntry(dp, 1, rx.refillBus[16], 16, uint32_t(ip.size()));
+     *dp.reo.theirs = 2 * dp.reo.words;
+-    const uint32_t full = dp.st.rxRecycleFull;
++    const uint32_t full = dp.st.rxRecycleFull, posted = rx.refillPosted;
+     CHECK(dpPoll(dp, io, deliver) == 1);
+-    CHECK(dp.st.rxRecycleFull == full + 1);
++    CHECK(dp.st.rxRecycleFull == full + 1 && rx.returnCount == 1 && rx.held[16] && rx.refillPosted == posted);
++    CHECK(!httRefillReturn(rx, 16, rx.refillBus[16]));
+     *refill.tail = refill.ours * refill.entryWords;
++    CHECK(dpPoll(dp, io, deliver) == 0 && rx.refillPosted == posted + 1 && !rx.returnCount && !rx.held[16]);
+   }
+ 
+   // ---- the release rings: a receive buffer back on WBM2SW3 is posted again; an unknown one is only counted
+@@ -433,7 +446,11 @@
      CHECK(!dpSend(dp, io, big.data(), uint32_t(big.size())) && dp.st.txTooLong == 2);
    }
    uint32_t sent = 0;
@@ -4164,7 +4229,7 @@ diff -ruN a/package/PianoWifi/tests/dp_host.cpp b/package/PianoWifi/tests/dp_hos
    CHECK(sent == kDpTxBuffers && dp.st.txNoBuffer == 1);
    // the TCL ring full before the buffers run out (the chip has read nothing: its tail stays where it was)
    {
-@@ -459,8 +470,8 @@
+@@ -459,8 +476,8 @@
    // ---- block by block (boot 10c's reset): the trace comes before each block's first access, and the owner may stop early
    {
      Arena a2;
@@ -4178,7 +4243,31 @@ diff -ruN a/package/PianoWifi/tests/dp_host.cpp b/package/PianoWifi/tests/dp_hos
 diff -ruN a/package/PianoWifi/WifiHtt.h b/package/PianoWifi/WifiHtt.h
 --- a/package/PianoWifi/WifiHtt.h
 +++ b/package/PianoWifi/WifiHtt.h
-@@ -69,6 +69,41 @@
+@@ -12,9 +12,9 @@
+ // channel visited, no management frame at all).
+ //
+ // The rings (all in the 32-bit window; every pointer in host memory, because they belong to the radio's own units):
+-//   refill        host -> firmware, 512 buffers of 2 KiB: the host writes the head, the firmware the tail
+-//   radio 0, 1    firmware -> receive DMA, 512 entries each, empty: the firmware fills them from the refill ring
+-//   errors        receive DMA -> host, 128 entries: the host moves its tail up to the hardware's head every turn (nothing of
++//   refill        host -> firmware, empty data buffers of 2 KiB: the host writes the head, the firmware the tail
++//   radio 0, 1    firmware -> receive DMA, empty: the firmware fills them from the refill ring
++//   errors        receive DMA -> host: the host moves its tail up to the hardware's head every turn (nothing of
+ //                 it is read at this level)
+ //   status 0, 1   host -> receive DMA, 63 buffers each: the hardware writes its per-PPDU status into them; every buffer it
+ //                 has taken is given back on the next turn (nothing of it is read at this level either)
+@@ -58,6 +58,10 @@
+   // the buffers: the refill ring's, then each status ring's
+   uint64_t refillBus[kRxRefillEntries] = {};
+   uint8_t *refillVa[kRxRefillEntries] = {};   // level 8 reads the received frames out of them
++  static_assert(kRxRefillEntries - 1 <= UINT16_MAX && kRxRefillEntries - 1 <= kRxBufCookieMask);
++  uint16_t returned[kRxRefillEntries] = {};
++  bool held[kRxRefillEntries] = {};
++  uint32_t returnFirst = 0, returnCount = 0;
+   uint64_t statusBus[kRxRadios][kRxMonStatusEntries] = {};
+   uint32_t statusSlotBuffer[kRxRadios][kRxMonStatusEntries] = {};   // status ring slot -> which of its buffers sits there
+   uint32_t rbm = kRxBufRbmFw;
+@@ -69,6 +73,41 @@
    uint32_t announced = 0;
  };
  
@@ -4220,7 +4309,7 @@ diff -ruN a/package/PianoWifi/WifiHtt.h b/package/PianoWifi/WifiHtt.h
  namespace httdetail {
  
  inline void put32(uint8_t *at, uint32_t v)
-@@ -81,7 +116,13 @@
+@@ -81,7 +120,13 @@
    for (unsigned i = 0; i < 4; ++i) v |= uint32_t(at[i]) << (8 * i);
    return v;
  }
@@ -4235,7 +4324,7 @@ diff -ruN a/package/PianoWifi/WifiHtt.h b/package/PianoWifi/WifiHtt.h
  inline void store(volatile uint32_t *p, uint32_t v)
  {
    if (p) *p = v;
-@@ -171,6 +212,7 @@
+@@ -171,6 +216,7 @@
      ++rx.refillPosted;
    }
    refill.ours = refill.entries - 1;
@@ -4243,7 +4332,7 @@ diff -ruN a/package/PianoWifi/WifiHtt.h b/package/PianoWifi/WifiHtt.h
    store(refill.head, refill.ours * refill.entryWords);
    for (uint32_t radio = 0; radio < kRxRadios; ++radio) {
      HttRing &status = rx.ring[kHttStatus0 + radio];
-@@ -180,6 +222,7 @@
+@@ -180,6 +226,7 @@
        rx.statusSlotBuffer[radio][i] = i;
      }
      status.ours = status.entries - 1;
@@ -4251,7 +4340,58 @@ diff -ruN a/package/PianoWifi/WifiHtt.h b/package/PianoWifi/WifiHtt.h
      store(status.head, status.ours * status.entryWords);
    }
  }
-@@ -332,6 +375,7 @@
+@@ -275,18 +322,41 @@
+   return r.entries - 1 - used;
+ }
+ 
+-// Buffer `buffer` (its cookie) into the refill ring again; false when it is not one of the refill ring's or there is no room.
+-inline bool httRefillPost(HttRx &rx, uint32_t buffer)
++// Retain completed DMA buffers until the firmware has refill ring room, matching
++// ath12k/dp_rx.c ath12k_dp_rx_bufs_replenish() / rx_desc_free_list.
++inline bool httRefillReturn(HttRx &rx, uint32_t cookie, uint64_t bus)
++{
++  if (cookie + 1 >= kRxRefillEntries || !bus || bus != rx.refillBus[cookie] || rx.held[cookie]) return false;
++  rx.held[cookie] = true;
++  rx.returned[(rx.returnFirst + rx.returnCount++) % kRxRefillEntries] = uint16_t(cookie);
++  return true;
++}
++
++// Sample firmware refill tail once and publish the entire batch with one DMA write barrier.
++inline uint32_t httRefillFlush(HttRx &rx, bool *deferred = nullptr)
+ {
+   using namespace httdetail;
++  if (deferred) *deferred = false;
++  if (!rx.returnCount) return 0;
+   HttRing &r = rx.ring[kHttRefill];
+-  if (buffer + 1 >= kRxRefillEntries || !r.planned) return false;
+-  if (!httRefillFree(rx)) return false;
+-  putBuffer(r.va + r.ours * r.entryWords * 4, rx.refillBus[buffer], rx.rbm, buffer);
+-  r.ours = (r.ours + 1) % r.entries;
+-  store(r.head, r.ours * r.entryWords);
+-  ++rx.refillPosted;
+-  return true;
++  if (!r.planned) return 0;
++  const uint32_t free = httRefillFree(rx);
++  if (deferred && rx.returnCount > free) *deferred = true;
++  const uint32_t count = rx.returnCount < free ? rx.returnCount : free;
++  for (uint32_t i = 0; i < count; ++i) {
++    const uint16_t cookie = rx.returned[rx.returnFirst];
++    rx.returnFirst = (rx.returnFirst + 1) % kRxRefillEntries;
++    rx.held[cookie] = false;
++    putBuffer(r.va + r.ours * r.entryWords * 4, rx.refillBus[cookie], rx.rbm, cookie);
++    r.ours = (r.ours + 1) % r.entries;
++  }
++  if (count) {
++    dmaWmb();
++    store(r.head, r.ours * r.entryWords);
++    rx.refillPosted += count;
++    rx.returnCount -= count;
++  }
++  return count;
+ }
+ 
+ // The newest peer map for an address and a device, or null.
+@@ -332,6 +402,7 @@
        if (moved == status.entries) break;
      }
      if (moved) {
@@ -4259,7 +4399,7 @@ diff -ruN a/package/PianoWifi/WifiHtt.h b/package/PianoWifi/WifiHtt.h
        store(status.head, status.ours * status.entryWords);
        rx.statusRecycled += moved;
      }
-@@ -342,6 +386,7 @@
+@@ -342,6 +413,7 @@
      if (head != errors.ours) {
        rx.errorsSeen += (head + errors.entries - errors.ours) % errors.entries;
        errors.ours = head;
