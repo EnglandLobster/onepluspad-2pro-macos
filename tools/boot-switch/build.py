@@ -16,13 +16,18 @@ REPO = ROOT.parents[1]
 
 def board_defines(board_path: Path) -> list[str]:
     cfg = tomllib.loads(board_path.read_text(encoding="utf-8"))
-    mb = cfg.get("boot", {}).get("stage0", {}).get("mailbox_base")
-    if isinstance(mb, bool) or not isinstance(mb, int) or mb <= 0 or (mb & 0xFFF) != 0:
-        raise ValueError(f"{board_path}: missing 4 KiB-aligned [boot.stage0] mailbox_base")
+    hook = runpy.run_path(str(REPO / "tools/boot-hook.py"))
+    stage0 = hook["load_board_config"](board_path)
     esp = cfg.get("boot", {}).get("menu", {}).get("esp_label") or (
         runpy.run_path(str(REPO / "tools/installer/layout.py"))["ESP_NAME"]
     )
-    return [f"-DBOOT_SWITCH_DEFAULT_MAILBOX={mb:#x}ULL", f"-DBOOT_SWITCH_DEFAULT_ESP={json.dumps(esp)}"]
+    return [
+        f"-DBOOT_SWITCH_SDAM_OFFSET={stage0['sdam_offset']:#x}U",
+        f"-DBOOT_SWITCH_SDAM_OF_SUFFIX={json.dumps(stage0['sdam_of_suffix'])}",
+        f"-DBOOT_SWITCH_SDAM_HEADER_OFFSET={stage0['sdam_header_offset']:#x}U",
+        f"-DBOOT_SWITCH_SDAM_HEADER_VALUE={stage0['sdam_header_value']:#x}U",
+        f"-DBOOT_SWITCH_DEFAULT_ESP={json.dumps(esp)}",
+    ]
 
 
 def main() -> int:

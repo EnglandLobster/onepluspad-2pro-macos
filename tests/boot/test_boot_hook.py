@@ -21,6 +21,11 @@ PAGE = 4096
 STAGE0_TOML_STANZA = """
 [boot.stage0]
 mailbox_base = 0x9cb00000
+sdam_ppid = 0x071
+sdam_offset = 0x50
+sdam_of_suffix = "pmic@0/nvram@7100"
+sdam_header_offset = 0x44
+sdam_header_value = 0x04
 kernel_load = 0xa8000000
 initrd_top = 0xb7fff000
 dtb_window = 0x201000
@@ -221,7 +226,7 @@ class Stage0AndBootHookTests(unittest.TestCase):
         uefi2_path = self.work / 'uefi2.img'
         uefi2_path.write_bytes(HOOK['write_v2_boot'](shim2, b'', make_fdt(), b'', 0x1E0001A7, (0x8000, 0x1000000, 0x100, 0x1F00000)))
         self.board_path.write_text(
-            self.board_path.read_text(encoding='utf-8').replace('mailbox_base = 0x9cb00000', 'mailbox_base = 0x9cb01000'),
+            self.board_path.read_text(encoding='utf-8').replace('sdam_offset = 0x50', 'sdam_offset = 0x68'),
             encoding='utf-8',
         )
         fresh_v2 = self.work / 'fresh_v2.img'
@@ -330,6 +335,39 @@ class Stage0AndBootHookTests(unittest.TestCase):
         )
         self.assertNotEqual(res.returncode, 0)
         self.assertIn('4 KiB aligned', res.stderr)
+
+        # Out-of-range or reserved PMIC SDAM2 offsets must be refused cleanly.
+        for bad_off, needle in (
+            (0x38, 'sdam_offset'),
+            (0x79, 'sdam_offset'),
+            (0x48, 'reserved SDAM'),
+            (0x58, 'reserved SDAM'),
+            (0x60, 'reserved SDAM'),
+            (0x76, 'reserved SDAM'),
+        ):
+            sdam_bad = self.work / f'sdam-{bad_off:02x}.toml'
+            sdam_bad.write_text(
+                self.board_path.read_text(encoding='utf-8').replace('sdam_offset = 0x50', f'sdam_offset = {bad_off:#x}'),
+                encoding='utf-8',
+            )
+            res = subprocess.run(
+                [sys.executable, str(HOOK_TOOL), '--no-android', '--stage0', str(self.stage0_bin),
+                 '--board', str(sdam_bad), '--uefi', str(uefi_v2), '-o', str(self.work / f'sdam-{bad_off:02x}.img')],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn(needle, res.stderr)
+
+    def test_board_sdam_mailbox_avoids_stock_dt_cells(self):
+        board = HOOK['load_board_config'](REPO / 'boards/erhai/board.toml')
+        mailbox_range = set(range(board['sdam_offset'], board['sdam_offset'] + 8))
+        # Stock DT cells on sdam@7100: restart@48, wr_thermal-flag@58, alarm-log@76 (6B),
+        # fmd-set@9a, fmd-cont-after-pon@9c, fmd-chg-pon@9f, fmd-cnt2-stop@a2; plus Linux rtc-offset@bc (4B).
+        stock_dt_cells = {0x48, 0x58, *range(0x76, 0x7C), 0x9A, 0x9C, 0x9F, 0xA2, *range(0xBC, 0xC0)}
+        observed_firmware_bytes = {0x49, 0x4E, *range(0x5A, 0x60), 0x67, 0x7C}
+        self.assertTrue(mailbox_range.issubset(set(range(0x45, 0x80))))
+        self.assertEqual(mailbox_range & stock_dt_cells, set())
+        self.assertEqual(mailbox_range & observed_firmware_bytes, set())
 
 
 if __name__ == '__main__':

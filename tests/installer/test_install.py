@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Offline acceptance: real geometry, complete unified boot-manager transactions across all four layouts, no physical device IO."""
 import argparse
+import base64
 import contextlib
 from dataclasses import replace
 import hashlib
@@ -224,7 +225,7 @@ class FakeSerial:
         self.files['/run/esp/' + identity.FILE] = INSTALLED_IDENTITY
         self.files['/sys/firmware/fdt'] = FDT_12
         self.sensors_fail = False
-        self.mailbox = bytearray(4096)
+        self.sdam = bytearray(8)
         self.pstore_console = ''
         self.trial_boot_mode = 'healthy'
 
@@ -251,18 +252,15 @@ class FakeSerial:
             self.files['/run/sensors/persist.tar'] = registry_tar()
             return SOCINFO
         if command == 'installer-device clear-boot-state':
-            self.mailbox = bytearray(4096)
+            self.sdam = bytearray(b'\x00\x00\x00\x00\x00\x00\x01\xfe')
             self.pstore_console = ''
             return ''
+        if command == 'installer-device clear-sdam-guard':
+            self.sdam = bytearray(8)
+            return ''
         if command == 'installer-device check-default-boot':
-            if self.mailbox is not None:
-                words = ' '.join(
-                    f'0x{int.from_bytes(self.mailbox[i:i + 8], "little"):016X}'
-                    for i in range(0, len(self.mailbox), 8)
-                )
-            else:
-                words = 'bad!'
-            return f'MAILBOX_U64={words}\nCONSOLE\n{self.pstore_console}'
+            b64 = base64.b64encode(self.sdam).decode('ascii') if self.sdam is not None else 'bad!'
+            return f'SDAM_B64={b64}\nCONSOLE\n{self.pstore_console}'
         test = re.fullmatch(r'if \[ -f (\S+) \]; then echo present; fi', command)
         if test:
             return 'present' if test[1] in self.files else ''
@@ -347,26 +345,26 @@ class FakeFastboot:
                         f'verify_boot_target must stage piano-reset-after={main.TRIAL_RESET_SECONDS} before trial boot'
                     )
                 mode = self.channel.trial_boot_mode
-                handoff_bytes = struct.pack('<II', 1, 2)
                 xnu_logs = (
                     f'[0.100] DarwinBoot XNU entry\n'
                     f'[0.500] piano-reset-after: reset at {main.TRIAL_RESET_SECONDS} s\n'
                 )
                 if mode == 'healthy':
-                    self.channel.mailbox = bytearray(4096)
-                    self.channel.mailbox[main.STAGE0_HANDOFF_BODY_START:main.STAGE0_HANDOFF_BODY_START + 8] = handoff_bytes
-                    self.channel.pstore_console = xnu_logs + f'[48.200] {main.BOOT_HEALTHY_MARKER}\n'
-                elif mode == 'missing_clear_log':
-                    self.channel.mailbox = bytearray(4096)
-                    self.channel.mailbox[main.STAGE0_HANDOFF_BODY_START:main.STAGE0_HANDOFF_BODY_START + 8] = handoff_bytes
-                    self.channel.pstore_console = xnu_logs
-                elif mode == 'missing_handoff':
-                    self.channel.mailbox = bytearray(4096)
-                    self.channel.pstore_console = xnu_logs + f'[48.200] {main.BOOT_HEALTHY_MARKER}\n'
-                elif mode == 'missing_xnu_marker':
-                    self.channel.mailbox = bytearray(4096)
-                    self.channel.mailbox[main.STAGE0_HANDOFF_BODY_START:main.STAGE0_HANDOFF_BODY_START + 8] = handoff_bytes
+                    self.channel.sdam = bytearray(8)
+                    self.channel.pstore_console = xnu_logs + '[48.200] ErhaiBootMailbox: clear-attempts ok\n'
+                elif mode == 'early_crash':
+                    self.channel.sdam = bytearray(b'\x00\x00\x00\x00\x00\x00\x01\xfe')
+                    self.channel.pstore_console = ''
+                elif mode == 'launcher_hang':
+                    self.channel.sdam = bytearray(b'\x00\x00\x01\xfe\x00\x00\x01\xfe')
                     self.channel.pstore_console = '[0.020] UniXNU halted before DarwinLoader\n'
+                elif mode == 'xnu_hang':
+                    self.channel.sdam = bytearray(b'\x00\x00\x00\x00\x11\xee\x01\xfe')
+                    self.channel.pstore_console = xnu_logs
+                elif mode == 'missing_sdam':
+                    self.channel.sdam = None
+                elif mode == 'short_sdam':
+                    self.channel.sdam = bytearray(4)
         if args == ('erase', 'boot_a'):
             self.channel.live['boot_a'] = bytes(4096)
         if 'flash' in args and args[-2] in self.channel.live:
@@ -384,52 +382,67 @@ class MailboxReport(unittest.TestCase):
     def test_device_mailbox_commands(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            base = 0x9cb00000
-            page = bytes(range(256)) * 16
-            (root / 'page').write_bytes(page)
-            (root / 'board').write_text(f'MAILBOX_BASE={base:#x}\n')
+            nvmem_dir = root / 'nvmem'
+            nvmem_dir.mkdir()
+            dt_base = root / 'dt/soc@0/spmi@c400000'
+            wrong_hdr = nvmem_dir / 'spmi_sdam0'
+            wrong_hdr.mkdir()
+            (dt_base / 'alt/pmic@0/nvram@7100').mkdir(parents=True)
+            (wrong_hdr / 'of_node').symlink_to(dt_base / 'alt/pmic@0/nvram@7100')
+            wrong_blob = bytearray(128)
+            wrong_blob[0x44] = 0x02
+            (wrong_hdr / 'nvmem').write_bytes(wrong_blob)
+
+            good = nvmem_dir / 'spmi_sdam1'
+            good.mkdir()
+            (dt_base / 'pmic@0/nvram@7100').mkdir(parents=True)
+            (good / 'of_node').symlink_to(dt_base / 'pmic@0/nvram@7100')
+            nvmem_file = good / 'nvmem'
+            blob = bytearray(128)
+            blob[0x44] = 0x04
+            blob[0x50:0x58] = b'\x00\x00\x01\xfe\x00\x00\x01\xfe'
+            nvmem_file.write_bytes(blob)
+
+            (root / 'board').write_text(
+                'SDAM_OF_SUFFIX=pmic@0/nvram@7100\n'
+                'SDAM_HEADER_OFFSET=68\n'
+                'SDAM_HEADER_B64=BA==\n'
+                'SDAM_OFFSET=80\n'
+            )
             (root / 'pstore').mkdir()
             console = root / 'pstore/console-ramoops-0'
             console.write_text('trial boot\n')
-            helper = root / 'devmem'
-            helper.write_text(
-                '#!/bin/sh\n'
-                'test "$2" = 64 || exit 2\n'
-                'test -f page || { echo "devmem: open /dev/mem failed" >&2; exit 1; }\n'
-                f'off=$(($1 - {base}))\n'
-                'test "$off" -ge 0 -a "$off" -lt 4096 -a $((off % 8)) -eq 0 || exit 2\n'
-                'if [ "$#" -eq 2 ]; then\n'
-                '    printf "0x%s\\n" "$(od -An -tx8 -j "$off" -N 8 page | tr -d " \\n")"\n'
-                'elif [ "$#" -eq 3 ] && [ "$3" = 0 ]; then\n'
-                '    dd if=/dev/zero of=page bs=8 count=1 seek=$((off / 8)) conv=notrunc status=none\n'
-                'else exit 2; fi\n'
-            )
-            helper.chmod(0o755)
             script = (REPO / 'boot/installer/device').read_text()
-            script = script.replace('/etc/installer-board', 'board').replace('/sys/fs/pstore', 'pstore')
+            script = (
+                script.replace('/etc/installer-board', './board')
+                .replace('/sys/fs/pstore', 'pstore')
+                .replace('/sys/bus/nvmem/devices', 'nvmem')
+            )
 
             def run(command):
                 return subprocess.run(['sh', '-c', script, 'installer-device', command], cwd=root,
-                                      env={**os.environ, 'PATH': directory + ':' + os.environ['PATH']},
                                       capture_output=True)
 
             report = run('check-default-boot')
             self.assertEqual(report.returncode, 0, report.stderr)
             text = report.stdout.decode()
-            self.assertEqual(main.parse_mailbox_u64(text), page)
+            self.assertIn('SDAM_B64=' + base64.b64encode(bytes(blob[0x50:0x58])).decode('ascii') + '\n', text)
             self.assertEqual(text.partition('\nCONSOLE\n')[2], 'trial boot\n')
+            self.assertEqual(bytes(wrong_blob), (wrong_hdr / 'nvmem').read_bytes())
 
-            (root / 'page').unlink()
+            good.rename(root / 'spmi_sdam1.hidden')
             failed = run('check-default-boot')
-            self.assertEqual(failed.stdout, b'MAILBOX_U64=\nCONSOLE\ntrial boot\n')
-            self.assertIn(b'devmem:', failed.stderr)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertIn(b'PMIC SDAM2 nvmem not found', failed.stderr)
             self.assertNotEqual(run('clear-boot-state').returncode, 0)
             self.assertTrue(console.exists())
 
-            (root / 'page').write_bytes(page)
+            (root / 'spmi_sdam1.hidden').rename(good)
             self.assertEqual(run('clear-boot-state').returncode, 0)
-            self.assertEqual((root / 'page').read_bytes(), b'\x00' * 4096)
+            self.assertEqual(nvmem_file.read_bytes()[0x50:0x58], b'\x00\x00\x00\x00\x00\x00\x01\xfe')
             self.assertFalse(console.exists())
+            self.assertEqual(run('clear-sdam-guard').returncode, 0)
+            self.assertEqual(nvmem_file.read_bytes()[0x50:0x58], b'\x00' * 8)
 
 
 class Acceptance(unittest.TestCase):
@@ -699,7 +712,7 @@ class Acceptance(unittest.TestCase):
 
         modified_board = self.root / 'modified-board.toml'
         modified_board.write_text(
-            self.board_toml.read_text(encoding='utf-8').replace('mailbox_base = 0x9cb00000', 'mailbox_base = 0x9cb01000'),
+            self.board_toml.read_text(encoding='utf-8').replace('sdam_offset = 0x50', 'sdam_offset = 0x68'),
             encoding='utf-8',
         )
         resumed = self.app(action='resume', apply=True, layout='macos', table=app.channel.table, bundle=app.bundle)
@@ -716,16 +729,18 @@ class Acceptance(unittest.TestCase):
         self.assertEqual(sha(resumed.channel.live['boot_a']), new_sha)
 
     def test_trial_boot_failure_and_readback_mismatch_protect_boot_a(self):
-        for mode in ('missing_clear_log', 'missing_handoff', 'missing_xnu_marker'):
+        for mode in ('early_crash', 'launcher_hang', 'xnu_hang', 'missing_sdam', 'short_sdam'):
             with self.subTest(mode=mode):
                 app = self.app(apply=True, layout='android-macos', table=stock_table())
                 app.args.work = app.work = self.root / f'trial-fail-{mode}'
                 app.channel.trial_boot_mode = mode
-                with self.assertRaisesRegex(ValueError, 'Temporary boot of hooked boot_a did not record Stage 0 handoff'):
+                with self.assertRaisesRegex(ValueError, 'Temporary boot of hooked boot_a did not clear the PMIC SDAM2 guard counters'):
                     self.run_app(app)
                 # boot_a was NEVER flashed with boot-target.img; it still holds the parked RAM installer!
                 self.assertEqual(app.channel.live['boot_a'], self.installer_bytes)
                 self.assertEqual([c[-2] for c in app.fb.commands if 'flash' in c and c[-2] == 'boot_a'], ['boot_a'])
+                self.assertIn('installer-device clear-sdam-guard', app.channel.commands)
+                self.assertEqual(app.channel.sdam, bytearray(8))
                 self.assertNotIn(main.TRIAL_BOOT_ARGS,
                                  app.channel.files['/run/esp/EFI/UniXNU/unixnu.toml'].decode('utf-8'))
 

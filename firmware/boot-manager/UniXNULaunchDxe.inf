@@ -24,6 +24,7 @@
   DevicePathLib
   DxeServicesLib
   HobLib
+  IoLib
   MemoryAllocationLib
   PcdLib
   PrintLib

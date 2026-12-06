@@ -1,12 +1,12 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
  * Boot switcher and boot-guard helper:
- *   Linux: list, default <macos|linux|android>, next <macos|linux|android|menu>, clear-attempts
+ *   Linux: list, default <macos|linux|android>, next <macos|linux|android|menu>, clear-attempts, dump
  *   macOS: next <macos|linux|android|menu>, clear-attempts
  *
- * Mailbox writes use `boot/stage0/handoff.h` (/dev/mem on Linux, ErhaiBootMailbox
- * IOKit service on macOS). On Linux, ESP operations verify `macos_esp` via `lsblk`
- * and delegate `unixnu.toml` parsing/updating to `boot/menu/config.py`.
+ * Mailbox writes use `boot/stage0/handoff.h` (PMIC SDAM2 nvmem sysfs on Linux,
+ * ErhaiBootMailbox IOKit service on macOS). On Linux, ESP operations verify `macos_esp`
+ * via `lsblk` and delegate `unixnu.toml` parsing/updating to `boot/menu/config.py`.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -16,12 +16,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #ifdef __linux__
+#include <dirent.h>
 #include <sys/mount.h>
 #endif
 
@@ -55,7 +55,8 @@ static void usage(FILE *out)
     fprintf(out, "usage:\n  boot-switch list [--config FILE]\n"
                  "  boot-switch default <macos|linux|android> [--config FILE]\n"
                  "  boot-switch next <macos|linux|android|menu> [--no-reboot] [--mailbox-file FILE]\n"
-                 "  boot-switch clear-attempts [--mailbox-file FILE]\n");
+                 "  boot-switch clear-attempts [--mailbox-file FILE]\n"
+                 "  boot-switch dump [--mailbox-file FILE]\n");
 #endif
 }
 
@@ -81,7 +82,8 @@ static int parse_cli(int argc, char **argv, struct cli_opts *o)
     int i = 2;
 #ifdef __linux__
     int need_target = strcmp(o->cmd, "next") == 0 || strcmp(o->cmd, "default") == 0;
-    int valid_noarg = strcmp(o->cmd, "clear-attempts") == 0 || strcmp(o->cmd, "list") == 0;
+    int valid_noarg = strcmp(o->cmd, "clear-attempts") == 0 || strcmp(o->cmd, "list") == 0 ||
+                      strcmp(o->cmd, "dump") == 0;
 #else
     int need_target = strcmp(o->cmd, "next") == 0;
     int valid_noarg = strcmp(o->cmd, "clear-attempts") == 0;
@@ -243,34 +245,159 @@ static int linux_esp_config_op(int is_write, const char *target_os)
     return rc;
 }
 
-static int linux_mailbox_op(const char *file_override, int op, unsigned target)
+static int path_ends_with_suffix(const char *path, const char *suffix)
 {
-    const char *path = file_override ? file_override : "/dev/mem";
-    int fd = open(path, O_RDWR | O_CLOEXEC | (file_override ? 0 : O_SYNC));
+    size_t len = strlen(path);
+    size_t slen = strlen(suffix);
+    return len > slen && path[len - slen - 1] == '/' && strcmp(path + len - slen, suffix) == 0;
+}
+
+static int check_sdam_header(int fd, stage0_u8 *got_out)
+{
+    stage0_u8 hdr = 0;
+    if (pread(fd, &hdr, 1, (off_t)BOOT_SWITCH_SDAM_HEADER_OFFSET) != 1) {
+        if (got_out) *got_out = 0;
+        return -1;
+    }
+    if (got_out) *got_out = hdr;
+    return hdr == BOOT_SWITCH_SDAM_HEADER_VALUE ? 0 : -1;
+}
+
+static int find_sdam_nvmem(char *out, size_t cap)
+{
+    const char *nvmem_dir = "/sys/bus/nvmem/devices";
+    if (getenv("PKEXEC_UID") == NULL) {
+        const char *override = getenv("BOOT_SWITCH_NVMEM_DIR");
+        if (override && override[0]) nvmem_dir = override;
+    }
+
+    DIR *dir = opendir(nvmem_dir);
+    if (!dir) {
+        fprintf(stderr, "boot-switch: open %s: %s\n", nvmem_dir, strerror(errno));
+        return -1;
+    }
+    int found = 0;
+    struct dirent *de;
+    while ((de = readdir(dir)) != NULL) {
+        if (strncmp(de->d_name, "spmi_sdam", 9) != 0) continue;
+        char of_link[PATH_MAX], of_real[PATH_MAX], nvmem_path[PATH_MAX];
+        if (snprintf(of_link, sizeof(of_link), "%s/%s/of_node", nvmem_dir, de->d_name) >= (int)sizeof(of_link))
+            continue;
+        if (!realpath(of_link, of_real)) continue;
+        if (!path_ends_with_suffix(of_real, BOOT_SWITCH_SDAM_OF_SUFFIX)) continue;
+        if (snprintf(nvmem_path, sizeof(nvmem_path), "%s/%s/nvmem", nvmem_dir, de->d_name) >= (int)sizeof(nvmem_path))
+            continue;
+        int fd = open(nvmem_path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+        int hdr_ok = (check_sdam_header(fd, NULL) == 0);
+        close(fd);
+        if (!hdr_ok) continue;
+        if (strlen(nvmem_path) + 1 > cap) continue;
+        strcpy(out, nvmem_path);
+        found = 1;
+        break;
+    }
+    closedir(dir);
+    if (!found) {
+        fprintf(stderr, "boot-switch: PMIC SDAM (%s, offset 0x%02x == 0x%02x) not found under %s\n",
+                BOOT_SWITCH_SDAM_OF_SUFFIX, (unsigned)BOOT_SWITCH_SDAM_HEADER_OFFSET,
+                (unsigned)BOOT_SWITCH_SDAM_HEADER_VALUE, nvmem_dir);
+        return -1;
+    }
+    return 0;
+}
+
+static int sdam_pread8(void *ctx, stage0_u8 reg, stage0_u8 *val)
+{
+    int fd = *(const int *)ctx;
+    return pread(fd, val, 1, (off_t)reg) == 1 ? 0 : -1;
+}
+
+static int sdam_pwrite8(void *ctx, stage0_u8 reg, stage0_u8 val)
+{
+    int fd = *(const int *)ctx;
+    if (pwrite(fd, &val, 1, (off_t)reg) != 1) return -1;
+    stage0_u8 rb = (stage0_u8)~val;
+    if (pread(fd, &rb, 1, (off_t)reg) != 1 || rb != val) return -1;
+    return 0;
+}
+
+static int open_verified_sdam(const char *file_override, int flags, const char **path_out, char *resolved, size_t cap)
+{
+    const char *path = file_override;
+    if (!path) {
+        if (find_sdam_nvmem(resolved, cap) != 0) return -1;
+        path = resolved;
+    }
+    int fd = open(path, flags | O_CLOEXEC);
     if (fd < 0) {
         fprintf(stderr, "boot-switch: open %s: %s\n", path, strerror(errno));
         return -1;
     }
-    struct stat st;
-    if (file_override && (fstat(fd, &st) != 0 || st.st_size < (off_t)STAGE0_MAILBOX_BYTES)) {
+    stage0_u8 sdam_type = 0;
+    if (check_sdam_header(fd, &sdam_type) != 0) {
+        fprintf(stderr, "boot-switch: %s failed SDAM header check (offset 0x%02x = 0x%02x, expected 0x%02x)\n",
+                path, (unsigned)BOOT_SWITCH_SDAM_HEADER_OFFSET, sdam_type, (unsigned)BOOT_SWITCH_SDAM_HEADER_VALUE);
         close(fd);
         return -1;
     }
-    void *map = mmap(NULL, STAGE0_MAILBOX_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED,
-                     fd, file_override ? 0 : (off_t)BOOT_SWITCH_DEFAULT_MAILBOX);
+    *path_out = path;
+    return fd;
+}
+
+static int linux_sdam_dump(const char *file_override)
+{
+    char resolved[PATH_MAX];
+    const char *path = NULL;
+    int fd = open_verified_sdam(file_override, O_RDONLY, &path, resolved, sizeof(resolved));
+    if (fd < 0) return -1;
+
+    stage0_u8 buf[STAGE0_SDAM_MAX_END - STAGE0_SDAM_MIN_OFFSET];
+    size_t got = 0;
+    while (got < sizeof(buf)) {
+        ssize_t n = pread(fd, buf + got, sizeof(buf) - got, (off_t)(STAGE0_SDAM_MIN_OFFSET + got));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            fprintf(stderr, "boot-switch: read %s: %s\n", path, n < 0 ? strerror(errno) : "short read");
+            close(fd);
+            return -1;
+        }
+        got += (size_t)n;
+    }
     close(fd);
-    if (map == MAP_FAILED) return -1;
+
+    printf("offset=0x%02x\nmailbox=", (unsigned)BOOT_SWITCH_SDAM_OFFSET);
+    size_t mb_off = (size_t)(BOOT_SWITCH_SDAM_OFFSET - STAGE0_SDAM_MIN_OFFSET);
+    for (size_t i = 0; i < STAGE0_SDAM_BYTES; ++i) {
+        printf("%02x", buf[mb_off + i]);
+    }
+    printf("\nsdam=");
+    for (size_t i = 0; i < sizeof(buf); ++i) {
+        printf("%02x", buf[i]);
+    }
+    printf("\n");
+    return 0;
+}
+
+static int linux_sdam_op(const char *file_override, int op, unsigned target)
+{
+    char resolved[PATH_MAX];
+    const char *path = NULL;
+    int fd = open_verified_sdam(file_override, O_RDWR, &path, resolved, sizeof(resolved));
+    if (fd < 0) return -1;
+    (void)path;
+    struct stage0_sdam_io io = { sdam_pread8, sdam_pwrite8, &fd, (stage0_u8)BOOT_SWITCH_SDAM_OFFSET };
     int rc = 0;
     if (op == 1) {
-        rc = stage0_request_write((volatile void *)map, target);
-        if (rc == 0) (void)stage0_guard_clear((volatile void *)map);
+        rc = stage0_sdam_request_write(&io, target);
+        if (rc == 0) (void)stage0_sdam_guard_clear(&io);
     } else if (op == 2) {
-        rc = stage0_request_clear((volatile void *)map) ? 0 : -1;
+        rc = stage0_sdam_request_clear(&io) ? 0 : -1;
     } else {
-        rc = stage0_guard_clear((volatile void *)map);
+        rc = stage0_sdam_guard_clear(&io);
     }
-    if (file_override) msync(map, STAGE0_MAILBOX_BYTES, MS_SYNC);
-    munmap(map, STAGE0_MAILBOX_BYTES);
+    if (file_override) (void)fsync(fd);
+    close(fd);
     return rc;
 }
 
@@ -350,9 +477,9 @@ int main(int argc, char **argv)
             return 2;
         }
 #ifdef __linux__
-        if (linux_mailbox_op(opts.mailbox_file, 1, target_id) != 0) return 1;
+        if (linux_sdam_op(opts.mailbox_file, 1, target_id) != 0) return 1;
         if (!opts.no_reboot && trigger_os_reboot() != 0) {
-            (void)linux_mailbox_op(opts.mailbox_file, 2, 0);
+            (void)linux_sdam_op(opts.mailbox_file, 2, 0);
             return 1;
         }
         return 0;
@@ -365,7 +492,10 @@ int main(int argc, char **argv)
     }
 
 #ifdef __linux__
-    return linux_mailbox_op(opts.mailbox_file, 0, 0) == 0 ? 0 : 1;
+    if (strcmp(opts.cmd, "dump") == 0) {
+        return linux_sdam_dump(opts.mailbox_file) == 0 ? 0 : 1;
+    }
+    return linux_sdam_op(opts.mailbox_file, 0, 0) == 0 ? 0 : 1;
 #elif defined(__APPLE__)
     return macos_kext_op("clear-attempts", kCFBooleanTrue) == 0 ? 0 : 1;
 #endif

@@ -1,24 +1,26 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// ErhaiBootMailbox: retained-memory boot mailbox service for macOS at EL1.
+// ErhaiBootMailbox: PMIC SDAM2 boot mailbox service for macOS at EL1.
 //
 // Reads board parameters from /chosen/erhai-boot in gIODTPlane:
-//   - mailbox-base (u64, required, 4 KiB-aligned physical address)
-//   - mailbox-size (u64, optional, default 4096)
+//   - sdam-ppid (u64, required, 0x001..0xFFF)
+//   - sdam-offset (u64, required, 0x40..0x78)
+//   - mailbox-base (u64, optional) / mailbox-size (u64, optional, default 4096):
+//     same-boot Stage 0 DRAM handoff page used once at start() for "have-android".
 //
 // Actions via IORegistryEntrySetCFProperties:
 //   - "request-next" = "macos" | "linux" | "android" | "menu" | "none"
 //     (kIOClientPrivilegeAdministrator or "console"): writes the Stage 0
-//     one-shot request at +0x00 (magic written last + read-back verified) and
-//     clears +0x80, or clears +0x00 when given "none".
+//     one-shot request to PMIC SDAM2 via serialized kernel SPMI helpers and
+//     clears the guard, or clears the one-shot request when given "none".
 //   - "clear-attempts" = true (kIOClientPrivilegeAdministrator or "console"
 //     for the LoginWindow/Aqua LaunchAgent, matching Nt36536.cpp): clears the
-//     +0x80 attempt counters once macOS reaches the login window or desktop.
+//     SDAM2 attempt counters once macOS reaches the login window or desktop.
 //
 // Read-only IORegistry properties:
 //   - "have-android" (boolean): STAGE0_HF_HAVE_ANDROID from the validated
 //     Stage 0 handoff record at +0x40 (accepts both unconsumed magic and the
 //     UEFI-consumed zeroed magic verified against the record's CRC-32).
-//   - "pending-next" (string, present only while a valid +0x00 request exists):
+//   - "pending-next" (string, present only while a valid SDAM2 request exists):
 //     "macos" | "linux" | "android" | "menu".
 
 #include <IOKit/IODeviceMemory.h>
@@ -34,6 +36,11 @@
 #include <libkern/libkern.h>
 
 #include "../../../boot/stage0/handoff.h"
+
+extern "C" {
+int piano_sdam_read8(uint16_t ppid, uint8_t reg, uint8_t *val);
+int piano_sdam_write8(uint16_t ppid, uint8_t reg, uint8_t val);
+}
 
 namespace {
 
@@ -58,27 +65,39 @@ const char *targetName(unsigned id)
     }
 }
 
-bool readHaveAndroid(const volatile void *mailbox)
+bool readHaveAndroid(uint64_t base, uint64_t size)
 {
-    if (!mailbox) return false;
-    const volatile stage0_u32 *src =
-        reinterpret_cast<const volatile stage0_u32 *>(
-            reinterpret_cast<const volatile stage0_u8 *>(mailbox) + STAGE0_HANDOFF_OFFSET);
-    struct stage0_record rec;
-    stage0_record_zero(&rec);
-    for (unsigned i = 0; i < STAGE0_RECORD_BYTES / 4u; ++i) {
-        reinterpret_cast<stage0_word_a *>(&rec)[i] = src[i];
+    if (base == 0 || size < STAGE0_HANDOFF_OFFSET + STAGE0_RECORD_BYTES) return false;
+    IODeviceMemory *mem = IODeviceMemory::withRange(base, size);
+    IOMemoryMap *map = mem ? mem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+    if (mem) mem->release();
+    if (!map) return false;
+    const auto *mailbox = reinterpret_cast<const volatile void *>(map->getVirtualAddress());
+    bool haveAndroid = false;
+    if (mailbox) {
+        const volatile stage0_u32 *src =
+            reinterpret_cast<const volatile stage0_u32 *>(
+                reinterpret_cast<const volatile stage0_u8 *>(mailbox) + STAGE0_HANDOFF_OFFSET);
+        struct stage0_record rec;
+        stage0_record_zero(&rec);
+        for (unsigned i = 0; i < STAGE0_RECORD_BYTES / 4u; ++i) {
+            reinterpret_cast<stage0_word_a *>(&rec)[i] = src[i];
+        }
+        // ErhaiBootBridge.c consumes the Stage 0 handoff via stage0_handoff_consume(),
+        // which zeroes only the 8-byte magic at +0x40..+0x47 and leaves +0x48..+0x7F
+        // (including the CRC-32 computed over STAGE0_HANDOFF_MAGIC) intact.
+        if (rec.magic == 0ULL) {
+            rec.magic = STAGE0_HANDOFF_MAGIC;
+        } else if (rec.magic != STAGE0_HANDOFF_MAGIC) {
+            map->release();
+            return false;
+        }
+        if (stage0_record_valid(&rec, STAGE0_HANDOFF_MAGIC)) {
+            haveAndroid = (rec.flags & STAGE0_HF_HAVE_ANDROID) != 0u;
+        }
     }
-    // ErhaiBootBridge.c consumes the Stage 0 handoff via stage0_handoff_consume(),
-    // which zeroes only the 8-byte magic at +0x40..+0x47 and leaves +0x48..+0x7F
-    // (including the CRC-32 computed over STAGE0_HANDOFF_MAGIC) intact.
-    if (rec.magic == 0ULL) {
-        rec.magic = STAGE0_HANDOFF_MAGIC;
-    } else if (rec.magic != STAGE0_HANDOFF_MAGIC) {
-        return false;
-    }
-    if (!stage0_record_valid(&rec, STAGE0_HANDOFF_MAGIC)) return false;
-    return (rec.flags & STAGE0_HF_HAVE_ANDROID) != 0u;
+    map->release();
+    return haveAndroid;
 }
 
 bool readDtU64(IORegistryEntry *node, const char *name, uint64_t &out)
@@ -99,9 +118,13 @@ class ErhaiBootMailbox : public IOService {
     OSDeclareDefaultStructors(ErhaiBootMailbox)
 
 private:
-    IOLock        *fLock;
-    IOMemoryMap   *fMap;
-    volatile void *fMailbox;
+    IOLock   *fLock;
+    uint16_t  fSdamPpid;
+    uint8_t   fSdamOffset;
+
+    static int sdamRead8(void *ctx, stage0_u8 reg, stage0_u8 *val);
+    static int sdamWrite8(void *ctx, stage0_u8 reg, stage0_u8 val);
+    struct stage0_sdam_io sdamIo();
 
     void publishPendingLocked();
 
@@ -113,6 +136,27 @@ public:
 };
 
 OSDefineMetaClassAndStructors(ErhaiBootMailbox, IOService)
+
+int ErhaiBootMailbox::sdamRead8(void *ctx, stage0_u8 reg, stage0_u8 *val)
+{
+    auto *self = static_cast<ErhaiBootMailbox *>(ctx);
+    uint8_t v = 0;
+    if (piano_sdam_read8(self->fSdamPpid, reg, &v) != 0) return -1;
+    *val = v;
+    return 0;
+}
+
+int ErhaiBootMailbox::sdamWrite8(void *ctx, stage0_u8 reg, stage0_u8 val)
+{
+    auto *self = static_cast<ErhaiBootMailbox *>(ctx);
+    return piano_sdam_write8(self->fSdamPpid, reg, val) == 0 ? 0 : -1;
+}
+
+struct stage0_sdam_io ErhaiBootMailbox::sdamIo()
+{
+    struct stage0_sdam_io io = { sdamRead8, sdamWrite8, this, fSdamOffset };
+    return io;
+}
 
 IOService *ErhaiBootMailbox::probe(IOService *provider, SInt32 *score)
 {
@@ -130,32 +174,28 @@ bool ErhaiBootMailbox::start(IOService *provider)
     IORegistryEntry *node = IORegistryEntry::fromPath("/chosen/erhai-boot", gIODTPlane);
     if (!node) return false;
 
+    uint64_t ppid = 0;
+    uint64_t offset = 0;
     uint64_t base = 0;
     uint64_t size = STAGE0_MAILBOX_BYTES;
+    const bool hasPpid = readDtU64(node, "sdam-ppid", ppid);
+    const bool hasOffset = readDtU64(node, "sdam-offset", offset);
     const bool hasBase = readDtU64(node, "mailbox-base", base);
     (void)readDtU64(node, "mailbox-size", size);
     node->release();
 
-    if (!hasBase || base == 0 || (base & 0xFFFULL) != 0 ||
-        size < STAGE0_MAILBOX_BYTES || (size & 0xFFFULL) != 0) {
-        IOLog("ErhaiBootMailbox: invalid /chosen/erhai-boot mailbox bounds\n");
+    if (!hasPpid || !hasOffset || ppid == 0 || ppid > 0xFFFULL ||
+        offset < STAGE0_SDAM_MIN_OFFSET || offset + STAGE0_SDAM_BYTES > STAGE0_SDAM_MAX_END) {
+        IOLog("ErhaiBootMailbox: invalid /chosen/erhai-boot SDAM2 parameters\n");
         return false;
     }
 
     fLock = IOLockAlloc();
     if (!fLock) return false;
 
-    IODeviceMemory *mem = IODeviceMemory::withRange(base, size);
-    fMap = mem ? mem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
-    if (mem) mem->release();
-    if (!fMap || !fMap->getVirtualAddress()) {
-        OSSafeReleaseNULL(fMap);
-        IOLockFree(fLock);
-        fLock = nullptr;
-        return false;
-    }
-    fMailbox = reinterpret_cast<volatile void *>(fMap->getVirtualAddress());
-    setProperty("have-android", readHaveAndroid(fMailbox) ? kOSBooleanTrue : kOSBooleanFalse);
+    fSdamPpid = static_cast<uint16_t>(ppid);
+    fSdamOffset = static_cast<uint8_t>(offset);
+    setProperty("have-android", (hasBase && readHaveAndroid(base, size)) ? kOSBooleanTrue : kOSBooleanFalse);
     IOLockLock(fLock);
     publishPendingLocked();
     IOLockUnlock(fLock);
@@ -166,7 +206,8 @@ bool ErhaiBootMailbox::start(IOService *provider)
 void ErhaiBootMailbox::publishPendingLocked()
 {
     unsigned target = STAGE0_ID_NONE;
-    const char *name = (fMailbox && stage0_request_read(fMailbox, &target)) ? targetName(target) : nullptr;
+    const struct stage0_sdam_io io = sdamIo();
+    const char *name = stage0_sdam_request_read(&io, &target) ? targetName(target) : nullptr;
     if (name) {
         setProperty("pending-next", name);
     } else {
@@ -176,8 +217,8 @@ void ErhaiBootMailbox::publishPendingLocked()
 
 void ErhaiBootMailbox::free()
 {
-    OSSafeReleaseNULL(fMap);
-    fMailbox = nullptr;
+    fSdamPpid = 0;
+    fSdamOffset = 0;
     if (fLock) {
         IOLockFree(fLock);
         fLock = nullptr;
@@ -189,7 +230,7 @@ IOReturn ErhaiBootMailbox::setProperties(OSObject *properties)
 {
     OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
     if (!dict || dict->getCount() != 1) return kIOReturnBadArgument;
-    if (!fLock || !fMailbox) return kIOReturnNotReady;
+    if (!fLock || fSdamPpid == 0 || fSdamOffset == 0) return kIOReturnNotReady;
 
     const bool isAdmin =
         IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
@@ -204,7 +245,8 @@ IOReturn ErhaiBootMailbox::setProperties(OSObject *properties)
 
         if (strcasecmp(name, "none") == 0) {
             IOLockLock(fLock);
-            const int cleared = stage0_request_clear(fMailbox);
+            const struct stage0_sdam_io io = sdamIo();
+            const int cleared = stage0_sdam_request_clear(&io);
             publishPendingLocked();
             IOLockUnlock(fLock);
             return cleared ? kIOReturnSuccess : kIOReturnIOError;
@@ -214,8 +256,9 @@ IOReturn ErhaiBootMailbox::setProperties(OSObject *properties)
         if (!stage0_id_is_request_target(target)) return kIOReturnBadArgument;
 
         IOLockLock(fLock);
-        const int wrote = stage0_request_write(fMailbox, target);
-        if (wrote == 0) (void)stage0_guard_clear(fMailbox);
+        const struct stage0_sdam_io io = sdamIo();
+        const int wrote = stage0_sdam_request_write(&io, target);
+        if (wrote == 0) (void)stage0_sdam_guard_clear(&io);
         publishPendingLocked();
         IOLockUnlock(fLock);
         return wrote == 0 ? kIOReturnSuccess : kIOReturnIOError;
@@ -227,7 +270,8 @@ IOReturn ErhaiBootMailbox::setProperties(OSObject *properties)
         if (!b || !b->isTrue()) return kIOReturnBadArgument;
 
         IOLockLock(fLock);
-        const int rc = stage0_guard_clear(fMailbox);
+        const struct stage0_sdam_io io = sdamIo();
+        const int rc = stage0_sdam_guard_clear(&io);
         IOLockUnlock(fLock);
         if (rc == 0) {
             IOLog("ErhaiBootMailbox: clear-attempts ok\n");

@@ -6,27 +6,52 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "boot/menu"))
 import config as menu_config  # noqa: E402
 
+BOARD_STAGE0 = tomllib.loads((REPO / "boards/erhai/board.toml").read_text(encoding="utf-8"))["boot"]["stage0"]
+SDAM_OFFSET = int(BOARD_STAGE0["sdam_offset"])
+SDAM_OF_SUFFIX = BOARD_STAGE0["sdam_of_suffix"]
+SDAM_HEADER_OFFSET = int(BOARD_STAGE0["sdam_header_offset"])
+SDAM_HEADER_VALUE = int(BOARD_STAGE0["sdam_header_value"])
+
 MAILBOX_HELPER_C = r"""
 #include <stdio.h>
 #include <string.h>
 #include "handoff.h"
+
+#define SDAM_FIXTURE_BYTES 128u
+
+static int buf_read8(void *ctx, stage0_u8 reg, stage0_u8 *val)
+{
+    const stage0_u8 *buf = (const stage0_u8 *)ctx;
+    if (reg >= SDAM_FIXTURE_BYTES) return -1;
+    *val = buf[reg];
+    return 0;
+}
+
+static int buf_write8(void *ctx, stage0_u8 reg, stage0_u8 val)
+{
+    stage0_u8 *buf = (stage0_u8 *)ctx;
+    if (reg < STAGE0_SDAM_MIN_OFFSET || reg >= SDAM_FIXTURE_BYTES) return -1;
+    buf[reg] = val;
+    return 0;
+}
 
 int main(int argc, char **argv)
 {
     if (argc == 3 && strcmp(argv[1], "seed-guard") == 0) {
         FILE *fp = fopen(argv[2], "r+b");
         if (!fp) return 2;
-        stage0_u8 buf[STAGE0_MAILBOX_BYTES];
+        stage0_u8 buf[SDAM_FIXTURE_BYTES];
         if (fread(buf, 1, sizeof(buf), fp) != sizeof(buf)) { fclose(fp); return 2; }
-        stage0_guard_note_launcher(buf);
-        stage0_guard_note_attempt(buf, STAGE0_ID_MACOS);
-        stage0_guard_note_attempt(buf, STAGE0_ID_MACOS);
+        struct stage0_sdam_io io = { buf_read8, buf_write8, buf, SDAM_BASE };
+        struct stage0_guard g = { 1u, 1u, 2u, 3u };
+        if (stage0_sdam_guard_write(&io, &g) != 0) { fclose(fp); return 2; }
         fseek(fp, 0, SEEK_SET);
         fwrite(buf, 1, sizeof(buf), fp);
         fclose(fp);
@@ -35,16 +60,16 @@ int main(int argc, char **argv)
     if (argc == 3 && strcmp(argv[1], "read") == 0) {
         FILE *fp = fopen(argv[2], "rb");
         if (!fp) return 2;
-        stage0_u8 buf[STAGE0_MAILBOX_BYTES];
+        stage0_u8 buf[SDAM_FIXTURE_BYTES];
         if (fread(buf, 1, sizeof(buf), fp) != sizeof(buf)) { fclose(fp); return 2; }
         fclose(fp);
+        struct stage0_sdam_io io = { buf_read8, buf_write8, buf, SDAM_BASE };
         unsigned req = 0;
-        int has_req = stage0_request_read(buf, &req);
-        struct stage0_record g;
-        int has_guard = stage0_guard_read(buf, &g);
-        printf("req=%d:%u guard=%d:%u/%u/%u/%u/%u\n",
-               has_req, req, has_guard, g.target,
-               g.attempts[0], g.attempts[1], g.attempts[2], g.attempts[3]);
+        int has_req = stage0_sdam_request_read(&io, &req);
+        struct stage0_guard g;
+        int has_guard = stage0_sdam_guard_read(&io, &g);
+        printf("req=%d:%u guard=%d:%u/%u/%u/%u\n",
+               has_req, req, has_guard, g.launcher, g.boot_bin, g.macos, g.linux_os);
         return 0;
     }
     return 2;
@@ -69,6 +94,7 @@ class BootSwitchTests(unittest.TestCase):
         subprocess.run(
             ["cc", "-std=c11", "-O1", "-Wall", "-Wextra", "-Werror",
              "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+             f"-DSDAM_BASE={SDAM_OFFSET:#x}u",
              f"-I{REPO / 'boot/stage0'}", str(helper_src), "-o", str(cls.helper)],
             check=True,
         )
@@ -101,32 +127,111 @@ class BootSwitchTests(unittest.TestCase):
         single.write_text(menu_config.generate_unixnu_toml(("macos",), title="Pad"), encoding="utf-8")
         self.assertNotEqual(self.run_switch("default", "android", "--config", str(single), check=False).returncode, 0)
 
+    @staticmethod
+    def _make_sdam_blob(periph_type=SDAM_HEADER_VALUE):
+        buf = bytearray(128)
+        buf[SDAM_HEADER_OFFSET] = periph_type
+        return bytes(buf)
+
     def test_next_write_readback_and_clear_attempts(self):
-        mb = self.work / "mailbox.bin"
-        mb.write_bytes(b"\x00" * 4096)
+        mb = self.work / "sdam2.bin"
+        mb.write_bytes(self._make_sdam_blob())
 
         subprocess.run([str(self.helper), "seed-guard", str(mb)], check=True)
         self.assertEqual(
             subprocess.check_output([str(self.helper), "read", str(mb)], text=True).strip(),
-            "req=0:0 guard=1:0/0/0/2/0",
+            "req=0:0 guard=1:1/1/2/3",
         )
 
         for name, expected_id in (("android", 1), ("ubuntu", 3), ("macos", 2), ("menu", 4)):
             self.run_switch("next", name, "--no-reboot", "--mailbox-file", str(mb))
             self.assertEqual(
                 subprocess.check_output([str(self.helper), "read", str(mb)], text=True).strip(),
-                f"req=1:{expected_id} guard=0:0/0/0/0/0",
+                f"req=1:{expected_id} guard=0:0/0/0/0",
             )
+
+        dumped = self.run_switch("dump", "--mailbox-file", str(mb)).stdout
+        self.assertIn(f"offset=0x{SDAM_OFFSET:02x}\n", dumped)
+        self.assertIn("mailbox=04fb000000000000\n", dumped)
+        self.assertRegex(dumped, r"(?m)^sdam=[0-9a-f]{128}$")
 
         subprocess.run([str(self.helper), "seed-guard", str(mb)], check=True)
         self.run_switch("clear-attempts", "--mailbox-file", str(mb))
         self.assertEqual(
             subprocess.check_output([str(self.helper), "read", str(mb)], text=True).strip(),
-            "req=1:4 guard=0:0/0/0/0/0",
+            "req=1:4 guard=0:0/0/0/0",
         )
+
+        bad_type = self.work / "not-sdam.bin"
+        bad_type.write_bytes(self._make_sdam_blob(periph_type=0x00))
+        bad_sdam = self.run_switch("next", "macos", "--no-reboot", "--mailbox-file", str(bad_type), check=False)
+        self.assertNotEqual(bad_sdam.returncode, 0)
+        self.assertIn("failed SDAM header check", bad_sdam.stderr)
+
+        bad_dump = self.run_switch("dump", "--mailbox-file", str(bad_type), check=False)
+        self.assertNotEqual(bad_dump.returncode, 0)
+        self.assertIn("failed SDAM header check", bad_dump.stderr)
 
         bad = self.run_switch("next", "windows", "--no-reboot", "--mailbox-file", str(mb), check=False)
         self.assertEqual(bad.returncode, 2)
+
+    def test_sdam_sysfs_discovery(self):
+        sysfs = self.work / "sysfs"
+        nvmem_root = sysfs / "nvmem"
+        nvmem_root.mkdir(parents=True)
+        dt_base = sysfs / "firmware/devicetree/base/soc@0/spmi@c400000"
+
+        def add_sdam(idx, rel_path, periph_type=SDAM_HEADER_VALUE):
+            dt_node = dt_base / rel_path
+            dt_node.mkdir(parents=True)
+            dev = nvmem_root / f"spmi_sdam{idx}"
+            dev.mkdir()
+            (dev / "of_node").symlink_to(dt_node)
+            nvmem = dev / "nvmem"
+            nvmem.write_bytes(self._make_sdam_blob(periph_type))
+            return nvmem
+
+        # Real sysfs DT nodes have no `compatible` file under pmic@0; matching uses
+        # the resolved of_node suffix (`pmic@0/nvram@7100`) and header byte (0x44 == 0x04).
+        wrong_pmic = add_sdam(0, "pmic@1/nvram@7100")
+        wrong_sdam = add_sdam(1, "pmic@0/nvram@7000")
+        wrong_hdr = add_sdam(2, f"alt/{SDAM_OF_SUFFIX}", periph_type=0x02)
+        good_sdam = add_sdam(3, SDAM_OF_SUFFIX)
+
+        subprocess.run([str(self.helper), "seed-guard", str(good_sdam)], check=True)
+        self.run_switch("next", "linux", "--no-reboot", extra_env={"BOOT_SWITCH_NVMEM_DIR": str(nvmem_root)})
+        self.assertEqual(
+            subprocess.check_output([str(self.helper), "read", str(good_sdam)], text=True).strip(),
+            "req=1:3 guard=0:0/0/0/0",
+        )
+        dumped = self.run_switch("dump", extra_env={"BOOT_SWITCH_NVMEM_DIR": str(nvmem_root)}).stdout
+        self.assertIn("mailbox=03fc000000000000\n", dumped)
+
+        subprocess.run([str(self.helper), "seed-guard", str(good_sdam)], check=True)
+        self.run_switch("clear-attempts", extra_env={"BOOT_SWITCH_NVMEM_DIR": str(nvmem_root)})
+        self.assertEqual(
+            subprocess.check_output([str(self.helper), "read", str(good_sdam)], text=True).strip(),
+            "req=1:3 guard=0:0/0/0/0",
+        )
+        self.assertEqual(wrong_pmic.read_bytes(), self._make_sdam_blob())
+        self.assertEqual(wrong_sdam.read_bytes(), self._make_sdam_blob())
+        self.assertEqual(wrong_hdr.read_bytes(), self._make_sdam_blob(periph_type=0x02))
+
+        # A matching of_node suffix with header != 0x04 must never be selected.
+        bad_root = self.work / "nvmem-bad-hdr"
+        bad_root.mkdir()
+        bad_dt = self.work / "dt-bad" / SDAM_OF_SUFFIX
+        bad_dt.mkdir(parents=True)
+        bad_dev = bad_root / "spmi_sdam0"
+        bad_dev.mkdir()
+        (bad_dev / "of_node").symlink_to(bad_dt)
+        bad_nvmem = bad_dev / "nvmem"
+        bad_nvmem.write_bytes(self._make_sdam_blob(periph_type=0x02))
+        rejected = self.run_switch("next", "linux", "--no-reboot",
+                                   extra_env={"BOOT_SWITCH_NVMEM_DIR": str(bad_root)}, check=False)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn("not found", rejected.stderr)
+        self.assertEqual(bad_nvmem.read_bytes(), self._make_sdam_blob(periph_type=0x02))
 
     def test_lsblk_esp_verification_gate(self):
         fake_bin = self.work / "bin"

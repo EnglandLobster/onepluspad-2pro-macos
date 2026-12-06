@@ -3,6 +3,23 @@
 # Read-only inspection helpers for the host installation transaction.
 set -eu
 . /etc/installer-board
+
+sdam_nvmem() {
+    for d in /sys/bus/nvmem/devices/spmi_sdam*; do
+        [ -e "$d/of_node" ] || continue
+        node=$(readlink -f "$d/of_node" 2>/dev/null) || continue
+        case "$node" in
+            */"$SDAM_OF_SUFFIX") ;;
+            *) continue ;;
+        esac
+        hdr=$(dd if="$d/nvmem" bs=1 count=1 skip="$SDAM_HEADER_OFFSET" status=none 2>/dev/null | base64 | tr -d '\n')
+        [ "$hdr" = "$SDAM_HEADER_B64" ] || continue
+        printf '%s/nvmem\n' "$d"
+        return 0
+    done
+    return 1
+}
+
 case "$1" in
 inspect)
     printf 'MODEL='; tr -d '\000' </sys/firmware/devicetree/base/model; echo
@@ -72,29 +89,20 @@ version)
     umount /run/esp
     ;;
 clear-boot-state)
-    # linux-sm8750 923afcd8b90b, arch/arm64/mm/{mmap,mmu}.c: /dev/mem read/write
-    # reject the no-map CVP mailbox, while BusyBox devmem uses O_SYNC mmap.
-    off=0
-    while [ "$off" -lt 4096 ]; do
-        devmem $((MAILBOX_BASE + off)) 64 0
-        off=$((off + 8))
-    done
+    nv=$(sdam_nvmem) || { echo 'PMIC SDAM2 nvmem not found' >&2; exit 1; }
+    printf '\000\000\000\000\000\000\001\376' | dd of="$nv" bs=1 count=8 seek="$SDAM_OFFSET" conv=notrunc status=none
+    chk=$(dd if="$nv" bs=1 count=8 skip="$SDAM_OFFSET" status=none | base64 | tr -d '\n')
+    [ "$chk" = "AAAAAAAAAf4=" ] || { echo "SDAM2 trial sentinel readback mismatch: $chk" >&2; exit 1; }
     rm -f /sys/fs/pstore/* 2>/dev/null || :
     ;;
+clear-sdam-guard)
+    nv=$(sdam_nvmem) || { echo 'PMIC SDAM2 nvmem not found' >&2; exit 1; }
+    dd if=/dev/zero of="$nv" bs=1 count=8 seek="$SDAM_OFFSET" conv=notrunc status=none
+    ;;
 check-default-boot)
-    # The serial channel merges stderr and stdout. Finish the read before
-    # printing the header so a failed read still leaves an empty mailbox field.
-    mailbox=
-    if words=$(
-        off=0
-        while [ "$off" -lt 4096 ]; do
-            devmem $((MAILBOX_BASE + off)) 64 || exit 1
-            off=$((off + 8))
-        done
-    ); then
-        mailbox=$(printf '%s' "$words" | tr '\n' ' ')
-    fi
-    printf 'MAILBOX_U64=%s\nCONSOLE\n' "$mailbox"
+    nv=$(sdam_nvmem) || { echo 'PMIC SDAM2 nvmem not found' >&2; exit 1; }
+    sdam_b64=$(dd if="$nv" bs=1 count=8 skip="$SDAM_OFFSET" status=none | base64 | tr -d '\n')
+    printf 'SDAM_B64=%s\nCONSOLE\n' "$sdam_b64"
     cat /sys/fs/pstore/console-ramoops* 2>/dev/null || :
     ;;
 *) echo 'Unknown installer operation' >&2; exit 1 ;;
