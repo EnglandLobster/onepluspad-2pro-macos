@@ -212,4 +212,4 @@ python3 tools/install restore-android --serial DEVICE_SERIAL \
 ### 多系统切换
 
 - **启动时选系统**：开机按住音量键打开 `UniXNU` 菜单，音量上/下移动，电源键确认（菜单底部可直接选 `Fastboot`）。
-- **系统内切到另一系统**：在 macOS 或 Ubuntu 内运行 `sudo boot-switch next macos|linux|android|menu` 后正常重启；切换只写入保留内存信箱，不改写 `boot_a`。在 Ubuntu 内查看或修改默认系统用 `boot-switch list` 与 `sudo boot-switch default macos|linux|android`。
+- **系统内切到另一系统**：在 macOS 或 Ubuntu 内运行 `sudo boot-switch next macos|linux|android|menu` 后正常重启；切换只写入 PMIC SDAM2 里跨复位保留的一次性请求，不改写 `boot_a`。在 Ubuntu 内查看或修改默认系统用 `boot-switch list` 与 `sudo boot-switch default macos|linux|android`。

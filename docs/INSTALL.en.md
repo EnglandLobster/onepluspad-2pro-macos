@@ -212,4 +212,4 @@ The installer checks the backup's device, disk and protected partitions, writes 
 ### Switching across systems
 
 - **At startup**: hold a Volume key at power-on to open the `UniXNU` menu, move with Volume Up/Down and confirm with Power (`Fastboot` is at the bottom of the menu).
-- **From inside a running OS**: run `sudo boot-switch next macos|linux|android|menu` inside macOS or Ubuntu and restart normally; switching writes only to the retained memory mailbox and never rewrites `boot_a`. In Ubuntu, inspect or change the default entry with `boot-switch list` and `sudo boot-switch default macos|linux|android`.
+- **From inside a running OS**: run `sudo boot-switch next macos|linux|android|menu` inside macOS or Ubuntu and restart normally; switching writes only the one-shot request kept across resets in PMIC SDAM2 and never rewrites `boot_a`. In Ubuntu, inspect or change the default entry with `boot-switch list` and `sudo boot-switch default macos|linux|android`.
