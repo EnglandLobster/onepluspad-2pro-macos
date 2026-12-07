@@ -14,6 +14,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import unittest.mock
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / 'tools/installer'))
@@ -68,6 +69,14 @@ class TransportTest(unittest.TestCase):
                 process.wait(timeout=5)
                 os.close(master)
                 os.close(slave)
+
+    def test_installer_port_is_chosen_by_tablet_serial(self):
+        # The trial boot's macOS debug gadget adds ACM ports with its own serial number next to the installer's.
+        ports = {'/dev/ttyACM0': 'PIANODBG', '/dev/ttyACM1': 'PIANODBG', '/dev/ttyACM2': '28330443'}
+        with unittest.mock.patch.object(transport.glob, 'glob', lambda p: sorted(ports) if 'ttyACM' in p else []), \
+                unittest.mock.patch.object(transport, 'usb_serial', lambda tty: ports['/dev/' + tty]):
+            self.assertEqual(transport.installer_ports('28330443'), ['/dev/ttyACM2'])
+            self.assertEqual(transport.installer_ports(None), sorted(ports))
 
     def test_fastboot_executable_records_exact_argv(self):
         with tempfile.TemporaryDirectory(dir=REPO / 'out') as directory:

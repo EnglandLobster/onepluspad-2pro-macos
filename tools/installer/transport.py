@@ -63,11 +63,27 @@ def modem_manager_running():
     return False
 
 
+def usb_serial(tty):
+    """USB serial number of the device behind a Linux tty, or None."""
+    try:
+        return Path('/sys/class/tty', tty, 'device', '..', 'serial').read_text().strip()
+    except OSError:
+        return None
+
+
+def installer_ports(serial):
+    """Ports the RAM installer of tablet `serial` may be on. Its gadget reports the tablet serial number
+    (boot/installer/init), which on Linux leaves out other ACM devices, such as the macOS debug gadget that
+    the trial boot brings up on the same tablet. macOS hosts list every usbmodem port."""
+    linux = [p for p in glob.glob('/dev/ttyACM*') if serial is None or usb_serial(Path(p).name) == serial]
+    return linux + glob.glob('/dev/cu.usbmodem*')
+
+
 class Serial:
-    def __init__(self, path=None, timeout=120):
+    def __init__(self, path=None, timeout=120, serial=None):
         deadline = time.monotonic() + timeout
         while True:
-            paths = [path] if path else glob.glob('/dev/ttyACM*') + glob.glob('/dev/cu.usbmodem*')
+            paths = [path] if path else installer_ports(serial)
             paths = [p for p in paths if Path(p).exists()]
             if len(paths) > 1:
                 raise ValueError('Multiple serial devices; select one with --port')
