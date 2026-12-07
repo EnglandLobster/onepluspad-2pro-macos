@@ -23,6 +23,7 @@ def board_defines(board_path: Path) -> list[str]:
     )
     return [
         f"-DBOOT_SWITCH_SDAM_OFFSET={stage0['sdam_offset']:#x}U",
+        f"-DBOOT_SWITCH_SDAM_STAGE_OFFSET={stage0['sdam_stage_offset']:#x}U",
         f"-DBOOT_SWITCH_SDAM_OF_SUFFIX={json.dumps(stage0['sdam_of_suffix'])}",
         f"-DBOOT_SWITCH_SDAM_HEADER_OFFSET={stage0['sdam_header_offset']:#x}U",
         f"-DBOOT_SWITCH_SDAM_HEADER_VALUE={stage0['sdam_header_value']:#x}U",

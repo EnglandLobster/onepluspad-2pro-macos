@@ -292,6 +292,7 @@ EFI_STATUS EFIAPI UniXNULaunchEntry(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *Sy
     UINT16                Apid = 0;
     stage0_guard_zero(&Guard);
     if (!EFI_ERROR(ErhaiSdamInit(&Sdam, &Apid))) {
+        (VOID)stage0_sdam_stage_write(&Sdam, (stage0_u8)ERHAI_SDAM_STAGE_OFFSET, STAGE0_BOOT_STAGE_UEFI);
         (VOID)stage0_sdam_guard_read(&Sdam, &Guard);
     }
     struct boot_launcher_plan Plan = boot_launcher_plan_for(Guard.launcher);

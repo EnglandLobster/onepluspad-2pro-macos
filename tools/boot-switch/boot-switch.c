@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
  * Boot switcher and boot-guard helper:
- *   Linux: list, default <macos|linux|android>, next <macos|linux|android|menu>, clear-attempts, dump
+ *   Linux: list, default <macos|linux|android>, next <macos|linux|android|menu>, clear-attempts, dump, boot-stage
  *   macOS: next <macos|linux|android|menu>, clear-attempts
  *
  * Mailbox writes use `boot/stage0/handoff.h` (PMIC SDAM2 nvmem sysfs on Linux,
@@ -56,7 +56,8 @@ static void usage(FILE *out)
                  "  boot-switch default <macos|linux|android> [--config FILE]\n"
                  "  boot-switch next <macos|linux|android|menu> [--no-reboot] [--mailbox-file FILE]\n"
                  "  boot-switch clear-attempts [--mailbox-file FILE]\n"
-                 "  boot-switch dump [--mailbox-file FILE]\n");
+                 "  boot-switch dump [--mailbox-file FILE]\n"
+                 "  boot-switch boot-stage [--mailbox-file FILE]\n");
 #endif
 }
 
@@ -83,7 +84,7 @@ static int parse_cli(int argc, char **argv, struct cli_opts *o)
 #ifdef __linux__
     int need_target = strcmp(o->cmd, "next") == 0 || strcmp(o->cmd, "default") == 0;
     int valid_noarg = strcmp(o->cmd, "clear-attempts") == 0 || strcmp(o->cmd, "list") == 0 ||
-                      strcmp(o->cmd, "dump") == 0;
+                      strcmp(o->cmd, "dump") == 0 || strcmp(o->cmd, "boot-stage") == 0;
 #else
     int need_target = strcmp(o->cmd, "next") == 0;
     int valid_noarg = strcmp(o->cmd, "clear-attempts") == 0;
@@ -379,6 +380,36 @@ static int linux_sdam_dump(const char *file_override)
     return 0;
 }
 
+static int linux_sdam_boot_stage(const char *file_override)
+{
+    char resolved[PATH_MAX];
+    const char *path = NULL;
+    int fd = open_verified_sdam(file_override, O_RDONLY, &path, resolved, sizeof(resolved));
+    if (fd < 0) return -1;
+    (void)path;
+
+    struct stage0_sdam_io io = {
+        sdam_pread8,
+        NULL,
+        &fd,
+        (stage0_u8)BOOT_SWITCH_SDAM_OFFSET
+    };
+    stage0_u8 cur = 0, prev = 0;
+    if (stage0_sdam_stage_read(&io, (stage0_u8)BOOT_SWITCH_SDAM_STAGE_OFFSET, &cur, &prev) != 0) {
+        fprintf(stderr, "boot-switch: failed to read boot-stage bytes at 0x%02x..0x%02x\n",
+                (unsigned)BOOT_SWITCH_SDAM_STAGE_OFFSET,
+                (unsigned)(BOOT_SWITCH_SDAM_STAGE_OFFSET + 1u));
+        close(fd);
+        return -1;
+    }
+    close(fd);
+    printf("boot-stage: previous=%s (0x%02x) current=%s (0x%02x) offset=0x%02x\n",
+           stage0_boot_stage_name(prev), (unsigned)prev,
+           stage0_boot_stage_name(cur), (unsigned)cur,
+           (unsigned)BOOT_SWITCH_SDAM_STAGE_OFFSET);
+    return 0;
+}
+
 static int linux_sdam_op(const char *file_override, int op, unsigned target)
 {
     char resolved[PATH_MAX];
@@ -494,6 +525,9 @@ int main(int argc, char **argv)
 #ifdef __linux__
     if (strcmp(opts.cmd, "dump") == 0) {
         return linux_sdam_dump(opts.mailbox_file) == 0 ? 0 : 1;
+    }
+    if (strcmp(opts.cmd, "boot-stage") == 0) {
+        return linux_sdam_boot_stage(opts.mailbox_file) == 0 ? 0 : 1;
     }
     return linux_sdam_op(opts.mailbox_file, 0, 0) == 0 ? 0 : 1;
 #elif defined(__APPLE__)

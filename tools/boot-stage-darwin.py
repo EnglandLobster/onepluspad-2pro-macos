@@ -19,6 +19,7 @@ def render_boot_board_header(board_cfg):
     mailbox = stage0.get("mailbox_base", 0)
     sdam_ppid = stage0.get("sdam_ppid", 0)
     sdam_offset = stage0.get("sdam_offset", 0)
+    sdam_stage_offset = stage0.get("sdam_stage_offset", 0)
     reason = boot.get("menu", {})
     values = [
         ("ERHAI_SPMI_CORE", spmi["spmi-core"], "UL"),
@@ -35,6 +36,7 @@ def render_boot_board_header(board_cfg):
         ("ERHAI_MAILBOX_BASE", mailbox, "UL"),
         ("ERHAI_SDAM_PPID", sdam_ppid, "U"),
         ("ERHAI_SDAM_OFFSET", sdam_offset, "U"),
+        ("ERHAI_SDAM_STAGE_OFFSET", sdam_stage_offset, "U"),
         ("ERHAI_REBOOT_REASON_PPID", reason.get("reboot_reason_ppid", 0), "U"),
         ("ERHAI_REBOOT_REASON_OFFSET", reason.get("reboot_reason_offset", 0), "U"),
         ("ERHAI_REBOOT_REASON_SHIFT", reason.get("reboot_reason_shift", 0), "U"),

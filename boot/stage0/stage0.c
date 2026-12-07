@@ -368,6 +368,8 @@ static __attribute__((used, noinline)) int stage0_main(const void *fdt, const st
 
 			sdam = spmi_find_ee0(m, m->sdam_ppid);
 			sdam_ctx.apid = sdam;
+			if (sdam >= 0 && m->sdam_stage_offset)
+				(void)stage0_sdam_stage_write(&sdam_io, m->sdam_stage_offset, STAGE0_BOOT_STAGE_STAGE0);
 			if (sdam >= 0 && m->sdam_offset) {
 				(void)stage0_sdam_request_read(&sdam_io, &in.request_target);
 				(void)stage0_sdam_guard_read(&sdam_io, &guard);

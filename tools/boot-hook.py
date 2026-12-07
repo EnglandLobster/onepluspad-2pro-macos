@@ -39,7 +39,7 @@ STAGE0_META_BYTES = 272
 STAGE0_BOOTARG_CAP = 64
 STAGE0_STACK_BYTES = 8192
 SDAM_STOCK_DT_CELLS = {0x48, 0x58, *range(0x76, 0x7C), 0x9A, 0x9C, 0x9F, 0xA2}
-SDAM_RESERVED = SDAM_STOCK_DT_CELLS | {0x49, 0x4E, *range(0x5A, 0x60), 0x67, 0x7C}
+SDAM_RESERVED = SDAM_STOCK_DT_CELLS | {0x49, 0x4E, *range(0x5A, 0x62), 0x67, 0x7C}
 
 # struct stage0_meta after the 16-byte magic (256 bytes total -> 272 with magic):
 #   Q   stage0_offset
@@ -48,10 +48,10 @@ SDAM_RESERVED = SDAM_STOCK_DT_CELLS | {0x49, 0x4E, *range(0x5A, 0x60), 0x67, 0x7
 #   4Q  uefi_offset, uefi_size, orig_image_size, orig_kernel_size
 #   7Q  spmi_core, spmi_cnfg, spmi_obsv, mailbox_base, splash_base, splash_size, spmi_chnl
 #   3H  pon_ppid, gpio_ppid, sdam_ppid
-#   6B12x sdam_offset, pon_power_bit, pon_vol_up_bit, pon_vol_down_bit, gpio_vol_up_bit, gpio_vol_down_bit
+#   7B11x sdam_offset, pon_power_bit, pon_vol_up_bit, pon_vol_down_bit, gpio_vol_up_bit, gpio_vol_down_bit, sdam_stage_offset
 #   64s charger_args
 #   64s recovery_args
-META_TAIL = struct.Struct('<QII4Q7QHHH6B12x64s64s')
+META_TAIL = struct.Struct('<QII4Q7QHHH7B11x64s64s')
 assert 16 + META_TAIL.size == STAGE0_META_BYTES
 
 
@@ -151,6 +151,26 @@ def load_board_config(board_path, gop_path=None):
          f'{board_path}: sdam_offset {sdam_offset!r} must place 8 bytes inside 0x45..0x7f')
     need(not any(b in SDAM_RESERVED for b in range(sdam_offset, sdam_offset + 8)),
          f'{board_path}: sdam_offset {sdam_offset:#x}..{sdam_offset + 7:#x} overlaps reserved SDAM bytes')
+    sdam_stage_offset = pick('sdam_stage_offset')
+    need(isinstance(sdam_stage_offset, int) and not isinstance(sdam_stage_offset, bool) and 0x45 <= sdam_stage_offset <= 0x7E,
+         f'{board_path}: sdam_stage_offset {sdam_stage_offset!r} must lie inside 0x45..0x7e for 2 bytes')
+    stage_end = sdam_stage_offset + 1
+    need(not any(b in SDAM_RESERVED for b in range(sdam_stage_offset, sdam_stage_offset + 2)),
+         f'{board_path}: sdam_stage_offset {sdam_stage_offset:#x}..{stage_end:#x} overlaps reserved SDAM bytes')
+    need(not (sdam_stage_offset < sdam_offset + 8 and sdam_offset < sdam_stage_offset + 2),
+         f'{board_path}: sdam_stage_offset {sdam_stage_offset:#x}..{stage_end:#x} overlaps boot mailbox {sdam_offset:#x}..{sdam_offset + 7:#x}')
+    poll_off = raw.get('sleep', {}).get('sdam_poll_offset')
+    if poll_off is not None:
+        need(not (sdam_stage_offset < poll_off + 8 and poll_off < sdam_stage_offset + 2),
+             f'{board_path}: sdam_stage_offset {sdam_stage_offset:#x}..{stage_end:#x} overlaps sleep forensics {poll_off:#x}..{poll_off + 7:#x}')
+    rtc_off = raw.get('rtc', {}).get('sdam_offset')
+    if rtc_off is not None:
+        need(not (sdam_stage_offset < rtc_off + 4 and rtc_off < sdam_stage_offset + 2),
+             f'{board_path}: sdam_stage_offset {sdam_stage_offset:#x}..{stage_end:#x} overlaps RTC offset {rtc_off:#x}..{rtc_off + 3:#x}')
+    reboot_off = boot.get('menu', {}).get('reboot_reason_offset')
+    if reboot_off is not None:
+        need(not (sdam_stage_offset <= reboot_off < sdam_stage_offset + 2),
+             f'{board_path}: sdam_stage_offset {sdam_stage_offset:#x}..{stage_end:#x} overlaps reboot_reason {reboot_off:#x}')
     sdam_of_suffix = pick('sdam_of_suffix')
     need(isinstance(sdam_of_suffix, str) and sdam_of_suffix and not sdam_of_suffix.startswith('/')
          and not any(c.isspace() for c in sdam_of_suffix),
@@ -183,6 +203,7 @@ def load_board_config(board_path, gop_path=None):
         gpio_ppid=inp['gpio_ppid'],
         sdam_ppid=sdam_ppid,
         sdam_offset=sdam_offset,
+        sdam_stage_offset=sdam_stage_offset,
         sdam_of_suffix=sdam_of_suffix,
         sdam_header_offset=sdam_header_offset,
         sdam_header_value=sdam_header_value,
@@ -644,6 +665,7 @@ def pack_meta(stage0, meta_pos, board, *, stage0_off, orig_code1, have_android, 
         board['pon_vol_down_bit'],
         board['gpio_vol_up_bit'],
         board['gpio_vol_down_bit'],
+        board['sdam_stage_offset'],
         board['charger_args'],
         board['recovery_args'],
     )

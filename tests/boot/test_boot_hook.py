@@ -23,6 +23,7 @@ STAGE0_TOML_STANZA = """
 mailbox_base = 0x9cb00000
 sdam_ppid = 0x071
 sdam_offset = 0x50
+sdam_stage_offset = 0x70
 sdam_of_suffix = "pmic@0/nvram@7100"
 sdam_header_offset = 0x44
 sdam_header_value = 0x04
@@ -358,16 +359,63 @@ class Stage0AndBootHookTests(unittest.TestCase):
             self.assertNotEqual(res.returncode, 0)
             self.assertIn(needle, res.stderr)
 
+        # Out-of-range, reserved, or overlapping 2-byte sdam_stage_offset must be refused cleanly.
+        for bad_stage, needle in (
+            (0x44, 'sdam_stage_offset'),
+            (0x7F, 'sdam_stage_offset'),
+            (0x80, 'sdam_stage_offset'),
+            (0x47, 'reserved SDAM'),
+            (0x48, 'reserved SDAM'),
+            (0x58, 'reserved SDAM'),
+            (0x5A, 'reserved SDAM'),
+            (0x60, 'reserved SDAM'),
+            (0x67, 'reserved SDAM'),
+            (0x75, 'reserved SDAM'),
+            (0x76, 'reserved SDAM'),
+            (0x7C, 'reserved SDAM'),
+            (0x4F, 'overlaps boot mailbox'),
+            (0x50, 'overlaps boot mailbox'),
+            (0x56, 'overlaps boot mailbox'),
+            (0x57, 'reserved SDAM'),
+            (0x68, 'overlaps sleep forensics'),
+            (0x6F, 'overlaps sleep forensics'),
+        ):
+            stage_bad = self.work / f'stage-{bad_stage:02x}.toml'
+            stage_bad.write_text(
+                self.board_path.read_text(encoding='utf-8').replace('sdam_stage_offset = 0x70', f'sdam_stage_offset = {bad_stage:#x}'),
+                encoding='utf-8',
+            )
+            res = subprocess.run(
+                [sys.executable, str(HOOK_TOOL), '--no-android', '--stage0', str(self.stage0_bin),
+                 '--board', str(stage_bad), '--uefi', str(uefi_v2), '-o', str(self.work / f'stage-{bad_stage:02x}.img')],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn(needle, res.stderr)
+
     def test_board_sdam_mailbox_avoids_stock_dt_cells(self):
+        import tomllib
+        raw = tomllib.loads((REPO / 'boards/erhai/board.toml').read_text(encoding='utf-8'))
         board = HOOK['load_board_config'](REPO / 'boards/erhai/board.toml')
         mailbox_range = set(range(board['sdam_offset'], board['sdam_offset'] + 8))
+        stage_range = set(range(board['sdam_stage_offset'], board['sdam_stage_offset'] + 2))
+        sleep_range = set(range(raw['sleep']['sdam_poll_offset'], raw['sleep']['sdam_poll_offset'] + 8))
+        rtc_range = set(range(raw['rtc']['sdam_offset'], raw['rtc']['sdam_offset'] + 4))
+        reboot_off = raw['boot']['menu']['reboot_reason_offset']
         # Stock DT cells on sdam@7100: restart@48, wr_thermal-flag@58, alarm-log@76 (6B),
         # fmd-set@9a, fmd-cont-after-pon@9c, fmd-chg-pon@9f, fmd-cnt2-stop@a2; plus Linux rtc-offset@bc (4B).
         stock_dt_cells = {0x48, 0x58, *range(0x76, 0x7C), 0x9A, 0x9C, 0x9F, 0xA2, *range(0xBC, 0xC0)}
-        observed_firmware_bytes = {0x49, 0x4E, *range(0x5A, 0x60), 0x67, 0x7C}
+        observed_firmware_bytes = {0x49, 0x4E, *range(0x5A, 0x62), 0x67, 0x7C}
         self.assertTrue(mailbox_range.issubset(set(range(0x45, 0x80))))
         self.assertEqual(mailbox_range & stock_dt_cells, set())
         self.assertEqual(mailbox_range & observed_firmware_bytes, set())
+        self.assertTrue(stage_range.issubset(set(range(0x45, 0x80))))
+        self.assertEqual(stage_range & mailbox_range, set())
+        self.assertEqual(stage_range & sleep_range, set())
+        self.assertEqual(stage_range & rtc_range, set())
+        self.assertNotIn(reboot_off, stage_range)
+        self.assertEqual(stage_range & stock_dt_cells, set())
+        self.assertEqual(stage_range & observed_firmware_bytes, set())
 
 
 if __name__ == '__main__':

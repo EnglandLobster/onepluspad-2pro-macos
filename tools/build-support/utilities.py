@@ -59,6 +59,7 @@ def version():
         'native': native,
         'boot_switch': {
             'sdam_offset': board['boot']['stage0']['sdam_offset'],
+            'sdam_stage_offset': board['boot']['stage0']['sdam_stage_offset'],
             'sdam_of_suffix': board['boot']['stage0']['sdam_of_suffix'],
             'sdam_header_offset': board['boot']['stage0']['sdam_header_offset'],
             'sdam_header_value': board['boot']['stage0']['sdam_header_value'],

@@ -139,6 +139,9 @@ DarwinLoaderBoot(
     struct stage0_sdam_io sdam;
     UINT16 sdamApid = 0;
     BOOLEAN haveSdam = !EFI_ERROR(ErhaiSdamInit(&sdam, &sdamApid));
+    if (haveSdam) {
+        (VOID)stage0_sdam_stage_write(&sdam, (stage0_u8)ERHAI_SDAM_STAGE_OFFSET, STAGE0_BOOT_STAGE_DARWINBOOT);
+    }
     if (!embedded && haveSdam) {
         struct stage0_guard guard;
         (VOID)stage0_sdam_guard_read(&sdam, &guard);

@@ -118,6 +118,7 @@ static void test_layout_invariants(void)
 	CHECK(offsetof(struct stage0_meta, gpio_ppid) == 122u, "gpio_ppid 122");
 	CHECK(offsetof(struct stage0_meta, sdam_ppid) == 124u, "sdam_ppid 124");
 	CHECK(offsetof(struct stage0_meta, sdam_offset) == 126u, "sdam_offset 126");
+	CHECK(offsetof(struct stage0_meta, sdam_stage_offset) == 132u, "sdam_stage_offset 132");
 	CHECK(offsetof(struct stage0_meta, charger_args) == 144u, "charger_args 144");
 	CHECK(offsetof(struct stage0_meta, recovery_args) == 208u, "recovery_args 208");
 }
@@ -718,6 +719,137 @@ static void test_guard_record_and_attempt_lifecycle(void)
 	CHECK(stage0_sdam_request_clear(&io) == 1, "clear SDAM2 request");
 }
 
+static void test_boot_stage_marker(void)
+{
+	struct sim_sdam s;
+	struct stage0_sdam_io io;
+	stage0_u8 cur = 0xFFu, prev = 0xFFu;
+
+	CHECK(stage0_boot_stage_is_ours(STAGE0_BOOT_STAGE_NONE) == 0, "0x00 is not ours");
+	CHECK(stage0_boot_stage_is_ours(STAGE0_BOOT_STAGE_STAGE0) == 1, "0xB1 is ours");
+	CHECK(stage0_boot_stage_is_ours(STAGE0_BOOT_STAGE_UEFI) == 1, "0xB2 is ours");
+	CHECK(stage0_boot_stage_is_ours(STAGE0_BOOT_STAGE_DARWINBOOT) == 1, "0xB3 is ours");
+	CHECK(stage0_boot_stage_is_ours(STAGE0_BOOT_STAGE_XNU) == 1, "0xB4 is ours");
+	CHECK(stage0_boot_stage_is_ours(0xB0u) == 0, "0xB0 is not ours");
+	CHECK(stage0_boot_stage_is_ours(0xB5u) == 0, "0xB5 is not ours");
+
+	CHECK(strcmp(stage0_boot_stage_name(STAGE0_BOOT_STAGE_NONE), "none") == 0, "name none");
+	CHECK(strcmp(stage0_boot_stage_name(STAGE0_BOOT_STAGE_STAGE0), "stage0") == 0, "name stage0");
+	CHECK(strcmp(stage0_boot_stage_name(STAGE0_BOOT_STAGE_UEFI), "uefi") == 0, "name uefi");
+	CHECK(strcmp(stage0_boot_stage_name(STAGE0_BOOT_STAGE_DARWINBOOT), "darwinboot") == 0, "name darwinboot");
+	CHECK(strcmp(stage0_boot_stage_name(STAGE0_BOOT_STAGE_XNU), "xnu") == 0, "name xnu");
+	CHECK(strcmp(stage0_boot_stage_name(0x5Au), "foreign") == 0, "name foreign");
+
+	sim_sdam_init(&s);
+	io = sim_sdam_io(&s, 0x50u);
+
+	/* Boot 1: 0x00 -> Stage0 -> UEFI -> UEFI (duplicate, no rotate) -> DarwinBoot (stops here). */
+	CHECK(stage0_sdam_stage_read(&io, 0x70u, &cur, &prev) == 0 && cur == 0x00u && prev == 0x00u,
+	      "initial stage pair is none/none");
+	CHECK(stage0_sdam_stage_write(&io, 0x70u, STAGE0_BOOT_STAGE_STAGE0) == 0 &&
+	      s.bytes[0x70u] == STAGE0_BOOT_STAGE_STAGE0 && s.bytes[0x71u] == 0x00u,
+	      "boot1 write stage0 rotates initial 0x00 into +1");
+	CHECK(stage0_sdam_stage_write(&io, 0x70u, STAGE0_BOOT_STAGE_UEFI) == 0 &&
+	      s.bytes[0x70u] == STAGE0_BOOT_STAGE_UEFI && s.bytes[0x71u] == 0x00u,
+	      "boot1 write uefi forward without rotation");
+	CHECK(stage0_sdam_stage_write(&io, 0x70u, STAGE0_BOOT_STAGE_UEFI) == 0 &&
+	      s.bytes[0x70u] == STAGE0_BOOT_STAGE_UEFI && s.bytes[0x71u] == 0x00u,
+	      "duplicate uefi write in same boot does not rotate");
+	CHECK(stage0_sdam_stage_write(&io, 0x70u, STAGE0_BOOT_STAGE_DARWINBOOT) == 0 &&
+	      s.bytes[0x70u] == STAGE0_BOOT_STAGE_DARWINBOOT && s.bytes[0x71u] == 0x00u,
+	      "boot1 write darwinboot without rotation");
+
+	/* Consecutive persistent boot 2: Stage 0 rotates boot 1's 0xB3 into +1 before writing 0xB1. */
+	CHECK(stage0_sdam_stage_write(&io, 0x70u, STAGE0_BOOT_STAGE_STAGE0) == 0 &&
+	      s.bytes[0x70u] == STAGE0_BOOT_STAGE_STAGE0 && s.bytes[0x71u] == STAGE0_BOOT_STAGE_DARWINBOOT,
+	      "boot2 stage0 captures previous boot 0xB3 in +1");
+	CHECK(stage0_sdam_stage_write(&io, 0x70u, STAGE0_BOOT_STAGE_UEFI) == 0 &&
+	      stage0_sdam_stage_write(&io, 0x70u, STAGE0_BOOT_STAGE_DARWINBOOT) == 0 &&
+	      stage0_sdam_stage_write(&io, 0x70u, STAGE0_BOOT_STAGE_XNU) == 0 &&
+	      s.bytes[0x70u] == STAGE0_BOOT_STAGE_XNU && s.bytes[0x71u] == STAGE0_BOOT_STAGE_DARWINBOOT,
+	      "boot2 reaches xnu while preserving +1=0xB3");
+	CHECK(stage0_sdam_stage_read(&io, 0x70u, &cur, &prev) == 0 &&
+	      cur == STAGE0_BOOT_STAGE_XNU && prev == STAGE0_BOOT_STAGE_DARWINBOOT,
+	      "readback reports current=0xB4 and previous=0xB3");
+
+	/* Temporary fastboot boot (no Stage 0): +0=0xB4, launcher writes 0xB2 (<0xB4) -> rotates +1=0xB4, +0=0xB2. */
+	sim_sdam_init(&s);
+	s.bytes[0x70u] = STAGE0_BOOT_STAGE_XNU;
+	s.bytes[0x71u] = STAGE0_BOOT_STAGE_UEFI;
+	CHECK(stage0_sdam_stage_write(&io, 0x70u, STAGE0_BOOT_STAGE_UEFI) == 0 &&
+	      s.bytes[0x71u] == STAGE0_BOOT_STAGE_XNU && s.bytes[0x70u] == STAGE0_BOOT_STAGE_UEFI,
+	      "temp boot uefi write rotates previous 0xB4 to +1");
+	/* Second UEFI write (bridge) in same temp boot has equal stage (0xB2 == 0xB2) -> must NOT rotate. */
+	s.write_calls = 0u;
+	CHECK(stage0_sdam_stage_write(&io, 0x70u, STAGE0_BOOT_STAGE_UEFI) == 0 &&
+	      s.bytes[0x71u] == STAGE0_BOOT_STAGE_XNU && s.bytes[0x70u] == STAGE0_BOOT_STAGE_UEFI &&
+	      s.write_calls == 1u,
+	      "same-stage 0xB2 write does not rotate +1");
+	CHECK(stage0_sdam_stage_write(&io, 0x70u, STAGE0_BOOT_STAGE_DARWINBOOT) == 0 &&
+	      s.bytes[0x71u] == STAGE0_BOOT_STAGE_XNU && s.bytes[0x70u] == STAGE0_BOOT_STAGE_DARWINBOOT,
+	      "temp boot darwinboot preserves +1=0xB4");
+
+	/* 2-byte upper boundary 0x7E..0x7F is valid; 0x7F..0x80 crosses 0x80 and must fail. */
+	sim_sdam_init(&s);
+	CHECK(stage0_sdam_stage_write(&io, 0x7Eu, STAGE0_BOOT_STAGE_STAGE0) == 0 &&
+	      s.bytes[0x7Eu] == STAGE0_BOOT_STAGE_STAGE0 && s.bytes[0x7Fu] == 0x00u,
+	      "0x7E 2-byte boundary write succeeds");
+	CHECK(stage0_sdam_stage_read(&io, 0x7Eu, &cur, &prev) == 0 &&
+	      cur == STAGE0_BOOT_STAGE_STAGE0 && prev == 0x00u,
+	      "0x7E 2-byte boundary read succeeds");
+
+	/* Out-of-range offsets (including 0x7F for 2 bytes) and invalid stage values are rejected without writes. */
+	s.write_calls = 0u;
+	CHECK(stage0_sdam_stage_read(&io, 0x44u, &cur, &prev) == -1 && cur == 0x00u && prev == 0x00u,
+	      "reject header offset read");
+	CHECK(stage0_sdam_stage_read(&io, 0x7Fu, &cur, &prev) == -1, "reject 0x7F read crossing 0x80");
+	CHECK(stage0_sdam_stage_read(&io, 0x80u, &cur, &prev) == -1, "reject >= 0x80 offset read");
+	CHECK(stage0_sdam_stage_write(&io, 0x00u, STAGE0_BOOT_STAGE_STAGE0) == -1, "reject 0x00 offset write");
+	CHECK(stage0_sdam_stage_write(&io, 0x44u, STAGE0_BOOT_STAGE_STAGE0) == -1, "reject 0x44 offset write");
+	CHECK(stage0_sdam_stage_write(&io, 0x7Fu, STAGE0_BOOT_STAGE_STAGE0) == -1, "reject 0x7F write crossing 0x80");
+	CHECK(stage0_sdam_stage_write(&io, 0x80u, STAGE0_BOOT_STAGE_STAGE0) == -1, "reject 0x80 offset write");
+	CHECK(stage0_sdam_stage_write(&io, 0x70u, STAGE0_BOOT_STAGE_NONE) == -1, "reject stage 0x00 write");
+	CHECK(stage0_sdam_stage_write(&io, 0x70u, 0x01u) == -1, "reject non-stage value 0x01");
+	CHECK(stage0_sdam_stage_write(&io, 0x70u, 0xB5u) == -1, "reject out-of-range stage value 0xB5");
+	CHECK(s.write_calls == 0u, "rejected stage writes perform zero SPMI writes");
+
+	/* Foreign non-zero bytes in +0 or +1 must leave both bytes untouched. */
+	const stage0_u8 foreign_vals[] = { 0x01u, 0x5Au, 0xB0u, 0xB5u, 0xFFu };
+	for (unsigned i = 0u; i < sizeof(foreign_vals); ++i) {
+		sim_sdam_init(&s);
+		s.bytes[0x70u] = foreign_vals[i];
+		s.bytes[0x71u] = STAGE0_BOOT_STAGE_UEFI;
+		CHECK(stage0_sdam_stage_write(&io, 0x70u, STAGE0_BOOT_STAGE_STAGE0) == -1 &&
+		      stage0_sdam_stage_write(&io, 0x70u, STAGE0_BOOT_STAGE_DARWINBOOT) == -1,
+		      "refuse write when +0 is foreign");
+		CHECK(s.bytes[0x70u] == foreign_vals[i] && s.bytes[0x71u] == STAGE0_BOOT_STAGE_UEFI &&
+		      s.write_calls == 0u,
+		      "both +0 and +1 left untouched when +0 is foreign");
+
+		sim_sdam_init(&s);
+		s.bytes[0x70u] = STAGE0_BOOT_STAGE_UEFI;
+		s.bytes[0x71u] = foreign_vals[i];
+		CHECK(stage0_sdam_stage_write(&io, 0x70u, STAGE0_BOOT_STAGE_STAGE0) == -1 &&
+		      stage0_sdam_stage_write(&io, 0x70u, STAGE0_BOOT_STAGE_DARWINBOOT) == -1,
+		      "refuse write when +1 is foreign");
+		CHECK(s.bytes[0x70u] == STAGE0_BOOT_STAGE_UEFI && s.bytes[0x71u] == foreign_vals[i] &&
+		      s.write_calls == 0u,
+		      "both +0 and +1 left untouched when +1 is foreign");
+	}
+
+	/* Read-back mismatch fails closed on both rotation (+1) and current (+0) writes. */
+	sim_sdam_init(&s);
+	s.bytes[0x70u] = STAGE0_BOOT_STAGE_DARWINBOOT;
+	s.fail_read_at = 3u;
+	CHECK(stage0_sdam_stage_write(&io, 0x70u, STAGE0_BOOT_STAGE_STAGE0) == -1,
+	      "fail when rotation +1 read-back fails");
+
+	sim_sdam_init(&s);
+	s.fail_read_at = 4u;
+	CHECK(stage0_sdam_stage_write(&io, 0x70u, STAGE0_BOOT_STAGE_STAGE0) == -1,
+	      "fail when current +0 read-back fails after rotation");
+}
+
 int main(void)
 {
 	test_layout_invariants();
@@ -727,6 +859,7 @@ int main(void)
 	test_exhaustive_decisions();
 	test_fdt_bootmode();
 	test_guard_record_and_attempt_lifecycle();
+	test_boot_stage_marker();
 	printf("%s: %d checks, %d failures\n", g_fails ? "FAIL" : "PASS", g_checks, g_fails);
 	return g_fails != 0;
 }

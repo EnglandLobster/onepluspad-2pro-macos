@@ -60,6 +60,47 @@ static inline int stage0_id_is_request_target(unsigned id)
 #define STAGE0_SDAM_MIN_OFFSET      0x40u
 #define STAGE0_SDAM_MAX_END         0x80u
 
+/* ---- PMIC SDAM2 2-byte boot-stage marker (+0 current, +1 previous) ---- */
+
+#define STAGE0_SDAM_STAGE_BYTES     2u
+
+enum stage0_boot_stage {
+	STAGE0_BOOT_STAGE_NONE       = 0x00u,
+	STAGE0_BOOT_STAGE_STAGE0     = 0xB1u,
+	STAGE0_BOOT_STAGE_UEFI       = 0xB2u,
+	STAGE0_BOOT_STAGE_DARWINBOOT = 0xB3u,
+	STAGE0_BOOT_STAGE_XNU        = 0xB4u
+};
+
+static inline int stage0_boot_stage_is_ours(stage0_u8 val)
+{
+	return val >= STAGE0_BOOT_STAGE_STAGE0 && val <= STAGE0_BOOT_STAGE_XNU;
+}
+
+static inline int stage0_sdam_stage_valid_offset(stage0_u8 reg)
+{
+	return reg >= 0x45u &&
+	       ((unsigned)reg + STAGE0_SDAM_STAGE_BYTES) <= STAGE0_SDAM_MAX_END;
+}
+
+static inline const char *stage0_boot_stage_name(stage0_u8 val)
+{
+	switch (val) {
+	case STAGE0_BOOT_STAGE_NONE:
+		return "none";
+	case STAGE0_BOOT_STAGE_STAGE0:
+		return "stage0";
+	case STAGE0_BOOT_STAGE_UEFI:
+		return "uefi";
+	case STAGE0_BOOT_STAGE_DARWINBOOT:
+		return "darwinboot";
+	case STAGE0_BOOT_STAGE_XNU:
+		return "xnu";
+	default:
+		return "foreign";
+	}
+}
+
 /* Attempt counter slots in `attempts[4]` and pause/fallback thresholds. */
 #define STAGE0_ATTEMPT_BOOT_BIN 0u
 #define STAGE0_MAX_ATTEMPTS     2u
@@ -438,6 +479,62 @@ static inline int stage0_sdam_guard_clear(const struct stage0_sdam_io *io)
 	return 0;
 }
 
+static inline int stage0_sdam_stage_read(
+	const struct stage0_sdam_io *io,
+	stage0_u8 stage_offset,
+	stage0_u8 *current_out,
+	stage0_u8 *previous_out)
+{
+	if (current_out)
+		*current_out = STAGE0_BOOT_STAGE_NONE;
+	if (previous_out)
+		*previous_out = STAGE0_BOOT_STAGE_NONE;
+	if (!io || !io->read8 || !current_out || !previous_out ||
+	    !stage0_sdam_stage_valid_offset(stage_offset))
+		return -1;
+	if (io->read8(io->ctx, stage_offset, current_out) != 0)
+		return -1;
+	if (io->read8(io->ctx, (stage0_u8)(stage_offset + 1u), previous_out) != 0)
+		return -1;
+	return 0;
+}
+
+static inline int stage0_sdam_stage_write(
+	const struct stage0_sdam_io *io,
+	stage0_u8 stage_offset,
+	stage0_u8 stage)
+{
+	stage0_u8 cur = 0u, prev = 0u, rb = (stage0_u8)~stage;
+	int rotate = 0;
+
+	if (!io || !io->read8 || !io->write8 ||
+	    !stage0_sdam_stage_valid_offset(stage_offset) ||
+	    !stage0_boot_stage_is_ours(stage))
+		return -1;
+	if (io->read8(io->ctx, stage_offset, &cur) != 0 ||
+	    io->read8(io->ctx, (stage0_u8)(stage_offset + 1u), &prev) != 0)
+		return -1;
+	if ((cur != STAGE0_BOOT_STAGE_NONE && !stage0_boot_stage_is_ours(cur)) ||
+	    (prev != STAGE0_BOOT_STAGE_NONE && !stage0_boot_stage_is_ours(prev)))
+		return -1;
+	rotate = (stage == STAGE0_BOOT_STAGE_STAGE0) ||
+	         (cur != STAGE0_BOOT_STAGE_NONE && stage < cur);
+	if (rotate) {
+		rb = (stage0_u8)~cur;
+		if (io->write8(io->ctx, (stage0_u8)(stage_offset + 1u), cur) != 0)
+			return -1;
+		if (io->read8(io->ctx, (stage0_u8)(stage_offset + 1u), &rb) != 0 ||
+		    rb != cur)
+			return -1;
+	}
+	rb = (stage0_u8)~stage;
+	if (io->write8(io->ctx, stage_offset, stage) != 0)
+		return -1;
+	if (io->read8(io->ctx, stage_offset, &rb) != 0 || rb != stage)
+		return -1;
+	return 0;
+}
+
 /* ---- CRC-32 and MMIO primitives for same-boot DRAM handoff (+0x40) ---- */
 
 /* Table-free IEEE 802.3 CRC-32 (polynomial 0xEDB88320): emits no .rodata. */
@@ -721,7 +818,8 @@ struct stage0_meta {
 	stage0_u8  pon_vol_down_bit;   /* 129: active-high vol-down bit in PON INT_RT_STS */
 	stage0_u8  gpio_vol_up_bit;    /* 130: active-low vol-up bit in GPIO INT_RT_STS */
 	stage0_u8  gpio_vol_down_bit;  /* 131: active-low vol-down bit in GPIO INT_RT_STS */
-	stage0_u8  reserved0[12];      /* 132: 0 */
+	stage0_u8  sdam_stage_offset;  /* 132: PMIC SDAM2 2-byte boot-stage marker offset (0 = disabled) */
+	stage0_u8  reserved0[11];      /* 133: 0 */
 	char       charger_args[STAGE0_BOOTARG_CAP];  /* 144: space-separated charger tokens */
 	char       recovery_args[STAGE0_BOOTARG_CAP]; /* 208: space-separated recovery tokens */
 };

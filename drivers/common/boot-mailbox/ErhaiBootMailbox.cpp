@@ -4,6 +4,7 @@
 // Reads board parameters from /chosen/erhai-boot in gIODTPlane:
 //   - sdam-ppid (u64, required, 0x001..0xFFF)
 //   - sdam-offset (u64, required, 0x40..0x78)
+//   - sdam-stage-offset (u64, optional, 0x45..0x7E): 2-byte boot-stage marker (+0 current, +1 previous)
 //   - mailbox-base (u64, optional) / mailbox-size (u64, optional, default 4096):
 //     same-boot Stage 0 DRAM handoff page used once at start() for "have-android".
 //
@@ -176,10 +177,12 @@ bool ErhaiBootMailbox::start(IOService *provider)
 
     uint64_t ppid = 0;
     uint64_t offset = 0;
+    uint64_t stageOffset = 0;
     uint64_t base = 0;
     uint64_t size = STAGE0_MAILBOX_BYTES;
     const bool hasPpid = readDtU64(node, "sdam-ppid", ppid);
     const bool hasOffset = readDtU64(node, "sdam-offset", offset);
+    const bool hasStageOffset = readDtU64(node, "sdam-stage-offset", stageOffset);
     const bool hasBase = readDtU64(node, "mailbox-base", base);
     (void)readDtU64(node, "mailbox-size", size);
     node->release();
@@ -197,6 +200,14 @@ bool ErhaiBootMailbox::start(IOService *provider)
     fSdamOffset = static_cast<uint8_t>(offset);
     setProperty("have-android", (hasBase && readHaveAndroid(base, size)) ? kOSBooleanTrue : kOSBooleanFalse);
     IOLockLock(fLock);
+    if (hasStageOffset && stageOffset <= 0xFFULL &&
+        stage0_sdam_stage_valid_offset(static_cast<stage0_u8>(stageOffset))) {
+        const struct stage0_sdam_io io = sdamIo();
+        if (stage0_sdam_stage_write(&io, static_cast<stage0_u8>(stageOffset), STAGE0_BOOT_STAGE_XNU) == 0) {
+            IOLog("ErhaiBootMailbox: boot-stage 0x%02x -> 0x%02x\n",
+                  static_cast<unsigned>(stageOffset), static_cast<unsigned>(STAGE0_BOOT_STAGE_XNU));
+        }
+    }
     publishPendingLocked();
     IOLockUnlock(fLock);
     registerService();

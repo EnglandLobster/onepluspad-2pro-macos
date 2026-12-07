@@ -298,6 +298,10 @@ VOID ErhaiApplyStage0Handoff(UNIXNU_CONFIG *Config)
     struct stage0_sdam_io Sdam;
     struct stage0_guard   Guard;
     UINT16                SdamApid = 0;
+    BOOLEAN               HaveSdam = !EFI_ERROR(ErhaiSdamInit(&Sdam, &SdamApid));
+    if (HaveSdam) {
+        (VOID)stage0_sdam_stage_write(&Sdam, (stage0_u8)ERHAI_SDAM_STAGE_OFFSET, STAGE0_BOOT_STAGE_UEFI);
+    }
     volatile void        *Mailbox  = ERHAI_MAILBOX_BASE != 0 ? (volatile void *)(UINTN)ERHAI_MAILBOX_BASE : NULL;
     if (Mailbox != NULL && stage0_handoff_consume(Mailbox, &Handoff)) {
         mHandoffSeen = TRUE;
@@ -313,7 +317,7 @@ VOID ErhaiApplyStage0Handoff(UNIXNU_CONFIG *Config)
         if (!mHaveAndroid) {
             DropAndroidEntries(Config);
         }
-    } else if (!EFI_ERROR(ErhaiSdamInit(&Sdam, &SdamApid)) && stage0_sdam_guard_read(&Sdam, &Guard)) {
+    } else if (HaveSdam && stage0_sdam_guard_read(&Sdam, &Guard)) {
         // Temporary RAM boots enter UEFI without Stage 0; still honor active guard counts.
         stage0_record_zero(&Handoff);
         Handoff.attempts[STAGE0_ATTEMPT_BOOT_BIN] = Guard.boot_bin;

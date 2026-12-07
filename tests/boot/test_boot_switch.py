@@ -15,12 +15,14 @@ import config as menu_config  # noqa: E402
 
 BOARD_STAGE0 = tomllib.loads((REPO / "boards/erhai/board.toml").read_text(encoding="utf-8"))["boot"]["stage0"]
 SDAM_OFFSET = int(BOARD_STAGE0["sdam_offset"])
+SDAM_STAGE_OFFSET = int(BOARD_STAGE0["sdam_stage_offset"])
 SDAM_OF_SUFFIX = BOARD_STAGE0["sdam_of_suffix"]
 SDAM_HEADER_OFFSET = int(BOARD_STAGE0["sdam_header_offset"])
 SDAM_HEADER_VALUE = int(BOARD_STAGE0["sdam_header_value"])
 
 MAILBOX_HELPER_C = r"""
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "handoff.h"
 
@@ -72,6 +74,19 @@ int main(int argc, char **argv)
                has_req, req, has_guard, g.launcher, g.boot_bin, g.macos, g.linux_os);
         return 0;
     }
+    if (argc == 4 && strcmp(argv[1], "write-stage") == 0) {
+        unsigned val = (unsigned)strtoul(argv[3], NULL, 0);
+        FILE *fp = fopen(argv[2], "r+b");
+        if (!fp) return 2;
+        stage0_u8 buf[SDAM_FIXTURE_BYTES];
+        if (fread(buf, 1, sizeof(buf), fp) != sizeof(buf)) { fclose(fp); return 2; }
+        struct stage0_sdam_io io = { buf_read8, buf_write8, buf, SDAM_BASE };
+        if (stage0_sdam_stage_write(&io, SDAM_STAGE_BASE, (stage0_u8)val) != 0) { fclose(fp); return 1; }
+        fseek(fp, 0, SEEK_SET);
+        fwrite(buf, 1, sizeof(buf), fp);
+        fclose(fp);
+        return 0;
+    }
     return 2;
 }
 """
@@ -95,6 +110,7 @@ class BootSwitchTests(unittest.TestCase):
             ["cc", "-std=c11", "-O1", "-Wall", "-Wextra", "-Werror",
              "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
              f"-DSDAM_BASE={SDAM_OFFSET:#x}u",
+             f"-DSDAM_STAGE_BASE={SDAM_STAGE_OFFSET:#x}u",
              f"-I{REPO / 'boot/stage0'}", str(helper_src), "-o", str(cls.helper)],
             check=True,
         )
@@ -217,6 +233,16 @@ class BootSwitchTests(unittest.TestCase):
         self.assertEqual(wrong_sdam.read_bytes(), self._make_sdam_blob())
         self.assertEqual(wrong_hdr.read_bytes(), self._make_sdam_blob(periph_type=0x02))
 
+        # Sysfs discovery for read-only 2-byte boot-stage readout.
+        blob = bytearray(good_sdam.read_bytes())
+        blob[SDAM_STAGE_OFFSET] = 0xB3
+        blob[SDAM_STAGE_OFFSET + 1] = 0xB4
+        good_sdam.write_bytes(bytes(blob))
+        out = self.run_switch("boot-stage", extra_env={"BOOT_SWITCH_NVMEM_DIR": str(nvmem_root)}).stdout.strip()
+        self.assertEqual(out, f"boot-stage: previous=xnu (0xb4) current=darwinboot (0xb3) offset=0x{SDAM_STAGE_OFFSET:02x}")
+        self.assertEqual(good_sdam.read_bytes()[SDAM_STAGE_OFFSET], 0xB3)
+        self.assertEqual(good_sdam.read_bytes()[SDAM_STAGE_OFFSET + 1], 0xB4)
+
         # A matching of_node suffix with header != 0x04 must never be selected.
         bad_root = self.work / "nvmem-bad-hdr"
         bad_root.mkdir()
@@ -254,6 +280,88 @@ class BootSwitchTests(unittest.TestCase):
             )
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("failed lsblk EFI System Partition", res.stderr)
+
+    def test_boot_stage_read_rotation_and_foreign_guard(self):
+        mb = self.work / "stage-sdam2.bin"
+        mb.write_bytes(self._make_sdam_blob())
+
+        # --no-clear is removed; CLI must reject it.
+        rejected = self.run_switch("boot-stage", "--no-clear", "--mailbox-file", str(mb), check=False)
+        self.assertNotEqual(rejected.returncode, 0)
+
+        # Empty (0x00, 0x00): reports previous=none current=none and leaves bytes untouched.
+        self.assertEqual(
+            self.run_switch("boot-stage", "--mailbox-file", str(mb)).stdout.strip(),
+            f"boot-stage: previous=none (0x00) current=none (0x00) offset=0x{SDAM_STAGE_OFFSET:02x}",
+        )
+
+        # Consecutive persistent boots: boot 1 stops at 0xB3, boot 2 Stage 0 rotates 0xB3 into +1.
+        for code in (0xB1, 0xB2, 0xB3):
+            subprocess.run([str(self.helper), "write-stage", str(mb), hex(code)], check=True)
+        self.assertEqual(
+            self.run_switch("boot-stage", "--mailbox-file", str(mb)).stdout.strip(),
+            f"boot-stage: previous=none (0x00) current=darwinboot (0xb3) offset=0x{SDAM_STAGE_OFFSET:02x}",
+        )
+        subprocess.run([str(self.helper), "write-stage", str(mb), "0xB1"], check=True)
+        self.assertEqual(
+            self.run_switch("boot-stage", "--mailbox-file", str(mb)).stdout.strip(),
+            f"boot-stage: previous=darwinboot (0xb3) current=stage0 (0xb1) offset=0x{SDAM_STAGE_OFFSET:02x}",
+        )
+
+        # Same-boot duplicate 0xB2 writes do not rotate +1, then reaching 0xB4 keeps +1=0xB3.
+        for code in (0xB2, 0xB2, 0xB3, 0xB4):
+            subprocess.run([str(self.helper), "write-stage", str(mb), hex(code)], check=True)
+        self.assertEqual(
+            self.run_switch("boot-stage", "--mailbox-file", str(mb)).stdout.strip(),
+            f"boot-stage: previous=darwinboot (0xb3) current=xnu (0xb4) offset=0x{SDAM_STAGE_OFFSET:02x}",
+        )
+
+        # Temporary fastboot boot (no Stage 0): +0=0xB4, launcher writes 0xB2 -> +1=0xB4, +0=0xB2.
+        subprocess.run([str(self.helper), "write-stage", str(mb), "0xB2"], check=True)
+        self.assertEqual(
+            self.run_switch("boot-stage", "--mailbox-file", str(mb)).stdout.strip(),
+            f"boot-stage: previous=xnu (0xb4) current=uefi (0xb2) offset=0x{SDAM_STAGE_OFFSET:02x}",
+        )
+        # Re-writing 0xB2 in the same temp boot keeps +1=0xB4 intact.
+        subprocess.run([str(self.helper), "write-stage", str(mb), "0xB2"], check=True)
+        self.assertEqual(
+            self.run_switch("boot-stage", "--mailbox-file", str(mb)).stdout.strip(),
+            f"boot-stage: previous=xnu (0xb4) current=uefi (0xb2) offset=0x{SDAM_STAGE_OFFSET:02x}",
+        )
+
+        # Reading does not alter SDAM bytes or adjacent mailbox bytes.
+        blob = bytearray(self._make_sdam_blob())
+        blob[SDAM_OFFSET] = 0x02
+        blob[SDAM_STAGE_OFFSET] = 0xB2
+        blob[SDAM_STAGE_OFFSET + 1] = 0xB3
+        mb.write_bytes(bytes(blob))
+        self.assertEqual(
+            self.run_switch("boot-stage", "--mailbox-file", str(mb)).stdout.strip(),
+            f"boot-stage: previous=darwinboot (0xb3) current=uefi (0xb2) offset=0x{SDAM_STAGE_OFFSET:02x}",
+        )
+        after = mb.read_bytes()
+        self.assertEqual(after[SDAM_STAGE_OFFSET], 0xB2)
+        self.assertEqual(after[SDAM_STAGE_OFFSET + 1], 0xB3)
+        self.assertEqual(after[SDAM_OFFSET], 0x02)
+
+        # Foreign bytes in +0 or +1 are reported as foreign and writes leave both bytes untouched.
+        for off_idx in (0, 1):
+            blob = bytearray(self._make_sdam_blob())
+            blob[SDAM_STAGE_OFFSET] = 0x5A if off_idx == 0 else 0xB2
+            blob[SDAM_STAGE_OFFSET + 1] = 0xB1 if off_idx == 0 else 0x5A
+            mb.write_bytes(bytes(blob))
+            for stage_val in ("0xB1", "0xB3"):
+                res = subprocess.run([str(self.helper), "write-stage", str(mb), stage_val])
+                self.assertNotEqual(res.returncode, 0)
+            after_foreign = mb.read_bytes()
+            self.assertEqual(after_foreign[SDAM_STAGE_OFFSET], blob[SDAM_STAGE_OFFSET])
+            self.assertEqual(after_foreign[SDAM_STAGE_OFFSET + 1], blob[SDAM_STAGE_OFFSET + 1])
+            expected_prev = "stage0 (0xb1)" if off_idx == 0 else "foreign (0x5a)"
+            expected_cur = "foreign (0x5a)" if off_idx == 0 else "uefi (0xb2)"
+            self.assertEqual(
+                self.run_switch("boot-stage", "--mailbox-file", str(mb)).stdout.strip(),
+                f"boot-stage: previous={expected_prev} current={expected_cur} offset=0x{SDAM_STAGE_OFFSET:02x}",
+            )
 
 
 if __name__ == "__main__":

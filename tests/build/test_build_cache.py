@@ -676,7 +676,8 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
             kc_mod['write_identity_with_tail'](board_file, id_out, None, persistent=True)
         id_cfg = tomllib.loads(id_out.read_text())
         self.assertEqual(id_cfg['adt']['chosen']['erhai-boot']['u64'],
-                         {'mailbox-base': 0x9cb00000, 'mailbox-size': 0x1000, 'sdam-ppid': 0x71, 'sdam-offset': 0x50})
+                         {'mailbox-base': 0x9cb00000, 'mailbox-size': 0x1000,
+                          'sdam-ppid': 0x71, 'sdam-offset': 0x50, 'sdam-stage-offset': 0x70})
 
         board_file.write_text(orig_board.replace('settle_us = 200', 'settle_us = 250'))
         self.assertEqual(build_mod['firmware_version'](True, mem), fw0_esp)
@@ -685,6 +686,13 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertNotEqual(build_mod['firmware_version'](False, mem), fw0_ram)
         self.assertNotEqual(build_mod['firmware_version'](True, mem), fw0_esp)
         self.assertNotEqual(util_mod['version'](), u0)
+        board_file.write_text(orig_board.replace('sdam_stage_offset = 0x70', 'sdam_stage_offset = 0x71'))
+        self.assertNotEqual(build_mod['firmware_version'](False, mem), fw0_ram)
+        self.assertNotEqual(build_mod['firmware_version'](True, mem), fw0_esp)
+        self.assertNotEqual(util_mod['version'](), u0)
+        with patch.dict(os.environ, {'PROJECT_REVISION': '000000000000'}):
+            kc_mod['write_identity_with_tail'](board_file, id_out, None, persistent=False)
+        self.assertEqual(tomllib.loads(id_out.read_text())['adt']['chosen']['erhai-boot']['u64']['sdam-stage-offset'], 0x71)
         board_file.write_text(orig_board.replace('sdam_of_suffix = "pmic@0/nvram@7100"', 'sdam_of_suffix = "pmic@0/nvram@7000"'))
         self.assertNotEqual(util_mod['version'](), u0)
         board_file.write_text(orig_board.replace('sdam_offset = 0x50', 'sdam_offset = 0x68'))
