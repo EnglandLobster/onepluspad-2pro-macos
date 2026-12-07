@@ -126,7 +126,7 @@ See [Contributing: Sources, data and storage](../CONTRIBUTING.en.md#sources-data
 | Video decoding | macOS: VideoToolbox; Linux: `qcom/iris` | Iris VPU 3.5 driver attached to VideoToolbox by default, H.264, HEVC, VP9 and AV1 decoded up to the hardware limits; Chrome 158 or earlier decodes in software; `piano-video-vt=0` returns to software decoding throughout | `drivers/soc/video/` |
 | External displays | Linux: `drm/msm/dp`, `phy-qcom-qmp-combo` | USB-C port state is available; actual DP link training and external scanout remain unimplemented | `drivers/soc/dp/` |
 | Cameras | macOS: AVFoundation; Linux: `qcom/camss`, `sc1300cs`, `sc820cs` | Fixed-focus front/rear PNG capture through `ErhaiCamera.app` / `erhai-camera`; autofocus, recording and system-wide camera interfaces are not provided | `drivers/soc/camera/`, `userland/camera/` |
-| Torch | Linux: `leds-qcom-flash` | Rear four-channel on/off, 400 mA by default and up to 1000 mA; controlled with the `piano-torch` command | `drivers/soc/torch/`, `userland/torch/` |
+| Torch | Linux: `leds-qcom-flash` | Rear four-channel on/off, 400 mA by default and up to 1000 mA; controlled with `erhai-torch` (`piano-torch` kept as a compatibility alias) | `drivers/soc/torch/`, `userland/torch/` |
 
 ## Where the names come from
 

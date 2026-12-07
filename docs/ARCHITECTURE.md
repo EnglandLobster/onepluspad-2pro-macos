@@ -126,7 +126,7 @@ fastboot -s DEVICE_SERIAL boot /path/to/macos-boot.img
 | 视频解码 | macOS: VideoToolbox；Linux: `qcom/iris` | Iris VPU 3.5 驱动默认接入 VideoToolbox，H.264、HEVC、VP9 与 AV1 按硬件上限解码；Chrome 158 及更早版本由软件解码；`piano-video-vt=0` 改回全部软件解码 | `drivers/soc/video/` |
 | 外接显示器 | Linux: `drm/msm/dp`、`phy-qcom-qmp-combo` | 已接入 USB-C 端口状态；尚无实际 DP 链路训练和外屏输出 | `drivers/soc/dp/` |
 | 相机 | macOS: AVFoundation；Linux: `qcom/camss`、`sc1300cs`、`sc820cs` | 专用 `ErhaiCamera.app` / `erhai-camera` 前后摄固定焦点 PNG 抓帧；不含自动对焦、录像或系统通用摄像头接口 | `drivers/soc/camera/`、`userland/camera/` |
-| 手电筒 | Linux: `leds-qcom-flash` | 后置四通道开关，默认 400 mA，最高 1000 mA；`piano-torch` 命令行控制 | `drivers/soc/torch/`、`userland/torch/` |
+| 手电筒 | Linux: `leds-qcom-flash` | 后置四通道开关，默认 400 mA，最高 1000 mA；`erhai-torch` 命令行控制（保留 `piano-torch` 兼容别名） | `drivers/soc/torch/`、`userland/torch/` |
 
 ## 名字的来历
 
