@@ -203,7 +203,9 @@ def graphics():
         with tarfile.open(archive) as files:
             files.extractall(stage, filter='data')
         for name in ('a830-board', 'smoothness', 'irq-platform', 'fault-report', 'diagnostics-sysctl', 'frame-trace',
-                     'hangcheck-timeout', 'display-hold'):
+                     'hangcheck-timeout', 'display-hold',
+                     'hang-containment',
+                     ):
             run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', stage,
                 '-i', PROJECT / 'drivers/soc/gpu' / (name + '.patch'))
         compile_graphics(stage / 'package/PianoA830')

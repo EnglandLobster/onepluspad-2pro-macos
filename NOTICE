@@ -591,6 +591,14 @@ Native peripheral and display integration:
   DPU M2, Night Shift and gop-shot; A830 fence snapshots
   (1d91601, a939f26, 1c86f45); Bluetooth LE mask/NVM fixes (553f6af, 2f3c0e2).
   XNU patches 0075/0076 are APSL-2.0.
+- Leo Zhang, https://github.com/lenzhang/UniXNU-xiaomipad8pro,
+  17f9e602a623213924835a85635ef09111b2be4f (cherry-pick context
+  32c662de68f78d61debaf13f8bd726f0d0c72c02,
+  16fee1b9cbed92529cbdd3cb15e51ea3dcc9b667,
+  a1b5e11337969a309bba1fdb72217a0f14974f4), MIT:
+  drivers/soc/gpu/hang-containment.patch adapts Adreno hang-culprit isolation,
+  context-cancelled CP_NOP fence replay, recovering waiter retry wakeups, and
+  slot reopen orphan reclamation (excluding the 1 ms fallback fence poll).
 - https://github.com/yzddmr6/linux-sm8750,
   658c139dd9f3f51acd019545febb65f7a7956be2 and
   91cf63eb6f80c6dec942f7bdc95cb6b031677387, GPL-2.0-only:
