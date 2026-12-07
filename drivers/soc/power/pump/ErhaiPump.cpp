@@ -885,8 +885,6 @@ void ErhaiPump::run()
             Input in;
             in.want = feed.want;
             in.gauge = {feed.gaugeKnown, feed.soc, feed.temp, feed.mv, feed.ma, feed.gaugeAgeMs};
-            in.fastChgType = feed.fastChgType;
-            in.realType = feed.realType;
             in.irqPendingSinceMs = irqPin.latched() ? uptimeMs() : 0;
             read_random(&random, sizeof random);
             const Output out = session->step(in);
