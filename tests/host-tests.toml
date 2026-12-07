@@ -638,3 +638,14 @@ c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanit
   "$OUT/package/PianoVideo/tests/bringup_host.cpp" "$OUT/QcomMdt.o" -lcrypto -o "$OUT/t"
 "$OUT/t"
 '''
+
+[[test]]
+name = "metal-cache-dir"
+paths = ["userland/metal/patches/metal-device-startup.patch", "tests/metal/test_cache_dir.cpp"]
+run = '''
+git init -q "$OUT/builder"
+git -C "$OUT/builder" apply --include=overlay/metal/MetalCacheDir.h "$PWD/userland/metal/patches/metal-device-startup.patch"
+! grep -q 'access(.*W_OK' "$PWD/userland/metal/patches/metal-device-startup.patch"
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT/builder/overlay/metal" tests/metal/test_cache_dir.cpp -o "$OUT/t"
+"$OUT/t"
+'''

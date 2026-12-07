@@ -220,6 +220,10 @@ Native build inputs
   port frontend patches 0008-0011 of lenzhang/UniXNU-xiaomipad8pro
   5ba8df86d8957842d5f6e7a26b22b492b1e2746e (tooling/metal/turnip-a830/frontend;
   MIT, Copyright (c) 2026, Leo Zhang) to this frontend.
+  userland/metal/patches/metal-device-startup.patch updates
+  NativeAdrenoMetalPlugin.mm (with MetalCacheDir.h) to probe
+  com.apple.metal/<owner>/m2v at m2v/v1 depth, following
+  lenzhang/UniXNU-xiaomipad8pro 8095f0469ac073656d3fe86055a37d5a7a3373e3.
   The Metal bundle metadata follows the pinned macOS-DroidVM
   scripts/build-metal-plugin.sh. Model-wide stock GPU firmware is bundled under firmware/vendor/erhai.
 
