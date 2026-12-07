@@ -5660,6 +5660,345 @@ index 7f27135..c21a8f2 100644
 +  }
 +}
 +int main(int argc, char **argv) { unit(); x265Tests(); if (argc == 3) corpus(argv[1], argv[2]); else assert(argc == 1); }
+diff --git a/package/PianoVideo/tests/hevc_random_access_host.cpp b/package/PianoVideo/tests/hevc_random_access_host.cpp
+new file mode 100644
+index 0000000..4bc1bff
+--- /dev/null
++++ b/package/PianoVideo/tests/hevc_random_access_host.cpp
+@@ -0,0 +1,333 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Copyright (c) 2026 Leo Zhang.
++#include "PianoVideoHevcRandomAccess.h"
++#include "PianoVideoCodec.h"
++#include "PianoVideoVTContract.h"
++#include "VideoStreamState.h"
++#include "HEVCFixture.h"
++#include <cassert>
++#include <cstdio>
++#include <initializer_list>
++
++using namespace pianovideo;
++using hevcra::Decision;
++using hevcra::Phase;
++
++namespace {
++// Model the worker's Demt/ACK path with its real credit and completion
++// primitives. A drop never takes a native input slot or RAW loan.
++struct Session {
++  struct Ticket { uint64_t token, serial, epoch; };
++  hevcra::State access;
++  stream::Ledger frames;
++  uint64_t epoch = 1;
++  unsigned dma = 0, nullImages = 0, images = 0, terminalErrors = 0;
++
++  explicit Session(bool allowOpenGopStart = false) : access(allowOpenGopStart) {}
++
++  Ticket admit(uint64_t token, hevcra::Picture pic, Decision expected, uint32_t flags = 1) {
++    if (frames.stopped || frames.pending == stream::Credits || frames.find(token)) {
++      assert(expected == Decision::Reject);
++      return {};
++    }
++    const auto decision = access.admit(pic);
++    assert(decision == expected);
++    if (decision == Decision::Reject) return {};
++    auto *f = frames.accept(token, flags);
++    assert(f);
++    f->completion.begin(flags, f->serial, 0);
++    if (decision == Decision::DecodeNormal) {
++      const int in = frames.freeInput();
++      assert(in >= 0 && frames.submit(token, unsigned(in)));
++      ++dma;
++      assert(frames.ebd(unsigned(in)));
++    }
++    return {token, f->serial, epoch};
++  }
++
++  stream::Record *find(Ticket ticket) {
++    auto *f = frames.find(ticket.token);
++    return f && f->serial == ticket.serial && ticket.epoch == epoch ? f : nullptr;
++  }
++
++  bool emit(Ticket ticket) {
++    auto *f = find(ticket);
++    if (!f || !f->completion.claimEmit()) return false;
++    const bool image = f->phase == stream::Phase::Submitted;
++    if (image) {
++      assert(frames.picture(ticket.token, 0) && frames.release(0, ticket.token));
++      ++images;
++    } else {
++      assert(f->phase == stream::Phase::Queued && frames.inputsEmpty() && frames.loansEmpty());
++      ++nullImages;
++    }
++    assert(vtcontract::completionInfo(f->flags, image, 0) == ((f->flags & 1) | (image ? 0u : 2u)));
++    f->completion.sent(true);
++    f->phase = stream::Phase::Emitted;
++    return true;
++  }
++
++  bool acknowledge(Ticket ticket) {
++    auto *f = find(ticket);
++    if (!f || !f->completion.ack()) return false;
++    if (f->completion.synchronous) assert(f->completion.claimReply(true, 1) == ticket.serial);
++    return frames.retire(ticket.token);
++  }
++
++  void complete(Ticket ticket) {
++    assert(emit(ticket) && !emit(ticket));
++    assert(acknowledge(ticket) && !acknowledge(ticket));
++    assert(!emit(ticket));
++  }
++
++  void finish() const {
++    assert(!frames.pending && frames.inputsEmpty() && frames.loansEmpty());
++    assert(!frames.stopped && frames.accepted == frames.retired);
++  }
++
++  void cancel() {
++    for (auto &frame : frames.frames) {
++      if (frame.phase == stream::Phase::Free) continue;
++      if (frame.completion.needsErrorEmit()) {
++        assert(frame.completion.claimEmit());
++        frame.completion.sent(true);
++        ++terminalErrors;
++      } else if (frame.completion.synchronous && !frame.completion.emitSent) {
++        assert(frame.completion.claimReply(false, 1) == frame.serial);
++        ++terminalErrors;
++        assert(frames.retire(frame.token));
++        continue;
++      }
++      const Ticket ticket{frame.token, frame.serial, epoch};
++      assert(acknowledge(ticket));
++    }
++    frames.stopped = true;
++    assert(!frames.pending && frames.inputsEmpty() && frames.loansEmpty());
++    assert(frames.accepted == frames.retired);
++  }
++
++  void reopen() {
++    assert(frames.stopped && !frames.pending);
++    frames = stream::Ledger();
++    access.reset();
++    ++epoch;
++  }
++};
++
++void defaultPolicy() {
++  for (uint32_t idr : {19u, 20u}) {
++    Session s;
++    assert(s.access.phase() == Phase::WaitingFirstIrap && !s.access.associatedIrap());
++    for (uint32_t type : {0u, 1u, 6u, 7u, 8u, 9u, 16u, 17u, 18u, 21u})
++      s.admit(1, {type, 0, 0}, Decision::Reject);
++    assert(!s.frames.accepted && !s.access.noRaslOutputFlag());
++    s.complete(s.admit(1, {idr, 0, 0}, Decision::DecodeNormal));
++    s.complete(s.admit(2, {1, 4, 1}, Decision::DecodeNormal));
++    s.finish(); // Joining outstanding VT work preserves decoder history.
++    s.complete(s.admit(3, {21, 10, 2}, Decision::DecodeNormal));
++    s.complete(s.admit(4, {9, 8, 3}, Decision::DecodeNormal));
++    s.complete(s.admit(5, {8, 7, 4}, Decision::DecodeNormal));
++    s.finish();
++    assert(s.dma == 5 && s.images == 5 && !s.nullImages);
++  }
++}
++
++void openGopSeek() {
++  Session s(true);
++  // NAL types and AU indices at the two audited x265 seek points. The full
++  // GOP between trailing AUs is elided. POCs model the decode/display order.
++  const auto first = s.admit(56, {21, 60, 56}, Decision::DecodeNormal);
++  assert(s.access.phase() == Phase::InitialIrapLeading && s.access.noRaslOutputFlag());
++  assert(s.access.associatedIrap()->poc == 60 && s.access.associatedIrap()->decodeOrder == 56);
++  Session::Ticket drops[4];
++  for (unsigned i = 0; i < 4; ++i) {
++    const uint64_t au = 57 + i;
++    drops[i] = s.admit(au, {i ? 8u : 9u, 58 - int(i), au}, Decision::DropNoOutput, i);
++  }
++  s.admit(60, {8, 55, 60}, Decision::Reject); // In-flight duplicate.
++  assert(s.frames.pending == 5 && s.dma == 1 && !s.nullImages);
++  const auto trail = s.admit(61, {1, 64, 61}, Decision::DecodeNormal);
++  assert(s.access.phase() == Phase::SteadyState && !s.access.noRaslOutputFlag());
++  const auto next = s.admit(116, {21, 120, 116}, Decision::DecodeNormal);
++  assert(s.access.associatedIrap()->decodeOrder == 116 && !s.access.noRaslOutputFlag());
++  const auto rasl = s.admit(117, {9, 118, 117}, Decision::DecodeNormal);
++  // Fill the remaining credits (the ledger grew from 8 to 11 with the AV1 lane's
++  // 11-picture firmware minimum) with trailing inter frames, then refuse the next.
++  Session::Ticket extra[stream::Credits];
++  unsigned extras = 0;
++  while (s.frames.pending < stream::Credits) {
++    const uint64_t au = 118 + extras;
++    extra[extras++] = s.admit(au, {8, 116 - int(extras), au}, Decision::DecodeNormal);
++  }
++  s.admit(200, {8, 100, 200}, Decision::Reject); // One past the credits.
++  assert(s.frames.pending == stream::Credits && s.frames.highWater == stream::Credits);
++  s.complete(first);
++  for (auto t : drops) s.complete(t);
++  s.admit(60, {8, 55, 60}, Decision::Reject); // Replay after retirement.
++  s.complete(trail);
++  s.complete(next);
++  s.complete(rasl);
++  for (unsigned i = 0; i < extras; ++i) s.complete(extra[i]);
++  for (uint64_t au = 118 + extras; au < 118 + extras + 3; ++au)
++    s.complete(s.admit(au, {8, 116 - int(au - 118), au}, Decision::DecodeNormal));
++  s.complete(s.admit(121 + extras, {1, 124, 121 + extras}, Decision::DecodeNormal));
++  s.finish();
++  assert(s.frames.retired == 12 + extras && s.nullImages == 4 && s.dma == 8 + extras && s.images == 8 + extras);
++}
++
++void brokenLinkAndReopen() {
++  for (uint32_t bla : {16u, 17u, 18u}) {
++    Session s(true);
++    const auto start = s.admit(1, {bla, 10, 1}, Decision::DecodeNormal);
++    assert(s.access.noRaslOutputFlag());
++    if (bla == 16) s.complete(s.admit(2, {9, 6, 2}, Decision::DropNoOutput));
++    else s.admit(2, {9, 6, 2}, Decision::Reject);
++    if (bla != 18) {
++      // Decode after BLA, present the RADL pictures before it.
++      s.complete(s.admit(3, {7, 8, 3}, Decision::DecodeNormal));
++      s.complete(s.admit(4, {6, 7, 4}, Decision::DecodeNormal));
++    } else {
++      s.admit(3, {7, 8, 3}, Decision::Reject);
++      s.admit(4, {6, 7, 4}, Decision::Reject);
++    }
++    s.complete(start);
++    s.finish();
++    assert(s.access.phase() == Phase::InitialIrapLeading);
++    const auto idr = s.admit(1, {19, 0, 5}, Decision::DecodeNormal); // Recycled wire token.
++    assert(s.access.phase() == Phase::SteadyState && s.access.associatedIrap()->nalType == 19);
++    assert(!s.emit(start) && !s.acknowledge(start));
++    s.admit(6, {8, -2, 6}, Decision::Reject);
++    s.complete(s.admit(7, {6, -1, 7}, Decision::DecodeNormal));
++    s.complete(idr);
++    s.complete(s.admit(8, {20, 0, 8}, Decision::DecodeNormal));
++    s.admit(9, {7, -1, 9}, Decision::Reject);
++    s.finish();
++
++    s.cancel();
++    s.reopen();
++    assert(s.access.phase() == Phase::WaitingFirstIrap && !s.access.noRaslOutputFlag());
++    assert(!s.access.associatedIrap());
++    s.admit(9, {1, 10, 9}, Decision::Reject);
++    auto cra = s.admit(1, {21, 30, 1}, Decision::DecodeNormal);
++    assert(!s.emit(start) && !s.acknowledge(start));
++    assert(s.access.noRaslOutputFlag());
++    s.complete(cra);
++    s.complete(s.admit(2, {8, 28, 2}, Decision::DropNoOutput));
++    s.finish();
++  }
++}
++
++void cancellation() {
++  Session s(true);
++  s.complete(s.admit(1, {21, 10, 1}, Decision::DecodeNormal));
++  s.complete(s.admit(2, {9, 8, 2}, Decision::DropNoOutput));
++  const auto emitted = s.admit(3, {8, 7, 3}, Decision::DropNoOutput);
++  assert(s.emit(emitted)); // Cancel while this null-image Demt awaits ACK.
++  const auto queued = s.admit(4, {8, 6, 4}, Decision::DropNoOutput);
++  s.admit(5, {8, 5, 5}, Decision::DropNoOutput, 0);
++  s.cancel();
++  assert(!s.emit(emitted) && !s.acknowledge(emitted) && !s.emit(queued));
++  assert(s.frames.retired == 5 && s.dma == 1 && s.images == 1 && s.nullImages == 2 && s.terminalErrors == 2);
++}
++
++void malformedAndLatePictures() {
++  constexpr Decision Reject = Decision::Reject;
++  constexpr Decision DecodeNormal = Decision::DecodeNormal;
++  constexpr Decision DropNoOutput = Decision::DropNoOutput;
++  hevcra::State access(true);
++  for (uint32_t type = 0; type < 16; ++type)
++    assert(access.admit({type, 0, 0}) == Reject);
++  assert(access.admit({21, 120, 0}) == DecodeNormal);
++  for (uint32_t type : {10u, 15u, 22u, 23u, 31u, 32u, 63u, 64u, UINT32_MAX})
++    assert(access.admit({type, 118, 1}) == Reject);
++  assert(access.admit({8, 121, 1}) == Reject);
++  assert(access.admit({8, 120, 1}) == Reject);
++  assert(access.admit({9, 118, 1}) == DropNoOutput);
++  assert(access.admit({1, 124, 1}) == Reject);
++  assert(access.admit({3, 124, 2}) == DecodeNormal); // TSA_R, first trailing.
++  assert(access.admit({8, 117, 3}) == Reject);
++  assert(access.admit({16, 130, 3}) == DecodeNormal && access.noRaslOutputFlag());
++  assert(access.admit({9, 129, 4}) == DropNoOutput); // BLA starts a new CVS.
++
++  access.reset();
++  assert(access.admit({21, 250, 1}) == DecodeNormal && access.noRaslOutputFlag());
++  assert(access.admit({7, 249, 2}) == DecodeNormal && access.noRaslOutputFlag());
++  assert(access.admit({21, 258, 3}) == DecodeNormal && !access.noRaslOutputFlag());
++  assert(access.admit({8, 257, 4}) == DecodeNormal); // Full POC through LSB wrap.
++}
++
++hevcfixture::Bytes sliceAu(const hevcfixture::Fixture &f, unsigned type, unsigned kind, uint32_t pocLsb, unsigned temporal = 0) {
++  hevcfixture::Writer w;
++  w.put(1, 1);
++  if (type >= 16) w.put(0, 1);
++  w.ue(0);
++  w.ue(kind);
++  if (type != 19 && type != 20) { w.put(pocLsb, 8); w.put(1, 1); }
++  if (kind != 2) { w.put(0, 1); if (kind == 0) w.put(0, 1); w.ue(0); }
++  w.se(0);
++  if (f.wpp) w.ue(0);
++  w.end();
++  w.put(0x80, 8);
++  hevcfixture::Bytes au;
++  hevcfixture::append(au, w.nal(type, temporal));
++  return au;
++}
++
++void bitstreamPocAndWrapIntegration() {
++  hevcfixture::Fixture f;
++  codec::Config cfg;
++  assert(codec::parseHevc(f.hvcc.data(), f.hvcc.size(), cfg));
++
++  hevcra::State access(true);
++  hevc::PocTracker tracker;
++  uint64_t decodeOrder = 0;
++  auto feed = [&](unsigned type, unsigned kind, uint32_t pocLsb, unsigned temporal, Decision expected, int32_t expectedPoc) {
++    const auto au = sliceAu(f, type, kind, pocLsb, temporal);
++    codec::Picture pic;
++    assert(codec::accessUnit(au.data(), uint32_t(au.size()), cfg, &pic));
++    assert(pic.hasPoc && pic.nalType == type);
++    const bool irap = type >= 16 && type <= 21;
++    const bool firstIrap = access.phase() == Phase::WaitingFirstIrap;
++    const bool resetMsb = irap && (firstIrap || type != 21);
++    auto nextAccess = access;
++    auto nextTracker = tracker;
++    const int32_t poc = nextTracker.compute(pic.pocLsb, cfg.s.pocBits, resetMsb);
++    const Decision decision = nextAccess.admit({type, poc, decodeOrder + 1});
++    assert(decision == expected);
++    if (decision != Decision::Reject) {
++      assert(poc == expectedPoc);
++      assert(access.admit({type, poc, decodeOrder + 1}) == decision);
++      nextTracker.commit(type, pic.temporalId, pic.pocLsb, poc);
++      tracker = nextTracker;
++      ++decodeOrder;
++    }
++  };
++
++  // Non-IRAP before first IRAP is rejected without mutating tracker or access state.
++  feed(1, 1, 10, 0, Decision::Reject, 0);
++  // Open-GOP start at CRA with pocLsb=2; wrapped RASL (pocLsb=254 -> poc=-2) must drop without HFI submit.
++  feed(21, 2, 2, 0, Decision::DecodeNormal, 2);
++  feed(9, 0, 254, 0, Decision::DropNoOutput, -2);
++  feed(8, 0, 255, 1, Decision::DropNoOutput, -1);
++  // RADL after initial CRA decodes normally; Tid0Pic stays anchored at CRA (poc=2).
++  feed(7, 0, 1, 0, Decision::DecodeNormal, 1);
++  // Forward wrap past 256 in steady state: SLNR (type 0/2) and RASL (type 9) must not clobber Tid0Pic.
++  feed(1, 1, 100, 0, Decision::DecodeNormal, 100);
++  feed(1, 1, 200, 0, Decision::DecodeNormal, 200);
++  feed(1, 1, 250, 0, Decision::DecodeNormal, 250);
++  feed(0, 0, 252, 0, Decision::DecodeNormal, 252);
++  feed(21, 2, 4, 0, Decision::DecodeNormal, 260);
++  feed(9, 0, 255, 0, Decision::DecodeNormal, 255);
++  feed(1, 1, 6, 0, Decision::DecodeNormal, 262);
++}
++}
++
++int main() {
++  defaultPolicy();
++  openGopSeek();
++  brokenLinkAndReopen();
++  cancellation();
++  malformedAndLatePictures();
++  bitstreamPocAndWrapIntegration();
++  std::puts("PianoVideo HEVC random access: IDR default, CRA/BLA, RASL/RADL, exactly-once VT credits pass");
++}
 diff --git a/package/PianoVideo/tests/session_host.cpp b/package/PianoVideo/tests/session_host.cpp
 index 6a30f13..4b4f3b3 100644
 --- a/package/PianoVideo/tests/session_host.cpp
@@ -7454,10 +7793,10 @@ index 0000000..ab707c9
 +
 +} }
 diff --git a/package/PianoVideo/vt/PianoVideoCodec.h b/package/PianoVideo/vt/PianoVideoCodec.h
-index 77083f9..2b5ab76 100644
+index 77083f9..b6bbb70 100644
 --- a/package/PianoVideo/vt/PianoVideoCodec.h
 +++ b/package/PianoVideo/vt/PianoVideoCodec.h
-@@ -1,66 +1,277 @@
+@@ -1,66 +1,279 @@
  // SPDX-License-Identifier: BSD-2-Clause-Patent
  // Copyright (c) 2026 Leo Zhang.
 -// Shared, codec-aware native admission. The proven AVC parser stays unchanged.
@@ -7674,19 +8013,21 @@ index 77083f9..2b5ab76 100644
 +  }
 +}
 +
-+struct Picture { bool idr = false, reference = false, showFrame = true; uint32_t nalType = 0, temporalId = 0; };
++struct Picture { bool idr = false, reference = false, showFrame = true, hasPoc = false; uint32_t nalType = 0, temporalId = 0, pocLsb = 0; };
 +
  inline bool accessUnit(const uint8_t *p, uint32_t n, const Config &c, Picture *picture = nullptr) {
    Picture out;
 -  if (c.isHevc()) {
 -    hevc::Picture v; if (!hevc::accessUnit(p, n, c.hevc, &v)) return false;
+-    out.idr = v.idr; out.reference = v.reference; out.nalType = v.nalType; out.temporalId = v.temporalId;
+-  } else {
+-    avc::Picture v; if (!avc::accessUnit(p, n, c.avc, &v)) return false;
 +  switch (c.kind) {
 +  case CodecId::Hevc: {
 +    hevc::Picture v;
 +    if (!hevc::accessUnit(p, n, c.hevc, &v)) return false;
-     out.idr = v.idr; out.reference = v.reference; out.nalType = v.nalType; out.temporalId = v.temporalId;
--  } else {
--    avc::Picture v; if (!avc::accessUnit(p, n, c.avc, &v)) return false;
++    out.idr = v.idr; out.reference = v.reference; out.hasPoc = v.hasPoc;
++    out.nalType = v.nalType; out.temporalId = v.temporalId; out.pocLsb = v.pocLsb;
 +    break;
 +  }
 +  case CodecId::Avc: {
@@ -7719,13 +8060,15 @@ index 77083f9..2b5ab76 100644
    Picture out;
 -  if (c.isHevc()) {
 -    hevc::Picture v; if (!hevc::normalized(p, n, c.hevc, &v)) return false;
+-    out.idr = v.idr; out.reference = v.reference; out.nalType = v.nalType; out.temporalId = v.temporalId;
+-  } else {
+-    avc::Picture v; if (!avc::normalized(p, n, c.avc, &v)) return false;
 +  switch (c.kind) {
 +  case CodecId::Hevc: {
 +    hevc::Picture v;
 +    if (!hevc::normalized(p, n, c.hevc, &v)) return false;
-     out.idr = v.idr; out.reference = v.reference; out.nalType = v.nalType; out.temporalId = v.temporalId;
--  } else {
--    avc::Picture v; if (!avc::normalized(p, n, c.avc, &v)) return false;
++    out.idr = v.idr; out.reference = v.reference; out.hasPoc = v.hasPoc;
++    out.nalType = v.nalType; out.temporalId = v.temporalId; out.pocLsb = v.pocLsb;
 +    break;
 +  }
 +  case CodecId::Avc: {
@@ -7771,16 +8114,18 @@ index 77083f9..2b5ab76 100644
 +
  } }
 diff --git a/package/PianoVideo/vt/PianoVideoHEVC.h b/package/PianoVideo/vt/PianoVideoHEVC.h
-index fbd37d9..c3b00e7 100644
+index fbd37d9..2fe8ec3 100644
 --- a/package/PianoVideo/vt/PianoVideoHEVC.h
 +++ b/package/PianoVideo/vt/PianoVideoHEVC.h
 @@ -1,13 +1,14 @@
  // SPDX-License-Identifier: BSD-2-Clause-Patent
  // Copyright (c) 2026 Leo Zhang.
 -// Independently implemented, bounded HEVC Main/Main10 hvc1 admission.
+-// Parameter sets are immutable for a session. The caller must start at IDR;
+-// CRA/BLA are admitted only within an already established reference history.
 +// Independently implemented, bounded HEVC Main/Main10 hvc1 admission up to SM8750 iris limits.
- // Parameter sets are immutable for a session. The caller must start at IDR;
- // CRA/BLA are admitted only within an already established reference history.
++// Parameter sets are immutable for a session. Initial IRAP (IDR/CRA/BLA) and
++// leading picture classification follow H.265 POC derivation and hevcra::State.
  #pragma once
  #include <stdint.h>
  #include <string.h>
@@ -7881,7 +8226,7 @@ index fbd37d9..c3b00e7 100644
    }
    if (at != n || !sets[0] || !sets[1] || !sets[2] || !vps(sets[0], lengths[0], c.v) ||
        !sps(sets[1], lengths[1], c.v, c.s) || !pps(sets[2], lengths[2], c.s, c.p)) return false;
-@@ -356,111 +365,22 @@ inline bool config(const uint8_t *p, uint32_t n, Config &c) {
+@@ -356,111 +365,78 @@ inline bool config(const uint8_t *p, uint32_t n, Config &c) {
    c.vpsBytes = lengths[0]; c.spsBytes = lengths[1]; c.ppsBytes = lengths[2]; return true;
  }
  struct Picture {
@@ -7889,8 +8234,8 @@ index fbd37d9..c3b00e7 100644
 -  uint32_t nalType = 0, temporalId = 0, pps = 0, address = 0, type = 0, poc = 0;
 -  bool same(const Picture &p) const { return nalType == p.nalType && temporalId == p.temporalId && pps == p.pps &&
 -    (dependent || p.dependent || (type == p.type && poc == p.poc && output == p.output)); }
-+  bool idr = false, reference = false;
-+  uint32_t nalType = 0, temporalId = 0;
++  bool idr = false, reference = false, hasPoc = false;
++  uint32_t nalType = 0, temporalId = 0, pocLsb = 0;
  };
 -inline bool weights(Bits &b, uint32_t l0, uint32_t l1, bool bi) {
 -  const uint32_t luma = b.ue(7); const int32_t chroma = int32_t(luma) + b.se(-7, 7);
@@ -7903,9 +8248,33 @@ index fbd37d9..c3b00e7 100644
 -      if (y[i]) { b.se(-128, 127); b.se(-128, 127); }
 -      if (c[i]) for (unsigned j = 0; j < 2; ++j) { b.se(-128, 127); b.se(-512, 511); }
 -    }
--  }
--  return b.good;
--}
++// Check for an unescaped 4-byte Annex-B start code inside a length-prefixed NALU.
++inline bool hasStartCode4(const uint8_t *p, uint32_t n) {
++  for (uint32_t i = 0; i + 4 <= n; ++i)
++    if (!p[i] && !p[i + 1] && !p[i + 2] && p[i + 3] == 1) return true;
++  return false;
++}
++// Parse H.265 7.3.6.1 slice_segment_header() through slice_pic_order_cnt_lsb
++// for the first VCL NALU of a picture.
++inline bool parseFirstSlicePoc(const uint8_t *nal, uint32_t length, uint32_t nalType, const Config &c,
++                               bool &hasPoc, uint32_t &pocLsb) {
++  hasPoc = false; pocLsb = 0;
++  if (!nal || length < 3) return false;
++  Bits b{nal + 2, length - 2};
++  if (b.read(1) != 1) return false; // first_slice_segment_in_pic_flag
++  if (nalType >= 16 && nalType <= 23) (void)b.read(1); // no_output_of_prior_pics_flag
++  if (b.ue(63) != c.p.id || !b.good) return false; // slice_pic_parameter_set_id
++  for (uint32_t i = 0; i < c.p.extraBits; ++i) (void)b.read(1);
++  const uint32_t sliceType = b.ue(2);
++  if (!b.good || sliceType > 2) return false;
++  if (c.p.outputFlag) (void)b.read(1);
++  if (nalType != 19 && nalType != 20) {
++    if (c.s.pocBits < 4 || c.s.pocBits > 16) return false;
++    pocLsb = b.read(c.s.pocBits);
+   }
++  hasPoc = b.good;
+   return b.good;
+ }
 -inline bool slice(const uint8_t *p, uint32_t n, const Config &c, Picture &v) {
 -  Nal h; if (!c.valid() || !header(p, n, h) || !((h.type <= 9) || (h.type >= 16 && h.type <= 21)) || h.temporalId >= c.s.subLayers) return false;
 -  Bits b{p + 2, n - 2}; v = Picture{}; v.nalType = h.type; v.temporalId = h.temporalId;
@@ -7954,22 +8323,52 @@ index fbd37d9..c3b00e7 100644
 -      if (temporalMvp) { const bool fromL0 = v.type != 0 || b.read(1); const uint32_t count = fromL0 ? l0 : l1; if (count > 1) b.ue(count - 1); }
 -      if (((v.type == 1 && c.p.weighted) || (v.type == 0 && c.p.weightedBi)) && !weights(b, l0, l1, v.type == 0)) return false;
 -      b.ue(4);
--    }
++// Derive full PicOrderCntVal (H.265 8.3.1) from slice_pic_order_cnt_lsb without
++// mutating Tid0 reference state until the picture's admission is committed.
++struct PocTracker {
++  bool initialized = false;
++  int64_t prevMsb = 0;
++  uint32_t prevLsb = 0;
++
++  void reset() { initialized = false; prevMsb = 0; prevLsb = 0; }
++
++  int32_t compute(uint32_t pocLsb, uint32_t pocBits, bool resetMsb, bool *okOut = nullptr) const {
++    if (okOut) *okOut = true;
++    if (resetMsb || !initialized) return int32_t(pocLsb);
++    const int64_t maxLsb = int64_t(1u) << pocBits;
++    const uint32_t half = 1u << (pocBits - 1);
++    int64_t msb = prevMsb;
++    if (pocLsb < prevLsb && (prevLsb - pocLsb) >= half) msb += maxLsb;
++    else if (pocLsb > prevLsb && (pocLsb - prevLsb) > half) msb -= maxLsb;
++    const int64_t full = msb + int64_t(pocLsb);
++    if (full < INT32_MIN || full > INT32_MAX) {
++      if (okOut) *okOut = false;
++      return 0;
+     }
 -    const int32_t qp = 26 + c.p.qp + b.se(-128, 127);
 -    if (qp < -6 * int32_t(c.s.depth - 8) || qp > 51) return false;
 -    if (c.p.chromaQp) { const int32_t cb = b.se(-12, 12) + c.p.cbQp, cr = b.se(-12, 12) + c.p.crQp; if (cb < -12 || cb > 12 || cr < -12 || cr > 12) return false; }
 -    bool disabled = c.p.deblockDisabled;
 -    if (c.p.deblockOverride && b.read(1)) { disabled = b.read(1); if (!disabled) { b.se(-6, 6); b.se(-6, 6); } }
 -    if (c.p.loopAcross && (saoY || saoC || !disabled)) b.read(1);
--  }
++    return int32_t(full);
+   }
 -  uint64_t entryExtent = 0;
 -  if (c.p.tiles || c.p.wpp) {
 -    const uint32_t entries = b.ue(c.s.ctbs() - 1); if (!b.good || entries > 8192) return false;
 -    if (entries) {
 -      const uint32_t bits = b.ue(31) + 1;
 -      for (uint32_t i = 0; i < entries; ++i) { entryExtent += uint64_t(b.read(bits)) + 1; if (entryExtent > n) return false; }
--    }
--  }
++
++  void commit(uint32_t nalType, uint32_t temporalId, uint32_t pocLsb, int32_t poc) {
++    const bool leading = nalType >= 6 && nalType <= 9;
++    const bool slnr = nalType < 16 && (nalType & 1) == 0;
++    if (temporalId == 0 && !leading && !slnr) {
++      prevMsb = int64_t(poc) - int64_t(pocLsb);
++      prevLsb = pocLsb;
++      initialized = true;
+     }
+   }
 -  if (c.p.headerExtension) { const uint32_t bytes = b.ue(256); if (!b.good) return false; for (uint32_t i = 0; i < bytes; ++i) b.read(8); }
 -  // Slice data stays opaque to the host, but a truncated header or empty CABAC
 -  // payload is never admitted. The firmware validates coding-tree syntax.
@@ -7985,12 +8384,9 @@ index fbd37d9..c3b00e7 100644
 -    if (!b.good || size > b.n - b.byte) return false;
 -    for (uint32_t i = 0; i < size; ++i) b.read(8);
 -  }
-+// Check for an unescaped 4-byte Annex-B start code inside a length-prefixed NALU.
-+inline bool hasStartCode4(const uint8_t *p, uint32_t n) {
-+  for (uint32_t i = 0; i + 4 <= n; ++i)
-+    if (!p[i] && !p[i + 1] && !p[i + 2] && p[i + 3] == 1) return true;
-   return false;
- }
+-  return false;
+-}
++};
 +// Validate HVCC/Annex-B framing and NALU headers; pass in-band parameter sets
 +// and non-VCL NALUs straight through to the stateful VPU firmware.
  inline bool walk(const uint8_t *p, uint32_t n, const Config &c, bool annexB, Picture *picture) {
@@ -8004,7 +8400,7 @@ index fbd37d9..c3b00e7 100644
      uint32_t length;
      if (annexB) {
        if (p[at] || p[at + 1] || p[at + 2] || p[at + 3] != 1) return false;
-@@ -469,26 +389,14 @@ inline bool walk(const uint8_t *p, uint32_t n, const Config &c, bool annexB, Pic
+@@ -469,26 +445,16 @@ inline bool walk(const uint8_t *p, uint32_t n, const Config &c, bool annexB, Pic
        if (end + 4 > n) end = n; length = end - begin;
      } else length = uint32_t(p[at]) << 24 | uint32_t(p[at + 1]) << 16 | uint32_t(p[at + 2]) << 8 | p[at + 3];
      at += 4; Nal h;
@@ -8031,13 +8427,98 @@ index fbd37d9..c3b00e7 100644
 -    } else return false;
 +      if (!((h.type <= 9) || (h.type >= 16 && h.type <= 21))) return false;
 +      if (!have) {
-+        first = Picture{h.type == 19 || h.type == 20, h.type >= 16 || (h.type & 1), h.type, h.temporalId};
++        bool hasPoc = false; uint32_t pocLsb = 0;
++        if (!parseFirstSlicePoc(p + at, length, h.type, c, hasPoc, pocLsb)) return false;
++        first = Picture{h.type == 19 || h.type == 20, h.type >= 16 || (h.type & 1), hasPoc, h.type, h.temporalId, pocLsb};
 +        have = true;
 +      }
 +    }
      at += length;
    }
    if (have && picture) *picture = first;
+diff --git a/package/PianoVideo/vt/PianoVideoHevcRandomAccess.h b/package/PianoVideo/vt/PianoVideoHevcRandomAccess.h
+new file mode 100644
+index 0000000..b526372
+--- /dev/null
++++ b/package/PianoVideo/vt/PianoVideoHevcRandomAccess.h
+@@ -0,0 +1,77 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Copyright (c) 2026 Leo Zhang.
++#pragma once
++#include <stdint.h>
++
++namespace pianovideo { namespace hevcra {
++enum class Phase { WaitingFirstIrap, InitialIrapLeading, SteadyState };
++enum class Decision { Reject, DecodeNormal, DropNoOutput };
++
++struct Picture {
++  uint32_t nalType;
++  int32_t poc; // Fully derived PicOrderCntVal, including any LSB wrap.
++  uint64_t decodeOrder;
++};
++
++// Single-writer, base-layer picture classification for a bounded VT session.
++// Feed parsed AUs once, in decode order, when their admission is committed.
++// DropNoOutput owns the ordinary VT completion: emit a successful null image
++// (including FrameDropped), wait for its acknowledgement and retire the credit.
++// It must bypass both HFI input and the output-surface request.
++class State {
++  const bool allowOpenGopStart_;
++  Phase phase_ = Phase::WaitingFirstIrap;
++  Picture irap_{};
++  uint64_t lastDecodeOrder_ = 0;
++  bool leadingOpen_ = false;
++  bool noRaslOutputFlag_ = false;
++
++public:
++  explicit State(bool allowOpenGopStart = false) : allowOpenGopStart_(allowOpenGopStart) {}
++  Phase phase() const { return phase_; }
++  bool noRaslOutputFlag() const { return noRaslOutputFlag_; }
++  const Picture *associatedIrap() const { return phase_ == Phase::WaitingFirstIrap ? nullptr : &irap_; }
++
++  // Finish only joins the accepted work. Reset/reopen after discarding decoder
++  // history starts a new sequence, once the old session's credits are settled.
++  void reset() {
++    phase_ = Phase::WaitingFirstIrap;
++    irap_ = {};
++    lastDecodeOrder_ = 0;
++    leadingOpen_ = noRaslOutputFlag_ = false;
++  }
++
++  Decision admit(Picture pic) {
++    const bool first = phase_ == Phase::WaitingFirstIrap;
++    const auto type = pic.nalType;
++    const bool irap = type >= 16 && type <= 21;
++    const bool idr = type == 19 || type == 20;
++    const bool leading = type >= 6 && type <= 9;
++    const bool rasl = type == 8 || type == 9;
++    if ((!irap && type > 9) || (first && !(idr || (allowOpenGopStart_ && irap))) ||
++        (!first && pic.decodeOrder <= lastDecodeOrder_))
++      return Decision::Reject;
++
++    if (irap) {
++      irap_ = pic;
++      phase_ = first ? Phase::InitialIrapLeading : Phase::SteadyState;
++      leadingOpen_ = true;
++      // H.265 §8.1.3. A new IRAP replaces the previous flag. Continuous CRA
++      // has reference history; IDR and BLA start a new coded video sequence.
++      noRaslOutputFlag_ = first || type != 21;
++    } else if (leading) {
++      // BLA_W_LP and CRA allow RASL. BLA_W_RADL and IDR_W_RADL allow only
++      // RADL. BLA_N_LP and IDR_N_LP have no associated leading pictures.
++      const auto irapType = irap_.nalType;
++      if (!leadingOpen_ || pic.poc >= irap_.poc || irapType == 18 || irapType == 20 ||
++          (rasl && irapType != 16 && irapType != 21))
++        return Decision::Reject;
++    } else {
++      leadingOpen_ = noRaslOutputFlag_ = false;
++      phase_ = Phase::SteadyState;
++    }
++    lastDecodeOrder_ = pic.decodeOrder;
++    return rasl && noRaslOutputFlag_ ? Decision::DropNoOutput : Decision::DecodeNormal;
++  }
++};
++} }
 diff --git a/package/PianoVideo/vt/PianoVideoNative.h b/package/PianoVideo/vt/PianoVideoNative.h
 index 28684b9..5e9d08d 100644
 --- a/package/PianoVideo/vt/PianoVideoNative.h
@@ -8690,7 +9171,7 @@ index 99a185f..d54c191 100644
  // IOSurfaceClientGetBytesPerRowOfPlane 0x1876b7978 uses ldrb, as does
  // GetBaseAddressOfPlane 0x1876b7c2c. Neighbouring bytes are not this flag.
 diff --git a/package/PianoVideo/vt/PianoVideoVTHost.cpp b/package/PianoVideo/vt/PianoVideoVTHost.cpp
-index 1412db8..90679f5 100644
+index 1412db8..b1af6ae 100644
 --- a/package/PianoVideo/vt/PianoVideoVTHost.cpp
 +++ b/package/PianoVideo/vt/PianoVideoVTHost.cpp
 @@ -1,7 +1,7 @@
@@ -8702,13 +9183,14 @@ index 1412db8..90679f5 100644
  // validates and enqueues. The worker pumps HFI during asynchronous guest waits;
  // output lookups/maps are scoped to a copy. Synchronous completion stays on the worker.
  #include <IOKit/IOLib.h>
-@@ -12,11 +12,13 @@
+@@ -12,11 +12,14 @@
  #include <IOKit/IOMemoryDescriptor.h>
  #include <kern/thread.h>
  #include <kern/clock.h>
 -#include <libkern/crypto/sha2.h>
  #include "PianoVideoVTWire.h"
  #include "PianoVideoVTContract.h"
++#include "PianoVideoHevcRandomAccess.h"
  #include "PianoVideoVTSurface.h"
 +#include "../VideoOps.h"
 +#include "../VideoSmmu.h"
@@ -8717,7 +9199,7 @@ index 1412db8..90679f5 100644
  using namespace vtwire;
  using pianovideo::native::Frame;
  namespace contract = pianovideo::vtcontract;
-@@ -24,8 +26,9 @@ extern "C" {
+@@ -24,8 +27,9 @@ extern "C" {
  volatile uint32_t droidvm_vthost_sessions, droidvm_vthost_frames_in, droidvm_vthost_frames_out, droidvm_vthost_errors;
  volatile uint32_t droidvm_vthost_error_stage, droidvm_vthost_replies, droidvm_vthost_unknown, droidvm_vthost_last_unknown;
  volatile int32_t droidvm_vthost_error_value;
@@ -8729,20 +9211,24 @@ index 1412db8..90679f5 100644
  }
  namespace {
  constexpr int kBadData = -12909, kUnsupported = -12910, kBadState = -12903, kDecodeError = -12911, kNoMemory = -12904;
-@@ -35,10 +38,10 @@ struct Session {
+@@ -35,10 +39,14 @@ struct Session {
    uint8_t uuid[16] = {};
    uint32_t native = 0, selectedCodec = 0;
    IOLock *lock = nullptr;
 -  bool started=false, stopping=false, invalidating=false, workerRunning=false, busy=false;
 +  bool started=false, stopping=false, invalidating=false, workerRunning=false;
    pianovideo::codec::Config config;
++  pianovideo::hevcra::State hevcAccess{true};
++  pianovideo::hevc::PocTracker hevcPoc;
++  uint64_t hevcDecodeOrder = 0;
++  bool nativeInputSubmitted = false;
    pianovideo::stream::Ledger frames;
 -  struct Input { uint8_t *bytes=nullptr; uint32_t size=0; uint64_t reply=0, deadline=0; } inputs[pianovideo::stream::Credits];
-+  struct Input { uint8_t *bytes=nullptr; uint32_t size=0, allocBytes=0; uint64_t reply=0, deadline=0; } inputs[pianovideo::stream::Credits];
++  struct Input { uint8_t *bytes=nullptr; uint32_t size=0, allocBytes=0; uint64_t reply=0, deadline=0; bool dropNoOutput=false; } inputs[pianovideo::stream::Credits];
    contract::RejectedFrames rejected;
    bool finishWanted=false;
    uint64_t finishRequest=0;
-@@ -50,13 +53,30 @@ struct Session {
+@@ -50,13 +58,30 @@ struct Session {
    int replyError=0;
    uint8_t replyUuid[16]={};
    IOUserClient *surfaces=nullptr;
@@ -8775,7 +9261,7 @@ index 1412db8..90679f5 100644
    uint64_t currentToken=0;
    bool current=false, currentAccepted=false, currentEmitted=false, currentImage=false;
    int currentError=0;
-@@ -74,7 +94,7 @@ void failure(Session *s, uint32_t stage, int error) {
+@@ -74,7 +99,7 @@ void failure(Session *s, uint32_t stage, int error) {
    droidvm_vthost_errors = droidvm_vthost_errors + 1;
    droidvm_vthost_error_stage = stage;
    droidvm_vthost_error_value = error;
@@ -8784,7 +9270,7 @@ index 1412db8..90679f5 100644
    IOLog("PianoVideoVT V5a: first-error stage %u status %d session %u\n", stage, error, s ? s->native : 0);
  }
  bool send(Client *c, const Writer &w, const uint8_t *b) {
-@@ -85,13 +105,10 @@ bool send(Client *c, const Writer &w, const uint8_t *b) {
+@@ -85,13 +110,10 @@ bool send(Client *c, const Writer &w, const uint8_t *b) {
  }
  bool status(Client *c, const Header &h, int error) {
    uint8_t b[128]; Writer w(b,sizeof b);w.header(h.type,FlagReply,h.uuid,h.request);w.s32(cc(",err"),error);
@@ -8800,7 +9286,7 @@ index 1412db8..90679f5 100644
  IOService *surfaceRoot() {
    OSDictionary *matching=IOService::nameMatching("IOSurfaceRoot");
    IOService *root=matching?IOService::waitForMatchingService(matching,1000000000ULL):nullptr;
-@@ -115,114 +132,28 @@ IOReturn surfaceWriteMethod(Session *s,uint32_t selector,uint32_t id,void *outpu
+@@ -115,114 +137,28 @@ IOReturn surfaceWriteMethod(Session *s,uint32_t selector,uint32_t id,void *outpu
      s->surfaces->callExternalMethod(selector,&a);
    bytes=uint32_t(a.structureOutputSize);return rc;
  }
@@ -8841,11 +9327,7 @@ index 1412db8..90679f5 100644
 -  IOUserClient2022 *c=OSDynamicCast(IOUserClient2022,u);
 -  const IOReturn rc=c?c->externalMethod(selector,reinterpret_cast<IOExternalMethodArgumentsOpaque *>(&a)):u->callExternalMethod(selector,&a);
 -  if(bytes)*bytes=uint32_t(a.structureOutputSize);return rc;
-+static bool pianoVtKernelSurface(){
-+  static int enabled=-1;
-+  if(enabled<0){uint32_t v=3;PE_parse_boot_argn("piano-video-vt-borrow",&v,sizeof v);enabled=v!=0;}
-+  return enabled!=0;
- }
+-}
 -static void b1Record(const char *line);
 -static void diagRecord(const char *line){   // separate keys: the 8-slot B1 ring overwrote the diagnostic in qualvtg6
 -  static unsigned seq=0;if(seq>=24)return;OSDictionary *m=IOService::nameMatching("AppleVideoToolboxParavirtualizationDriver");
@@ -8911,7 +9393,11 @@ index 1412db8..90679f5 100644
 -  }
 -  char line[160];snprintf(line,sizeof line,"owner-task scan id %u: %u WebKit tasks tried, %s",id,tried,found?"FOUND":"none");IOLog("PianoVideoVT B1: %s\n",line);diagRecord(line);
 -  if(buf)IOFree(buf,bytes);OSSafeReleaseNULL(root);return found;
--}
++static bool pianoVtKernelSurface(){
++  static int enabled=-1;
++  if(enabled<0){uint32_t v=3;PE_parse_boot_argn("piano-video-vt-borrow",&v,sizeof v);enabled=v!=0;}
++  return enabled!=0;
+ }
 -// LT-B5 (owner 11:55: carry the output surface itself instead of a by-ID lookup): piano-video-vt-borrow=3 takes the IOSurface object
 -// straight from IOSurfaceRoot's table when every lookup path refuses it (qualvtg4-9: no client of any of 507 tasks is admitted by
 -// find_surface). Field offsets of the pinned 27.3 IOSurface.kext (KC kc273-mac17j, ~/scratch/iosurface-re disassembly):
@@ -8929,7 +9415,7 @@ index 1412db8..90679f5 100644
  static OSObject *kernelSurfaceFor(uint32_t id,contract::Surface &v){
    IOService *root=surfaceRoot();if(!root)return nullptr;
    const uint8_t *r=reinterpret_cast<const uint8_t *>(root);OSObject *found=nullptr;
-@@ -241,14 +172,11 @@ static OSObject *kernelSurfaceFor(uint32_t id,contract::Surface &v){
+@@ -241,14 +177,11 @@ static OSObject *kernelSurfaceFor(uint32_t id,contract::Surface &v){
    if(pl&&v.planes==2)for(unsigned i=0;i<2;++i){const uint8_t *q=pl+56*i;
      v.plane[i]={*reinterpret_cast<const uint64_t *>(q),*reinterpret_cast<const uint64_t *>(q+8),*reinterpret_cast<const uint64_t *>(q+0x18),
                  *reinterpret_cast<const uint64_t *>(q+0x20),0};}
@@ -8946,7 +9432,7 @@ index 1412db8..90679f5 100644
    if (!s->surfaces) {
      IOService *root=surfaceRoot();
      const IOReturn rc=root?root->newUserClient(s->client->task,s->client->task,0,nullptr,&s->surfaces):kIOReturnNotFound;
-@@ -260,137 +188,148 @@ bool lookupSurface(Session *s,uint32_t id,contract::Surface &v) {
+@@ -260,137 +193,148 @@ bool lookupSurface(Session *s,uint32_t id,contract::Surface &v) {
    uint8_t *result=static_cast<uint8_t *>(IOMallocZero(bytes));if(!result){failure(s,41,kNoMemory);return false;}
    uint32_t resultBytes=bytes;
    IOReturn rc=surfaceMethod(s,4,id,result,&resultBytes);
@@ -9191,7 +9677,7 @@ index 1412db8..90679f5 100644
      ++s->surfaceCloses;s->surfaceLease.closed();s->writeSurfaceID=0;}
  }
  bool request(Session *s,Writer &w,const uint8_t *b,uint64_t id,uint32_t type){
-@@ -408,9 +347,7 @@ bool syncReply(Session *s,pianovideo::stream::Record &f,int error){
+@@ -408,9 +352,7 @@ bool syncReply(Session *s,pianovideo::stream::Record &f,int error){
    if(!id)return false;
    uint8_t b[128];Writer w(b,sizeof b);w.header(cc("dfrm"),FlagReply,s->uuid,id);
    w.s32(cc(",err"),success?0:(error?error:kDecodeError));w.u32(cc(",inf"),0);
@@ -9202,7 +9688,7 @@ index 1412db8..90679f5 100644
  }
  void emitFrame(Session *s,int error,const uint8_t *uuid=nullptr){
    IOLockLock(s->lock);auto *record=s->currentAccepted?s->frames.find(s->currentToken):nullptr;
-@@ -424,7 +361,6 @@ void emitFrame(Session *s,int error,const uint8_t *uuid=nullptr){
+@@ -424,7 +366,6 @@ void emitFrame(Session *s,int error,const uint8_t *uuid=nullptr){
    s->currentError=error;s->currentImage=uuid&&!error;
    const bool sent=request(s,w,b,id,cc("Demt"));
    IOLockLock(s->lock);s->currentEmitted=sent;if(s->currentAccepted){auto *f=s->frames.find(s->currentToken);if(f){f->completion.sent(sent);if(sent||f->completion.synchronous)f->phase=pianovideo::stream::Phase::Emitted;}}IOLockUnlock(s->lock);
@@ -9210,7 +9696,7 @@ index 1412db8..90679f5 100644
  }
  void settleCurrent(Session *s){
    IOLockLock(s->lock);
-@@ -434,6 +370,32 @@ void settleCurrent(Session *s){
+@@ -434,6 +375,32 @@ void settleCurrent(Session *s){
    s->guest.clear();s->current=false;s->currentAccepted=false;s->currentEmitted=false;
    IOLockUnlock(s->lock);
  }
@@ -9243,7 +9729,7 @@ index 1412db8..90679f5 100644
  // Caller holds the session lock. A deferred success becomes DMA-eligible only
  // after its actual reply is in the receive queue. Never wait inside selector3:
  // its caller holds the guest send mutex needed by Dbuf/Demt acknowledgement.
-@@ -451,13 +413,17 @@ bool answerAdmission(Session *s,pianovideo::stream::Record &f,uint64_t id,bool d
+@@ -451,13 +418,17 @@ bool answerAdmission(Session *s,pianovideo::stream::Record &f,uint64_t id,bool d
      if(!deferred)f.phase=pianovideo::stream::Phase::Emitted;
      s->stopping=true;
    }
@@ -9263,7 +9749,7 @@ index 1412db8..90679f5 100644
      IOLockLock(s->lock);const bool stopping=s->stopping||s->firstError;IOLockUnlock(s->lock);if(stopping)break;
      IOLockLock(s->lock);
      auto *admission=s->frames.nextAdmission();
-@@ -468,7 +434,7 @@ void worker(void *arg,wait_result_t){
+@@ -468,7 +439,7 @@ void worker(void *arg,wait_result_t){
        expired=expired||(in.reply&&nowMs()>=in.deadline);
        if(!expired&&in.reply&&s->frames.replyReady()){
          const uint64_t reply=in.reply;
@@ -9272,7 +9758,7 @@ index 1412db8..90679f5 100644
        }
      }
      const bool admissionStopped=s->stopping||s->invalidating||s->firstError;
-@@ -479,7 +445,7 @@ void worker(void *arg,wait_result_t){
+@@ -479,7 +450,7 @@ void worker(void *arg,wait_result_t){
      if(admissionStopped)break;
      // StartSession already prepared input. Observe idle HFI errors too, before
      // the first AU and while waiting for a guest surface or Demt ACK.
@@ -9281,7 +9767,7 @@ index 1412db8..90679f5 100644
      IOLockLock(s->lock);const uint32_t stage=s->guest.type;const bool replied=s->guest.replied;
      const int replyError=s->replyError;const bool hasSurface=s->replyHasSurface;
      const uint32_t surfaceID=s->replySurfaceID;uint8_t uuid[16];memcpy(uuid,s->replyUuid,16);
-@@ -487,24 +453,127 @@ void worker(void *arg,wait_result_t){
+@@ -487,24 +458,127 @@ void worker(void *arg,wait_result_t){
      IOLockUnlock(s->lock);
      if(timedOut){failure(s,30,kDecodeError);break;}
      if(stage&&replied){
@@ -9425,7 +9911,7 @@ index 1412db8..90679f5 100644
          if(replyError){failure(s,31,replyError);break;}
          if(s->currentAccepted&&s->currentImage)droidvm_vthost_frames_out=droidvm_vthost_frames_out+1;
          IOLockLock(s->lock);auto *completed=s->currentAccepted?s->frames.find(s->currentToken):nullptr;
-@@ -518,41 +587,129 @@ void worker(void *arg,wait_result_t){
+@@ -518,41 +592,154 @@ void worker(void *arg,wait_result_t){
          settleCurrent(s);
        }
      }
@@ -9492,12 +9978,16 @@ index 1412db8..90679f5 100644
 +            s->frameDbufSent[fIdx]=true;
 +          }else{
 +            dbufTok=0;
++            int bestIdx=-1;uint64_t bestSerial=UINT64_MAX;
 +            for(unsigned i=0;i<pianovideo::stream::Credits;++i){
 +              const auto &lf=s->frames.frames[i];
-+              if(lf.phase!=pianovideo::stream::Phase::Free&&lf.phase!=pianovideo::stream::Phase::Emitted&&!(lf.flags&2)&&!s->frameDbufSent[i]){
-+                s->frameDbufSent[i]=true;dbufTok=lf.token;break;
++              if((lf.phase==pianovideo::stream::Phase::Queued||lf.phase==pianovideo::stream::Phase::SyncQueued||
++                  lf.phase==pianovideo::stream::Phase::Submitted)&&
++                 !(lf.flags&2)&&!s->frameDbufSent[i]&&!s->inputs[i].dropNoOutput&&lf.serial<bestSerial){
++                bestSerial=lf.serial;bestIdx=int(i);
 +              }
 +            }
++            if(bestIdx>=0){s->frameDbufSent[bestIdx]=true;dbufTok=s->frames.frames[bestIdx].token;}
 +          }
 +          IOLockUnlock(s->lock);
 +          if(dbufTok){
@@ -9505,9 +9995,10 @@ index 1412db8..90679f5 100644
 +          }else{
 +            failure(s,75,kBadState);break;
 +          }
-+        }
-+      }
-+    }
+         }
+       }
+     }
+-    // Submit the oldest accepted AU. EBD releases DMA input, never frame credit.
 +    if(s->zcReady&&!s->current&&!s->zcDbufPending&&!s->frame.memory&&!s->frame.noOutput){
 +      const int freeIdx=piano_video_native_raw_free_index(s->native);
 +      if(freeIdx>=0){
@@ -9516,7 +10007,7 @@ index 1412db8..90679f5 100644
 +        for(unsigned i=0;i<pianovideo::stream::Credits;++i){
 +          const auto &f=s->frames.frames[i];
 +          if((f.phase==pianovideo::stream::Phase::Queued||f.phase==pianovideo::stream::Phase::SyncQueued||
-+              f.phase==pianovideo::stream::Phase::Submitted)&&!s->frameDbufSent[i]&&f.serial<pickSerial){
++              f.phase==pianovideo::stream::Phase::Submitted)&&!s->frameDbufSent[i]&&!s->inputs[i].dropNoOutput&&f.serial<pickSerial){
 +            pickSerial=f.serial;pickIdx=int(i);pickTok=f.token;pickNoOut=(f.flags&2)!=0;
 +          }
 +        }
@@ -9531,16 +10022,38 @@ index 1412db8..90679f5 100644
 +            const int rrc=piano_video_native_raw_requeue(s->native,uint32_t(freeIdx),0,-1);
 +            if(rrc){failure(s,74,rrc);break;}
 +          }else if(!sendDbuf(s,pickTok)){s->zcDbufPending=false;s->zcDbufToken=0;s->zcDbufFrameIdx=-1;break;}
-         }
-       }
-     }
-     // Submit the oldest accepted AU. EBD releases DMA input, never frame credit.
++        }
++      }
++    }
++    // Submit the oldest accepted AU, or complete a dropped initial RASL frame
++    // directly with a null image without touching HFI or Dbuf. EBD releases
++    // DMA input, never frame credit.
      IOLockLock(s->lock);
 -    auto *queued=s->frames.nextQueued();const int chosen=queued?int(queued-s->frames.frames):-1;
 +    auto *queued=s->frames.nextQueued();int chosen=queued?int(queued-s->frames.frames):-1;
-+    if(chosen>=0&&s->zcReady&&!(queued->flags&2)&&!s->frameDbufSent[chosen])chosen=-1;
++    const bool dropChosen=chosen>=0&&s->inputs[chosen].dropNoOutput;
++    if(dropChosen){
++      bool earlierInFlight=false;
++      for(unsigned i=0;i<pianovideo::stream::Credits;++i){
++        const auto &f=s->frames.frames[i];
++        if(f.phase!=pianovideo::stream::Phase::Free&&f.serial<queued->serial){earlierInFlight=true;break;}
++      }
++      if(earlierInFlight||s->current||s->zcDbufPending||s->frame.memory||s->frame.noOutput){
++        chosen=-1;
++      }else{
++        s->inputs[chosen].dropNoOutput=false;
++        queued->phase=pianovideo::stream::Phase::Delivering;
++        s->current=true;s->currentAccepted=true;s->currentToken=queued->token;
++      }
++    }else if(chosen>=0&&s->zcReady&&!(queued->flags&2)&&!s->frameDbufSent[chosen]){
++      chosen=-1;
++    }
      IOLockUnlock(s->lock);
-     if(chosen>=0){
+-    if(chosen>=0){
++    if(dropChosen&&chosen>=0){
++      progress=true;
++      emitFrame(s,0);
++    }else if(chosen>=0){
        auto &in=s->inputs[chosen];auto &record=s->frames.frames[chosen];
        const int rc=piano_video_native_submit(s->native,in.bytes,in.size,record.token,&s->config);
        if(rc<0){failure(s,70,rc);break;}
@@ -9566,7 +10079,7 @@ index 1412db8..90679f5 100644
        // This endpoint requires decode-order output and one complete picture per
        // AU. Keep pumping those pictures and their guest ACKs; Finish is a join,
        // not EOS. Even preroll calls it with its ready first picture in flight.
-@@ -560,11 +717,48 @@ void worker(void *arg,wait_result_t){
+@@ -560,11 +747,48 @@ void worker(void *arg,wait_result_t){
        IOLockLock(s->lock);const bool done=s->frames.pending==0;
        Header h;h.type=cc("dfin");h.request=s->finishRequest;memcpy(h.uuid,s->uuid,16);
        const bool answered=done&&!s->stopping&&!s->invalidating&&!s->firstError;
@@ -9618,7 +10131,7 @@ index 1412db8..90679f5 100644
    }
    // Cancellation suppresses success before STOP/CLOSE. Old epoch replies cannot
    // enter a new session: teardown joins this worker before releasing the client.
-@@ -603,21 +797,29 @@ void worker(void *arg,wait_result_t){
+@@ -603,21 +827,29 @@ void worker(void *arg,wait_result_t){
    }
    s->frames.cancel();IOLockUnlock(s->lock);
    piano_video_native_cancel(s->native);
@@ -9652,7 +10165,7 @@ index 1412db8..90679f5 100644
    while(s->workerRunning)IOLockSleep(s->lock,&s->workerRunning,THREAD_UNINT);
    IOLockUnlock(s->lock);
    if(s->native){s->closeError=piano_video_native_close(s->native);s->native=0;}
-@@ -634,14 +836,17 @@ bool descriptor(Client *c,const Header &h,const uint8_t *m,uint32_t n,contract::
+@@ -634,14 +866,17 @@ bool descriptor(Client *c,const Header &h,const uint8_t *m,uint32_t n,contract::
      IOLog("PianoVideoVT V9d: HEVC decline pid %d request %llu size %ux%u native-reserve 0 before-PAS-HFI 1 status %d\n",c->pid,h.request,r.width,r.height,kUnsupported);
    return valid;
  }
@@ -9677,7 +10190,7 @@ index 1412db8..90679f5 100644
  }
  int start(Session *s,const Header &h,const uint8_t *m,uint32_t n) {
    IOLockLock(s->lock);const bool started=s->started||s->stopping;IOLockUnlock(s->lock);if(started)return kBadState;
-@@ -650,11 +855,15 @@ int start(Session *s,const Header &h,const uint8_t *m,uint32_t n) {
+@@ -650,11 +885,15 @@ int start(Session *s,const Header &h,const uint8_t *m,uint32_t n) {
    if(piano_video_native_prepare(s->native,&s->config)){
      s->closeError=piano_video_native_close(s->native);s->native=0;return kDecodeError;
    }
@@ -9696,7 +10209,7 @@ index 1412db8..90679f5 100644
    return 0;
  }
  int queue(Session *s,const uint8_t *m,uint32_t n,uint64_t request,contract::InputReport &r){
-@@ -663,50 +872,48 @@ int queue(Session *s,const uint8_t *m,uint32_t n,uint64_t request,contract::Inpu
+@@ -663,50 +902,81 @@ int queue(Session *s,const uint8_t *m,uint32_t n,uint64_t request,contract::Inpu
    if(!s->started||s->stopping||s->firstError||s->finishWanted||s->frames.pending==pianovideo::stream::Credits||s->frames.find(uint64_t(r.token))){
      IOLockUnlock(s->lock);r.decision="state-or-credit-or-duplicate";return kBadState;
    }
@@ -9704,27 +10217,61 @@ index 1412db8..90679f5 100644
 -  // request cannot transiently allocate a ninth MiB of SW AU storage.
 -  uint8_t *input=static_cast<uint8_t *>(IOMalloc(contract::kMaxAuBytes));
 -  if(!input){IOLockUnlock(s->lock);return kNoMemory;}
-   const bool first=s->frames.accepted==0;
+-  const bool first=s->frames.accepted==0;
 -  if(first&&!r.picture.idr){IOLockUnlock(s->lock);IOFree(input,contract::kMaxAuBytes);r.decision="first-picture-not-IDR";return kBadData;}
 -  const uint32_t normalized=contract::normalize(r.data,r.bytes,input,contract::kMaxAuBytes,s->config,first);
 -  if(!normalized){IOLockUnlock(s->lock);IOFree(input,contract::kMaxAuBytes);return kBadData;}
++  bool dropNoOutput=false;
++  uint32_t hevcType=0;
++  int32_t hevcPoc=0;
++  auto nextHevcPoc=s->hevcPoc;
++  uint64_t nextDecodeOrder=s->hevcDecodeOrder;
++  if(s->config.isHevc()){
++    if(!r.picture.hasPoc){IOLockUnlock(s->lock);r.decision="hevc-poc-invalid";return kBadData;}
++    hevcType=r.picture.nalType;
++    const bool irap=hevcType>=16&&hevcType<=21;
++    const bool firstIrap=s->hevcAccess.phase()==pianovideo::hevcra::Phase::WaitingFirstIrap;
++    const bool resetMsb=irap&&(firstIrap||hevcType!=21);
++    bool pocOk=false;
++    hevcPoc=nextHevcPoc.compute(r.picture.pocLsb,s->config.s.pocBits,resetMsb,&pocOk);
++    if(!pocOk){IOLockUnlock(s->lock);r.decision="hevc-poc-overflow";return kBadData;}
++    const uint64_t decodeOrder=nextDecodeOrder+1;
++    auto previewAccess=s->hevcAccess;
++    const auto decision=previewAccess.admit({hevcType,hevcPoc,decodeOrder});
++    if(decision==pianovideo::hevcra::Decision::Reject){
++      IOLockUnlock(s->lock);r.decision="hevc-random-access";return kBadData;
++    }
++    nextHevcPoc.commit(hevcType,r.picture.temporalId,r.picture.pocLsb,hevcPoc);
++    nextDecodeOrder=decodeOrder;
++    dropNoOutput=(decision==pianovideo::hevcra::Decision::DropNoOutput);
++  }
++  const bool first=!dropNoOutput&&!s->nativeInputSubmitted;
 +  const uint32_t extra = first ? s->config.parameterBytes() : 0u;
 +  if (r.bytes > contract::kMaxAuBytes || extra > contract::kMaxAuBytes - r.bytes) {
 +    IOLockUnlock(s->lock);r.decision="sample-too-large";return kBadData;
 +  }
-+  const uint32_t allocSize = r.bytes + extra;
-+  uint8_t *input=static_cast<uint8_t *>(IOMalloc(allocSize));
-+  if(!input){IOLockUnlock(s->lock);r.decision="no-memory";return kNoMemory;}
-+  const uint32_t normalized = contract::normalize(r.data, r.bytes, input, allocSize, s->config, first);
-+  if(!normalized){IOLockUnlock(s->lock);IOFree(input,allocSize);r.decision="normalize-failed";return kBadData;}
++  uint8_t *input=nullptr; uint32_t allocSize=0, normalized=0;
++  if(!dropNoOutput){
++    allocSize = r.bytes + extra;
++    input=static_cast<uint8_t *>(IOMalloc(allocSize));
++    if(!input){IOLockUnlock(s->lock);r.decision="no-memory";return kNoMemory;}
++    normalized = contract::normalize(r.data, r.bytes, input, allocSize, s->config, first);
++    if(!normalized){IOLockUnlock(s->lock);IOFree(input,allocSize);r.decision="normalize-failed";return kBadData;}
++  }
    auto *record=s->frames.accept(uint64_t(r.token),r.flags,false);
 -  if(!record){IOLockUnlock(s->lock);IOFree(input,contract::kMaxAuBytes);r.decision="credit-or-duplicate";return kBadState;}
-+  if(!record){IOLockUnlock(s->lock);IOFree(input,allocSize);r.decision="credit-or-duplicate";return kBadState;}
++  if(!record){IOLockUnlock(s->lock);if(input)IOFree(input,allocSize);r.decision="credit-or-duplicate";return kBadState;}
++  if(s->config.isHevc()){
++    (void)s->hevcAccess.admit({hevcType,hevcPoc,nextDecodeOrder});
++    s->hevcPoc=nextHevcPoc;
++    s->hevcDecodeOrder=nextDecodeOrder;
++  }
++  if(!dropNoOutput)s->nativeInputSubmitted=true;
    record->completion.begin(r.flags,request,nowMs());
 -  const unsigned index=unsigned(record-s->frames.frames);s->inputs[index]={input,normalized};
 -  const unsigned pending=s->frames.pending;
 -  char digest[65];hash(input,normalized,digest);
-+  const unsigned index=unsigned(record-s->frames.frames);s->inputs[index]={input,normalized,allocSize,0,0};
++  const unsigned index=unsigned(record-s->frames.frames);s->inputs[index]={input,normalized,allocSize,0,0,dropNoOutput};
 +  s->frameDbufSent[index]=false;
    // Successful admission returns with the session lock held through reply
    // enqueue/publication. Error paths unlock themselves. This also prevents an
@@ -9770,7 +10317,7 @@ index 1412db8..90679f5 100644
  }
  void properties(Client *c,const Header &h,bool value) {
    Plist *p=new Plist();if(!p){status(c,h,kNoMemory);return;}uint8_t b[512];int root;
-@@ -752,16 +959,16 @@ int droidvm_vthost_message(void *host,const uint8_t *m,uint32_t n,const uint32_t
+@@ -752,16 +1022,16 @@ int droidvm_vthost_message(void *host,const uint8_t *m,uint32_t n,const uint32_t
        hasSurface=surfaces==1&&param(m,n,cc(",uui"),uuid)&&uuid.type==cc("=uui")&&uuid.size==16;
        if(!hasSurface)error=kDecodeError;
      }
@@ -9793,7 +10340,7 @@ index 1412db8..90679f5 100644
      return kBadData;
    }
    IOLockLock(c->lock);
-@@ -770,23 +977,27 @@ int droidvm_vthost_message(void *host,const uint8_t *m,uint32_t n,const uint32_t
+@@ -770,23 +1040,27 @@ int droidvm_vthost_message(void *host,const uint8_t *m,uint32_t n,const uint32_t
    else if(h.type==cc("dcap"))capabilities(c,h,m,n);
    else if(h.type==cc("+dec")){
      int32_t codec=0;
@@ -9825,7 +10372,7 @@ index 1412db8..90679f5 100644
      const bool sent=(h.flags&FlagRequest)?status(c,h,kBadState):false;
      if(h.type==cc("dcan"))IOLog("PianoVideoVT V5b: dcan request %llu pid %d decision uuid-session status %d can-absent 1 transport %u\n",h.request,c->pid,kBadState,unsigned(sent));
    }
-@@ -806,21 +1017,22 @@ int droidvm_vthost_message(void *host,const uint8_t *m,uint32_t n,const uint32_t
+@@ -806,21 +1080,22 @@ int droidvm_vthost_message(void *host,const uint8_t *m,uint32_t n,const uint32_t
        contract::InputReport r;const int error=queue(s,m,n,h.request,r);
        // A rejected request belongs to Apple's immediate error completion path.
        // Returning an error and later sending Demt would complete it twice.
@@ -9858,7 +10405,7 @@ index 1412db8..90679f5 100644
        if(!deferred&&!sent){IOLockUnlock(c->lock);return kDecodeError;}
        break;
      }
-@@ -831,6 +1043,7 @@ int droidvm_vthost_message(void *host,const uint8_t *m,uint32_t n,const uint32_t
+@@ -831,6 +1106,7 @@ int droidvm_vthost_message(void *host,const uint8_t *m,uint32_t n,const uint32_t
        const bool schedule=decision==pianovideo::stream::FinishDecision::Schedule;
        if(schedule){s->finishWanted=true;s->finishRequest=h.request;}
        IOLockUnlock(s->lock);

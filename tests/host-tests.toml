@@ -803,7 +803,7 @@ static inline unsigned char *CC_SHA256(const void *data, CC_LONG len, unsigned c
   return md;
 }
 EOF
-for t in direct_host vt_contract_host vt_surface_host vt_sync_host geometry_host session_host hevc_host stream_host; do
+for t in direct_host vt_contract_host vt_surface_host vt_sync_host geometry_host session_host hevc_host hevc_random_access_host stream_host; do
   extra=""
   case "$t" in
     session_host|stream_host) extra="-lcrypto" ;;
