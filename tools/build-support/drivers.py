@@ -206,6 +206,7 @@ def graphics():
                      'hangcheck-timeout', 'display-hold',
                      'hang-containment',
                      'gmu-cold-recovery',
+                     'rscc-dump',
                      ):
             run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', stage,
                 '-i', PROJECT / 'drivers/soc/gpu' / (name + '.patch'))
