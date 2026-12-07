@@ -755,3 +755,58 @@ git -C "$OUT/metal" apply --include=AppCompatHelpers.h "$PWD/userland/metal/patc
 c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT/metal" tests/metal/test_app_compat.cpp -o "$OUT/t"
 "$OUT/t"
 '''
+
+# Without -Werror: the upstream PianoVideo headers and tests it includes do not build warning-free with GCC.
+[[test]]
+name = "video-zerocopy"
+paths = [
+  "drivers/soc/video/",
+  "pins/video.lock.toml",
+  "boards/erhai/board.toml",
+  "pins/vendor-firmware.lock.toml",
+]
+needs = ["BUILD"]
+run = '''
+c=$(sed -n 's/^commit = "\(.*\)"$/\1/p' pins/video.lock.toml | head -n1)
+git -C "$BUILD/video-source" archive "$c" package/PianoVideo package/include | tar -x -C "$OUT"
+patch -s --batch --forward --fuzz=0 -p1 -d "$OUT" -i "$PWD/drivers/soc/video/erhai-video.patch"
+python3 drivers/soc/video/video-pin.py boards/erhai/board.toml pins/vendor-firmware.lock.toml "$OUT/ErhaiVideoBoard.h"
+mkdir -p "$OUT/host/CommonCrypto"
+cat > "$OUT/host/CommonCrypto/CommonDigest.h" << 'EOF'
+#pragma once
+#include <openssl/evp.h>
+#define CC_SHA256_DIGEST_LENGTH 32
+typedef unsigned CC_LONG;
+typedef struct { EVP_MD_CTX *ctx; } CC_SHA256_CTX;
+static inline int CC_SHA256_Init(CC_SHA256_CTX *c) {
+  c->ctx = EVP_MD_CTX_new();
+  return c->ctx && EVP_DigestInit_ex(c->ctx, EVP_sha256(), nullptr) == 1;
+}
+static inline int CC_SHA256_Update(CC_SHA256_CTX *c, const void *data, CC_LONG len) {
+  return EVP_DigestUpdate(c->ctx, data, len) == 1;
+}
+static inline int CC_SHA256_Final(unsigned char *md, CC_SHA256_CTX *c) {
+  unsigned int out = 0;
+  int ok = EVP_DigestFinal_ex(c->ctx, md, &out) == 1;
+  EVP_MD_CTX_free(c->ctx);
+  c->ctx = nullptr;
+  return ok;
+}
+static inline unsigned char *CC_SHA256(const void *data, CC_LONG len, unsigned char *md) {
+  unsigned int out = 0;
+  EVP_Digest(data, len, md, &out, EVP_sha256(), nullptr);
+  return md;
+}
+EOF
+for t in direct_host vt_contract_host vt_surface_host vt_sync_host geometry_host session_host hevc_host stream_host; do
+  extra=""
+  case "$t" in
+    session_host|stream_host) extra="-lcrypto" ;;
+  esac
+  c++ -std=c++17 -O1 -Wall -Wextra \
+    -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -I"$OUT/host" -I"$OUT" -I"$OUT/package/include" -I"$OUT/package/PianoVideo" -I"$OUT/package/PianoVideo/vt" \
+    "$OUT/package/PianoVideo/tests/$t.cpp" $extra -o "$OUT/$t"
+  "$OUT/$t"
+done
+'''
