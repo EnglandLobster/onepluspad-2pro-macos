@@ -73,15 +73,8 @@ Not available:
 Known limitations:
 
 - The installer supports only the 512 GB model.
-- 4K video, VP9 and AV1 video and the aerial lock-screen wallpaper are decoded in software and use a lot of power; see [the next question](#why-4k-video-and-the-aerial-lock-screen-use-so-much-power).
 
-Planned, roughly in this order, with no promised version: deep standby; external displays and charging the pen; hardware decoding for 4K, VP9 and AV1 video.
-
-## Why 4K video and the aerial lock screen use so much power
-
-H.264 and HEVC video up to 1080p is decoded in hardware. 4K video, VP9 and AV1 video, and video in Chrome 158 or earlier are still decoded in software by the CPU and use more power than on native macOS.
-
-The aerial lock-screen wallpaper is a 4K HEVC video, also decoded in software. To save power, choose a still picture as the wallpaper in System Settings and do not pick an aerial screen saver.
+Planned, roughly in this order, with no promised version: deep standby; external displays and charging the pen.
 
 ## Which settings differ from native macOS
 

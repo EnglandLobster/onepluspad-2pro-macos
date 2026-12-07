@@ -5,7 +5,24 @@
 
 ## 0.6.0
 
-- **状态栏**：新增状态栏应用，登录后自动出现。显示 CPU 占用与频率、内存、充电协议、输入功率和电池充放电功率；一键重启到 Ubuntu 或 Android；每天最多一次匿名检查新版本，可查看更新日志和升级方法。充电协议和功率经 macOS 标准的 `AdapterDetails`、`PowerTelemetryData` 发布，其他监控工具也能读到
+2026-12-07
+
+大版本：状态栏与流畅度。新增状态栏应用；视频硬件解码扩展到 4K、VP9 与 AV1；Wi‑Fi 默认以 5 GHz 802.11ax 连接；显示按面板的垂直同步出帧，CPU 调频随调度实时决定；启动信箱移到 PMIC，切换系统的请求不再偶发丢失；系统睡眠稳定。从 0.5.0 及更早版本升级需要重新安装。
+
+- **状态栏**：新增状态栏应用，登录后自动出现。显示 CPU 占用与频率、内存、充电协议、输入功率和电池充放电功率；一键重启到 Ubuntu 或 Android；每天最多一次匿名检查新版本，可查看更新日志和升级方法。充电协议和功率经 macOS 标准的 `AdapterDetails`、`PowerTelemetryData` 发布，其他监控工具也能读到。
+- **视频**：解码能力改按硬件声明（取自 Linux iris 的 SM8750 平台数据），不再限于 1080p 与 HEVC 级别 4.0；新增 VP9 与 AV1 硬件解码。H.264 与 HEVC Main 10 的 4K、VP9 的 1080p 与 4K、AV1 的 1080p 输出与软件解码参考逐帧一致。解码会话的内存在打开时分配、关闭时释放，开机不再预留 256 MiB；兼容的 IOSurface 由解码器直接写入，不再拷贝；按 Linux iris 修正最小输出缓冲、VP9 与 AV1 的隐藏帧、空输出帧和较大的 `hvcC`（PR #20、#70、#71、#72、#86，作者 bigshezhang）。保留默认媒体路由服务，修复 Safari 播放带音轨视频失败（作者 EnglandLobster）。
+- **无线**：Wi‑Fi 默认以 5 GHz 802.11ax（HE80/HE160）关联，支持 BA256 块确认窗口，并向系统报告实际协商的 PHY 模式、频宽、MCS、空间流数与速率；数据通路按 Linux ath12k 调整环大小，加入 DMA 内存屏障、批量补充接收缓冲、发送完成就地回收与按预算轮询（PR #103，作者 EnglandLobster）；入队即唤醒发送线程（作者 EnglandLobster）。蓝牙改由串口中断唤醒，不再每毫秒轮询，缓冲扩大到 32 KiB 以容纳完整 MTU 的 A2DP 音频帧（作者 bigshezhang）。
+- **显示与图形**：显示驱动按 DPU 的硬件垂直同步出帧，像 GopFramebuffer 一样经 `relbufinfo` 与 vblank 通知 WindowServer，合成以面板的垂直同步为时间基准；帧的围栏眼看赶不上下一个垂直同步时，GPU 临时提频。新增显示等待（displayhold），按 ring 等待呈现帧的围栏（PR #59、#60、#61，作者 bigshezhang）；GPU 围栏超时时保留上一帧画面，不再黑屏闪烁（作者 bigshezhang）。Metal 驱动放到 `/System/Library/Extensions`，Safari 的 GPU 进程不再因沙盒拒绝而退回 CPU 渲染（作者 bigshezhang）；着色器改由 `MTLCompilerService` 在独立进程中编译，不再与 Blender 等自带 LLVM 的应用冲突，并补齐 `MTLGPUFamilyMac2`、重心坐标、胖二进制 AIR 加载和着色器缓存。Turnip 对读取自身输入附件的渲染通道与放大带宽的小通道使用片上 GMEM（PR #57，作者 bigshezhang），并导入上游 autotune 与围栏监视线程优先级的修复。
+- **处理器调频**：CPU 频率改在调度器上下文切换时按 Linux schedutil 的方法决定，经 SCMI 快速通道直接写入，不再每 100 ms 采样一次。
+- **音频**：播放改由 ADSP 交回的周期驱动并推进时间戳，去掉此前的双时钟与软件队列，不再因时钟漂移补静音或丢帧；ADSP 门铃改为中断唤醒，不再每 20 ms 轮询。
+- **电源与充电**：充电器信息按标准结构发布，补全 USB PD 档位、充电器描述和电池容量与温度字段（作者 bigshezhang）；剩余使用时间与充满时间直接取自 ADSP（PR #53，作者 bigshezhang）；充电上限范围照 Linux `qcom_battmgr` 改为 55–100。
+- **睡眠**：系统睡眠稳定，能按时醒来：合盖、电源键与 RTC 经统一的 PDC 中断唤醒，不再轮询；七个驱动的 RPMh 投票统一缓存，睡眠时下发睡眠与唤醒投票、撤回非保活的总线投票；空闲的视频解码器睡眠时下电。SoC 还没有进入 CX 电源塌缩，待机耗电还没有达到原厂水平。
+- **启动与安装**：跨重启的启动信箱与启动计数从会在复位中衰减的内存移到 PMIC SDAM2，切换系统的一次性请求和启动计数不再偶发丢失（#35、#73、#85）；记录本次与上次开机走到的阶段，Ubuntu 下用 `boot-switch boot-stage` 查看。启动菜单与加载器的每个等待都有上限，默认项失败后自动换下一个可启动的系统，没有可启动的就停在 Fastboot。从菜单启动 Ubuntu 不再因控制台句柄为空或固件厂商字符串缺失而异常（作者 tyxu）。安装器新建 8 MiB 的 `macos_nvram` 分区；新增 `--next-boot`，装完第一次开机进指定系统；Linux 主机按平板序列号选择安装器串口；修复清除启动信箱时读写 `/dev/mem` 失败（作者 EnglandLobster）。
+- **键盘盖**：合上时释放已按下的按键并停止上报（作者 bigshezhang）；睡眠唤醒后保留触控板开关状态，修正误清触点和顶排快捷键（作者 bigshezhang）；忽略硬件标为手掌的触控板触点（PR #51，作者 bigshezhang）。
+- **USB-C 外设**：Realtek RTL8153/8156 USB 网卡可切到原生 CDC-NCM 模式（作者 bigshezhang）；关闭会让 USB 2.0 设备掉线的硬件 LPM，插拔改由 UCSI 事件唤醒（作者 bigshezhang）。
+- **相机**：实时预览按传感器原生约 30 fps 输出，此前约 15 fps；软件 ISP 的 sRGB 转换改用查找表（作者 bigshezhang）。
+- **系统与应用**：内核启用 `nullfs`，从浏览器下载、带隔离标记的应用可以打开（作者 bigshezhang）；`rapportd` 不再反复请求本地网络权限（作者 bigshezhang）；发布只读的 `SysCfg`，Safari 的网页进程不再等待 5 秒（作者 EnglandLobster）。Apple 账户、iCloud 与 App Store 仍在开发中，本版加入了部分前置组件（PR #17，作者 EnglandLobster；PR #37、#38、#39、#40、#77，作者 bigshezhang），这些服务还不能用。
+- **构建与贡献**：拉取钉住的源码时先放进临时目录，网络失败不再留下损坏的目录；本地 XNU 补丁按主题命名；重写贡献指南。日常开发与 PR 改在 `dev` 分支，`main` 只在发布时更新，安装请用最新 Release 的标签。
 
 ## 0.5.0
 
