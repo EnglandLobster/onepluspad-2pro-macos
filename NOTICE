@@ -175,7 +175,9 @@ Native build inputs
   package/include headers it uses come from UniXNU-xiaomipad8pro
   5ba8df86d8957842d5f6e7a26b22b492b1e2746e (pins/gpu.lock.toml; adreno830/
   and kits/ MIT, board/ BSD-2-Clause-Patent), and drivers/soc/gpu/*.patch
-  adapt it to this board.
+  adapt it to this board (error-contract.patch ports fence rollover, wire
+  cancellation and GBIF SCACHE readback verification from UniXNU-xiaomipad8pro
+  e6b679160c2bb81d7886ca931bb0d906323fd80b).
   drivers/common/network/include holds the twelve headers of
   apple-oss-distributions/IONetworkingFamily
   bb910e2b458939f6b1f53c0fa6907f258b431ea4 that the network drivers
