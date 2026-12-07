@@ -15,14 +15,15 @@ index 23a9fb1..04b9265 100644
  #include "DpuPanelTrace.h"
  
  namespace pianodpu {
-@@ -734,5 +740,69 @@ Result panelOn(Io &io, const LivePath &p, const Options &o, bool enginesStopped,
+@@ -734,5 +740,70 @@ Result panelOn(Io &io, const LivePath &p, const Options &o, bool enginesStopped,
    return finish("ok");
  }
  
-+// True while the display timing engine is actively scanning out (stopped only when panel sleep quiesced INTF1/2 without fault).
-+inline bool scanoutActive(bool asleep, bool enginesStopped, bool panelUnsafe)
++// True while the display timing engine is actively scanning out (stopped when panel sleep or s2idle scanout stop quiesced INTF1/2 without fault).
++inline bool scanoutActive(bool asleep, bool enginesStopped, bool panelUnsafe, bool sleepStopped = false, bool externalActive = false)
 +{
-+  return !(asleep && enginesStopped && !panelUnsafe);
++  if (externalActive) return true;
++  return !((asleep && enginesStopped && !panelUnsafe) || sleepStopped);
 +}
 +
 +struct SleepStatus {
@@ -258,14 +259,16 @@ index fffae1a..49f917b 100644
    dpuSlicesReadArgs();   // the survey may consult these options as soon as its thread runs
    thread_t t = nullptr;
    if (kernel_thread_start(&PianoDpu::thread, this, &t) != KERN_SUCCESS) {
-@@ -609,6 +662,10 @@ IOReturn PianoDpu::callPlatformFunction(const OSSymbol *name, bool wait, void *p
+@@ -609,6 +662,12 @@ IOReturn PianoDpu::callPlatformFunction(const OSSymbol *name, bool wait, void *p
    if (name && name->isEqualTo(kPianoDpuScanoutFunction))
      return scanoutRead(static_cast<PianoDpuScanoutRequest *>(p1), static_cast<PianoDpuScanoutDiagnostics *>(p2));
-   if (dpuSlicesPlatformFunction(name, p1, p2, p3, &result)) return result;
 +  if (name && name->isEqualTo("IOPlatformSleepAction")) {
++    IOReturn r = kIOReturnSuccess;
++    dpuSlicesPlatformFunction(name, p1, p2, p3, &r);
 +    logSleepEntry();
-+    return kIOReturnSuccess;
++    return r;
 +  }
+   if (dpuSlicesPlatformFunction(name, p1, p2, p3, &result)) return result;
    return IOService::callPlatformFunction(name, wait, p1, p2, p3, p4);
  }
  

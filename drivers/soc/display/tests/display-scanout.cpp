@@ -51,6 +51,14 @@ int main()
   setBool("piano-display-scanout", panel::scanoutActive(true, true, true));
   CHECK(pianopower::displayScanout(&dpu) == pianopower::Scanout::running);
 
+  // Case F: s2idle scanout stop with panel slice disabled -> Scanout::stopped.
+  setBool("piano-display-scanout", panel::scanoutActive(false, false, false, true, false));
+  CHECK(pianopower::displayScanout(&dpu) == pianopower::Scanout::stopped);
+
+  // Case G: external display active overrides internal panel/s2idle stop -> Scanout::running.
+  setBool("piano-display-scanout", panel::scanoutActive(true, true, false, true, true));
+  CHECK(pianopower::displayScanout(&dpu) == pianopower::Scanout::running);
+
   // 2. Gated MMIO reads in panel::readSleepStatus and bounded log formatting.
   struct Hw {
     std::map<uint64_t, uint32_t> regs;
