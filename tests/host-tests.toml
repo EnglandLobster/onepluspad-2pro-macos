@@ -964,3 +964,22 @@ c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanit
   -Idrivers/common/ramblock drivers/common/ramblock/tests/persist_writeback.cpp -o "$OUT/t"
 "$OUT/t"
 '''
+
+[[test]]
+name = "kernel-darwin26-abi"
+paths = [
+  "kernel/patches/xnu-12377.121.6/series",
+  "kernel/patches/xnu-12377.121.6/sm8750/k273/",
+  "kernel/patches/xnu-12377.121.6/local/bsd-complete-darwin26-clofork-and-at-syscall-semantics.patch",
+  "tests/kernel/test_darwin26_abi.py",
+  "tests/kernel/test_fd_clofork.c",
+]
+run = '''
+python3 -m unittest tests/kernel/test_darwin26_abi.py
+git init -q "$OUT/xnu"
+git -C "$OUT/xnu" apply --include=bsd/kern/k27_fd_clofork.h \
+  "$PWD/kernel/patches/xnu-12377.121.6/local/bsd-complete-darwin26-clofork-and-at-syscall-semantics.patch"
+cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$OUT/xnu/bsd/kern" tests/kernel/test_fd_clofork.c -o "$OUT/t"
+"$OUT/t"
+'''
