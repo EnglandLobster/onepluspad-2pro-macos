@@ -32,7 +32,8 @@ for p in \
   hidpi-gop-shot.patch \
   frame-trace.patch \
   flip-no-black-flash.patch \
-  display-hold.patch
+  display-hold.patch \
+  dpu/sleep-scanout-status.patch
 do
   if [ -f "drivers/soc/display/$p" ]; then
     patch -s --batch --forward --fuzz=0 -p1 -d "$OUT/src" -i "$PWD/drivers/soc/display/$p"
@@ -56,6 +57,78 @@ $CXX_BIN -std=c++20 -O1 $FLAGS -I"$OUT" -I"$OUT/src/package/PianoDpu" \
 $CXX_BIN -std=c++20 -O1 $FLAGS -I"$OUT" -I"$OUT/src/package/PianoDpu" \
   drivers/soc/display/tests/scanout-state.cpp -o "$OUT/scanout-state"
 "$OUT/scanout-state"
+
+mkdir -p "$OUT/host-contract/IOKit/pwr_mgt" "$OUT/host-contract/libkern/c++" "$OUT/host-contract/pexpert"
+cat > "$OUT/host-contract/PianoHostFixture.h" << 'EOF'
+#pragma once
+#include <cstdint>
+#include <cstring>
+#include <map>
+#include <string>
+
+using IOReturn = int;
+using kern_return_t = int;
+using UInt32 = uint32_t;
+constexpr IOReturn kIOReturnSuccess = 0, kIOReturnNotReady = -1, kIOPMAckImplied = 0;
+constexpr unsigned kIOPMPowerStateVersion1 = 1, kIOPMPowerOn = 2, kIOPMDeviceUsable = 0x8000;
+struct IOPMPowerState { unsigned long version, capabilityFlags, outputPowerCharacter, inputPowerRequirement, staticPower, unbudgetedPower, powerToAttain, timeToAttain, settleUpTime, timeToLower, settleDownTime, powerDomainBudget; };
+struct OSObject {
+  virtual ~OSObject() = default;
+  virtual void retain() { ++refs; }
+  virtual void release() { if (--refs == 0) delete this; }
+  int refs = 1;
+};
+struct OSBoolean final : OSObject {
+  bool v;
+  explicit OSBoolean(bool val) : v(val) {}
+  bool isTrue() const { return v; }
+  void release() override {}
+};
+inline OSBoolean gTrueBool{true}, gFalseBool{false};
+#define kOSBooleanTrue (&gTrueBool)
+#define kOSBooleanFalse (&gFalseBool)
+struct OSString final : OSObject {
+  std::string s;
+  explicit OSString(const char *c) : s(c ? c : "") {}
+  static OSString *withCString(const char *c) { return new OSString(c); }
+  bool isEqualTo(const char *c) const { return c && s == c; }
+};
+template <class T> T *OSDynamicCast(const OSObject *) { return nullptr; }
+template <> inline OSBoolean *OSDynamicCast<OSBoolean>(const OSObject *o) {
+  return (o == kOSBooleanTrue || o == kOSBooleanFalse) ? const_cast<OSBoolean *>(static_cast<const OSBoolean *>(o)) : nullptr;
+}
+template <> inline OSString *OSDynamicCast<OSString>(const OSObject *o) {
+  return (o && o != kOSBooleanTrue && o != kOSBooleanFalse) ? const_cast<OSString *>(static_cast<const OSString *>(o)) : nullptr;
+}
+struct IOService : OSObject {
+  std::map<std::string, OSObject *> props;
+  ~IOService() override { for (auto &kv : props) kv.second->release(); }
+  void setProperty(const char *k, OSObject *v) {
+    auto it = props.find(k);
+    if (it != props.end()) it->second->release();
+    if (v) { v->retain(); props[k] = v; } else props.erase(k);
+  }
+  OSObject *getProperty(const char *k) const { auto it = props.find(k); return it == props.end() ? nullptr : it->second; }
+  void PMinit() {}
+  IOService *getProvider() { return nullptr; }
+  void PMRegisterDevice(IOService *, IOService *) {}
+  IOReturn registerPowerDriver(IOService *, IOPMPowerState *, unsigned long) { return 0; }
+  void changePowerStateTo(unsigned long) {}
+  IOReturn callPlatformFunction(const char *, bool, void *, void *, void *, void *) { return 0; }
+  static IOService *getPlatform() { static IOService p; return &p; }
+  static IOService *getPMRootDomain() { return nullptr; }
+  static void *serviceMatching(const char *) { return nullptr; }
+  static IOService *copyMatchingService(void *) { return nullptr; }
+};
+#define OSDynamicCast(cls, obj) OSDynamicCast<cls>(static_cast<const OSObject *>(obj))
+inline bool PE_parse_boot_argn(const char *, void *, int) { return false; }
+EOF
+for h in IOKit/IOService.h IOKit/IOPlatformExpert.h IOKit/pwr_mgt/RootDomain.h libkern/c++/OSString.h libkern/c++/OSBoolean.h pexpert/pexpert.h; do
+  echo '#include "PianoHostFixture.h"' > "$OUT/host-contract/$h"
+done
+$CXX_BIN -std=c++20 -O1 $FLAGS -I"$OUT/host-contract" -I"$OUT" -I"$OUT/src/package/include" -I"$OUT/src/package/PianoDpu" \
+  drivers/soc/display/tests/display-scanout.cpp -o "$OUT/display-scanout"
+"$OUT/display-scanout"
 
 if [ -f "drivers/soc/display/tests/scale-policy.cpp" ]; then
   $CXX_BIN -std=c++20 -O1 $FLAGS -I"$OUT/src/package/NativeGopDisplay" \

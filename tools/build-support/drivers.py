@@ -265,6 +265,7 @@ def backlight():
             'frame-trace.patch',
             'flip-no-black-flash.patch',
             'display-hold.patch',
+            'dpu/sleep-scanout-status.patch',
         ):
             run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', stage,
                 '-i', DRIVERS / 'soc/display' / name)
