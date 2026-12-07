@@ -649,3 +649,15 @@ git -C "$OUT/builder" apply --include=overlay/metal/MetalCacheDir.h "$PWD/userla
 c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT/builder/overlay/metal" tests/metal/test_cache_dir.cpp -o "$OUT/t"
 "$OUT/t"
 '''
+
+[[test]]
+name = "metal-oop-compiler"
+paths = ["userland/metal/patches/metal-oop-compiler-xpc.patch", "tests/metal/test_oop_compiler.cpp", "tools/build-support/metal.py"]
+run = '''
+git init -q "$OUT/metal"
+git -C "$OUT/metal" apply --include=OopCompilerHelpers.h "$PWD/userland/metal/patches/metal-oop-compiler-xpc.patch"
+grep -q 'com.apple.MTLCompilerService' "$PWD/userland/metal/patches/metal-oop-compiler-xpc.patch"
+! grep -qE 'NATIVE_METAL_INPROC_COMPILER|codeGenRequestInProc' "$PWD/userland/metal/patches/metal-oop-compiler-xpc.patch"
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT/metal" tests/metal/test_oop_compiler.cpp -o "$OUT/t"
+"$OUT/t"
+'''

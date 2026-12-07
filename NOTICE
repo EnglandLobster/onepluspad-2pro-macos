@@ -220,6 +220,11 @@ Native build inputs
   port frontend patches 0008-0011 of lenzhang/UniXNU-xiaomipad8pro
   5ba8df86d8957842d5f6e7a26b22b492b1e2746e (tooling/metal/turnip-a830/frontend;
   MIT, Copyright (c) 2026, Leo Zhang) to this frontend.
+  userland/metal/patches/metal-oop-compiler-xpc (with OopCompilerHelpers.h)
+  ports frontend patch 0021 of lenzhang/UniXNU-xiaomipad8pro
+  223b22cc92e5acff648c715b906cb41df5c450a1 (tooling/metal/turnip-a830/frontend,
+  commits 5fb214a6 and 5c12fd4b; MIT, Copyright (c) 2026, Leo Zhang) so shader
+  compilation goes over com.apple.MTLCompilerService XPC out of process.
   userland/metal/patches/metal-device-startup.patch updates
   NativeAdrenoMetalPlugin.mm (with MetalCacheDir.h) to probe
   com.apple.metal/<owner>/m2v at m2v/v1 depth, following
