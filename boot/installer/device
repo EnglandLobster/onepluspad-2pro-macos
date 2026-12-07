@@ -99,6 +99,21 @@ clear-sdam-guard)
     nv=$(sdam_nvmem) || { echo 'PMIC SDAM2 nvmem not found' >&2; exit 1; }
     dd if=/dev/zero of="$nv" bs=1 count=8 seek="$SDAM_OFFSET" conv=notrunc status=none
     ;;
+set-next-boot)
+    # One-shot request [target, ~target] at SDAM_OFFSET+0..+1 (boot/stage0/handoff.h).
+    case "${2:-}" in
+        android) val='\001'; inv='\376'; want='Af4=' ;;
+        macos)   val='\002'; inv='\375'; want='Av0=' ;;
+        linux)   val='\003'; inv='\374'; want='A/w=' ;;
+        *) echo "Unknown next-boot target: ${2:-}" >&2; exit 1 ;;
+    esac
+    nv=$(sdam_nvmem) || { echo 'PMIC SDAM2 nvmem not found' >&2; exit 1; }
+    # Write complement first so a torn write is never paired; leave +2..+7 guard and 0x70..0x71 untouched.
+    printf "$inv" | dd of="$nv" bs=1 count=1 seek="$((SDAM_OFFSET + 1))" conv=notrunc status=none
+    printf "$val" | dd of="$nv" bs=1 count=1 seek="$SDAM_OFFSET" conv=notrunc status=none
+    chk=$(dd if="$nv" bs=1 count=2 skip="$SDAM_OFFSET" status=none | base64 | tr -d '\n')
+    [ "$chk" = "$want" ] || { echo "SDAM2 next-boot readback mismatch: $chk" >&2; exit 1; }
+    ;;
 check-default-boot)
     nv=$(sdam_nvmem) || { echo 'PMIC SDAM2 nvmem not found' >&2; exit 1; }
     sdam_b64=$(dd if="$nv" bs=1 count=8 skip="$SDAM_OFFSET" status=none | base64 | tr -d '\n')

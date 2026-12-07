@@ -276,6 +276,14 @@ class Installer:
         if 'linux' in LAYOUT_SYSTEMS[self.manifest['layout']]:
             need('ext4_dxe' in self.manifest['files'], 'Linux layout bundle is missing ext4_dxe')
 
+    def validate_next_boot(self):
+        if self.args.next_boot is None:
+            return
+        systems = LAYOUT_SYSTEMS[self.args.layout]
+        need(self.args.next_boot in systems,
+             f'--next-boot {self.args.next_boot} is not in layout {self.args.layout} '
+             f'(available: {", ".join(systems)})')
+
     def compose_boot_target(self, expected_bytes):
         """Build the Stage 0 boot_a image on the host via tools/boot-hook.py before modifying partitions."""
         hook = runpy.run_path(str(HOOK_TOOL))['hook_boot_image']
@@ -300,6 +308,7 @@ class Installer:
         self.validate_bundle()
         self.check_memory()
         need(self.manifest.get('layout') == self.args.layout, 'Bundle was built for a different layout')
+        self.validate_next_boot()
         new = plan(self.table, self.args.layout, self.manifest['root_bytes'], self.manifest['data_bytes'])
         systems = LAYOUT_SYSTEMS[self.args.layout]
         print('Proposed layout (all Android, Linux and macOS user data will be lost):')
@@ -350,6 +359,8 @@ class Installer:
                      ' (verify default system boot clears PMIC SDAM2 guard counters before flashing boot_a)')
         self.preview(shlex.join([*self.fb.base, '-S', '256M', 'flash', 'boot_a', str(self.work / 'boot-target.img')]) +
                      '; fastboot boot installer.img; sha256sum /dev/disk/by-partlabel/boot_a')
+        if self.args.next_boot:
+            self.preview(f'installer-device set-next-boot {self.args.next_boot}')
         if 'linux' in systems:
             self.linux_next()
         if not self.apply:
@@ -448,6 +459,7 @@ class Installer:
              self.state['manifest_sha256'] == digest(self.bundle / 'install.json'),
              'Resume requires the original tablet and bundle')
         self.args.layout = self.state['layout']
+        self.validate_next_boot()
         saved = self.state['table']
         new = Table(saved['sectors'], saved['last'], saved['guid'],
                     [Partition(**p) for p in saved['parts']])
@@ -455,6 +467,8 @@ class Installer:
         need('No problems found' in self.channel.run('sgdisk --verify ' + CFG['disk']),
              'Live GPT is invalid')
         show(new)
+        if self.args.next_boot:
+            self.preview(f'installer-device set-next-boot {self.args.next_boot}')
         if not self.apply:
             print('Read-only resume plan. Add --erase-android to finish installation.')
             return
@@ -581,6 +595,7 @@ class Installer:
         resume_cmd = shlex.join([
             'python3', 'tools/install', 'resume', '--serial', self.args.serial,
             '--bundle', str(self.bundle), '--work', str(self.work), '--erase-android',
+            *(('--next-boot', self.args.next_boot) if self.args.next_boot else ()),
         ])
         self.fb.run('boot', boot_target)
         # Timed reset in XNU (or Gunyah watchdog on a hang) returns into boot_a, which still holds installer.img.
@@ -626,6 +641,7 @@ class Installer:
             resume_cmd = shlex.join([
                 'python3', 'tools/install', 'resume', '--serial', self.args.serial,
                 '--bundle', str(self.bundle), '--work', str(self.work), '--erase-android',
+                *(('--next-boot', self.args.next_boot) if self.args.next_boot else ()),
             ])
             restore_cmd = shlex.join([
                 'python3', 'tools/install', 'restore-android', '--serial', self.args.serial,
@@ -648,6 +664,8 @@ class Installer:
                 'boot_a readback differed from the written image; the RAM installer was re-parked and verified in '
                 f'boot_a and backups are in {self.work / "backup"}. Next, run:\n  {resume_cmd}'
             )
+        if self.args.next_boot:
+            self.channel.run('installer-device set-next-boot ' + self.args.next_boot)
         self.channel.reboot_bootloader()
         need(self.fb.variable('current-slot') == 'a', 'Active slot changed')
 
@@ -908,6 +926,8 @@ def cli(argv=None):
     p.add_argument('--serial', required=True)
     p.add_argument('--bundle', type=Path, help='Local bundle produced by tools/installer-pack')
     p.add_argument('--layout', choices=LAYOUTS, default='macos')
+    p.add_argument('--next-boot', choices=menu_config.SYSTEM_ORDER,
+                   help='One-shot OS to boot once after install/resume (menu default unchanged)')
     p.add_argument('--work', type=Path, default=Path('erhai-install'), help='Private host backup and scratch directory')
     p.add_argument('--backup', type=Path, help='Saved backup directory for restore-android')
     p.add_argument('--android-backup', type=Path, help='Original full boot_a.img/init_boot_a.img/vendor_boot_a.img')
@@ -928,6 +948,11 @@ def cli(argv=None):
         p.error('--execute applies to update; install, resume and restore-android need --erase-android')
     if args.action == 'restore-android' and (not args.backup or not (args.bundle or args.installer_image)):
         p.error('restore-android needs --backup and --bundle or --installer-image')
+    if args.next_boot and args.action not in ('install', 'resume'):
+        p.error('--next-boot applies to install and resume')
+    if args.next_boot and args.action == 'install' and args.next_boot not in LAYOUT_SYSTEMS[args.layout]:
+        p.error(f'--next-boot {args.next_boot} is not in layout {args.layout} '
+                f'(available: {", ".join(LAYOUT_SYSTEMS[args.layout])})')
     if not re.fullmatch(r'[A-Za-z0-9_-]+', args.serial):
         p.error('Invalid serial')
     os.umask(0o077)

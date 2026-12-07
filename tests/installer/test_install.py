@@ -258,6 +258,12 @@ class FakeSerial:
         if command == 'installer-device clear-sdam-guard':
             self.sdam = bytearray(8)
             return ''
+        if command.startswith('installer-device set-next-boot '):
+            target = command.split()[2]
+            target_id = {'android': 1, 'macos': 2, 'linux': 3}[target]
+            self.sdam[0] = target_id
+            self.sdam[1] = (~target_id) & 0xFF
+            return ''
         if command == 'installer-device check-default-boot':
             b64 = base64.b64encode(self.sdam).decode('ascii') if self.sdam is not None else 'bad!'
             return f'SDAM_B64={b64}\nCONSOLE\n{self.pstore_console}'
@@ -419,9 +425,9 @@ class MailboxReport(unittest.TestCase):
                 .replace('/sys/bus/nvmem/devices', 'nvmem')
             )
 
-            def run(command):
-                return subprocess.run(['sh', '-c', script, 'installer-device', command], cwd=root,
-                                      capture_output=True)
+            def run(*args, env=None):
+                return subprocess.run(['sh', '-c', script, 'installer-device', *args], cwd=root,
+                                      capture_output=True, env=env)
 
             report = run('check-default-boot')
             self.assertEqual(report.returncode, 0, report.stderr)
@@ -443,6 +449,44 @@ class MailboxReport(unittest.TestCase):
             self.assertFalse(console.exists())
             self.assertEqual(run('clear-sdam-guard').returncode, 0)
             self.assertEqual(nvmem_file.read_bytes()[0x50:0x58], b'\x00' * 8)
+
+            # Seed non-zero guard counters (0x52..0x57) and boot-stage bytes (0x70..0x71).
+            seeded = bytearray(nvmem_file.read_bytes())
+            seeded[0x50:0x58] = b'\x00\x00\x01\xfe\x12\xed\x03\xfc'
+            seeded[0x70:0x72] = b'\xb1\xb4'
+            nvmem_file.write_bytes(seeded)
+
+            for target, expected_pair in (('android', b'\x01\xfe'), ('macos', b'\x02\xfd'), ('linux', b'\x03\xfc')):
+                res = run('set-next-boot', target)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                after = nvmem_file.read_bytes()
+                self.assertEqual(after[0x50:0x52], expected_pair)
+                self.assertEqual(after[0x52:0x58], b'\x01\xfe\x12\xed\x03\xfc')
+                self.assertEqual(after[0x70:0x72], b'\xb1\xb4')
+                self.assertEqual(bytes(wrong_blob), (wrong_hdr / 'nvmem').read_bytes())
+
+            for bad_args in (('set-next-boot',), ('set-next-boot', 'menu'), ('set-next-boot', 'bogus')):
+                bad = run(*bad_args)
+                self.assertNotEqual(bad.returncode, 0)
+                self.assertEqual(nvmem_file.read_bytes()[0x50:0x58], b'\x03\xfc\x01\xfe\x12\xed\x03\xfc')
+
+            good.rename(root / 'spmi_sdam1.hidden')
+            missing = run('set-next-boot', 'linux')
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn(b'PMIC SDAM2 nvmem not found', missing.stderr)
+            (root / 'spmi_sdam1.hidden').rename(good)
+
+            fakebin = root / 'fakebin'
+            fakebin.mkdir()
+            real_dd = shutil.which('dd')
+            dd_shim = fakebin / 'dd'
+            dd_shim.write_text(
+                f'#!/bin/sh\nfor a in "$@"; do case "$a" in of=*) exit 0;; esac; done\nexec {shlex.quote(real_dd)} "$@"\n'
+            )
+            dd_shim.chmod(0o755)
+            mismatch = run('set-next-boot', 'android', env={**os.environ, 'PATH': f'{fakebin}:{os.environ["PATH"]}'})
+            self.assertNotEqual(mismatch.returncode, 0)
+            self.assertIn(b'SDAM2 next-boot readback mismatch', mismatch.stderr)
 
 
 class Acceptance(unittest.TestCase):
@@ -556,7 +600,7 @@ class Acceptance(unittest.TestCase):
         (bundle / 'install.json').write_text(json.dumps(manifest))
         return bundle, manifest
 
-    def app(self, action='install', apply=False, layout='macos', table=None, fail=False, bundle=None):
+    def app(self, action='install', apply=False, layout='macos', table=None, fail=False, bundle=None, next_boot=None):
         if bundle is None and layout != 'macos' and action in ('install', 'resume', 'update'):
             bundle_dir = self.root / f'bundle-{layout}'
             if not bundle_dir.exists():
@@ -568,7 +612,7 @@ class Acceptance(unittest.TestCase):
             serial=SERIAL, fastboot='fake-fastboot', bundle=use_bundle,
             installer_image=None, port=None, layout=layout, action=action, work=self.root / (action + '-' + layout),
             erase_android=apply and action != 'update', execute=apply and action == 'update',
-            android_backup=None, backup=None, memory_output=None,
+            android_backup=None, backup=None, memory_output=None, next_boot=next_boot,
         )
         version = dict(version='test-old', root_sha256=manifest['root_sha256'], data_bytes=8 * GIB)
         boot_img = (
@@ -1439,6 +1483,169 @@ class Acceptance(unittest.TestCase):
         for argv in (['install', *base, '--execute'], ['resume', *base, '--execute'], ['inspect', *base, '--execute']):
             with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
                 main.cli(argv)
+
+    def test_next_boot_install_resume_preview_and_validation(self):
+        def record_timeline(app):
+            events = []
+            orig_run = app.channel.run
+            orig_reboot = app.channel.reboot_bootloader
+            orig_fb = app.fb.run
+
+            def wrap_run(command, **kw):
+                events.append(('serial', command))
+                return orig_run(command, **kw)
+
+            def wrap_reboot():
+                events.append(('serial', 'reboot-bootloader'))
+                return orig_reboot()
+
+            def wrap_fb(*args):
+                events.append(('fb', tuple(map(str, args))))
+                return orig_fb(*args)
+
+            app.channel.run = wrap_run
+            app.channel.reboot_bootloader = wrap_reboot
+            app.fb.run = wrap_fb
+            return events
+
+        for layout, target, expected_pair in (
+            ('android-linux-macos', 'linux', bytearray(b'\x03\xfc')),
+            ('android-macos', 'android', bytearray(b'\x01\xfe')),
+        ):
+            with self.subTest(layout=layout, target=target):
+                self.log = io.StringIO()
+                app = self.app(apply=True, layout=layout, next_boot=target)
+                app.args.work = app.work = self.root / f'next-boot-{layout}-{target}'
+                events = record_timeline(app)
+                self.run_app(app)
+                flash_boot_idx = max(
+                    i for i, e in enumerate(events) if e[0] == 'fb' and 'flash' in e[1] and 'boot_a' in e[1]
+                )
+                readback_idx = max(
+                    i for i, e in enumerate(events) if e == ('serial', 'sha256sum /dev/disk/by-partlabel/boot_a')
+                )
+                set_idx = events.index(('serial', f'installer-device set-next-boot {target}'))
+                reboot_bl_idx = max(i for i, e in enumerate(events) if e == ('serial', 'reboot-bootloader'))
+                reboot_idx = max(i for i, e in enumerate(events) if e == ('fb', ('reboot',)))
+                self.assertLess(flash_boot_idx, readback_idx)
+                self.assertLess(readback_idx, set_idx)
+                self.assertLess(set_idx, reboot_bl_idx)
+                self.assertLess(reboot_bl_idx, reboot_idx)
+                self.assertEqual(app.channel.sdam[:2], expected_pair)
+                self.assertEqual(app.channel.sdam[2:], bytearray(6))
+                esp_toml = app.channel.files['/run/esp/EFI/UniXNU/unixnu.toml'].decode('utf-8')
+                self.assertIn('default = "macos"', esp_toml)
+
+        # Without --next-boot, no set-next-boot command is sent and request bytes stay zero.
+        no_next = self.app(apply=True, layout='android-linux-macos')
+        no_next.args.work = no_next.work = self.root / 'no-next-boot'
+        self.run_app(no_next)
+        self.assertFalse(any('set-next-boot' in c for c in no_next.channel.commands))
+        self.assertEqual(no_next.channel.sdam[:2], bytearray(2))
+
+        # Resume flows: preview and apply with --next-boot linux when layout defaults to 'macos' on CLI.
+        class StopBeforeFlash(Exception):
+            pass
+
+        partial = self.app(apply=True, layout='android-linux-macos')
+        partial.args.work = partial.work = self.root / 'resume-next-boot'
+        partial.flash_verified_boot = lambda boot_target: (_ for _ in ()).throw(StopBeforeFlash())
+        with self.assertRaises(StopBeforeFlash):
+            self.run_app(partial)
+
+        self.log = io.StringIO()
+        prev_resume = self.app(
+            action='resume', apply=False, layout='macos',
+            table=partial.channel.table, bundle=partial.bundle, next_boot='linux',
+        )
+        prev_resume.args.work = prev_resume.work = partial.work
+        self.run_app(prev_resume)
+        self.assertIn('PLAN installer-device set-next-boot linux', self.log.getvalue())
+        self.assertFalse(self.writes(prev_resume))
+
+        resumed = self.app(
+            action='resume', apply=True, layout='macos',
+            table=partial.channel.table, bundle=partial.bundle, next_boot='linux',
+        )
+        resumed.args.work = resumed.work = partial.work
+        resumed.channel.live = dict(partial.channel.live)
+        resumed.channel.files = dict(partial.channel.files)
+        resumed_events = record_timeline(resumed)
+        self.run_app(resumed)
+        readback_idx = max(
+            i for i, e in enumerate(resumed_events) if e == ('serial', 'sha256sum /dev/disk/by-partlabel/boot_a')
+        )
+        set_idx = resumed_events.index(('serial', 'installer-device set-next-boot linux'))
+        reboot_idx = max(i for i, e in enumerate(resumed_events) if e == ('fb', ('reboot',)))
+        self.assertLess(readback_idx, set_idx)
+        self.assertLess(set_idx, reboot_idx)
+        self.assertEqual(resumed.channel.sdam[:2], bytearray(b'\x03\xfc'))
+
+        # Resume rejects --next-boot for a system not present in the saved layout without writing.
+        macos_done = self.app(apply=True, layout='macos', table=stock_table())
+        macos_done.args.work = macos_done.work = self.root / 'macos-done'
+        self.run_app(macos_done)
+        bad_resume = self.app(
+            action='resume', apply=True, layout='macos',
+            table=macos_done.channel.table, bundle=macos_done.bundle, next_boot='linux',
+        )
+        bad_resume.args.work = bad_resume.work = macos_done.work
+        with self.assertRaisesRegex(ValueError, 'not in layout macos'):
+            self.run_app(bad_resume)
+        self.assertFalse(self.writes(bad_resume))
+
+        # Read-only install preview prints set-next-boot only when --next-boot is given.
+        self.log = io.StringIO()
+        prev_with = self.app(apply=False, layout='linux-macos', next_boot='linux')
+        self.run_app(prev_with)
+        self.assertIn('PLAN installer-device set-next-boot linux', self.log.getvalue())
+        self.assertFalse(self.writes(prev_with))
+        self.assertFalse(any('set-next-boot' in c for c in prev_with.channel.commands))
+
+        self.log = io.StringIO()
+        prev_without = self.app(apply=False, layout='linux-macos')
+        self.run_app(prev_without)
+        self.assertNotIn('set-next-boot', self.log.getvalue())
+
+        # Layout rejection in Installer.install() before any writes.
+        for layout, bad_target in (
+            ('macos', 'linux'),
+            ('macos', 'android'),
+            ('linux-macos', 'android'),
+            ('android-macos', 'linux'),
+        ):
+            with self.subTest(reject_layout=layout, bad_target=bad_target):
+                bad_app = self.app(apply=True, layout=layout, next_boot=bad_target)
+                bad_app.args.work = bad_app.work = self.root / f'bad-{layout}-{bad_target}'
+                with self.assertRaisesRegex(ValueError, f'not in layout {layout}'):
+                    self.run_app(bad_app)
+                self.assertFalse(self.writes(bad_app))
+
+        # CLI validation: reject invalid layout/action/target combinations, accept valid install/resume.
+        base = ['--serial', SERIAL, '--bundle', str(self.bundle), '--work', str(self.root / 'cli-nb')]
+        for argv in (
+            ['install', *base, '--layout', 'macos', '--next-boot', 'linux'],
+            ['install', *base, '--layout', 'macos', '--next-boot', 'android'],
+            ['install', *base, '--layout', 'linux-macos', '--next-boot', 'android'],
+            ['install', *base, '--layout', 'android-macos', '--next-boot', 'linux'],
+            ['update', *base, '--next-boot', 'macos'],
+            ['inspect', *base, '--next-boot', 'macos'],
+            ['restore-android', '--serial', SERIAL, '--installer-image', str(self.bundle / 'installer'),
+             '--backup', str(self.root / 'cli-bk'), '--next-boot', 'macos'],
+            ['install', *base, '--layout', 'android-linux-macos', '--next-boot', 'menu'],
+        ):
+            with self.subTest(bad_cli=argv):
+                with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                    main.cli(argv)
+
+        for argv in (
+            ['install', *base, '--layout', 'android-linux-macos', '--next-boot', 'linux'],
+            ['resume', *base, '--next-boot', 'linux'],
+        ):
+            with self.subTest(good_cli=argv):
+                with patch.object(main, 'Installer') as installer:
+                    main.cli(argv)
+                self.assertEqual(installer.call_args[0][0].next_boot, 'linux')
 
     def test_update_matches_the_system_volume_by_code(self):
         cases = [(dict(root_sha256='e' * 64, root_code_sha256='c' * 64), None),

@@ -61,6 +61,8 @@ python3 tools/install --serial DEVICE_SERIAL --bundle /path/to/build/bundle-maco
 
 确认无误再加上 `--erase-android` 执行。**这是重新分区安装，会清空 Android、Linux 和 macOS 的用户数据。** 写盘之前，安装器把分区表和启动分区备份到 `--work/backup/` 并核对传输完整，见[备份放在哪](#备份放在哪)。原厂 Android 的三个启动分区：已有 Linux 时取自 `erhai-switch` 存档（只读挂载），原厂布局时就是当前的三个分区；启动分区改过、或之前只装过 macOS 时，用 `--android-backup /path/to/original-android` 指定这台平板原厂的 `boot_a.img`、`init_boot_a.img`、`vendor_boot_a.img`，改过的 boot 不能当原厂备份。`--work` 放在项目目录之外，每次安装用新的目录，不覆盖之前的备份。
 
+需要安装或 `resume` 完成后的首次开机直接进入指定系统时，可加 `--next-boot macos|linux|android`（仅限当前布局包含的系统）；该请求只生效一次，菜单默认项不变。
+
 安装器接受已知的 512 GB 原厂布局及已有的单/双/三系统布局，不认识的直接拒绝。四种形态的空间分配如下：
 
 | `--layout` | 分配 | 开机 |

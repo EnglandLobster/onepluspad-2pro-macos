@@ -61,6 +61,8 @@ The preview temporarily boots the RAM installer with `fastboot boot`, checks the
 
 When it looks right, add `--erase-android` to execute. **This repartitioning installation destroys Android, Linux and macOS user data.** Before any write, the installer backs up the partition table and boot partitions to `--work/backup/` and checks the transfers; see [where the backups are](#where-the-backups-are). The stock Android triplet comes from the `erhai-switch` archive (mounted read-only) when Linux is already installed, and is the current triplet on a stock layout; if the boot partitions were modified, or macOS alone was installed before, supply `--android-backup /path/to/original-android` with this tablet's original `boot_a.img`, `init_boot_a.img` and `vendor_boot_a.img`. A modified boot image is not a stock backup. Keep `--work` outside the project checkout and use a new directory for every installation; never overwrite an earlier backup.
 
+To start a chosen system on the first boot after installation or `resume`, pass `--next-boot macos|linux|android` (must be included in the selected layout); the request is one-shot and leaves the menu default unchanged.
+
 The installer accepts the known 512 GB stock layout and existing single-, dual- and triple-boot layouts, and rejects anything else. The four layouts divide storage like this:
 
 | `--layout` | Allocation | At power-on |
