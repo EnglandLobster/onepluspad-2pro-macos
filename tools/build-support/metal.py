@@ -72,6 +72,7 @@ def main():
                        (BUILDER, 'metal-failed-cb-runtime'),
                        (METAL, 'metal-render-state-dedup'),
                        (METAL, 'metal-display-hold'),
+                       (METAL, 'metal-purgeable-placement-arc'),
                        (METAL, 'metal-oop-compiler-xpc'),
                        (METAL, 'metal-app-compat'),
                        (METAL, 'metal-failed-cb-frontend'),
