@@ -8,6 +8,7 @@
 #include "HardwareJobs.h"
 #include "AudioPcm.h"
 #include "CapturePipeline.h"
+#include "OutputVolume.h"
 #include "AudioSequence.h"
 #include "PianoGpr.h"
 #include "PianoAdspContract.h"
@@ -102,7 +103,9 @@ void control(void *,int level,int muted) {
     IOLockLock(lock);
     if(level>=0) volume=level>100?100:level;
     if(muted>=0) mute=muted;
+    const uint32_t gainQ15=mute?0u:uint32_t(erhai_output_volume_q15(int(volume)));
     IOLockUnlock(lock);
+    if(service) service->setProperty("PlaybackGainQ15",gainQ15,32);
 }
 unsigned capture(void *,int16_t *stereo,unsigned count) {
     IOLockLock(lock);
@@ -149,9 +152,10 @@ void fill(unsigned slot,bool pullNow,uint64_t hostTime) {
         stats.missingFrames+=periodFrames-n;
     }
     IOLockUnlock(lock);
+    const int32_t gain=muted?0:erhai_output_volume_q15(int(vol));
     for(unsigned j=0;j<n;++j) {
-        int left=muted?0:int(stereo[2*j])*int(vol)/100;
-        int right=muted?0:int(stereo[2*j+1])*int(vol)/100;
+        int left=erhai_output_scale_sample(stereo[2*j],gain);
+        int right=erhai_output_scale_sample(stereo[2*j+1],gain);
         *dst++=left; *dst++=right; *dst++=left; *dst++=right;
     }
     if(n<periodFrames) bzero(dst,(periodFrames-n)*8);
@@ -481,6 +485,7 @@ public:
         setProperty("PlaybackStartupPhase","starting worker");
         setProperty("PlaybackTransportReady",kOSBooleanFalse);
         setProperty("CaptureTransportReady",kOSBooleanFalse);
+        setProperty("PlaybackGainQ15",uint64_t(erhai_output_volume_q15(int(volume))),32);
         thread_t th=THREAD_NULL;
         if(kernel_thread_start(worker,nullptr,&th)!=KERN_SUCCESS) {
             service=nullptr; IOLockFree(lock); lock=nullptr;

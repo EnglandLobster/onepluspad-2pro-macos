@@ -1,16 +1,17 @@
 diff --git a/PianoAudioDevice.cpp b/PianoAudioDevice.cpp
-index 697adf6..2b5dd3e 100644
+index ee1d445..4e15393 100644
 --- a/PianoAudioDevice.cpp
 +++ b/PianoAudioDevice.cpp
-@@ -45,6 +45,7 @@
+@@ -45,6 +45,8 @@
  #include <kern/thread.h>
  #include <sys/sysctl.h>
  #include "AudioPcm.h"
 +#include "ErhaiAudioFrontend.h"
++#include "OutputVolume.h"
  #include "AudioControl.h"
  #include "AudioControlNotification.h"
  #include "AudioCapture.h"
-@@ -108,7 +109,7 @@ static uint32_t selectedTimingMode()
+@@ -108,7 +110,7 @@ static uint32_t selectedTimingMode()
  
  enum : uint32_t {
      Rate = PIANO_AUDIO_RATE,
@@ -19,20 +20,24 @@ index 697adf6..2b5dd3e 100644
      TransportBuiltIn = 0x626c746e,                        // 'bltn'
      FormatLinearPCM = 0x6c70636d,                         // 'lpcm'
      FlagsS16 = 0x4 | 0x8,                                 // signed integer, packed (little endian)
-@@ -310,10 +311,10 @@ OSDictionary *makeControl(uint32_t id, uint32_t baseClass, uint32_t cls, uint32_
+@@ -325,10 +327,13 @@ OSDictionary *makeControl(uint32_t id, uint32_t baseClass, uint32_t cls, uint32_
          setNumber(d, "center value", value);
          setNumber(d, "right value", value);
          setNumber(d, "left channel", 1);
 -        setNumber(d, "right channel", input ? 1 : 2);
 +        setNumber(d, "right channel", input ? InputChannels : OutputChannels);
      } else {
-         if (!piano_audio_level_dictionary<OSDictionary, OSArray>(d, value,
+-        if (!piano_audio_level_dictionary<OSDictionary, OSArray>(d, value,
 -                [](OSDictionary *dict, const char *key, uint64_t v, unsigned bits) { setNumber(dict, key, v, bits); }, input ? 1 : 2)) {
-+                [](OSDictionary *dict, const char *key, uint64_t v, unsigned bits) { setNumber(dict, key, v, bits); }, input ? InputChannels : OutputChannels)) {
++        const auto setNum = [](OSDictionary *dict, const char *key, uint64_t v, unsigned bits) { setNumber(dict, key, v, bits); };
++        const bool ok = input
++            ? piano_audio_level_dictionary<OSDictionary, OSArray>(d, value, setNum, InputChannels)
++            : erhai_output_level_dictionary<OSDictionary, OSArray>(d, value, setNum, OutputChannels);
++        if (!ok) {
              d->release();
              return nullptr;
          }
-@@ -352,7 +353,7 @@ void PianoAudioDevice::free() {
+@@ -367,7 +372,7 @@ void PianoAudioDevice::free() {
  void PianoAudioDevice::publish(IORegistryEntry *e) {
      e->setProperty("device UID", uid);
      e->setProperty("device name", uid);
@@ -41,7 +46,15 @@ index 697adf6..2b5dd3e 100644
      e->setProperty("model UID", uid);
      setNumber(e, "transport type", TransportBuiltIn);
      setNumber(e, "clock domain", 1);   // the HAL warns that a built-in device in clock domain 0 is unusual
-@@ -391,7 +392,7 @@ void PianoAudioDevice::publish(IORegistryEntry *e) {
+@@ -399,16 +404,19 @@ void PianoAudioDevice::publish(IORegistryEntry *e) {
+     if (OSArray *a = controls()) { e->setProperty("controls", a); a->release(); }
+     e->setProperty("piano-audio-transport", gTransport->name);
+     e->setProperty("piano-audio-control-contract", "levl/vlme");
+-    e->setProperty("piano-audio-level-map-contract", "range-array:raw0-100:db-fixed32.32:-36-0");
++    e->setProperty("piano-audio-level-map-contract", isInput ? "range-array:raw0-100:db-fixed32.32:-36-0" : "range-array:raw0-100:db-fixed32.32:-60-0");
+     e->setProperty("piano-audio-notification-contract", "counted-cval64:raw-integer");
+     e->setProperty("piano-audio-timing-contract", tp.contract);
+     e->setProperty("piano-audio-ring-contract", PIANO_AUDIO_RING_CONTRACT);
      setNumber(e, piano_audio_level_key(isInput), volumePercent);
      e->setProperty(piano_audio_mute_key(isInput), masterMute ? kOSBooleanTrue : kOSBooleanFalse);
      if (isInput) {
@@ -49,8 +62,13 @@ index 697adf6..2b5dd3e 100644
 +        e->setProperty("piano-audio-input-contract", "mic-delivery1:inpt/main:stereo:db-linear:pre-HAL");
          setNumber(e, "piano-audio-input-gain-q15", masterMute ? 0 : piano_audio_input_q15(volumePercent));
          e->setProperty("piano-audio-input-zero", "raw0=silence;finite-db-floor=-36;raw1-100=db-linear");
++    } else {
++        setNumber(e, "piano-audio-output-gain-q15", masterMute ? 0 : erhai_output_volume_q15(int(volumePercent)));
++        e->setProperty("piano-audio-output-zero", "raw0=silence;finite-db-floor=-60;raw1-100=db-linear");
      }
-@@ -514,7 +515,7 @@ void PianoAudioDevice::run() {
+ }
+ 
+@@ -682,7 +690,7 @@ void PianoAudioDevice::run() {
      int16_t *buffer = static_cast<int16_t *>(ring->getBytesNoCopy());
      const uint32_t ch = channels();
      const TimingProfile &tp = timingProfile(timingMode);
@@ -59,7 +77,7 @@ index 697adf6..2b5dd3e 100644
      uint64_t done = 0, soundPeriods = 0, latePeriods = 0, maxLate = 0;
      uint64_t inputDelivered = 0, firstInput = 0;
      for (;;) {
-@@ -566,7 +567,7 @@ void PianoAudioDevice::run() {
+@@ -734,7 +742,7 @@ void PianoAudioDevice::run() {
          }
          if (!isInput) {
              uint64_t ns; absolutetime_to_nanoseconds(late,&ns);
@@ -68,7 +86,7 @@ index 697adf6..2b5dd3e 100644
          }
          piano_audio_dev_periods = piano_audio_dev_periods + 1;
          IOLockUnlock(lock);
-@@ -768,28 +769,34 @@ extern "C" int piano_audio_reparent_user_client(const OSMetaClass *meta) {
+@@ -936,28 +944,34 @@ extern "C" int piano_audio_reparent_user_client(const OSMetaClass *meta) {
      return piano_audio_dev_stage >= 3 && reparent(meta, IOUserClient::metaClass, "IOAudio2DeviceUserClient") ? 0 : -1;
  }
  

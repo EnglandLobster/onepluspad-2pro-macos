@@ -24,4 +24,4 @@ subprocess.run(['patch', '--batch', '-p1', '-d', str(stage), '-i', str(local / '
 drivers = runpy.run_path(str(repo / 'tools/build-support/drivers.py'))
 drivers['compile_driver']('ErhaiAudioOutput',
     [local / 'ErhaiAudioOutput.cpp', stage / 'PianoAudioDevice.cpp'],
-    [stage, source, drivers['INCLUDE']], descriptor=local / 'ErhaiAudioOutput.json')
+    [stage, repo / 'drivers/soc/audio', source, drivers['INCLUDE']], descriptor=local / 'ErhaiAudioOutput.json')
