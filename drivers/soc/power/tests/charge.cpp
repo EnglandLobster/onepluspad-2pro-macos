@@ -484,9 +484,9 @@ int main() {
         Sim c; c.dcp(); c.f.usb.adapterType = 1; c.run(60000); assert(c.count(QcDetect) == 0);
         Sim b; b.brick(); b.tick(1000); b.f.pump.responded = true; b.f.pump.end = PumpStatus::Failed; b.run(120000);
         assert(b.count(QcDetect) == 0 && b.count(Qc) == 0);
-        // An SVOOC brick the firmware names (real type 9) while the pumps are not ready: no detection either.
+        // BrickID in REAL_TYPE alone is no serial response. A DCP can still be tested for QC.
         Sim n; n.dcp(); n.f.usb.realKnown = true; n.f.usb.realType = 9; n.run(60000);
-        assert(n.count(QcDetect) == 0 && n.count(Qc) == 0);
+        assert(n.count(QcDetect) && n.count(Qc) == 0 && !n.m.supply.pump.evidence && n.find(Icl, 2000000) < 0);
     }
     { // QC that has not risen 350 ms after the request: 5 V, the saved limit, 15 s back off; at 11 V too.
         Sim s; s.dcp(); s.f.usb.adapterType = 0x81; s.tick(1000);
