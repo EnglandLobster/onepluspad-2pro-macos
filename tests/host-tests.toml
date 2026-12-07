@@ -1000,3 +1000,22 @@ cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize
   -I"$OUT/xnu/osfmk/arm64" tests/kernel/test_rtc_read.c -o "$OUT/t"
 "$OUT/t"
 '''
+
+[[test]]
+name = "kernel-orderly-reboot"
+paths = [
+  "kernel/patches/xnu-12377.121.6/sm8750/k27/0069-k27-piano-psci-halt-restart-and-power-off-through-PSCI-the-guard-keeps-a-started-restart-s-reason.patch",
+  "kernel/patches/xnu-12377.121.6/local/arm64-restore-normal-restart-reason-on-orderly-reboot.patch",
+  "tests/kernel/test_orderly_reboot.c",
+]
+run = '''
+git init -q "$OUT/xnu"
+git -C "$OUT/xnu" apply --include=osfmk/arm64/piano_halt_policy.h \
+  "$PWD/kernel/patches/xnu-12377.121.6/sm8750/k27/0069-k27-piano-psci-halt-restart-and-power-off-through-PSCI-the-guard-keeps-a-started-restart-s-reason.patch"
+git -C "$OUT/xnu" apply --include=osfmk/arm64/piano_orderly_policy.h \
+  "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-restore-normal-restart-reason-on-orderly-reboot.patch"
+! grep -q 'piano-boot-guard-orderly' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-restore-normal-restart-reason-on-orderly-reboot.patch"
+cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$OUT/xnu/osfmk/arm64" tests/kernel/test_orderly_reboot.c -o "$OUT/t"
+"$OUT/t"
+'''

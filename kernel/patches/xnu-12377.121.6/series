@@ -126,3 +126,4 @@ local/arm64-preserve-mmcx-sleep-vote-and-log-ddr-stats.patch
 local/arm64-harden-s2idle-pon-kbd-wake-and-lid-reopen-cancel.patch
 local/bsd-complete-darwin26-clofork-and-at-syscall-semantics.patch
 local/arm64-validate-PMIC-RTC-count-across-carry-retries.patch
+local/arm64-restore-normal-restart-reason-on-orderly-reboot.patch
