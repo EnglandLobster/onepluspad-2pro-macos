@@ -637,6 +637,173 @@ test_tcs_snap_dump_bounded_and_complete(bool emit_stdout)
 	}
 }
 
+struct disp_rsc_mock {
+	uint32_t gcc_disp_ahb;
+	uint32_t mdss_gdsc;
+	uint32_t rscc_bcr;
+	uint32_t non_gdsc_ahb;
+	uint32_t rscc_ahb;
+	uint32_t rsc_regs[0x1000u / 4u];
+	uint32_t gcc_reads;
+	uint32_t dispcc_reads;
+	uint32_t rsc_reads;
+};
+
+static uint32_t
+disp_mock_gcc_rd(void *ctx, uint32_t off)
+{
+	struct disp_rsc_mock *m = (struct disp_rsc_mock *)ctx;
+	m->gcc_reads++;
+	assert(off == PIANO_GCC_DISP_AHB_OFF);
+	return m->gcc_disp_ahb;
+}
+
+static uint32_t
+disp_mock_dispcc_rd(void *ctx, uint32_t off)
+{
+	struct disp_rsc_mock *m = (struct disp_rsc_mock *)ctx;
+	m->dispcc_reads++;
+	switch (off) {
+	case PIANO_DISPCC_MDSS_GDSC_OFF:
+		return m->mdss_gdsc;
+	case PIANO_DISPCC_RSCC_BCR_OFF:
+		return m->rscc_bcr;
+	case PIANO_DISPCC_NON_GDSC_AHB_OFF:
+		return m->non_gdsc_ahb;
+	case PIANO_DISPCC_RSCC_AHB_OFF:
+		return m->rscc_ahb;
+	default:
+		assert(false && "unexpected dispcc offset");
+		return 0u;
+	}
+}
+
+static uint32_t
+disp_mock_rsc_rd(void *ctx, uint32_t off)
+{
+	struct disp_rsc_mock *m = (struct disp_rsc_mock *)ctx;
+	m->rsc_reads++;
+	assert((off & 3u) == 0u && off < PIANO_DISP_RSC_SIZE);
+	return m->rsc_regs[off / 4u];
+}
+
+static void
+test_disp_rsc_capture_and_format(bool emit_stdout)
+{
+	struct piano_rpmh_cache cache;
+	memset(&cache, 0, sizeof(cache));
+	uint8_t cx_id[8], mx_id[8], xo_id[8], mc0_id[8];
+	set_name8(cx_id, "cx.lvl");
+	set_name8(mx_id, "mx.lvl");
+	set_name8(xo_id, "xo.lvl");
+	set_name8(mc0_id, "MC0");
+	piano_rpmh_record_name(&cache, 0x30000u, PIANO_CMD_DB_SLV_ARC, cx_id);
+	piano_rpmh_record_name(&cache, 0x30004u, PIANO_CMD_DB_SLV_ARC, mx_id);
+	piano_rpmh_record_name(&cache, 0x3000cu, PIANO_CMD_DB_SLV_ARC, xo_id);
+	piano_rpmh_record_name(&cache, 0x50000u, PIANO_CMD_DB_SLV_BCM, mc0_id);
+
+	struct piano_disp_rsc_snap snap;
+	struct captured_lines cap;
+
+	/* 1. Unmapped pointers. */
+	piano_disp_rsc_capture(NULL, NULL, NULL, NULL, &snap);
+	assert(!snap.mapped && !snap.powered);
+	memset(&cap, 0, sizeof(cap));
+	piano_disp_rsc_format_snap(&cache, &snap, 1u, capture_emitted_line, &cap);
+	assert(cap.count == 1u);
+	assert(strcmp(cap.lines[0], "piano-rpmh: suspend 1 disp-rsc: not mapped") == 0);
+
+	/* 2. GCC DISP AHB gated -> never touches dispcc or disp_rsc. */
+	struct disp_rsc_mock m;
+	memset(&m, 0, sizeof(m));
+	m.gcc_disp_ahb = 0x80000000u; /* CLK_OFF=1, HW_CTL=0 */
+	piano_disp_rsc_capture(disp_mock_gcc_rd, disp_mock_dispcc_rd, disp_mock_rsc_rd, &m, &snap);
+	assert(snap.mapped && !snap.powered);
+	assert(m.gcc_reads == 1u && m.dispcc_reads == 0u && m.rsc_reads == 0u);
+	memset(&cap, 0, sizeof(cap));
+	piano_disp_rsc_format_snap(&cache, &snap, 2u, capture_emitted_line, &cap);
+	assert(cap.count == 1u);
+	assert(strstr(cap.lines[0], "disp-rsc: unpowered, not read") != NULL);
+
+	/* 3. RSCC BCR asserted or RSCC AHB gated -> never touches disp_rsc. */
+	memset(&m, 0, sizeof(m));
+	m.gcc_disp_ahb = 0x00000000u; /* CLK_OFF=0 */
+	m.rscc_bcr = 0x1u;
+	m.rscc_ahb = 0x00000000u;
+	piano_disp_rsc_capture(disp_mock_gcc_rd, disp_mock_dispcc_rd, disp_mock_rsc_rd, &m, &snap);
+	assert(snap.mapped && !snap.powered);
+	assert(m.dispcc_reads == 4u && m.rsc_reads == 0u);
+
+	memset(&m, 0, sizeof(m));
+	m.gcc_disp_ahb = 0x00000003u; /* CLK_ENABLE + HW_CTL */
+	m.rscc_bcr = 0x0u;
+	m.rscc_ahb = 0x80000001u; /* CLK_OFF=1, HW_CTL=0 */
+	piano_disp_rsc_capture(disp_mock_gcc_rd, disp_mock_dispcc_rd, disp_mock_rsc_rd, &m, &snap);
+	assert(snap.mapped && !snap.powered);
+	assert(m.dispcc_reads == 4u && m.rsc_reads == 0u);
+
+	/* 4. Powered v3.0 DISP RSC (tcs_offset=0x520, stride=0x150, SLEEP TCS0 + WAKE TCS1). */
+	memset(&m, 0, sizeof(m));
+	m.gcc_disp_ahb = 0x00000003u;
+	m.mdss_gdsc = 0x80000000u;
+	m.rscc_ahb = 0x00000003u;
+	m.rsc_regs[0x00u / 4u] = 0x00030000u; /* v3.0 */
+	m.rsc_regs[0x0Cu / 4u] = (8u << 27) | 2u; /* ncpt=8, num_tcs=2 */
+	m.rsc_regs[(0x520u + 0x00u) / 4u] = 0x1u;
+	m.rsc_regs[(0x520u + 0x04u) / 4u] = 0x0u;
+	/* TCS0 */
+	m.rsc_regs[(0x520u + 0x24u) / 4u] = 0x100u;
+	m.rsc_regs[(0x520u + 0x28u) / 4u] = 0x1u;
+	m.rsc_regs[(0x520u + 0x2Cu) / 4u] = 0x5u; /* slots 0 & 2 */
+	m.rsc_regs[(0x520u + 0x38u) / 4u] = 0x30000u; /* cx.lvl */
+	m.rsc_regs[(0x520u + 0x3Cu) / 4u] = 0x3u;
+	m.rsc_regs[(0x520u + 2u * 24u + 0x38u) / 4u] = 0x50000u; /* MC0 */
+	m.rsc_regs[(0x520u + 2u * 24u + 0x3Cu) / 4u] = 0x20000001u;
+	/* TCS1 */
+	const uint32_t t1 = 0x520u + 0x150u;
+	m.rsc_regs[(t1 + 0x24u) / 4u] = 0x100u;
+	m.rsc_regs[(t1 + 0x28u) / 4u] = 0x1u;
+	m.rsc_regs[(t1 + 0x2Cu) / 4u] = 0x1u; /* slot 0 */
+	m.rsc_regs[(t1 + 0x38u) / 4u] = 0x30004u; /* mx.lvl */
+	m.rsc_regs[(t1 + 0x3Cu) / 4u] = 0x4u;
+
+	piano_disp_rsc_capture(disp_mock_gcc_rd, disp_mock_dispcc_rd, disp_mock_rsc_rd, &m, &snap);
+	assert(snap.powered && snap.ver_major == 3u && snap.ver_minor == 0u);
+	assert(snap.tcs_count == 2u && snap.ncpt == 8u && snap.slot_count == 3u);
+	memset(&cap, 0, sizeof(cap));
+	piano_disp_rsc_format_snap(&cache, &snap, 3u, capture_emitted_line, &cap);
+	assert(cap.count == 3u);
+	assert(strstr(cap.lines[0], "disp-rsc drv: id=0x30000 ver=3.0") != NULL);
+	assert(strstr(cap.lines[1], "disp-rsc-tcs (2.0): tcs0(c=0x100 s=0x1 e=0x5), tcs1(c=0x100 s=0x1 e=0x1)") != NULL);
+	assert(strstr(cap.lines[2], "tcs0[0] cx.lvl(0x30000)=0x3") != NULL);
+	assert(strstr(cap.lines[2], "tcs0[2] MC0(0x50000)=0x20000001") != NULL);
+	assert(strstr(cap.lines[2], "tcs1[0] mx.lvl(0x30004)=0x4") != NULL);
+	if (emit_stdout) {
+		for (uint32_t j = 0u; j < cap.count; j++) {
+			puts(cap.lines[j]);
+		}
+	}
+
+	/* 5. Powered v2.7 DISP RSC (stride=20, addr=0x34, data=0x38). */
+	memset(&m, 0, sizeof(m));
+	m.gcc_disp_ahb = 0x0u;
+	m.rscc_ahb = 0x0u;
+	m.rsc_regs[0x00u / 4u] = 0x00020700u; /* v2.7 */
+	m.rsc_regs[0x0Cu / 4u] = (4u << 27) | 1u;
+	m.rsc_regs[(0x520u + 0x14u) / 4u] = 0x0u;
+	m.rsc_regs[(0x520u + 0x18u) / 4u] = 0x1u;
+	m.rsc_regs[(0x520u + 0x1Cu) / 4u] = 0x4u; /* slot 2 */
+	m.rsc_regs[(0x520u + 2u * 20u + 0x34u) / 4u] = 0x3000cu; /* xo.lvl */
+	m.rsc_regs[(0x520u + 2u * 20u + 0x38u) / 4u] = 0x3u;
+	piano_disp_rsc_capture(disp_mock_gcc_rd, disp_mock_dispcc_rd, disp_mock_rsc_rd, &m, &snap);
+	assert(snap.powered && snap.ver_major == 2u && snap.ver_minor == 7u);
+	assert(snap.slot_count == 1u);
+	memset(&cap, 0, sizeof(cap));
+	piano_disp_rsc_format_snap(&cache, &snap, 4u, capture_emitted_line, &cap);
+	assert(strstr(cap.lines[0], "ver=2.7") != NULL);
+	assert(strstr(cap.lines[2], "tcs0[2] xo.lvl(0x3000c)=0x3") != NULL);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -651,6 +818,7 @@ main(int argc, char **argv)
 	test_amc_timeout_marks_stuck_and_preserves_inflight_state();
 	test_non_keepalive_bcm_sleep_and_tcs_decode();
 	test_tcs_snap_dump_bounded_and_complete(emit_stdout);
+	test_disp_rsc_capture_and_format(emit_stdout);
 	if (!emit_stdout) {
 		puts("test_rpmh_cache: OK");
 	}

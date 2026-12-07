@@ -118,3 +118,4 @@ local/arm64-record-s2idle-elapsed-time-and-poll-count-in-PMIC-SDAM.patch
 local/arm64-wait-for-fresh-IRQ-and-order-cleanup-in-RPMh-active-TC.patch
 local/arm64-withdraw-non-keepalive-BCMs-on-sleep-and-dump-RPMh-TCS.patch
 local/arm64-pack-wake-IRQ-and-collapse-flags-into-SDAM2-0x68.0x6f.patch
+local/arm64-dump-DISP-RSC-status-and-TCSes-on-sleep-entry.patch
