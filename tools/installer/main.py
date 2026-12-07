@@ -39,7 +39,7 @@ from layout import (
 )
 import identity
 import sensors
-from sparse import empty_overlay, encode, logical_size
+from sparse import empty_overlay, encode, logical_size, zero_image
 from transport import Fastboot, Serial, preflight, quote
 
 REPO = Path(__file__).resolve().parents[2]
@@ -340,7 +340,9 @@ class Installer:
             self.preview(shlex.join([*self.fb.base, 'getvar', 'partition-size:' + part.name]))
         for name in ('userdata', 'metadata'):
             self.preview(shlex.join([*self.fb.base, 'erase', name]))
-        for name, file in [('macos_esp', self.work / 'esp.sparse'), ('macos_root', self.file('root')),
+        for name, file in [('macos_esp', self.work / 'esp.sparse'),
+                           ('macos_nvram', self.work / 'nvram-init.sparse'),
+                           ('macos_root', self.file('root')),
                            ('macos_data', self.work / 'data-init.sparse')]:
             self.preview(shlex.join([*self.fb.base, '-S', '256M', 'flash', name, str(file)]))
         self.preview_device_files(new)
@@ -358,6 +360,7 @@ class Installer:
         live_sizes = self.boot_info()
         self.work.mkdir(parents=True, exist_ok=True)
         encode(self.file('esp'), self.work / 'esp.sparse', first_lba=new.part('macos_esp').first)
+        zero_image(self.work / 'nvram-init.sparse', new.part('macos_nvram').size)
         empty_overlay(self.work / 'data-init.sparse', new.part('macos_data').size, self.manifest['data_bytes'])
         self.sensor_pack()
         self.identity_file()
@@ -458,6 +461,7 @@ class Installer:
         self.verify_files(['root', 'esp', 'stage0', 'uefi_esp', 'uni_xnu_efi', 'unixnu_toml'] +
                           (['ext4_dxe'] if 'ext4_dxe' in self.manifest['files'] else []))
         encode(self.file('esp'), self.work / 'esp.sparse', first_lba=new.part('macos_esp').first)
+        zero_image(self.work / 'nvram-init.sparse', new.part('macos_nvram').size)
         empty_overlay(self.work / 'data-init.sparse', new.part('macos_data').size, self.manifest['data_bytes'])
         self.compose_boot_target(self.state['boot_bytes'])
         if 'device-files:macos_esp' not in self.state['completed'] and not (self.work / 'sensors/erhai-sensors.pack').is_file():
@@ -661,8 +665,8 @@ class Installer:
                 self.save_state()
         actions = [('erase', name, None) for name in ('userdata', 'metadata')]
         actions += [('flash', name, file) for name, file in [
-            ('macos_esp', self.work / 'esp.sparse'), ('macos_root', self.file('root')),
-            ('macos_data', self.work / 'data-init.sparse')]]
+            ('macos_esp', self.work / 'esp.sparse'), ('macos_nvram', self.work / 'nvram-init.sparse'),
+            ('macos_root', self.file('root')), ('macos_data', self.work / 'data-init.sparse')]]
         # The identity always, the sensor pack when it was built: one RAM session for both.
         actions.append(('device-files', 'macos_esp', None))
         actions.append(('verify-boot', 'boot_a', boot_target))
@@ -697,8 +701,8 @@ class Installer:
             print('  ' + shlex.join([*self.fb.base, '-S', '256M', 'flash', name, f'/path/to/{name}.img']))
 
     def installed_version(self):
-        need(all(any(p.name == name and p.kind == kind for p in self.table.parts)
-                 for name, kind in TYPES.items() if name.startswith('macos_')), 'Missing typed macOS partitions')
+        need(all(any(p.name == name and p.kind == TYPES[name] for p in self.table.parts)
+                 for name in ('macos_esp', 'macos_root', 'macos_data')), 'Missing typed macOS partitions')
         text = self.channel.run('installer-device version')
         print('Installed VERSION: ' + text)
         print('Candidate VERSION: ' + self.manifest['version'])

@@ -45,7 +45,7 @@ from layout import (  # noqa: E402
     plan,
     validate,
 )
-from sparse import MAGIC, empty_overlay, logical_size  # noqa: E402
+from sparse import MAGIC, empty_overlay, logical_size, zero_image  # noqa: E402
 
 SERIAL = 'FIXTURE'
 GUID = '00000000-0000-0000-0000-000000000001'
@@ -625,12 +625,101 @@ class Acceptance(unittest.TestCase):
         linux_only = replace(table, parts=table.parts[:16] + [replace(table.part('linux_data'), last=table.last)])
         self.assertEqual(validate(linux_only), 'linux')
 
+    def test_nvram_carved_from_macos_preserves_linux_sectors(self):
+        parts = [Partition(p['number'], p['first'], p['last'], p['name'], p['type'], GUID)
+                 for p in CFG['protected']]
+        for n, first, last, name in [(15, 3617586, 7811889, 'userdata'),
+                                    (16, 7813120, 23541759, 'linux_rootfs'),
+                                    (17, 23541760, 66004991, 'linux_data'),
+                                    (18, 66004992, 66267135, 'macos_esp'),
+                                    (19, 66267136, 78850047, 'macos_root'),
+                                    (20, 78850048, 124196858, 'macos_data')]:
+            parts.append(Partition(n, first, last, name, TYPES[name], GUID))
+        current_table = Table(CFG['disk_sectors'], CFG['last_usable_lba'], GUID, parts)
+        self.assertEqual(validate(current_table), 'linux-macos')
+
+        for layout in ('linux-macos', 'android-linux-macos'):
+            planned = plan(current_table, layout, 48 * GIB, 50 * GIB)
+            self.assertEqual(validate(planned), 'linux-macos')
+            self.assertEqual([(p.number, p.first, p.last, p.name) for p in planned.parts[14:]], [
+                (15, 3617586, 7811889, 'userdata'),
+                (16, 7813120, 23541759, 'linux_rootfs'),
+                (17, 23541760, 66004991, 'linux_data'),
+                (18, 66004992, 66267135, 'macos_esp'),
+                (19, 66267136, 66269183, 'macos_nvram'),
+                (20, 66269184, 78852095, 'macos_root'),
+                (21, 78852096, 124196858, 'macos_data'),
+            ])
+            nvram = planned.part('macos_nvram')
+            self.assertEqual(nvram.kind, TYPES['macos_nvram'])
+            self.assertEqual(nvram.size, 8 * 1024 * 1024)
+
+        for layout in ('macos', 'android-macos'):
+            planned = plan(current_table, layout, 48 * GIB, 50 * GIB)
+            self.assertEqual(validate(planned), 'macos')
+            self.assertEqual([(p.number, p.first, p.last, p.name) for p in planned.parts[14:]], [
+                (15, 3617586, 7811889, 'userdata'),
+                (16, 7813120, 8075263, 'macos_esp'),
+                (17, 8075264, 8077311, 'macos_nvram'),
+                (18, 8077312, 20660223, 'macos_root'),
+                (19, 20660224, 124196858, 'macos_data'),
+            ])
+            nvram = planned.part('macos_nvram')
+            self.assertEqual(nvram.kind, TYPES['macos_nvram'])
+            self.assertEqual(nvram.size, 8 * 1024 * 1024)
+
+        # Pre-nvram macos-only layout remains accepted by validate().
+        pre_macos_parts = [Partition(p['number'], p['first'], p['last'], p['name'], p['type'], GUID)
+                           for p in CFG['protected']]
+        for n, first, last, name in [(15, 3617586, 7811889, 'userdata'),
+                                    (16, 7813120, 8075263, 'macos_esp'),
+                                    (17, 8075264, 20658175, 'macos_root'),
+                                    (18, 20658176, 124196858, 'macos_data')]:
+            pre_macos_parts.append(Partition(n, first, last, name, TYPES[name], GUID))
+        self.assertEqual(validate(Table(CFG['disk_sectors'], CFG['last_usable_lba'], GUID, pre_macos_parts)), 'macos')
+
+        # Wrong type GUID, wrong size, or wrong order for macos_nvram must be rejected.
+        post_macos = plan(current_table, 'macos', 48 * GIB, 50 * GIB)
+        wrong_type = replace(
+            post_macos,
+            parts=[replace(p, kind=TYPES['macos_esp']) if p.name == 'macos_nvram' else p for p in post_macos.parts],
+        )
+        with self.assertRaisesRegex(ValueError, 'Wrong type for macos_nvram'):
+            validate(wrong_type)
+
+        bigger_nvram = replace(
+            post_macos,
+            parts=[
+                replace(p, last=p.last + ALIGN) if p.name == 'macos_nvram'
+                else replace(p, first=p.first + ALIGN, last=p.last + ALIGN) if p.name == 'macos_root'
+                else replace(p, first=p.first + ALIGN) if p.name == 'macos_data'
+                else p
+                for p in post_macos.parts
+            ],
+        )
+        with self.assertRaisesRegex(ValueError, 'Unexpected NVRAM size'):
+            validate(bigger_nvram)
+
+        swapped = replace(
+            post_macos,
+            parts=[
+                replace(post_macos.parts[14]),
+                replace(post_macos.parts[15]),
+                replace(post_macos.parts[17], number=17, first=8075264, last=20658175),
+                replace(post_macos.parts[16], number=18, first=20658176, last=20660223),
+                replace(post_macos.parts[18]),
+            ],
+        )
+        swapped = replace(post_macos, parts=post_macos.parts[:14] + swapped.parts)
+        with self.assertRaisesRegex(ValueError, 'Unrecognized partition layout'):
+            validate(swapped)
+
     def test_maximum_data_capacity(self):
         expected_mib = [
-            ('macos', 404435),
-            ('android-macos', 404435),
-            ('linux-macos', 177130),
-            ('android-linux-macos', 177130),
+            ('macos', 404427),
+            ('android-macos', 404427),
+            ('linux-macos', 177122),
+            ('android-linux-macos', 177122),
         ]
         raw = self.root / 'root.img'
         with raw.open('wb') as stream:
@@ -659,7 +748,9 @@ class Acceptance(unittest.TestCase):
                 self.run_app(app)
                 self.assertTrue((app.work / 'backup/android/boot_a.img').is_file())
                 targets = [c[-2] for c in app.fb.commands if 'flash' in c]
-                self.assertEqual(targets, ['boot_a', 'macos_esp', 'macos_root', 'macos_data', 'boot_a'])
+                self.assertEqual(targets, ['boot_a', 'macos_esp', 'macos_nvram', 'macos_root', 'macos_data', 'boot_a'])
+                self.assertTrue((app.work / 'nvram-init.sparse').is_file())
+                self.assertEqual(logical_size(app.work / 'nvram-init.sparse'), 8 * 1024 * 1024)
                 self.assertEqual(app.fb.trial_boots, 1)
                 self.assertEqual(app.fb.commands[-1], ('reboot',))
 
@@ -839,7 +930,7 @@ class Acceptance(unittest.TestCase):
 
             instrument(reference)
             self.run_app(reference)
-            self.assertEqual(len(events), 9)
+            self.assertEqual(len(events), 10)
             expected_boot = reference.channel.live['boot_a']
             shutil.rmtree(reference.work)
             for point in range(1, len(events) + 1):
@@ -1001,10 +1092,12 @@ class Acceptance(unittest.TestCase):
 
     def test_default_install_and_update_read_only(self):
         for layout in LAYOUTS:
+            self.log = io.StringIO()
             app = self.app(layout=layout)
             self.run_app(app)
             self.assertFalse(self.writes(app))
             self.assertFalse(app.work.exists())
+            self.assertRegex(self.log.getvalue(), r'PLAN .* flash macos_nvram .*nvram-init\.sparse')
         app = self.app(action='update')
         self.run_app(app)
         self.assertFalse(self.writes(app))
@@ -1016,6 +1109,7 @@ class Acceptance(unittest.TestCase):
         self.run_app(app)
         writes = self.writes(app)
         self.assertTrue(writes)
+        self.assertNotIn('macos_nvram', str(writes))
         self.assertNotIn('macos_root', str(writes))
         self.assertNotIn('macos_data', str(writes))
         # update never flashes or erases boot_a or any partition via fastboot.
@@ -1036,6 +1130,17 @@ class Acceptance(unittest.TestCase):
         self.run_app(app2)
         self.assertNotIn('/run/esp/EFI/UniXNU/unixnu.toml', app2.channel.files)
         self.assertNotIn('menu config added', self.log.getvalue())
+
+        # Post-nvram GPT layout is also accepted by update without touching macos_nvram.
+        nvram_table = plan(original_table(), 'android-linux-macos', 48 * GIB, 8 * GIB)
+        nvram_table = replace(nvram_table, parts=[replace(p, guid=GUID) if not p.guid else p for p in nvram_table.parts])
+        app3 = self.app(action='update', apply=True, layout='android-linux-macos', table=nvram_table)
+        app3.args.work = app3.work = self.root / 'update-with-nvram'
+        self.run_app(app3)
+        writes3 = self.writes(app3)
+        self.assertTrue(writes3)
+        self.assertNotIn('macos_nvram', str(writes3))
+        self.assertEqual(app3.channel.files['/run/esp/EFI/DARWIN/BOOT.BIN'], app3.file('payload').read_bytes())
 
     def test_update_refuses_legacy_or_mismatched_boot_a(self):
         # Stock unhooked Android v4 boot_a, legacy direct v2 boot_a, mismatched stage0 and mismatched UEFI are refused.
@@ -1134,7 +1239,7 @@ class Acceptance(unittest.TestCase):
                 del app.channel.files['/run/esp/' + sensors.PACK]
                 self.run_app(app)
                 targets = [c[-2] for c in app.fb.commands if 'flash' in c]
-                self.assertEqual(targets, ['boot_a', 'macos_esp', 'macos_root', 'macos_data', 'boot_a'])
+                self.assertEqual(targets, ['boot_a', 'macos_esp', 'macos_nvram', 'macos_root', 'macos_data', 'boot_a'])
                 self.assertIn('device-files:macos_esp', app.state['completed'])
                 self.assertNotIn('/run/esp/' + sensors.PACK, app.channel.files)
                 self.assertFalse(any('erhai-sensors.pack' in c for c in app.channel.commands))
@@ -1412,6 +1517,21 @@ class EmptyOverlay(unittest.TestCase):
             self.assertEqual(fills, [(0, 1)])
             with self.assertRaises(ValueError):
                 empty_overlay(image, 4096 * 10, 4096 * 10)
+
+    def test_zero_image_fills_entire_partition_with_zeros(self):
+        with tempfile.TemporaryDirectory() as directory:
+            image = Path(directory) / 'nvram.sparse'
+            partition = 8 * 1024 * 1024
+            zero_image(image, partition)
+            raw = image.read_bytes()
+            self.assertEqual(len(raw), 44)
+            self.assertEqual(logical_size(image), partition)
+            self.assertEqual(struct.unpack_from('<I', raw, 20)[0], 1)
+            kind, _, count, size, fill = struct.unpack_from('<HHIII', raw, 28)
+            self.assertEqual((kind, count, size, fill), (0xCAC2, partition // 4096, 16, 0))
+            for bad in (0, 4097):
+                with self.assertRaises(ValueError):
+                    zero_image(image, bad)
 
 
 if __name__ == '__main__':

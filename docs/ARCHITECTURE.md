@@ -75,11 +75,12 @@ fastboot -s DEVICE_SERIAL boot /path/to/macos-boot.img
 
 ## 存储
 
-内部存储使用专门建立的三个分区：
+内部存储使用专门建立的四个分区：
 
 | 分区 | 类型 | 内容 |
 | --- | --- | --- |
 | `macos_esp` | EFI System，FAT32，1 GiB | `EFI/DARWIN/BOOT.BIN`、`VERSION`，以及其他固件和本机校准文件 |
+| `macos_nvram` | 项目自定固定 GUID，8 MiB | 预留 NVRAM 分区；安装时清零，当前运行时尚无读写方 |
 | `macos_root` | Apple APFS | 系统卷（OS 和 SystemOS），至少 48 GiB（`boards/erhai/board.toml` 的 `macos_root_gib`） |
 | `macos_data` | Apple APFS 类型 | Data 覆盖层；初始内容是 `BOOT.BIN` 里的 Data 种子，由驱动展开 |
 

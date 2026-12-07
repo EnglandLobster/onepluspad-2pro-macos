@@ -43,7 +43,7 @@ tools/build bundle --inputs /path/to/inputs --output /path/to/build --layout mac
 | 分区 | 安装时 |
 | --- | --- |
 | Android 的 `userdata`、`metadata` | 擦除；四种形态下 `userdata` 均缩到 16 GiB |
-| `userdata` 之后的空间 | 重新分成 macOS 的三个分区；含 Linux 的形态与 macOS 平分这部分空间，另建 `linux_rootfs`（60 GiB）与 `linux_data` |
+| `userdata` 之后的空间 | 重新分成 macOS 的四个分区（`macos_esp`、`macos_nvram`、`macos_root`、`macos_data`）；含 Linux 的形态与 macOS 平分这部分空间，另建 `linux_rootfs`（60 GiB）与 `linux_data` |
 | `boot_a` | 先放 RAM 安装环境；分区与 ESP 全部写完并经 `fastboot boot` 临时启动核验默认系统后，一次性写入 Stage 0 启动镜像并整分区读回核对 |
 | `init_boot_a`、`vendor_boot_a` | 安装、升级都不写；含 Android 形态若发现这两个分区不是原厂内容会拒绝安装并提示先恢复原厂 Android；恢复 Android 时刷回原厂三件套 |
 | 原厂引导程序和固件（xbl、abl、tz、hyp、aop、devcfg、uefi）、Android 系统分区、B 槽、vbmeta、persist 和校准分区、dtbo、recovery、misc | 安装、升级都不写 |
@@ -65,10 +65,10 @@ python3 tools/install --serial DEVICE_SERIAL --bundle /path/to/build/bundle-maco
 
 | `--layout` | 分配 | 开机 |
 | --- | --- | --- |
-| `macos` | `userdata` 16 GiB 占位；ESP 1 GiB、系统卷 48 GiB、macOS Data 约 395 GiB | 默认直进 macOS；按住音量键打开启动菜单 |
-| `android-macos` | Android `userdata` 16 GiB；ESP 1 GiB、系统卷 48 GiB、macOS Data 约 395 GiB | 统一菜单切换 macOS 与原厂 Android |
-| `linux-macos` | `userdata` 16 GiB 占位；Linux 系统 60 GiB + 数据约 162 GiB；macOS Data 约 173 GiB | 统一菜单切换 macOS 与 Ubuntu（UEFI 直启） |
-| `android-linux-macos` | Android `userdata` 16 GiB；Linux 系统 60 GiB + 数据约 162 GiB；macOS Data 约 173 GiB | 统一菜单切换 macOS、Ubuntu 与原厂 Android |
+| `macos` | `userdata` 16 GiB 占位；ESP 1 GiB、NVRAM 8 MiB、系统卷 48 GiB、macOS Data 约 395 GiB | 默认直进 macOS；按住音量键打开启动菜单 |
+| `android-macos` | Android `userdata` 16 GiB；ESP 1 GiB、NVRAM 8 MiB、系统卷 48 GiB、macOS Data 约 395 GiB | 统一菜单切换 macOS 与原厂 Android |
+| `linux-macos` | `userdata` 16 GiB 占位；Linux 系统 60 GiB + 数据约 162 GiB；ESP 1 GiB、NVRAM 8 MiB、系统卷 48 GiB、macOS Data 约 173 GiB | 统一菜单切换 macOS 与 Ubuntu（UEFI 直启） |
+| `android-linux-macos` | Android `userdata` 16 GiB；Linux 系统 60 GiB + 数据约 162 GiB；ESP 1 GiB、NVRAM 8 MiB、系统卷 48 GiB、macOS Data 约 173 GiB | 统一菜单切换 macOS、Ubuntu 与原厂 Android |
 
 每台平板的身份在安装时生成：安装器在电脑上随机生成 ECID（XNU 由它算出硬件 UUID，蓝牙地址也由它派生）、本地管理的 Wi‑Fi 地址（同时作为 NVRAM ROM）、10 位序列号和 17 位 MLB，以 v2 格式写进 ESP 的 `EFI/DARWIN/IDENTITY.BIN`，开机时由加载器填进设备树和 NVRAM；`--work/identity/` 留一份。因此同内存表的平板可共用同一安装包且各台硬件标识与网络地址均不同；内存表不符须重编，见[目标平板的内存表](BUILD.md#目标平板的内存表)。重新安装会生成新的身份。
 
@@ -81,7 +81,7 @@ python3 tools/install --serial DEVICE_SERIAL --bundle /path/to/build/bundle-maco
   --layout macos --work /path/to/private-install --erase-android
 ```
 
-备份完成后，安装器把 RAM 安装环境写进 `boot_a` 并读回核对，改分区表，擦除 `userdata` 和 `metadata`，写入 macOS 的三个分区和本机身份/传感器文件，先用 `fastboot boot` 临时启动新 `boot_a` 验证默认系统健康，再一次性写入 `boot_a`、整分区读回核对并重启。开机进入桌面，默认账户见 [FAQ](FAQ.md#默认账户和密码是什么)。
+备份完成后，安装器把 RAM 安装环境写进 `boot_a` 并读回核对，改分区表，擦除 `userdata` 和 `metadata`，写入 macOS 的四个分区（其中 `macos_nvram` 清零）和本机身份/传感器文件，先用 `fastboot boot` 临时启动新 `boot_a` 验证默认系统健康，再一次性写入 `boot_a`、整分区读回核对并重启。开机进入桌面，默认账户见 [FAQ](FAQ.md#默认账户和密码是什么)。
 
 ### 多系统
 
@@ -107,7 +107,7 @@ python3 tools/install --serial DEVICE_SERIAL --bundle /path/to/build/bundle-maco
 | ESP 上的 `BOOT.BIN`、`VERSION`、`UniXNU.efi`（及含 Linux 时的 `Ext4Dxe.efi`） | 旧的 `BOOT.BIN` 与 `UniXNU.efi` 先轮转为 `BOOT.PREV.BIN` 与 `UniXNU.prev.efi`，再原子写入新版本 |
 | ESP 上的 `EFI/UniXNU/unixnu.toml` | 保留用户已有的菜单配置，升级不改写也不补写 |
 | ESP 上的其他固件、校准文件和身份文件 | 保留；没有传感器校准包时补写；身份文件缺失时生成 v2，若是旧版 v1 则保留原有 ECID 与 Wi‑Fi 地址、补齐序列号和 MLB 后升级为 v2，在更新启动组件之前写入 |
-| `boot_a`、系统卷（`macos_root`）、Data（你的文件和设置）、Android、Linux、分区表 | 不动 |
+| `boot_a`、NVRAM（`macos_nvram`）、系统卷（`macos_root`）、Data（你的文件和设置）、Android、Linux、分区表 | 不动 |
 
 项目自己的组件（图形插件、Wi‑Fi 和蓝牙服务、相机应用、命令行工具、外设固件）在 `BOOT.BIN` 的只读项目映像里，装在 `/opt/erhai`；`/usr/local/bin` 里的命令和“应用程序”里的应用是指向它的链接，每次启动时自动核对，这些目录照常可写。从更早的版本升级时，旧版本留在这些目录里的项目文件，第一次启动时移到 `/private/var/db/erhai-relocated/`，不会删除。
 

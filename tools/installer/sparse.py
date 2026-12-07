@@ -85,3 +85,13 @@ def empty_overlay(path, partition_bytes, data_bytes):
     for kind, count in chunks:
         data += struct.pack('<HHII', kind, 0, count, 16 if kind == 0xCAC2 else 12) + (struct.pack('<I', 0) if kind == 0xCAC2 else b'')
     Path(path).write_bytes(data)
+
+
+def zero_image(path, partition_bytes):
+    """Android sparse FILL-zero image spanning an entire partition so reused blocks read back zero."""
+    blocks = partition_bytes // BLOCK
+    if blocks < 1 or partition_bytes % BLOCK:
+        raise ValueError('Partition size is not a whole number of blocks')
+    data = struct.pack('<IHHHHIIII', MAGIC, 1, 0, 28, 12, BLOCK, blocks, 1, 0)
+    data += struct.pack('<HHIII', 0xCAC2, 0, blocks, 16, 0)
+    Path(path).write_bytes(data)

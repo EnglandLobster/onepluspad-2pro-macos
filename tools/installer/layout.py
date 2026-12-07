@@ -12,18 +12,22 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 CFG = tomllib.loads((REPO / 'boards/erhai/board.toml').read_text())['installer']
 SECTOR = CFG['sector_bytes']
+MIB = 1024 ** 2
 GIB = 1024 ** 3
 ALIGN = CFG['alignment_bytes'] // SECTOR
 APFS = '7C3457EF-0000-11AA-AA11-00306543ECAC'
 EFI = 'C12A7328-F81F-11D2-BA4B-00A0C93EC93B'
 LINUX = '0FC63DAF-8483-4772-8E79-3D69D8477DE4'
 ANDROID = '1B81E7E6-F50D-419B-A739-2AEEF8DA3335'
+# Project-defined fixed GPT type GUID for the dedicated macOS NVRAM partition (RFC 4122 v4).
+NVRAM = '7E0056A9-C6BC-4A77-BDBA-D5535F1C827B'
 ESP_NAME = 'macos_esp'
+NVRAM_NAME = 'macos_nvram'
 LINUX_ROOTFS_NAME = 'linux_rootfs'
 LAYOUT_SYSTEMS = runpy.run_path(str(REPO / 'boot/menu/config.py'))['LAYOUTS']
 LAYOUTS = tuple(LAYOUT_SYSTEMS)
 TYPES = {'userdata': ANDROID, LINUX_ROOTFS_NAME: LINUX, 'linux_data': LINUX,
-         ESP_NAME: EFI, 'macos_root': APFS, 'macos_data': APFS}
+         ESP_NAME: EFI, NVRAM_NAME: NVRAM, 'macos_root': APFS, 'macos_data': APFS}
 
 
 def need(condition, message):
@@ -115,8 +119,11 @@ def validate(table):
     if not tail:
         need(data.last == table.last, 'Unrecognized stock userdata length')
         return 'stock'
-    need(names in (['linux_rootfs', 'linux_data'], ['macos_esp', 'macos_root', 'macos_data'],
-                   ['linux_rootfs', 'linux_data', 'macos_esp', 'macos_root', 'macos_data']),
+    need(names in (['linux_rootfs', 'linux_data'],
+                   ['macos_esp', 'macos_root', 'macos_data'],
+                   ['macos_esp', NVRAM_NAME, 'macos_root', 'macos_data'],
+                   ['linux_rootfs', 'linux_data', 'macos_esp', 'macos_root', 'macos_data'],
+                   ['linux_rootfs', 'linux_data', 'macos_esp', NVRAM_NAME, 'macos_root', 'macos_data']),
          'Unrecognized partition layout')
     need(data.size % GIB == 0 and CFG['android_gib'] * GIB <= data.size <= 200 * GIB,
          'Unrecognized Android allocation')
@@ -131,11 +138,15 @@ def validate(table):
         need(tail[0].size == CFG['linux_root_gib'] * GIB, 'Unexpected Linux root size')
     if 'macos_esp' in names:
         need(table.part('macos_esp').size == GIB, 'Unexpected ESP size')
+        if NVRAM_NAME in names:
+            need(table.part(NVRAM_NAME).size == CFG['macos_nvram_mib'] * MIB, 'Unexpected NVRAM size')
         need(table.part('macos_root').size % (ALIGN * SECTOR) == 0, 'Unexpected macOS root size')
     if names == ['linux_rootfs', 'linux_data']:
         return 'linux'
-    if names == ['linux_rootfs', 'linux_data', 'macos_esp', 'macos_root', 'macos_data']:
-        legacy = data.size == 200 * GIB and table.part('linux_data').size == 100 * GIB and table.part('macos_root').size == 48 * GIB
+    if names in (['linux_rootfs', 'linux_data', 'macos_esp', 'macos_root', 'macos_data'],
+                 ['linux_rootfs', 'linux_data', 'macos_esp', NVRAM_NAME, 'macos_root', 'macos_data']):
+        legacy = (NVRAM_NAME not in names and data.size == 200 * GIB and
+                  table.part('linux_data').size == 100 * GIB and table.part('macos_root').size == 48 * GIB)
         linux_bytes = sum(p.size for p in tail if p.name.startswith('linux_'))
         macos_bytes = sum(p.size for p in tail if p.name.startswith('macos_'))
         current = data.size == CFG['android_gib'] * GIB and abs(linux_bytes - macos_bytes) <= ALIGN * SECTOR
@@ -149,6 +160,8 @@ def plan(table, layout, root_bytes, data_bytes):
     validate(table)
     need(layout in LAYOUT_SYSTEMS, 'Unknown requested layout')
     need(root_bytes > 0 and root_bytes % SECTOR == 0, 'Invalid root logical length')
+    nvram_bytes = CFG['macos_nvram_mib'] * MIB
+    need(nvram_bytes > 0 and nvram_bytes % (ALIGN * SECTOR) == 0, 'Invalid NVRAM size')
     user = replace(table.part('userdata'), last=CFG['userdata_first_lba'] + CFG['android_gib'] * GIB // SECTOR - 1)
     cursor = align(user.last + 1)
     parts = table.parts[:14] + [user]
@@ -163,6 +176,7 @@ def plan(table, layout, root_bytes, data_bytes):
         add('linux_rootfs', root_blocks)
         add('linux_data', linux_blocks - root_blocks)
     add('macos_esp', GIB // SECTOR)
+    add(NVRAM_NAME, nvram_bytes // SECTOR)
     add('macos_root', max(align(root_bytes // SECTOR), CFG['macos_root_gib'] * GIB // SECTOR))
     add('macos_data', table.last + 1 - cursor)
     blocks = (data_bytes + SECTOR - 1) // SECTOR

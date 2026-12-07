@@ -75,11 +75,12 @@ The continuing system is built with `--reset-after 0` and watched by both the ke
 
 ## Storage
 
-Internal storage uses three dedicated partitions:
+Internal storage uses four dedicated partitions:
 
 | Partition | Type | Contents |
 | --- | --- | --- |
 | `macos_esp` | EFI System, FAT32, 1 GiB | `EFI/DARWIN/BOOT.BIN`, `VERSION`, plus other firmware and this tablet's calibration files |
+| `macos_nvram` | Project-defined fixed GUID, 8 MiB | Reserved NVRAM backing partition; zeroed at installation, no runtime reader or writer yet |
 | `macos_root` | Apple APFS | System volume (OS and SystemOS), at least 48 GiB (`macos_root_gib` in `boards/erhai/board.toml`) |
 | `macos_data` | Apple APFS type | Data overlay; its initial contents are the Data seed inside `BOOT.BIN`, expanded by the driver |
 

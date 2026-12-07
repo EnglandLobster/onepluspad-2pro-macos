@@ -43,7 +43,7 @@ Midway the command starts the tablet once to read its memory map, and does not t
 | Partition | During installation |
 | --- | --- |
 | Android `userdata`, `metadata` | Erased; `userdata` shrinks to 16 GiB in all four layouts |
-| Space after `userdata` | Repartitioned into the three macOS partitions; layouts with Linux split this area equally and add `linux_rootfs` (60 GiB) and `linux_data` |
+| Space after `userdata` | Repartitioned into the four macOS partitions (`macos_esp`, `macos_nvram`, `macos_root`, `macos_data`); layouts with Linux split this area equally and add `linux_rootfs` (60 GiB) and `linux_data` |
 | `boot_a` | Parked with the RAM installer first; once all partitions and ESP files are written and verified by a `fastboot boot` trial boot, flashed once with the Stage 0 image and read back in full |
 | `init_boot_a`, `vendor_boot_a` | Never written by installation or upgrades (installation on Android layouts refuses if modified and prompts to restore stock Android first); flashed back with the stock triplet when restoring Android |
 | Stock bootloaders and firmware (xbl, abl, tz, hyp, aop, devcfg, uefi), Android system partitions, slot B, vbmeta, persist and calibration partitions, dtbo, recovery, misc | Never written by installation or upgrades |
@@ -65,10 +65,10 @@ The installer accepts the known 512 GB stock layout and existing single-, dual- 
 
 | `--layout` | Allocation | At power-on |
 | --- | --- | --- |
-| `macos` | 16 GiB `userdata` placeholder; 1 GiB ESP, 48 GiB system volume, about 395 GiB macOS Data | Starts macOS by default; hold a Volume key for the boot menu |
-| `android-macos` | 16 GiB Android `userdata`; 1 GiB ESP, 48 GiB system volume, about 395 GiB macOS Data | Unified menu switches between macOS and stock Android |
-| `linux-macos` | 16 GiB `userdata` placeholder; 60 GiB Linux system + about 162 GiB Linux data; about 173 GiB macOS Data | Unified menu switches between macOS and Ubuntu (UEFI direct) |
-| `android-linux-macos` | 16 GiB Android `userdata`; 60 GiB Linux system + about 162 GiB Linux data; about 173 GiB macOS Data | Unified menu switches across macOS, Ubuntu and stock Android |
+| `macos` | 16 GiB `userdata` placeholder; 1 GiB ESP, 8 MiB NVRAM, 48 GiB system volume, about 395 GiB macOS Data | Starts macOS by default; hold a Volume key for the boot menu |
+| `android-macos` | 16 GiB Android `userdata`; 1 GiB ESP, 8 MiB NVRAM, 48 GiB system volume, about 395 GiB macOS Data | Unified menu switches between macOS and stock Android |
+| `linux-macos` | 16 GiB `userdata` placeholder; 60 GiB Linux system + about 162 GiB Linux data; 1 GiB ESP, 8 MiB NVRAM, 48 GiB system volume, about 173 GiB macOS Data | Unified menu switches between macOS and Ubuntu (UEFI direct) |
+| `android-linux-macos` | 16 GiB Android `userdata`; 60 GiB Linux system + about 162 GiB Linux data; 1 GiB ESP, 8 MiB NVRAM, 48 GiB system volume, about 173 GiB macOS Data | Unified menu switches across macOS, Ubuntu and stock Android |
 
 Each tablet's identity is generated at installation: on the computer the installer generates a random ECID (XNU derives the hardware UUID from it, and the Bluetooth address follows from it), a locally administered Wi‑Fi address (also used as NVRAM ROM), a 10-character serial number and a 17-character MLB, writes them in v2 format to `EFI/DARWIN/IDENTITY.BIN` on the ESP, and at startup the loader puts them into the device tree and NVRAM; a copy stays in `--work/identity/`. Tablets with the same memory map can therefore share one bundle with distinct hardware identities and network addresses, while a different memory map requires rebuilding; see [Target memory map](BUILD.en.md#target-memory-map). A reinstallation generates a new identity.
 
@@ -81,7 +81,7 @@ python3 tools/install --serial DEVICE_SERIAL --bundle /path/to/build/bundle-maco
   --layout macos --work /path/to/private-install --erase-android
 ```
 
-After the backup, the installer parks the RAM installer in `boot_a` and reads it back, changes the partition table, erases `userdata` and `metadata`, writes the three macOS partitions and per-tablet identity/sensor files, verifies a healthy default boot of the new `boot_a` via `fastboot boot`, and finally flashes `boot_a` once, verifies its full SHA-256 readback and restarts into the desktop; the default account is in the [FAQ](FAQ.en.md#what-are-the-default-account-and-password).
+After the backup, the installer parks the RAM installer in `boot_a` and reads it back, changes the partition table, erases `userdata` and `metadata`, writes the four macOS partitions (zeroing `macos_nvram`) and per-tablet identity/sensor files, verifies a healthy default boot of the new `boot_a` via `fastboot boot`, and finally flashes `boot_a` once, verifies its full SHA-256 readback and restarts into the desktop; the default account is in the [FAQ](FAQ.en.md#what-are-the-default-account-and-password).
 
 ### Multi-boot
 
@@ -107,7 +107,7 @@ To move an installed system to a new version, use `tools/install update`. **It u
 | `BOOT.BIN`, `VERSION`, `UniXNU.efi` (and `Ext4Dxe.efi` on Linux layouts) on the ESP | Existing `BOOT.BIN` and `UniXNU.efi` are rotated to `BOOT.PREV.BIN` and `UniXNU.prev.efi` before the new files are atomically renamed into place |
 | `EFI/UniXNU/unixnu.toml` on the ESP | Preserved unchanged; never overwritten or seeded during an upgrade |
 | Other firmware, calibration files and the identity file on the ESP | Kept; a missing sensor calibration pack is added; a missing identity is generated in v2 format, and an existing v1 identity is upgraded to v2 (preserving ECID and Wi‑Fi address while adding serial and MLB) before boot components are updated |
-| `boot_a`, system volume (`macos_root`), Data (your files and settings), Android, Linux, partition table | Untouched |
+| `boot_a`, NVRAM (`macos_nvram`), system volume (`macos_root`), Data (your files and settings), Android, Linux, partition table | Untouched |
 
 The project's own components (graphics plugin, Wi‑Fi and Bluetooth services, camera app, command-line tools, peripheral firmware) live in the read-only project image in `BOOT.BIN`, with the programs under `/opt/erhai`; the commands in `/usr/local/bin` and the app in the Applications folder are links to it, checked at each boot, and those directories stay writable. When upgrading from an earlier version, project files the old version left in those directories are moved to `/private/var/db/erhai-relocated/` at the first boot, not deleted.
 
