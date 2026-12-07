@@ -957,6 +957,25 @@ c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-
 '''
 
 [[test]]
+name = "metal-failed-cb-contract"
+paths = [
+  "userland/metal/patches/metal-failed-cb-runtime.patch",
+  "userland/metal/patches/metal-failed-cb-frontend.patch",
+  "tests/metal/test_failed_cb_contract.cpp",
+  "tools/build-support/metal.py",
+]
+run = '''
+git init -q "$OUT/metal"
+git -C "$OUT/metal" apply --include=CommandBufferContract.h "$PWD/userland/metal/patches/metal-failed-cb-frontend.patch"
+grep -q 'nmb_event_signal_failed_command' "$PWD/userland/metal/patches/metal-failed-cb-frontend.patch"
+grep -q 'signal_after_command_failure' "$PWD/userland/metal/patches/metal-failed-cb-runtime.patch"
+! grep -q '@synchronized(self)' "$PWD/userland/metal/patches/metal-failed-cb-frontend.patch"
+! grep -qE 'ELECTRON|ANGLE|NMB_.*SWITCH|a830fbcoherent' "$PWD/userland/metal/patches/metal-failed-cb-runtime.patch" "$PWD/userland/metal/patches/metal-failed-cb-frontend.patch"
+c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT/metal" tests/metal/test_failed_cb_contract.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "turnip-error-contract"
 paths = [
   "userland/turnip/patches/0048-turnip-darwin-capacity-recovery.patch",

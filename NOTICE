@@ -242,6 +242,11 @@ Native build inputs
   commits a3cd6e5a, f5c5de0f and 1175c1ee; MIT, Copyright (c) 2026, Leo Zhang)
   for SPI device answers, app MTLGPUFamilyMac2/barycentric queries,
   MTLTargetDeviceArchitecture and 0xCAFEBABE fat AIR slice loading.
+  userland/metal/patches/metal-failed-cb-runtime and metal-failed-cb-frontend
+  (with CommandBufferContract.h) port drawable presentation completion gating
+  and failed command-buffer signal and callback completion from
+  lenzhang/UniXNU-xiaomipad8pro e6b67916 and 1bcbbfaa
+  (tooling/metal/turnip-a830; MIT, Copyright (c) 2026, Leo Zhang).
   userland/metal/patches/metal-device-startup.patch updates
   NativeAdrenoMetalPlugin.mm (with MetalCacheDir.h) to probe
   com.apple.metal/<owner>/m2v at m2v/v1 depth, following
