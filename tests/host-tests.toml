@@ -983,3 +983,20 @@ cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize
   -I"$OUT/xnu/bsd/kern" tests/kernel/test_fd_clofork.c -o "$OUT/t"
 "$OUT/t"
 '''
+
+[[test]]
+name = "kernel-rtc-read"
+paths = [
+  "kernel/patches/xnu-12377.121.6/sm8750/k27/0060-k27-piano-rtc-1-the-calendar-from-the-PMIC-RTC.patch",
+  "kernel/patches/xnu-12377.121.6/local/arm64-validate-PMIC-RTC-count-across-carry-retries.patch",
+  "tests/kernel/test_rtc_read.c",
+]
+run = '''
+git init -q "$OUT/xnu"
+git -C "$OUT/xnu" apply --include=osfmk/arm64/piano_rtc.h \
+  "$PWD/kernel/patches/xnu-12377.121.6/sm8750/k27/0060-k27-piano-rtc-1-the-calendar-from-the-PMIC-RTC.patch" \
+  "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-validate-PMIC-RTC-count-across-carry-retries.patch"
+cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$OUT/xnu/osfmk/arm64" tests/kernel/test_rtc_read.c -o "$OUT/t"
+"$OUT/t"
+'''

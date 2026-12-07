@@ -127,6 +127,8 @@ XNU kernel patch inputs (derived from Apple XNU, APSL-2.0)
   (UniXNU-piano, 2026-11-18).
   Local patches append the retained console, framebuffer capture and desktop
   resource configuration without rewriting the imported changes.
+  The PMIC RTC carry retry check adapts patches/k27/0060 from
+  lenzhang/UniXNU-xiaomipad8pro e6b679160c2bb81d7886ca931bb0d906323fd80b.
 
 Native build inputs
   tools/build fetches macOS-DroidVM 854aac22da246ae8ddacf253e19ad9b04c37d2dd
