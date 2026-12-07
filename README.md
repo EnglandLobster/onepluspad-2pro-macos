@@ -76,6 +76,7 @@
 - x86_64 Linux 主机（至少 8 核 CPU），已安装 Docker，约 70 GiB 可用磁盘空间，完整要求见[构建](docs/BUILD.md)
 - Apple 账户（免费账户即可），用于从 Apple 开发者网站下载 Xcode SDK 与内核调试套件（KDK），存放位置见[构建](docs/BUILD.md)
 - USB-C 数据线
+- 本仓库[最新 Release](https://github.com/yzddmr6/onepluspad-2pro-macos/releases/latest) 的源码（`git clone --branch <版本标签>`）；`dev` 分支是开发中的版本，不用于安装
 
 > 安装将**清除平板上的全部数据**（Android、Linux、macOS），请提前备份。
 

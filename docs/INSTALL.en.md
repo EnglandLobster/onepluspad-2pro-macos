@@ -20,6 +20,7 @@ This page covers the first installation, moving to a new version, and getting ba
 | Apple developer files | The iPhoneOS SDK from Xcode 26.5, the macOS SDK from Xcode 26.1 and Kernel Debug Kit 26.5.2, downloaded from the Apple Developer website, which requires signing in; where to put them is in [build inputs](BUILD.en.md#inputs) |
 | Installing | A Linux or macOS computer with Python 3.11 or later, fastboot and permission to access USB serial devices. It can be the same Linux computer as the build host |
 | Connection | A USB-C data cable |
+| Source | The [latest release](https://github.com/yzddmr6/onepluspad-2pro-macos/releases/latest) tag of this repository (`git clone --branch <release tag>`); the `dev` branch is work in progress, not for installing |
 
 On Linux, install the udev rule once. It lets the installer access the tablet's serial port and keeps ModemManager away from that port; without it, or with an older copy, the installer stops before booting the tablet.
 

@@ -70,7 +70,7 @@ Testing on a device is yours to do. Nothing in this repository's documentation a
 
 ### Workflow
 
-- **One gap per pull request** (one topic), based on the latest `main`; a design issue first in the cases listed under [Before writing code](#before-writing-code).
+- **One gap per pull request** (one topic), based on the latest `dev` and opened against `dev` (`main` only takes `dev` at a release); a design issue first in the cases listed under [Before writing code](#before-writing-code).
 - **Responding to review**: default to evidence or deletion. Before introducing a recovery, retry, timeout or fallback, explain how the failure it guards against happens in the real system. In a revision, list every mechanism added since the previous version.
 
 ### Hard rules

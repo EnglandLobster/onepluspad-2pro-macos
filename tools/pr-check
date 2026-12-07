@@ -6,8 +6,8 @@
   tools/pr-check --review [--base REF] [--pr-body FILE]
   tools/pr-check --plan FILE [--base REF]
 
-The first form checks the commits in merge-base(BASE, HEAD)..HEAD (BASE: upstream/main if it exists, else
-origin/main). A "FAIL <gate> <where>: <what is wrong>; <what to do>" line is a rule broken in a way that always has
+The first form checks the commits in merge-base(BASE, HEAD)..HEAD (BASE: upstream/dev if it exists, else
+origin/dev). A "FAIL <gate> <where>: <what is wrong>; <what to do>" line is a rule broken in a way that always has
 one mechanical fix, and any FAIL makes the exit status 1; a "CHECK <gate> <where>: <observation>" line is a pattern
 that may or may not be a defect, does not affect the exit status, and goes to the review instead. Fix every FAIL,
 rewrite the commits and run it again until none is left; NOTE lines name host tests skipped for missing inputs
@@ -638,7 +638,7 @@ def review(base, head, merge_base, body_path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument('--base', help='branch the pull request targets (default: upstream/main, else origin/main)')
+    parser.add_argument('--base', help='branch the pull request targets (default: upstream/dev, else origin/dev)')
     parser.add_argument('--pr-body', help='file with the pull request description')
     parser.add_argument('--no-tests', action='store_true', help='skip the host tests')
     parser.add_argument('--review', action='store_true', help='print the self-review prompt instead of checking')
@@ -646,10 +646,10 @@ def main():
     args = parser.parse_args()
     if args.plan:
         return check_plan(args.plan, args.base)
-    base = args.base or next((r for r in ('upstream/main', 'origin/main')
+    base = args.base or next((r for r in ('upstream/dev', 'origin/dev')
                               if git('rev-parse', '--verify', '-q', r + '^{commit}', check=False)), None)
     if base is None:
-        sys.exit('pr-check: neither upstream/main nor origin/main exists; pass --base or '
+        sys.exit('pr-check: neither upstream/dev nor origin/dev exists; pass --base or '
                  'git remote add upstream <URL of this project> && git fetch upstream')
     head = git('rev-parse', 'HEAD').strip()
     merge_base = git('merge-base', base, head).strip()

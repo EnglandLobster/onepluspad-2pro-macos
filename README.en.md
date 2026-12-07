@@ -76,6 +76,7 @@ Demos and development updates are published on Xiaohongshu (RED) as [yzddmr6](ht
 - An x86_64 Linux host (at least 8 CPUs) with Docker and about 70 GiB of free disk space; full requirements in [Build](docs/BUILD.en.md)
 - An Apple Account (a free one suffices) to download the Xcode SDKs and the Kernel Debug Kit (KDK) from Apple's developer site; where to place them is described in [Build](docs/BUILD.en.md)
 - A USB-C data cable
+- The source of this repository's [latest release](https://github.com/yzddmr6/onepluspad-2pro-macos/releases/latest) (`git clone --branch <release tag>`); the `dev` branch is work in progress, not for installing
 
 > Installing **erases all data on the tablet** (Android, Linux and macOS). Back it up first.
 
