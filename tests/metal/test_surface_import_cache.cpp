@@ -181,6 +181,46 @@ void testKeyReplacementMovesOldBufferOutOfLockAndZeroTimestampWorks() {
     assert(gone.size() == 1 && gone[0] == 702 && cache.size() == 0);
 }
 
+void testOrphanByteAndCountCapEvictsOldestPreservingLive() {
+    Cache cache;
+    constexpr uint64_t k32MiB = 32ULL << 20;
+    // Simulate rapid window-resize churn creating 10 orphaned 32 MiB surfaces (320 MiB > 256 MiB cap)
+    // alongside 2 live 64 MiB externally retained surfaces (rc = 2).
+    FakeSurface orphans[10];
+    FakeSurface live[2] = {{900, 2}, {901, 2}};
+    auto rc = [](FakeSurface *f) { return f->retainCount; };
+    std::vector<int> gone;
+
+    for (int i = 0; i < 2; ++i) {
+        cache.touch({live[i].id, 0x200000000ULL + uint64_t(i) * (64ULL << 20), 64ULL << 20},
+                    900 + i, &live[i], gone);
+    }
+    for (int i = 0; i < 10; ++i) {
+        orphans[i] = {uint64_t(100 + i), 1};
+        cache.touch({orphans[i].id, 0x100000000ULL + uint64_t(i) * k32MiB, k32MiB},
+                    100 + i, &orphans[i], gone);
+        // Stagger orphanSinceUs so 100 is oldest (t=1000) and 109 is newest (t=10000).
+        std::vector<int> stepGone;
+        cache.prune(uint64_t(i + 1) * 1000ULL, kSurfaceImportGraceUs, false, rc, stepGone,
+                    1024ULL << 20, 128);
+        assert(stepGone.empty());
+    }
+    assert(cache.size() == 12);
+
+    // Enforcing default 256 MiB orphan byte cap (8 x 32 MiB) evicts the 2 oldest orphans (100, 101)
+    // while keeping all 8 newer orphans and both live 64 MiB surfaces intact.
+    cache.prune(20000ULL, kSurfaceImportGraceUs, false, rc, gone);
+    assert(gone.size() == 2 && gone[0] == 100 && gone[1] == 101);
+    assert(cache.size() == 10);
+
+    // Enforcing an explicit count cap of 3 orphans evicts the next 5 oldest orphans (102..106)
+    // and still preserves both live surfaces (total remaining = 3 orphans + 2 live = 5).
+    gone.clear();
+    cache.prune(21000ULL, kSurfaceImportGraceUs, false, rc, gone, kSurfaceImportMaxOrphanBytes, 3);
+    assert(gone.size() == 5 && gone[0] == 102 && gone[4] == 106);
+    assert(cache.size() == 5);
+}
+
 }  // namespace
 
 int main() {
@@ -190,6 +230,7 @@ int main() {
     testLiveSurfaceRetainedAndMemoryPressureFlushesAll();
     testClientAndExplicitZeroGraceTrimEvictsImmediately();
     testKeyReplacementMovesOldBufferOutOfLockAndZeroTimestampWorks();
-    std::printf("PASS: metal-surface-import-cache (swapchain 3s grace, touch reset, cold wake, live/pressure, zero-grace, replacement)\n");
+    testOrphanByteAndCountCapEvictsOldestPreservingLive();
+    std::printf("PASS: metal-surface-import-cache (swapchain 3s grace, touch reset, cold wake, live/pressure, zero-grace, replacement, orphan budget)\n");
     return 0;
 }
