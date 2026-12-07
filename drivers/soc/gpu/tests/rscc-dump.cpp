@@ -116,7 +116,7 @@ static void testSlumberCaptureOrderingAndFormatting()
     const uint32_t datas[8] = {0x3u, 0x0u, 0x60004001u, 0x40000000u, 0x40000004u, 0x370u, 0x1u, 0x36cu};
     for (uint32_t t = 0; t < 4; ++t) {
         const uint32_t tb = 0x0D00u + stride * t;
-        gHw.at(A830PowerWinRscc, tb + 0x24u) = 0u;
+        gHw.at(A830PowerWinRscc, tb + 0x24u) = 0x1010000u; // AMC TCS: disabled slots must not appear in sleep-dis
         gHw.at(A830PowerWinRscc, tb + 0x28u) = 1u;
         gHw.at(A830PowerWinRscc, tb + 0x2Cu) = (t < 3) ? 0xffu : 0x3u;
         for (uint32_t c = 0; c < 8; ++c) {
@@ -126,6 +126,16 @@ static void testSlumberCaptureOrderingAndFormatting()
             gHw.at(A830PowerWinRscc, cb + 0x3Cu) = datas[c];
             gHw.at(A830PowerWinRscc, cb + 0x40u) = 0x00010100u;
         }
+    }
+    // Non-AMC TCS5 (e=0x0) with one programmed disabled slot at c=1 (cx.lvl=0x0) -> captured in sleep-dis.
+    {
+        const uint32_t tb5 = 0x0D00u + stride * 5u;
+        gHw.at(A830PowerWinRscc, tb5 + 0x24u) = 0u;
+        gHw.at(A830PowerWinRscc, tb5 + 0x28u) = 1u;
+        gHw.at(A830PowerWinRscc, tb5 + 0x2Cu) = 0u;
+        const uint32_t cb1 = tb5 + 24u * 1u;
+        gHw.at(A830PowerWinRscc, cb1 + 0x38u) = 0x30000u;
+        gHw.at(A830PowerWinRscc, cb1 + 0x3Cu) = 0x0u;
     }
 
     // Track exact log index of rsccSleep and cxPowerOff to verify capture happens strictly between them.
@@ -164,6 +174,9 @@ static void testSlumberCaptureOrderingAndFormatting()
     CHECK(snap.slot_count == 26); // 3*8 + 2
     CHECK(snap.slots[0].addr == 0x30000u && snap.slots[0].data == 0x3u);
     CHECK(snap.slots[2].addr == 0x50000u && snap.slots[2].data == 0x60004001u);
+    CHECK(snap.disabled_slot_count == 1u);
+    CHECK(snap.disabled_slots[0].tcs == 5u && snap.disabled_slots[0].cmd == 1u);
+    CHECK(snap.disabled_slots[0].addr == 0x30000u && snap.disabled_slots[0].data == 0x0u);
 
     const Sm8750CmdDb db = makeCmdDb();
     std::vector<std::string> lines;
@@ -172,16 +185,18 @@ static void testSlumberCaptureOrderingAndFormatting()
                            static_cast<std::vector<std::string> *>(ctx)->emplace_back(line);
                        },
                        &lines);
-    CHECK(lines.size() >= 5);
-    bool sawCx = false, sawMc0 = false, sawVrm = false;
+    CHECK(lines.size() >= 6);
+    bool sawCx = false, sawMc0 = false, sawVrm = false, sawDis = false, sawAmcDis = false;
     for (const auto &l : lines) {
         // Every console line with "PianoA830: " prefix (11 bytes) must stay <= 254 bytes.
         CHECK(11u + l.size() <= 254u);
         if (l.find("cx.lvl(0x30000)=0x3") != std::string::npos) sawCx = true;
         if (l.find("MC0(0x50000)=0x60004001") != std::string::npos) sawMc0 = true;
         if (l.find("ldod2+0x4(0x42e04)=0x1") != std::string::npos) sawVrm = true;
+        if (l.find("gpu-rsc suspend 1 sleep-dis (1.0): tcs5[1] cx.lvl(0x30000)=0x0") != std::string::npos) sawDis = true;
+        if (l.find("sleep-dis") != std::string::npos && l.find("tcs3[") != std::string::npos) sawAmcDis = true;
     }
-    CHECK(sawCx && sawMc0 && sawVrm);
+    CHECK(sawCx && sawMc0 && sawVrm && sawDis && !sawAmcDis);
 }
 
 int main()

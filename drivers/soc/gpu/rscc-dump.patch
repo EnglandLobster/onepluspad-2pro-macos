@@ -47,10 +47,10 @@ index 0f33bf4..f4e4dac 100644
      uint8_t phase_=A830PowerDown;
 diff --git a/package/PianoA830/adreno830/A830RsccSnap.h b/package/PianoA830/adreno830/A830RsccSnap.h
 new file mode 100644
-index 0000000..9b256fe
+index 0000000..1111111
 --- /dev/null
 +++ b/package/PianoA830/adreno830/A830RsccSnap.h
-@@ -0,0 +1,318 @@
+@@ -0,0 +1,338 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent AND MIT */
 +#ifndef A830_RSCC_SNAP_H
 +#define A830_RSCC_SNAP_H
@@ -104,6 +104,8 @@ index 0000000..9b256fe
 +    A830RsccTcsState tcs[A830RsccMaxTcs];
 +    A830RsccSlot slots[A830RsccMaxSlots];
 +    uint32_t slot_count;
++    A830RsccSlot disabled_slots[A830RsccMaxSlots];
++    uint32_t disabled_slot_count;
 +};
 +
 +static inline void a830CaptureRsccSnap(uint32_t (*rd)(void *ctx, uint32_t offset), void *ctx, A830RsccSnap *out)
@@ -152,20 +154,33 @@ index 0000000..9b256fe
 +        const uint32_t ctrl = rd(ctx, tbase + reg_control);
 +        const uint32_t st = rd(ctx, tbase + reg_status);
 +        const uint32_t en = rd(ctx, tbase + reg_enable);
++        const bool is_amc = (ctrl & 0x10000u) != 0u;
 +        out->tcs[t] = A830RsccTcsState{ctrl, st, en};
-+        if (en == 0u) continue;
++        if (en == 0u && is_amc) continue;
 +        for (uint32_t c = 0; c < cfg_ncpt; ++c) {
-+            if ((en & (1u << c)) == 0u) continue;
-+            if (out->slot_count >= A830RsccMaxSlots) break;
 +            const uint32_t cbase = tbase + cmd_stride * c;
-+            out->slots[out->slot_count++] = A830RsccSlot{
-+                uint8_t(t),
-+                uint8_t(c),
-+                rd(ctx, cbase + reg_addr),
-+                rd(ctx, cbase + reg_data),
-+                rd(ctx, cbase + reg_msgid),
-+                rd(ctx, cbase + reg_cmd_st),
-+            };
++            if ((en & (1u << c)) != 0u) {
++                if (out->slot_count >= A830RsccMaxSlots) continue;
++                out->slots[out->slot_count++] = A830RsccSlot{
++                    uint8_t(t),
++                    uint8_t(c),
++                    rd(ctx, cbase + reg_addr),
++                    rd(ctx, cbase + reg_data),
++                    rd(ctx, cbase + reg_msgid),
++                    rd(ctx, cbase + reg_cmd_st),
++                };
++            } else if (!is_amc && out->disabled_slot_count < A830RsccMaxSlots) {
++                const uint32_t addr = rd(ctx, cbase + reg_addr);
++                if (addr == 0u) continue;
++                out->disabled_slots[out->disabled_slot_count++] = A830RsccSlot{
++                    uint8_t(t),
++                    uint8_t(c),
++                    addr,
++                    rd(ctx, cbase + reg_data),
++                    rd(ctx, cbase + reg_msgid),
++                    rd(ctx, cbase + reg_cmd_st),
++                };
++            }
 +        }
 +    }
 +}
@@ -337,35 +352,40 @@ index 0000000..9b256fe
 +        packer.finish();
 +    }
 +
-+    if (snap->slot_count == 0u) {
-+        char line[256];
-+        size_t p = a830_rscc_fmt::appendStr(line, cap, 0u, "gpu-rsc suspend ");
-+        p = a830_rscc_fmt::appendU32(line, cap, p, suspend_n);
-+        (void)a830_rscc_fmt::appendStr(line, cap, p, " slots (0): none");
-+        emit(ctx, line);
-+        return;
-+    }
-+
-+    a830_rscc_fmt::LinePacker packer{{}, cap, 0u, false, suspend_n, "slots", snap->slot_count, 0u, emit, ctx};
-+    packer.start();
-+    for (uint32_t i = 0; i < snap->slot_count && i < A830RsccMaxSlots; ++i) {
-+        const A830RsccSlot &s = snap->slots[i];
-+        char name[24] = "?";
-+        (void)Sm8750CmdDbDecodeAddr(db, s.addr, name, sizeof(name));
-+        char item[80];
-+        size_t p = a830_rscc_fmt::appendStr(item, sizeof(item), 0u, "tcs");
-+        p = a830_rscc_fmt::appendU32(item, sizeof(item), p, s.tcs);
-+        p = a830_rscc_fmt::appendStr(item, sizeof(item), p, "[");
-+        p = a830_rscc_fmt::appendU32(item, sizeof(item), p, s.cmd);
-+        p = a830_rscc_fmt::appendStr(item, sizeof(item), p, "] ");
-+        p = a830_rscc_fmt::appendStr(item, sizeof(item), p, name);
-+        p = a830_rscc_fmt::appendStr(item, sizeof(item), p, "(");
-+        p = a830_rscc_fmt::appendHex(item, sizeof(item), p, s.addr);
-+        p = a830_rscc_fmt::appendStr(item, sizeof(item), p, ")=");
-+        (void)a830_rscc_fmt::appendHex(item, sizeof(item), p, s.data);
-+        packer.add(item);
-+    }
-+    packer.finish();
++    auto emitSlotGroup = [&](const char *kind, const A830RsccSlot *slots, uint32_t count) {
++        if (count == 0u) {
++            char line[256];
++            size_t p = a830_rscc_fmt::appendStr(line, cap, 0u, "gpu-rsc suspend ");
++            p = a830_rscc_fmt::appendU32(line, cap, p, suspend_n);
++            p = a830_rscc_fmt::appendStr(line, cap, p, " ");
++            p = a830_rscc_fmt::appendStr(line, cap, p, kind);
++            (void)a830_rscc_fmt::appendStr(line, cap, p, " (0): none");
++            emit(ctx, line);
++            return;
++        }
++        a830_rscc_fmt::LinePacker packer{{}, cap, 0u, false, suspend_n, kind, count, 0u, emit, ctx};
++        packer.start();
++        for (uint32_t i = 0; i < count && i < A830RsccMaxSlots; ++i) {
++            const A830RsccSlot &s = slots[i];
++            char name[24] = "?";
++            (void)Sm8750CmdDbDecodeAddr(db, s.addr, name, sizeof(name));
++            char item[80];
++            size_t p = a830_rscc_fmt::appendStr(item, sizeof(item), 0u, "tcs");
++            p = a830_rscc_fmt::appendU32(item, sizeof(item), p, s.tcs);
++            p = a830_rscc_fmt::appendStr(item, sizeof(item), p, "[");
++            p = a830_rscc_fmt::appendU32(item, sizeof(item), p, s.cmd);
++            p = a830_rscc_fmt::appendStr(item, sizeof(item), p, "] ");
++            p = a830_rscc_fmt::appendStr(item, sizeof(item), p, name);
++            p = a830_rscc_fmt::appendStr(item, sizeof(item), p, "(");
++            p = a830_rscc_fmt::appendHex(item, sizeof(item), p, s.addr);
++            p = a830_rscc_fmt::appendStr(item, sizeof(item), p, ")=");
++            (void)a830_rscc_fmt::appendHex(item, sizeof(item), p, s.data);
++            packer.add(item);
++        }
++        packer.finish();
++    };
++    emitSlotGroup("slots", snap->slots, snap->slot_count);
++    emitSlotGroup("sleep-dis", snap->disabled_slots, snap->disabled_slot_count);
 +}
 +
 +#endif
