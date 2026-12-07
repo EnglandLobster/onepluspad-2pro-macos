@@ -18,7 +18,7 @@ BINARIES = ('usr/local/bin/gop-shot', 'usr/local/bin/piano-torch', 'usr/local/bi
             'Applications/ErhaiStatus.app/Contents/MacOS/ErhaiStatus',
             'usr/local/bin/erhai-bench', 'usr/local/bin/boot-switch', 'usr/local/libexec/pianousb-shell',
             'usr/local/libexec/erhai-osk')
-DEV_BINARIES = ('usr/local/bin/erhai-bt-probe',)
+DEV_BINARIES = ('usr/local/bin/erhai-bt-probe', 'usr/local/bin/erhai-abi-probe')
 REQUIRED = (*BINARIES, *DEV_BINARIES, 'Applications/ErhaiCamera.app/Contents/Info.plist',
             'Applications/ErhaiStatus.app/Contents/Info.plist',
             'Applications/ErhaiStatus.app/Contents/Resources/AppIcon.icns',
@@ -76,7 +76,7 @@ def version():
         PROJECT / 'boot/stage0/handoff.h',
         PROJECT / 'tools/boot-switch/boot-switch.c',
         PROJECT / 'tools/boot-switch/build.py',
-        *(PROJECT / 'userland' / name for name in ('gop-shot', 'torch', 'stylus', 'bench', 'camera', 'usb-shell', 'osk', 'bt-probe', 'menubar')),
+        *(PROJECT / 'userland' / name for name in ('gop-shot', 'torch', 'stylus', 'bench', 'camera', 'usb-shell', 'osk', 'bt-probe', 'abi-probe', 'menubar')),
         PROJECT / 'drivers/soc/frametrace/FrameTrace.h',
         *sorted((PROJECT / 'drivers/soc/camera').glob('*.h')),
     ]
@@ -117,6 +117,17 @@ def _container_compile():
                    env=dict(os.environ, SDK=sdk, CC=cc, LD=ld, SIGNER=signer))
     subprocess.run([sys.executable, PROJECT / 'userland/bt-probe/build.py', work], check=True,
                    env=dict(os.environ, SDK=sdk, CC=cc, LD=ld, SIGNER=signer))
+    abi_src = PROJECT / 'userland/abi-probe/erhai-abi-probe.c'
+    abi_obj = work / 'erhai-abi-probe.o'
+    abi_bin = root / 'usr/local/bin/erhai-abi-probe'
+    subprocess.run([cc, '-target', 'arm64e-apple-macos14.0', '-isysroot', sdk, '-std=c11',
+                    '-D_DARWIN_C_SOURCE', '-Wall', '-Wextra', '-Werror', '-O2',
+                    '-c', abi_src, '-o', abi_obj], check=True)
+    subprocess.run([ld, '-arch', 'arm64e', '-platform_version', 'macos', '14.0', '26.1',
+                    '-syslibroot', sdk, '-o', abi_bin, abi_obj, '-lSystem'], check=True)
+    subprocess.run([signer, 'sign', '--config-file', '/dev/null', '--binary-identifier',
+                    'org.erhai.abi-probe', abi_bin], check=True)
+    abi_bin.chmod(0o755)
     subprocess.run([sys.executable, PROJECT / 'tools/boot-switch/build.py', work], check=True,
                    env=dict(os.environ, SDK=sdk, CC=cc, LD=ld, SIGNER=signer))
 

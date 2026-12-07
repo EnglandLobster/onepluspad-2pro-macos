@@ -532,8 +532,11 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertIn('usr/local/bin/erhai-bt-probe', util['DEV_BINARIES'])
         self.assertIn('usr/local/bin/erhai-bt-probe', util['REQUIRED'])
         self.assertNotIn('usr/local/bin/erhai-bt-probe', util['BINARIES'])
+        self.assertIn('usr/local/bin/erhai-abi-probe', util['DEV_BINARIES'])
+        self.assertIn('usr/local/bin/erhai-abi-probe', util['REQUIRED'])
+        self.assertNotIn('usr/local/bin/erhai-abi-probe', util['BINARIES'])
 
-        # Utilities track userland sources (including usb-shell patch, osk and bt-probe), camera ABI headers, and VERSION.
+        # Utilities track userland sources (including usb-shell patch, osk, bt-probe and abi-probe), camera ABI headers, and VERSION.
         for rel in (
             'userland/torch/piano-torch.c',
             'userland/usb-shell/nonblocking-relay.patch',
@@ -542,6 +545,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
             'userland/menubar/build.py',
             'userland/bt-probe/erhai-bt-probe.m',
             'userland/bt-probe/build.py',
+            'userland/abi-probe/erhai-abi-probe.c',
             'drivers/soc/camera/PianoCameraABI.h',
         ):
             p = repo / rel
