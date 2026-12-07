@@ -47,6 +47,7 @@ class TransportTest(unittest.TestCase):
                 with contextlib.redirect_stdout(log):
                     serial = Serial(os.ttyname(slave))
                     self.assertEqual(serial.run("printf 'first\\nsecond\\n'"), 'first\nsecond')
+                    self.assertEqual(serial.run("printf 'log \\356 byte'"), 'log \ufffd byte')
                     before = serial.sequence
                     serial.upload(source, str(upload))
                     # One command clears the target, then one per piece; the line is framed again right after.

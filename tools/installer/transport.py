@@ -151,7 +151,8 @@ class Serial:
             if line.startswith(f'END {token} '.encode()):
                 if int(line.split()[-1]):
                     raise RuntimeError(output.decode(errors='replace'))
-                return output.decode().strip()
+                # Replies are text, but some carry logs, such as the last boot's console, with stray bytes.
+                return output.decode(errors='replace').strip()
             output += line + b'\n'
 
     def download(self, remote, local):
