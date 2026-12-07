@@ -28,22 +28,65 @@ extern "C" {
 /* An entry or payload that failed this many times in a row is not retried automatically. */
 #define BOOT_GUARD_PAUSE_ATTEMPTS    STAGE0_MAX_ATTEMPTS
 
-/* Launcher (UniXNULaunchDxe) execution plan from prior `launcher_attempts` (`guard.target`). */
+/* Launcher (UniXNULaunchDxe) execution plan from prior `launcher_attempts`. */
+enum boot_launcher_timeout {
+    BOOT_LAUNCHER_COLD_RESET = 0, /* first failure waits 30 s then cold-resets */
+    BOOT_LAUNCHER_TERMINAL   = 1  /* repeated failure waits 30 s then enters terminal state */
+};
+
 struct boot_launcher_plan {
-    int try_primary;     /* 1: attempt \EFI\UniXNU\UniXNU.efi */
-    int try_prev;        /* 1: attempt \EFI\UniXNU\UniXNU.prev.efi */
-    int hold_on_failure; /* 1: Stop() stays on prompt page waiting for keys instead of 30 s reset */
+    int                        try_primary; /* 1: attempt \EFI\UniXNU\UniXNU.efi */
+    int                        try_prev;    /* 1: attempt \EFI\UniXNU\UniXNU.prev.efi */
+    enum boot_launcher_timeout on_timeout;
 };
 
 static inline struct boot_launcher_plan boot_launcher_plan_for(stage0_u32 prior_launcher_attempts)
 {
     struct boot_launcher_plan p;
     /* One boot adds 1 to launcher_attempts before reaching Stop(); on the 2nd consecutive
-     * failure (`prior >= 1`, so `after >= 2`), Stop() waits for a key instead of resetting. */
-    p.try_primary     = prior_launcher_attempts < BOOT_GUARD_PAUSE_ATTEMPTS;
-    p.try_prev        = prior_launcher_attempts < (2U * BOOT_GUARD_PAUSE_ATTEMPTS);
-    p.hold_on_failure = (prior_launcher_attempts + 1U) >= BOOT_GUARD_PAUSE_ATTEMPTS;
+     * failure (`prior >= 1`, so `after >= 2`), Stop() enters the terminal state after 30 s. */
+    p.try_primary = prior_launcher_attempts < BOOT_GUARD_PAUSE_ATTEMPTS;
+    p.try_prev    = prior_launcher_attempts < (2U * BOOT_GUARD_PAUSE_ATTEMPTS);
+    p.on_timeout  = ((prior_launcher_attempts + 1U) >= BOOT_GUARD_PAUSE_ATTEMPTS)
+        ? BOOT_LAUNCHER_TERMINAL
+        : BOOT_LAUNCHER_COLD_RESET;
     return p;
+}
+
+/* Terminal recovery state when no automatic boot path remains. */
+enum boot_vbus_state {
+    BOOT_VBUS_UNKNOWN = -1, /* no HLOS SPMI VBUS register or read failed -> Fastboot */
+    BOOT_VBUS_ABSENT  = 0,  /* confirmed unplugged -> power off to avoid battery drain */
+    BOOT_VBUS_PRESENT = 1   /* confirmed plugged -> Fastboot */
+};
+
+enum boot_terminal_action {
+    BOOT_TERMINAL_FASTBOOT = 0,
+    BOOT_TERMINAL_SHUTDOWN = 1
+};
+
+static inline enum boot_terminal_action boot_terminal_action_for(enum boot_vbus_state vbus)
+{
+    return (vbus == BOOT_VBUS_ABSENT) ? BOOT_TERMINAL_SHUTDOWN : BOOT_TERMINAL_FASTBOOT;
+}
+
+enum boot_launcher_outcome {
+    BOOT_OUTCOME_COLD_RESET = 0,
+    BOOT_OUTCOME_FASTBOOT   = 1,
+    BOOT_OUTCOME_SHUTDOWN   = 2
+};
+
+static inline enum boot_launcher_outcome boot_launcher_timeout_outcome(
+    stage0_u32 prior_launcher_attempts,
+    enum boot_vbus_state vbus)
+{
+    struct boot_launcher_plan p = boot_launcher_plan_for(prior_launcher_attempts);
+    if (p.on_timeout == BOOT_LAUNCHER_COLD_RESET) {
+        return BOOT_OUTCOME_COLD_RESET;
+    }
+    return (boot_terminal_action_for(vbus) == BOOT_TERMINAL_SHUTDOWN)
+        ? BOOT_OUTCOME_SHUTDOWN
+        : BOOT_OUTCOME_FASTBOOT;
 }
 
 /* DarwinBoot bundle selection from `attempts[STAGE0_ATTEMPT_BOOT_BIN]`. */

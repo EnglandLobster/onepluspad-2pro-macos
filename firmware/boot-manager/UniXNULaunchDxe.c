@@ -10,9 +10,10 @@
 // Consecutive unconfirmed starts are counted in PMIC SDAM2: if UniXNU.efi fails
 // twice in a row (including hangs caught by the Gunyah watchdog), the launcher
 // falls back to UniXNU.prev.efi. If no copy starts, the first failure waits
-// 30 s and cold-resets; on the second consecutive failure it stays on the
-// prompt page feeding the watchdog until a key is pressed (power shuts down,
-// volume restarts).
+// 30 s and cold-resets; on the second consecutive failure it waits up to 30 s
+// for a manual key (power shuts down, volume restarts) and then enters the
+// shared terminal state (Fastboot if plugged or VBUS unknown, power off if
+// unplugged).
 #include <Uefi.h>
 #include <Guid/Gpt.h>
 #include <Library/ArmSmcLib.h>
@@ -42,6 +43,7 @@
 #endif
 
 #include "ErhaiSdam.h"
+#include "ErhaiBootTerminal.h"
 
 extern EFI_GUID gSiliciumEntryArgHobGuid;
 
@@ -62,6 +64,7 @@ STATIC CONST CHAR16 *CONST mEspPaths[] = {
 // The Gunyah watchdog barks at 30 s and bites at 32 s (tools/boot-build-kc.py); the boot menu feeds it every 5 s.
 #define STOP_WAIT_100NS (30ULL * 10000000ULL)
 #define FEED_WAIT_100NS (5ULL * 10000000ULL)
+#define STOP_WAIT_TICKS (STOP_WAIT_100NS / FEED_WAIT_100NS)
 
 #define MAX_LINES   10
 #define LINE_CHARS  96
@@ -225,12 +228,12 @@ STATIC VOID ClearLauncherGuardForManualRetry(VOID)
     }
 }
 
-STATIC VOID Stop(BOOLEAN HoldOnPage)
+STATIC VOID Stop(BOOLEAN EnterTerminal)
 {
     Note("The boot manager did not start.");
-    if (HoldOnPage) {
+    if (EnterTerminal) {
         Note("Failed twice in a row; automatic restart paused.");
-        Note("Power key: shut down. Volume key: restart.");
+        Note("Power: shut down. Volume: restart. 30 s: Fastboot/power off.");
     } else {
         Note("Power key: shut down. Volume key or 30 s: restart.");
     }
@@ -238,13 +241,10 @@ STATIC VOID Stop(BOOLEAN HoldOnPage)
     FeedWatchdog();
 
     EFI_EVENT Events[2];
-    EFI_TIMER_DELAY DelayType = HoldOnPage ? TimerPeriodic : TimerRelative;
-    UINT64 Period = HoldOnPage ? FEED_WAIT_100NS : STOP_WAIT_100NS;
     if (EFI_ERROR(gBS->CreateEvent(EVT_TIMER, TPL_CALLBACK, NULL, NULL, &Events[0])) ||
-        EFI_ERROR(gBS->SetTimer(Events[0], DelayType, Period))) {
-        while (HoldOnPage) {
-            FeedWatchdog();
-            gBS->Stall(5000000);
+        EFI_ERROR(gBS->SetTimer(Events[0], TimerPeriodic, FEED_WAIT_100NS))) {
+        if (EnterTerminal) {
+            ErhaiEnterTerminalState(mBox, "Launch");
         }
         CpuDeadLoop();  // no timer: the watchdog's bite is the first restart
     }
@@ -254,27 +254,38 @@ STATIC VOID Stop(BOOLEAN HoldOnPage)
         Events[Count++] = gST->ConIn->WaitForKey;
     }
     UINTN Index;
+    UINTN Ticks = 0;
+    BOOLEAN ManualRestart = FALSE;
     while (!EFI_ERROR(gBS->WaitForEvent(Count, Events, &Index))) {
         if (Index == 0) {
-            if (HoldOnPage) {
-                FeedWatchdog();
-                continue;
+            Ticks++;
+            if (Ticks >= STOP_WAIT_TICKS) {
+                break;
             }
-            break;
+            FeedWatchdog();
+            continue;
         }
         EFI_INPUT_KEY Key;
         if (EFI_ERROR(gST->ConIn->ReadKeyStroke(gST->ConIn, &Key))) {
             continue;
         }
         if (Key.UnicodeChar == CHAR_CARRIAGE_RETURN) {
+            gBS->SetTimer(Events[0], TimerCancel, 0);
+            gBS->CloseEvent(Events[0]);
             gRT->ResetSystem(EfiResetShutdown, EFI_SUCCESS, 0, NULL);
         }
         if (Key.ScanCode == SCAN_UP || Key.ScanCode == SCAN_DOWN) {
-            if (HoldOnPage) {
+            if (EnterTerminal) {
                 ClearLauncherGuardForManualRetry();
             }
+            ManualRestart = TRUE;
             break;
         }
+    }
+    gBS->SetTimer(Events[0], TimerCancel, 0);
+    gBS->CloseEvent(Events[0]);
+    if (EnterTerminal && !ManualRestart) {
+        ErhaiEnterTerminalState(mBox, "Launch");
     }
     gRT->ResetSystem(EfiResetCold, EFI_SUCCESS, 0, NULL);
 }
@@ -323,6 +334,6 @@ EFI_STATUS EFIAPI UniXNULaunchEntry(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *Sy
     }
 
     NoteLauncherAttemptOnce();
-    Stop(Plan.hold_on_failure != 0);
+    Stop(Plan.on_timeout == BOOT_LAUNCHER_TERMINAL);
     return EFI_DEVICE_ERROR;
 }

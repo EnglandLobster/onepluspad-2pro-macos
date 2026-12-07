@@ -194,21 +194,21 @@ static void test_launcher_and_darwin_fallback_guard(void)
     struct stage0_out out_uefi;
 
     /* 1. UniXNULaunchDxe plan:
-     *    - 1st failure (prior=0 -> after=1): 30 s reset (hold_on_failure=0);
-     *    - 2nd consecutive failure (prior=1 -> after=2): stay on prompt page waiting for key (hold_on_failure=1);
+     *    - 1st failure (prior=0 -> after=1): 30 s cold reset (BOOT_LAUNCHER_COLD_RESET);
+     *    - 2nd consecutive failure (prior=1 -> after=2): 30 s wait then terminal state;
      *    - After 2 hangs of UniXNU.efi (prior=2): skip UniXNU.efi, try UniXNU.prev.efi;
-     *    - After 2 hangs of UniXNU.prev.efi too (prior=4): skip both, hold on prompt page. */
+     *    - After 2 hangs of UniXNU.prev.efi too (prior=4): skip both, enter terminal state. */
     struct boot_launcher_plan p0 = boot_launcher_plan_for(0U);
-    assert(p0.try_primary == 1 && p0.try_prev == 1 && p0.hold_on_failure == 0);
+    assert(p0.try_primary == 1 && p0.try_prev == 1 && p0.on_timeout == BOOT_LAUNCHER_COLD_RESET);
 
     struct boot_launcher_plan p1 = boot_launcher_plan_for(1U);
-    assert(p1.try_primary == 1 && p1.try_prev == 1 && p1.hold_on_failure == 1);
+    assert(p1.try_primary == 1 && p1.try_prev == 1 && p1.on_timeout == BOOT_LAUNCHER_TERMINAL);
 
     struct boot_launcher_plan p2 = boot_launcher_plan_for(2U);
-    assert(p2.try_primary == 0 && p2.try_prev == 1 && p2.hold_on_failure == 1);
+    assert(p2.try_primary == 0 && p2.try_prev == 1 && p2.on_timeout == BOOT_LAUNCHER_TERMINAL);
 
     struct boot_launcher_plan p4 = boot_launcher_plan_for(4U);
-    assert(p4.try_primary == 0 && p4.try_prev == 0 && p4.hold_on_failure == 1);
+    assert(p4.try_primary == 0 && p4.try_prev == 0 && p4.on_timeout == BOOT_LAUNCHER_TERMINAL);
 
     /* 2. BOOT.BIN -> BOOT.PREV.BIN fallback lifecycle across simulated warm resets: */
     memset(mailbox, 0, sizeof(mailbox));
@@ -273,6 +273,25 @@ static void test_launcher_and_darwin_fallback_guard(void)
     assert(h.attempts[0] == 0U && h.attempts[2] == 0U && h.attempts[3] == 0U);
     d_with_prev = boot_apply_handoff_policy_ex(triple_ids, 6, 0, 0, &h, 1);
     assert(d_with_prev.menu_countdown_sec == 0 && d_with_prev.notice == NULL);
+}
+
+static void test_terminal_and_launcher_outcomes(void)
+{
+    assert(boot_terminal_action_for(BOOT_VBUS_PRESENT) == BOOT_TERMINAL_FASTBOOT);
+    assert(boot_terminal_action_for(BOOT_VBUS_UNKNOWN) == BOOT_TERMINAL_FASTBOOT);
+    assert(boot_terminal_action_for(BOOT_VBUS_ABSENT) == BOOT_TERMINAL_SHUTDOWN);
+
+    /* 1st launcher failure always cold-resets after 30 s regardless of VBUS. */
+    assert(boot_launcher_timeout_outcome(0U, BOOT_VBUS_PRESENT) == BOOT_OUTCOME_COLD_RESET);
+    assert(boot_launcher_timeout_outcome(0U, BOOT_VBUS_ABSENT) == BOOT_OUTCOME_COLD_RESET);
+    assert(boot_launcher_timeout_outcome(0U, BOOT_VBUS_UNKNOWN) == BOOT_OUTCOME_COLD_RESET);
+
+    /* From the 2nd consecutive failure onward, timeout enters Fastboot or shuts down. */
+    for (stage0_u32 prior = 1U; prior <= 4U; ++prior) {
+        assert(boot_launcher_timeout_outcome(prior, BOOT_VBUS_PRESENT) == BOOT_OUTCOME_FASTBOOT);
+        assert(boot_launcher_timeout_outcome(prior, BOOT_VBUS_UNKNOWN) == BOOT_OUTCOME_FASTBOOT);
+        assert(boot_launcher_timeout_outcome(prior, BOOT_VBUS_ABSENT) == BOOT_OUTCOME_SHUTDOWN);
+    }
 }
 
 static void test_erhai_buttons_logic(void)
@@ -372,6 +391,7 @@ int main(int argc, char **argv)
 {
     test_handoff_menu_policy();
     test_launcher_and_darwin_fallback_guard();
+    test_terminal_and_launcher_outcomes();
     test_erhai_buttons_logic();
 
 #ifdef UNIXNU_TOML_SRC

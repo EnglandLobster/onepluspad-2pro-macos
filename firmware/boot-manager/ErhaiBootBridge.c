@@ -22,6 +22,7 @@
 #include "Handoff.h"
 #include "ErhaiBootBoard.h"
 #include "ErhaiSdam.h"
+#include "ErhaiBootTerminal.h"
 #include "LinuxFdtTransplant.h"
 
 #define DARWIN_PREV_BUNDLE_PATH L"\\EFI\\DARWIN\\BOOT.PREV.BIN"
@@ -222,34 +223,7 @@ EFI_STATUS ErhaiBootActionAndroid(VOID)
 
 EFI_STATUS ErhaiBootActionFastboot(VOID)
 {
-    // The reboot-reason cell Linux nvmem-reboot-mode writes for `reboot bootloader`.
-    if (ERHAI_REBOOT_REASON_PPID == 0) {
-        MenuCheckpoint("Menu fastboot unavailable: no reboot-reason cell\n");
-        return EFI_UNSUPPORTED;
-    }
-    UINT16 Apid = 0;
-    UINT8  Old  = 0;
-    EFI_STATUS Status = ErhaiSdamFindEe0Apid(ERHAI_REBOOT_REASON_PPID, &Apid);
-    if (!EFI_ERROR(Status)) {
-        Status = ErhaiSdamRead8(Apid, ERHAI_REBOOT_REASON_OFFSET, &Old);
-    }
-    if (!EFI_ERROR(Status)) {
-        UINT8 Keep = (UINT8)((1U << ERHAI_REBOOT_REASON_SHIFT) - 1U);
-        UINT8 Next = (UINT8)((Old & Keep) | (ERHAI_REBOOT_MODE_BOOTLOADER << ERHAI_REBOOT_REASON_SHIFT));
-        Status = ErhaiSdamWriteVerified8(Apid, ERHAI_REBOOT_REASON_OFFSET, Next);
-    }
-    if (EFI_ERROR(Status)) {
-        MenuCheckpoint("Menu fastboot failed: reboot-reason write\n");
-        return Status;
-    }
-    struct stage0_sdam_io Sdam;
-    UINT16                SdamApid = 0;
-    if (!EFI_ERROR(ErhaiSdamInit(&Sdam, &SdamApid))) {
-        (VOID)stage0_sdam_guard_clear(&Sdam);
-    }
-    MenuCheckpoint("Menu fastboot reason written\n");
-    gRT->ResetSystem(EfiResetCold, EFI_SUCCESS, 0, NULL);
-    return EFI_DEVICE_ERROR;
+    return ErhaiEnterFastboot(GetEntryMailbox(), "Menu");
 }
 
 // Drop entries that cannot work on this installation: without an Android
