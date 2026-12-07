@@ -73,9 +73,18 @@ c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-
 
 [[test]]
 name = "touch-irq"
-paths = ["drivers/board/erhai/touch/"]
+paths = ["drivers/board/erhai/touch/", "drivers/common/tlmm/", "boards/erhai/board.toml"]
 needs = ["BUILD"]
-run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I\"$BUILD/driver-inputs/native/package/common\" drivers/board/erhai/touch/tests/irq.cpp -o $OUT/t && $OUT/t"
+run = '''
+python3 drivers/board/erhai/touch/board-header.py boards/erhai/board.toml "$OUT/TouchBoard.h"
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/board/erhai/touch -Idrivers/common/tlmm -I"$OUT" -I"$BUILD/driver-inputs/native/package/common" drivers/board/erhai/touch/tests/irq.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
+name = "touch-wake"
+paths = ["drivers/board/erhai/touch/"]
+run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/board/erhai/touch drivers/board/erhai/touch/tests/wake.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
 name = "erhai-backlight"

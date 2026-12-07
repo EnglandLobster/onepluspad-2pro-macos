@@ -5,6 +5,10 @@
 // and board-aware reserved-pin checks while keeping the PianoTlmmIrq Shared ABI.
 #pragma once
 #include <PianoIrq.h>
+#include <string.h>
+#ifdef KERNEL
+#include <IOKit/IODeviceTreeSupport.h>
+#endif
 
 namespace sm8750tlmm {
 namespace {
@@ -22,9 +26,143 @@ constexpr uint32_t intrCfg(uint32_t found, Trigger t, bool enable, bool wakeupEn
     return wake ? (base | pianoirq::tlmm::kCfgWakeupEnable) : base;
 }
 
+struct GpioRange {
+    uint16_t start, count;
+};
+
+// Board / DT gpio-reserved-ranges (<start, count> pairs, never accessed by HLOS).
+// On OnePlus Pad 2 Pro (arch/arm64/boot/dts/qcom/sm8750-erhai.dts pinctrl@f100000):
+// gpio-reserved-ranges = <36 4>, <74 1>; GPIO48..51 are HLOS Touch SPI4, not TZ.
+struct ReservedRanges {
+    static constexpr unsigned kMaxRanges = 8;
+    GpioRange ranges[kMaxRanges];
+    unsigned count;
+
+    constexpr bool contains(unsigned gpio) const
+    {
+        for (unsigned i = 0; i < count && i < kMaxRanges; ++i) {
+            const unsigned s = ranges[i].start, n = ranges[i].count;
+            if (gpio >= s && gpio < s + n) return true;
+        }
+        return false;
+    }
+
+    static constexpr ReservedRanges erhaiDefault()
+    {
+        return {{{36, 4}, {74, 1}, {}, {}, {}, {}, {}, {}}, 2};
+    }
+
+    static constexpr ReservedRanges pianoDefault()
+    {
+        return {{{36, 4}, {48, 4}, {74, 1}, {}, {}, {}, {}, {}}, 3};
+    }
+
+    static uint32_t readBe32(const uint8_t *p)
+    {
+        return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
+    }
+
+    static uint32_t readLe32(const uint8_t *p)
+    {
+        return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+    }
+
+    static bool decodeCells(const uint8_t *bytes, size_t len, bool bigEndian, ReservedRanges &out)
+    {
+        if (!bytes || len < 8 || (len % 8) != 0) return false;
+        const unsigned pairs = unsigned(len / 8);
+        if (pairs > kMaxRanges) return false;
+        ReservedRanges parsed = {{}, 0};
+        for (unsigned i = 0; i < pairs; ++i) {
+            const uint8_t *cell = bytes + size_t(i) * 8;
+            const uint32_t start = bigEndian ? readBe32(cell) : readLe32(cell);
+            const uint32_t span = bigEndian ? readBe32(cell + 4) : readLe32(cell + 4);
+            if (!span || start >= pianoirq::tlmm::kGpios || span > pianoirq::tlmm::kGpios - start) return false;
+            parsed.ranges[parsed.count++] = {uint16_t(start), uint16_t(span)};
+        }
+        out = parsed;
+        return true;
+    }
+
+    // Accepts FDT big-endian <start count> u32 cells or ADT little-endian u32 cells.
+    static bool parseDtProperty(const uint8_t *bytes, size_t len, ReservedRanges &out)
+    {
+        return decodeCells(bytes, len, true, out) || decodeCells(bytes, len, false, out);
+    }
+
+    static bool compatibleHas(const char *compat, size_t len, const char *needle)
+    {
+        if (!compat || !len || !needle || !needle[0]) return false;
+        const size_t nlen = strlen(needle);
+        size_t pos = 0;
+        while (pos < len) {
+            size_t end = pos;
+            while (end < len && compat[end] != '\0') ++end;
+            if (end - pos == nlen && memcmp(compat + pos, needle, nlen) == 0) return true;
+            pos = end + 1;
+        }
+        return false;
+    }
+
+    static ReservedRanges resolve(const uint8_t *dtRanges, size_t dtRangesLen,
+                                  const char *compat = nullptr, size_t compatLen = 0)
+    {
+        ReservedRanges parsed = {{}, 0};
+        if (parseDtProperty(dtRanges, dtRangesLen, parsed)) return parsed;
+        if (compatibleHas(compat, compatLen, "oneplus,erhai")) return erhaiDefault();
+        if (compatibleHas(compat, compatLen, "xiaomi,piano")) return pianoDefault();
+        return erhaiDefault();
+    }
+};
+
+#ifdef KERNEL
+inline ReservedRanges loadDtReservedRanges()
+{
+    const char *const paths[] = {"/arm-io/tlmm", "/arm-io/pinctrl", "/chosen"};
+    for (const char *path : paths) {
+        IORegistryEntry *entry = IORegistryEntry::fromPath(path, gIODTPlane);
+        if (!entry) continue;
+        ReservedRanges parsed = {{}, 0};
+        bool ok = false;
+        if (OSData *d = OSDynamicCast(OSData, entry->getProperty("gpio-reserved-ranges")))
+            ok = ReservedRanges::parseDtProperty(static_cast<const uint8_t *>(d->getBytesNoCopy()),
+                                                 d->getLength(), parsed);
+        entry->release();
+        if (ok) return parsed;
+    }
+    ReservedRanges fallback = ReservedRanges::erhaiDefault();
+    if (IORegistryEntry *root = IORegistryEntry::fromPath("/", gIODTPlane)) {
+        if (OSData *c = OSDynamicCast(OSData, root->getProperty("compatible")))
+            fallback = ReservedRanges::resolve(nullptr, 0, static_cast<const char *>(c->getBytesNoCopy()),
+                                               c->getLength());
+        root->release();
+    }
+    return fallback;
+}
+
+inline const ReservedRanges &activeReservedRanges()
+{
+    static ReservedRanges cached;
+    static volatile uint32_t state = 0;   // 0 uninit, 1 loading, 2 ready
+    if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) == 2u) return cached;
+    uint32_t expected = 0;
+    if (__atomic_compare_exchange_n(&state, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        cached = loadDtReservedRanges();
+        __atomic_store_n(&state, 2u, __ATOMIC_RELEASE);
+        return cached;
+    }
+    while (__atomic_load_n(&state, __ATOMIC_ACQUIRE) != 2u) {}
+    return cached;
+}
+#endif
+
 inline bool isReservedGpio(unsigned gpio)
 {
-    return pianoirq::tlmm::reserved(gpio);
+#ifdef KERNEL
+    return activeReservedRanges().contains(gpio);
+#else
+    return ReservedRanges::erhaiDefault().contains(gpio);
+#endif
 }
 
 #ifdef KERNEL
@@ -140,11 +278,11 @@ struct Pin {
         ok = false;
         gpio = gpioValue;
         if (whySize) why[0] = 0;
-        latchOnly(pageVa, t, wakeupEnable);
         if (gpio >= kGpios || isReservedGpio(gpio)) {
             snprintf(why, whySize, "gpio%u is not the HLOS's", gpio);
             return false;
         }
+        latchOnly(pageVa, t, wakeupEnable);
         s = shared(who, why, whySize);
         if (!s) return false;
         if (s->state != kStateUp) {

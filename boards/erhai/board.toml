@@ -89,6 +89,11 @@ vendor_id = 0x610
 product_id = 0x8750
 scales_percent = [150, 175, 200, 225, 250]
 
+# Linux sm8750-erhai.dts pinctrl@f100000: gpio-reserved-ranges = <36 4>, <74 1>;
+# GPIO48..51 are HLOS Touch SPI4 (MISO, MOSI, CLK, CS), not TrustZone-reserved.
+[tlmm]
+reserved_ranges = [[36, 4], [74, 1]]
+
 # Linux sm8750-erhai.dts at 658c139dd9f3f51acd019545febb65f7a7956be2.
 [wifi]
 wlan_en = 16
