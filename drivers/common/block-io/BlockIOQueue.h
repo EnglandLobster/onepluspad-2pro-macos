@@ -4,6 +4,7 @@
 #include <IOKit/storage/IOBlockStorageDevice.h>
 #include <kern/thread.h>
 #include <kern/thread_call.h>
+#include "BlockBarrier.h"
 
 namespace {
 struct BlockIOResult {
@@ -33,12 +34,14 @@ class BlockIOQueue {
   unsigned count, running;
   bool closed;
   UInt64 accepted, finished;
+  BlockBarrier barrier;
 
   static void work(void *arg, wait_result_t) {
     auto *q = static_cast<BlockIOQueue *>(arg);
     IOLockLock(q->lock);
     for (;;) {
-      while (!q->head || (Ordered && q->head->ticket != q->finished + 1)) {
+      while (!q->head || (Ordered && q->head->ticket != q->finished + 1) ||
+             (!Ordered && !q->barrier.canStart(q->head->ticket))) {
         if (q->closed && !q->head) {
           --q->running;
           IOLockWakeup(q->lock, &q->running, false);
@@ -50,12 +53,16 @@ class BlockIOQueue {
       Request *r = q->head;
       q->head = r->next;
       if (!q->head) q->tail = nullptr;
+      if (!Ordered) q->barrier.startRequest();
       IOLockUnlock(q->lock);
       r->result = r->device->transfer(r->buffer, r->block, r->count, r->start);
       IOLockLock(q->lock);
       if (Ordered) {
         ++q->finished;
         IOLockWakeup(q->lock, &q->head, false);
+      } else {
+        q->barrier.finishRequest();
+        if (q->barrier.waiting) IOLockWakeup(q->lock, &q->barrier, false);
       }
       r->next = nullptr;
       if (q->doneTail) q->doneTail->next = r;
@@ -147,7 +154,7 @@ public:
     r->block = block;
     r->count = blocks;
     r->start = start;
-    if (Ordered) r->ticket = ++accepted;
+    r->ticket = Ordered ? ++accepted : barrier.assignSeq();
     r->next = nullptr;
     if (tail) tail->next = r;
     else head = r;
@@ -157,9 +164,32 @@ public:
     return kIOReturnSuccess;
   }
 
+  // Drain all previously accepted I/O and hold subsequent I/O until endBarrier().
+  bool beginBarrier() {
+    if (!lock) return false;
+    if (Ordered) return beginOrdered();
+    IOLockLock(lock);
+    if (closed || !running) { IOLockUnlock(lock); return false; }
+    const uint64_t ticket = barrier.takeTicket();
+    while (!barrier.tryEnter(ticket, head != nullptr, head ? head->ticket : 0)) {
+      IOLockSleep(lock, &barrier, THREAD_UNINT);
+    }
+    IOLockUnlock(lock);
+    return true;
+  }
+
+  void endBarrier() {
+    if (Ordered) { endOrdered(); return; }
+    IOLockLock(lock);
+    barrier.leave();
+    IOLockWakeup(lock, &head, false);
+    IOLockWakeup(lock, &barrier, false);
+    IOLockUnlock(lock);
+  }
+
   // Serialize an operation such as a flush or trim with asynchronous I/O.
   bool beginOrdered() {
-    static_assert(Ordered, "requires a serial queue");
+    if (!Ordered) return beginBarrier();
     if (!lock) return false;
     IOLockLock(lock);
     if (closed || !running) { IOLockUnlock(lock); return false; }
@@ -170,6 +200,7 @@ public:
   }
 
   void endOrdered() {
+    if (!Ordered) { endBarrier(); return; }
     IOLockLock(lock);
     ++finished;
     IOLockWakeup(lock, &head, false);

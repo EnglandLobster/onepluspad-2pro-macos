@@ -12,10 +12,14 @@
 //                           and 64..123 (extensionCrc)
 //   blocks 1 .. B           presence bitmap, one bit per page of the disk, B = ceil(pages / 32768)
 //   blocks B+1 .. B+pages   page i at B+1+i, valid only when its bit is set
-// Ops write through: write() returns only when the blocks are on the medium (the UFS store uses WRITE(10) with FUA). A run of pages
-// is written first and the bitmap blocks that gained a bit after it, both before the caller's write completes, so a bit never
-// promises a page that did not reach the medium, and a page the system was told is written is never lost to a crash. An
-// overwrite of a page whose bit is set changes only that page.
+// Persistence ordering:
+//   - Write-through mode (writeRun with FUA ops): a run of pages is written with FUA first and the bitmap blocks that gained a bit
+//     after it, both before the caller's write completes.
+//   - Deferred write-back mode (markRangeDirty + syncDeferred): data pages are written cached (no FUA), bitmap bits are set in memory
+//     with affected bitmap blocks tracked in dirtyBitmap, and no bitmap block is written to the medium until flush/suspend/shutdown,
+//     where syncDeferred runs SYNCHRONIZE CACHE -> write dirty bitmap blocks -> SYNCHRONIZE CACHE.
+// In both modes a bitmap bit on the medium never names a page that has not reached the medium. An overwrite of a page whose bit is
+// already set changes only that page.
 //
 // Seed binding. A store is made against one seed (its digest in the header): a clear bit means "the seed's page". A header whose page
 // count or seed digest differs is another seed's store (checkHeader 3). It is never applied, and (UniXNU-piano, the store guard) it is
@@ -65,6 +69,7 @@ inline uint64_t get64 (const uint8_t *p) { uint64_t v = 0; for (int i = 7; i >= 
 inline uint32_t seedTag (const uint8_t seed[32]) { return uint32_t (seed[0]) << 24 | uint32_t (seed[1]) << 16 | uint32_t (seed[2]) << 8 | seed[3]; }
 
 inline uint64_t bitmapBlocks (uint64_t pages) { return (pages + 8ULL * kBlock - 1) / (8ULL * kBlock); }
+inline uint64_t dirtyBitmapBytes (uint64_t pages) { return (bitmapBlocks (pages) + 7ULL) / 8ULL; }
 inline uint64_t windowBlocks (uint64_t pages) { return 1 + bitmapBlocks (pages) + pages; }
 inline uint64_t pageBlock (uint64_t pages, uint64_t index) { return 1 + bitmapBlocks (pages) + index; }
 
@@ -134,6 +139,7 @@ enum class Open { Resumed, Fresh, Blank, Failed, Kept };
 struct Overlay {
   uint64_t pages = 0, generation = 0, present = 0, flattened = 0;
   uint8_t *bitmap = nullptr;       // bitmapBlocks(pages) * kBlock bytes, owned by the caller
+  uint8_t *dirtyBitmap = nullptr;  // dirtyBitmapBytes(pages) bytes, owned by the caller (deferred write-back mode)
   bool readOnly = true, active = false;
   int header = -1;                 // checkHeader result at open
   uint32_t flags = 0;              // the header's extension flags
@@ -144,7 +150,48 @@ struct Overlay {
   uint64_t boundLba = 0;           // the window LBA the store is bound to (kBound), 0 when unbound
   bool boundElsewhere = false;     // open(bindLba): a valid store not bound to bindLba, kept as another seed's
 
-  bool has (uint64_t i) const { return bitmap[i >> 3] >> (i & 7) & 1; }
+  bool has (uint64_t i) const { return (__atomic_load_n (&bitmap[i >> 3], __ATOMIC_ACQUIRE) >> (i & 7)) & 1; }
+
+  // Fast check whether every page in [first, first + count) has its presence bit set.
+  bool hasRange (uint64_t first, uint64_t count) const
+  {
+    if (!bitmap || !count || first >= pages || count > pages - first) return false;
+    uint64_t i = first;
+    const uint64_t end = first + count;
+    if (i & 7ULL) {
+      const uint8_t b = __atomic_load_n (&bitmap[i >> 3], __ATOMIC_ACQUIRE);
+      const unsigned startBit = static_cast<unsigned> (i & 7ULL);
+      const unsigned bits = static_cast<unsigned> ((end - i) < (8ULL - startBit) ? (end - i) : (8ULL - startBit));
+      const uint8_t mask = static_cast<uint8_t> (((1U << bits) - 1U) << startBit);
+      if ((b & mask) != mask) return false;
+      i += bits;
+    }
+    while (i + 8ULL <= end) {
+      if (__atomic_load_n (&bitmap[i >> 3], __ATOMIC_ACQUIRE) != 0xffU) return false;
+      i += 8ULL;
+    }
+    if (i < end) {
+      const uint8_t b = __atomic_load_n (&bitmap[i >> 3], __ATOMIC_ACQUIRE);
+      const unsigned bits = static_cast<unsigned> (end - i);
+      const uint8_t mask = static_cast<uint8_t> ((1U << bits) - 1U);
+      if ((b & mask) != mask) return false;
+    }
+    return true;
+  }
+
+  void setDirtyBitmap (uint8_t *dirty)
+  {
+    dirtyBitmap = dirty;
+    if (dirtyBitmap && pages) memset (dirtyBitmap, 0, dirtyBitmapBytes (pages));
+  }
+
+  bool hasDirtyBitmap () const
+  {
+    if (!dirtyBitmap || !pages) return false;
+    const uint64_t n = dirtyBitmapBytes (pages);
+    for (uint64_t i = 0; i < n; ++i) if (dirtyBitmap[i]) return true;
+    return false;
+  }
 
   // `ro`: never write; a stale or blank window is reported (Blank) and left alone. Otherwise a blank or damaged window is
   // initialised: bitmap first, header last, so a tear leaves no valid header. Another seed's valid store is Kept unless `discard`
@@ -156,6 +203,7 @@ struct Overlay {
                                   uint32_t replace = 0, uint64_t bindLba = 0)
   {
     pages = pageCount; bitmap = bits; readOnly = ro; present = 0; active = false;
+    if (dirtyBitmap && pageCount) memset (dirtyBitmap, 0, dirtyBitmapBytes (pageCount));
     flags = 0; flattened = 0; selfContained = sameSeed = replaced = boundElsewhere = false; generation = 0; boundLba = 0;
     memset (storeSeed, 0, sizeof storeSeed);
     uint64_t bb = bitmapBlocks (pages);
@@ -227,12 +275,59 @@ struct Overlay {
     return true;
   }
 
-  // Writes `count` consecutive pages starting at `index` (count * kBlock bytes at data), then the bitmap blocks that gained a bit.
-  // On false the run may be partly on the medium but no bit names a page that is not; the caller must stop using the overlay.
-  template <class Ops> bool writeRun (Ops &ops, uint64_t index, uint32_t count, const void *data)
+  // Marks pages [index, index + count) present in the in-memory bitmap and records dirty bitmap blocks
+  // without issuing any medium bitmap write. Call syncDeferred() at flush/suspend/shutdown to persist
+  // cached data and dirty bitmap blocks in order. Caller serializes with a bitmap lock.
+  bool markRangeDirty (uint64_t index, uint32_t count)
+  {
+    if (readOnly || !active || !dirtyBitmap || !count || index >= pages || count > pages - index) return false;
+    uint64_t added = 0;
+    for (uint64_t i = index; i < index + count; ++i) {
+      const uint8_t mask = static_cast<uint8_t> (1U << (i & 7));
+      if (!(__atomic_fetch_or (&bitmap[i >> 3], mask, __ATOMIC_RELEASE) & mask)) {
+        ++added;
+        const uint64_t b = i / (8ULL * kBlock);
+        dirtyBitmap[b >> 3] |= static_cast<uint8_t> (1U << (b & 7));
+      }
+    }
+    if (added) __atomic_fetch_add (&present, added, __ATOMIC_RELAXED);
+    return true;
+  }
+
+  // Persists write-back data and dirty bitmap blocks in crash-safe order:
+  //   1. ops.sync()  — flush all cached data writes to non-volatile medium;
+  //   2. write every dirty bitmap block (coalescing contiguous runs up to 256 blocks = 1 MiB);
+  //   3. ops.sync()  — flush written bitmap blocks to non-volatile medium, then clear dirty marks.
+  // If no bitmap block is dirty, step 1 alone suffices. On any failure dirty marks stay set.
+  // Caller must drain concurrent writers (BlockBarrier) and hold the bitmap lock.
+  template <class Ops> bool syncDeferred (Ops &ops)
+  {
+    if (readOnly || !active) return false;
+    if (!ops.sync ()) return false;
+    if (!dirtyBitmap) return true;
+    const uint64_t bb = bitmapBlocks (pages);
+    bool wroteBitmap = false;
+    for (uint64_t b = 0; b < bb;) {
+      if (!((dirtyBitmap[b >> 3] >> (b & 7)) & 1)) { ++b; continue; }
+      uint32_t run = 1;
+      while (b + run < bb && run < 256 && ((dirtyBitmap[(b + run) >> 3] >> ((b + run) & 7)) & 1)) ++run;
+      if (!ops.write (1 + b, run, bitmap + b * kBlock)) return false;
+      wroteBitmap = true;
+      b += run;
+    }
+    if (wroteBitmap) {
+      if (!ops.sync ()) return false;
+      memset (dirtyBitmap, 0, dirtyBitmapBytes (pages));
+    }
+    return true;
+  }
+
+  // Marks pages [index, index + count) present in the bitmap and writes any newly dirty bitmap blocks.
+  // For write-through (FUA) paths where page data is already durable on the medium before this call.
+  // Caller must serialize concurrent calls with a bitmap lock.
+  template <class Ops> bool publishRange (Ops &ops, uint64_t index, uint32_t count)
   {
     if (readOnly || !active || !count || index >= pages || count > pages - index) return false;
-    if (!ops.write (pageBlock (pages, index), count, data)) return false;
     uint64_t firstBlock = ~0ULL, lastBlock = 0;
     for (uint64_t i = index; i < index + count; ++i) {
       if (has (i)) continue;
@@ -240,12 +335,24 @@ struct Overlay {
       if (firstBlock == ~0ULL) firstBlock = b;
       lastBlock = b;
     }
-    // Set the bits only after the pages are durable; the bitmap blocks follow before this call returns.
-    for (uint64_t i = index; i < index + count; ++i)
-      if (!has (i)) { bitmap[i >> 3] |= uint8_t (1 << (i & 7)); ++present; }
     if (firstBlock == ~0ULL) return true;
+    uint64_t added = 0;
+    for (uint64_t i = index; i < index + count; ++i) {
+      const uint8_t mask = static_cast<uint8_t> (1U << (i & 7));
+      if (!(__atomic_fetch_or (&bitmap[i >> 3], mask, __ATOMIC_RELEASE) & mask)) ++added;
+    }
+    __atomic_fetch_add (&present, added, __ATOMIC_RELAXED);
     for (uint64_t b = firstBlock; b <= lastBlock; ++b) if (!ops.write (1 + b, 1, bitmap + b * kBlock)) return false;
     return true;
+  }
+
+  // Writes `count` consecutive pages starting at `index` (count * kBlock bytes at data), then the bitmap blocks that gained a bit.
+  // On false the run may be partly on the medium but no bit names a page that is not; the caller must stop using the overlay.
+  template <class Ops> bool writeRun (Ops &ops, uint64_t index, uint32_t count, const void *data)
+  {
+    if (readOnly || !active || !count || index >= pages || count > pages - index) return false;
+    if (!ops.write (pageBlock (pages, index), count, data)) return false;
+    return publishRange (ops, index, count);
   }
   template <class Ops> bool writePage (Ops &ops, uint64_t index, const void *page) { return writeRun (ops, index, 1, page); }
 
