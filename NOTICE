@@ -599,6 +599,11 @@ Native peripheral and display integration:
   drivers/soc/gpu/hang-containment.patch adapts Adreno hang-culprit isolation,
   context-cancelled CP_NOP fence replay, recovering waiter retry wakeups, and
   slot reopen orphan reclamation (excluding the 1 ms fallback fence poll).
+- Leo Zhang, https://github.com/lenzhang/UniXNU-xiaomipad8pro,
+  692c7a60b9b54ba4107d49831d6989bbec254065, MIT:
+  drivers/soc/gpu/gmu-cold-recovery.patch adapts holding CM3 in reset,
+  collapsing GX before CX power-off, checking CX collapse completion, and
+  performing at most one cold restart per recovery or revive attempt.
 - https://github.com/yzddmr6/linux-sm8750,
   658c139dd9f3f51acd019545febb65f7a7956be2 and
   91cf63eb6f80c6dec942f7bdc95cb6b031677387, GPL-2.0-only:

@@ -205,6 +205,7 @@ def graphics():
         for name in ('a830-board', 'smoothness', 'irq-platform', 'fault-report', 'diagnostics-sysctl', 'frame-trace',
                      'hangcheck-timeout', 'display-hold',
                      'hang-containment',
+                     'gmu-cold-recovery',
                      ):
             run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', stage,
                 '-i', PROJECT / 'drivers/soc/gpu' / (name + '.patch'))
