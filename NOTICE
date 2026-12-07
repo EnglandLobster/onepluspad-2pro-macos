@@ -210,8 +210,11 @@ Native build inputs
   timeline wait-many watcher and fence-watcher QoS from UniXNU/UniXNU
   2fb08828e6dcc0d1a5ac95dae74bc5cea7f61a7e and
   9051705b8d56da1faedb04f16baf6c4b7cfc8223 (patches/mesa; Jelly10086,
-  allenwdk). Each patch names its origin, authors and what the rebase
-  changed.
+  allenwdk), and capacity recovery, fence rollover preservation, transport
+  error handling, VA tree teardown and tu_cs_add_bo guards from
+  lenzhang/UniXNU-xiaomipad8pro 1bcbbfaa, e6b67916 and f51637c9
+  (tooling/metal/turnip-a830/mesa). Each patch names its origin, authors
+  and what the rebase changed.
 
   Graphics linking uses the Apple Command Line Tools package locally with
   Darling e947f0d5a3c6bba27e3631d9bf0da2a9840e6894 (recorded in the

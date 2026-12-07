@@ -956,6 +956,144 @@ c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-
 "$OUT/t"
 '''
 
+[[test]]
+name = "turnip-error-contract"
+paths = [
+  "userland/turnip/patches/0048-turnip-darwin-capacity-recovery.patch",
+  "userland/turnip/patches/0049-turnip-darwin-fence-and-transport-errors.patch",
+  "tests/turnip/test_error_contract.cpp",
+]
+run = '''
+git init -q "$OUT/mesa"
+for p in userland/turnip/patches/00*.patch; do
+  if grep -q 'src/freedreno/vulkan/tu_knl_darwin\.cc' "$p"; then
+    git -C "$OUT/mesa" apply --include=src/freedreno/vulkan/tu_knl_darwin.cc "$PWD/$p"
+  fi
+done
+! grep -qE 'TU_DEBUG_A830_FB_COHERENT|a830fbcoherent|ws-oom2|darwin_retry_failed_ns|tu_darwin_capacity_retry' userland/turnip/patches/0048*.patch userland/turnip/patches/0049*.patch
+! grep -q 'kIOReturnNotReady' userland/turnip/patches/0048-turnip-darwin-capacity-recovery.patch
+! grep -q '"heap"' userland/turnip/patches/0048-turnip-darwin-capacity-recovery.patch
+grep -q 'p_atomic_read(&mem->lazy_initialized)' userland/turnip/patches/0048-turnip-darwin-capacity-recovery.patch
+grep -q 'p_atomic_set(&mem->lazy_initialized, true)' userland/turnip/patches/0048-turnip-darwin-capacity-recovery.patch
+! grep -q 'rb_tree_foreach_safe' "$OUT/mesa/src/freedreno/vulkan/tu_knl_darwin.cc"
+! grep -q 'darwin_retry_failed_ns' "$OUT/mesa/src/freedreno/vulkan/tu_knl_darwin.cc"
+! grep -q 'dev->queues' "$OUT/mesa/src/freedreno/vulkan/tu_knl_darwin.cc"
+grep -q 'unlikely(!cs->device)' userland/turnip/patches/0049-turnip-darwin-fence-and-transport-errors.patch
+python3 - "$OUT/mesa/src/freedreno/vulkan/tu_knl_darwin.cc" "userland/turnip/patches/0048-turnip-darwin-capacity-recovery.patch" "$OUT/tu_knl_darwin_slice.inc" "$OUT/tu_device_slice.inc" << 'PY'
+import re, sys
+
+src = open(sys.argv[1]).read()
+lines = src.splitlines(keepends=True)
+
+RET_PREFIXES = (
+    "static void", "static void *", "static bool", "static int", "static VkResult",
+    "static kern_return_t", "static inline int", "static inline bool",
+    "static struct darwin_va_hole *", "static const char *", "bool", "VkResult",
+    'extern "C" __attribute__((visibility("default"))) bool', "void",
+)
+
+def extract_block(buf_lines, start_pat):
+    i = next((idx for idx, l in enumerate(buf_lines) if re.search(start_pat, l)), None)
+    if i is None:
+        raise SystemExit(f"missing pattern: {start_pat}")
+    if i > 0 and buf_lines[i - 1].strip() in RET_PREFIXES:
+        i -= 1
+    depth = 0
+    started = False
+    out = []
+    for idx in range(i, len(buf_lines)):
+        l = buf_lines[idx]
+        out.append(l)
+        depth += l.count("{") - l.count("}")
+        if "{" in l:
+            started = True
+        if started and depth <= 0 and l.startswith("}"):
+            break
+    return "".join(out)
+
+chunks = [
+    extract_block(lines, r"^dw_call_native\("),
+    extract_block(lines, r"^dw_call\("),
+    "static void darwin_va_del(struct darwin_va *va, struct darwin_va_hole *hole);\n",
+    extract_block(lines, r"^dw_close_connection\("),
+    extract_block(lines, r"^dw_put_connection\("),
+    extract_block(lines, r"^dw_connection_failed\("),
+    extract_block(lines, r"^dw_status_to_vk\("),
+    "static VkResult darwin_device_check_status(struct tu_device *device);\n",
+    "static VkResult darwin_collect_retired(struct tu_device *dev);\n",
+    extract_block(lines, r"^darwin_fence_within_quarter_ring\("),
+    extract_block(lines, r"^dw_clear_retired_watermarks\("),
+    extract_block(lines, r"^dw_wait_fence_raw\("),
+    extract_block(lines, r"^dw_wait_fence_locked_free\("),
+    extract_block(lines, r"^darwin_queue_wait_fence\("),
+    extract_block(lines, r"^darwin_submitqueue_new\("),
+    extract_block(lines, r"^darwin_submitqueue_close\("),
+    extract_block(lines, r"^darwin_va_del\("),
+    extract_block(lines, r"^darwin_release_native\("),
+    extract_block(lines, r"^darwin_cache_log\("),
+    extract_block(lines, r"^darwin_cache_evict\("),
+    extract_block(lines, r"^darwin_cache_put\("),
+    extract_block(lines, r"^darwin_cache_flush\("),
+    extract_block(lines, r"^darwin_reap_locked\("),
+    extract_block(lines, r"^darwin_collect_retired\("),
+    extract_block(lines, r"^darwin_capacity_snapshot\("),
+    extract_block(lines, r"^darwin_reap_and_flush_one\("),
+    extract_block(lines, r"^darwin_drain_local_caches\("),
+    extract_block(lines, r"^darwin_newest_retire_fence_locked\("),
+    extract_block(lines, r"^darwin_wait_local_retirement\("),
+    extract_block(lines, r"^darwin_capacity_retry_staged\("),
+    extract_block(lines, r"^tu_darwin_capacity_result\("),
+    extract_block(lines, r"^tu_darwin_capacity_counts\("),
+    extract_block(lines, r"^darwin_capacity_done\("),
+    extract_block(lines, r"^darwin_map_failure\("),
+    extract_block(lines, r"^darwin_bo_init\("),
+    extract_block(lines, r"^darwin_bo_init_host\("),
+    extract_block(lines, r"^darwin_bo_map\("),
+    extract_block(lines, r"^darwin_wait_idle\("),
+    extract_block(lines, r"^darwin_bo_finish\("),
+    "#define DARWIN_SYNC_SIGNALED UINT64_MAX\n",
+    extract_block(lines, r"^struct vk_darwin_sync \{"),
+    extract_block(lines, r"^darwin_cond_timedwait_mono\("),
+    extract_block(lines, r"^darwin_wait_for_submit_locked\("),
+    extract_block(lines, r"^vk_darwin_sync_init\("),
+    extract_block(lines, r"^vk_darwin_sync_reset\("),
+    extract_block(lines, r"^vk_darwin_sync_move\("),
+    extract_block(lines, r"^darwin_sync_wait\("),
+    extract_block(lines, r"^vk_darwin_sync_wait\("),
+    extract_block(lines, r"^darwin_fence_watcher_main\("),
+    extract_block(lines, r"^vk_darwin_timeline_notify\("),
+    extract_block(lines, r"^vk_darwin_timeline_wait_many\("),
+    extract_block(lines, r"^vk_darwin_sync_wait_many\("),
+    extract_block(lines, r"^darwin_note_fence\("),
+    extract_block(lines, r"^darwin_submit_chunk\("),
+    extract_block(lines, r"^darwin_queue_submit\("),
+    extract_block(lines, r"^darwin_trim_stop\("),
+    extract_block(lines, r"^darwin_release_all\("),
+    extract_block(lines, r"^darwin_device_finish\("),
+    extract_block(lines, r"^darwin_device_check_status\("),
+    extract_block(lines, r"^darwin_sparse_vma_init\("),
+]
+open(sys.argv[3], "w").write("\n".join(chunks))
+
+dev_post = []
+in_tu_device = False
+for raw in open(sys.argv[2]):
+    if raw.startswith("diff --git "):
+        in_tu_device = raw.endswith(" b/src/freedreno/vulkan/tu_device.cc\n")
+    elif in_tu_device and raw[:1] in ("+", " ") and not raw.startswith("+++ "):
+        dev_post.append(raw[1:])
+
+dev_chunks = [
+    extract_block(dev_post, r"^tu_heap_budget_try_add\("),
+    extract_block(dev_post, r"^tu_add_to_heap\("),
+    extract_block(dev_post, r"^tu_allocate_lazy_memory\("),
+]
+open(sys.argv[4], "w").write("\n".join(dev_chunks))
+PY
+c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -isystem "$OUT" tests/turnip/test_error_contract.cpp -lpthread -o "$OUT/t"
+"$OUT/t"
+'''
+
 # Without -Werror: the upstream PianoVideo headers and tests it includes do not build warning-free with GCC.
 [[test]]
 name = "video-zerocopy"
