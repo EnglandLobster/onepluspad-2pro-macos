@@ -54,7 +54,7 @@ struct UfsPowerStatus {
 };
 static UfsPowerStatus gPower;
 // A power child's refusal (NativeRamBlock: its store did not sync): the next suspend leaves the link up and logs it.
-static const char *volatile gPowerVeto = nullptr;
+static const char *gPowerVeto = nullptr;
 
 static constexpr uint32_t kDrainMs = 1000;           // commands admitted before the hold: they finish, or the suspend is aborted
 static constexpr unsigned kResumeAttempts = 5;
@@ -125,10 +125,9 @@ static void hostHoldSet (bool on)
 // doorbell bit of ours outstanding). Bounded; *waitedMs the time it took.
 static bool hostDrain (uint32_t timeoutMs, uint32_t *waitedMs)
 {
-  const uint32_t all = gSlotCount > 1 ? (1U << (gSlotCount - 1)) - 1 : 1;
   for (uint32_t ms = 0;; ++ms) {
     IOLockLock (gSlotLock);
-    const bool idle = gSlotFree == all && !gSlotWaitHead && !__atomic_load_n (&gOutstanding, __ATOMIC_ACQUIRE);
+    const bool idle = gSlotPool.isIdle () && !gSlotWaitHead && !hostOutstandingMask ();
     IOLockUnlock (gSlotLock);
     if (idle) { *waitedMs = ms; return true; }
     if (ms >= timeoutMs) { *waitedMs = ms; return false; }
@@ -165,7 +164,7 @@ static bool hostLinkUp (const char **step, const char **why)
   gPower.txAfter = tx;
   *step = "NOP OUT";
   if (hostNop () != kIOReturnSuccess) {
-    *why = gHost.poisoned ? "no answer (the transport is quarantined)" : "rejected";
+    *why = (gHost.poisoned || hostAsyncPoisoned ()) ? "no answer (the transport is quarantined)" : "rejected";
     return false;
   }
   return true;
@@ -195,10 +194,11 @@ static bool hostLinkRestore (unsigned number, const char *what)
     }
     gPower.lastStep = step;
     gPower.lastWhy = why;
+    const bool quarantined = gHost.poisoned || hostAsyncPoisoned ();
     hostPowerLog ("%s %u: attempt %u of %u FAILED at %s: %s (IS %08x HCS %08x, TX lane 0 %x -> %x)%s", what, number, attempt + 1,
                   kResumeAttempts, step, why, read32 (gHost.hc, 0x20), read32 (gHost.hc, 0x30), gPower.txBefore, gPower.txAfter,
-                  gHost.poisoned ? "; the transport is quarantined: no more attempts" : attempt + 1 < kResumeAttempts ? "; retrying" : "");
-    if (gHost.poisoned) break;
+                  quarantined ? "; the transport is quarantined: no more attempts" : attempt + 1 < kResumeAttempts ? "; retrying" : "");
+    if (quarantined) break;
   }
   return false;
 }
@@ -229,13 +229,12 @@ static bool hostSuspend (void)
   gPower.abortKind = UfsAbort::None;
   gPower.entered = false;
   gPower.txBefore = gPower.txAfter = 0xffffffff;
-  if (const char *veto = gPowerVeto) {
-    gPowerVeto = nullptr;
+  if (const char *veto = __atomic_exchange_n (&gPowerVeto, static_cast<const char *> (nullptr), __ATOMIC_ACQ_REL)) {
     ++gPower.vetoes;
     why = veto;
     kind = UfsAbort::Veto;
-  } else if (!gHost.ready || gHost.poisoned || gHostPanic) {
-    why = gHost.poisoned ? "the transport is quarantined (an earlier command failed)" : gHostPanic ? "a panic is in progress"
+  } else if (!gHost.ready || gHost.poisoned || hostAsyncPoisoned () || gHostPanic) {
+    why = (gHost.poisoned || hostAsyncPoisoned ()) ? "the transport is quarantined (an earlier command failed)" : gHostPanic ? "a panic is in progress"
                                                                                           : "the transport is not up";
   }
   if (why) goto aborted;
@@ -248,7 +247,16 @@ static bool hostSuspend (void)
   if (read32 (gHost.hc, 0x58) || read32 (gHost.hc, 0x78)) { why = "a doorbell is set with the queue drained"; goto release; }
   kind = UfsAbort::Link;
   if (read32 (gHost.hc, 0x20) & kUfsFatalStatus) { why = "the controller reports a fatal error"; goto release; }
-  // The queue has drained. Every completed Data write used forced unit access.
+  // Flush the device write cache before entering Hibern8 when a writable store is open.
+  if (storeMode () == 2 && gStoreRegionBlocks) {
+    const uint64_t s0 = mach_absolute_time ();
+    step = "cache sync";
+    kind = UfsAbort::Sync;
+    if (hostSyncOn (ufsSlot (0)) != kIOReturnSuccess) { why = "SYNCHRONIZE CACHE failed"; goto release; }
+    gPower.syncUs = hostPowerMicros (mach_absolute_time () - s0);
+  }
+  hostCpuQosQuiesce ();
+  hostAsyncDisarmTimeout ();
   IOLockLock (gHost.lock);   // one UIC command at a time (native_ufs_dme_get)
   kind = UfsAbort::Link;
   step = "auto-hibernate off";
@@ -298,6 +306,7 @@ relink:
 restoreAhit:
   if (gPower.ahitSaved) hostWrite (0x18, gPower.ahitSaved);
 release:
+  hostCpuQosResume ();
   hostHoldSet (false);
 aborted:
   ++gPower.aborts;
@@ -325,6 +334,7 @@ static bool hostResume (void)
   }
   ++gPower.resumes;
   gPower.state = UfsPower::On;
+  hostCpuQosResume ();
   hostHoldSet (false);
   hostPowerLog ("resume %u: link out of Hibern8 (TX lane 0 %x -> %x), NOP OUT answered, auto-hibernate %s, queue released (%llu "
                 "commands had waited) in %llu us", number, gPower.txBefore, gPower.txAfter, gPower.ahitSaved ? "on again" : "off",

@@ -815,3 +815,14 @@ for t in direct_host vt_contract_host vt_surface_host vt_sync_host geometry_host
   "$OUT/$t"
 done
 '''
+
+[[test]]
+name = "ufs-async-queue"
+paths = ["drivers/soc/ufs/", "tools/build-support/drivers.py"]
+run = '''
+! grep -q 'NATIVE_UFS_POLL_ONLY=1' tools/build-support/drivers.py
+c++ -std=c++17 -O1 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -Idrivers/soc/ufs drivers/soc/ufs/tests/async_queue.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+

@@ -277,7 +277,7 @@ def backlight():
 def storage_driver(persistent=False):
     includes = [INCLUDE, WORK / 'out/x12377/xnu-m/osfmk']
     defines = ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1', 'NATIVE_UFS_SM8750=1',
-               'NATIVE_UFS_POLL_ONLY=1', 'NATIVE_UFS_UNVERIFIED_ROOT=1']
+               'NATIVE_UFS_UNVERIFIED_ROOT=1']
     if persistent:
         defines.append('NATIVE_UFS_DATA_WRITES=1')
     compile_driver('NativeUfs', [DRIVERS / 'soc/ufs/NativeUfs.cpp'], includes, defines,

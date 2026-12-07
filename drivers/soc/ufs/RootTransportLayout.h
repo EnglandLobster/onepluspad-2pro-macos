@@ -13,17 +13,17 @@ enum : uint32_t {
   kUcdOffset = 4096,
   kRspOffset = 512,
   kPrdtOffset = 1024,
-  kDataOffset = 8192,
+  kDataOffset = 12288,
   kDataMax = 131072,
   kSlots = 32,
   kRegionSlots = 16,
-  kUcdStride = 2048,
+  kUcdStride = 5120,   // 1024-byte header/rsp + 256 x 16-byte PRDs (1 MiB of scattered 4 KiB pages per command)
   kExtraUcdOffset = kDataOffset + kDataMax,
   kExtraDataOffset = (kExtraUcdOffset + (kRegionSlots - 1) * kUcdStride + 4095) & ~4095U,
   kDmaBytes = kExtraDataOffset + (kRegionSlots - 1) * kDataMax,
   kDmaBytesOneSlot = kDataOffset + kDataMax,
   kDmaBytesEightSlots = kExtraDataOffset + 7 * kDataMax,
-  kRegionBDataOffset = kRegionSlots * kUcdStride,
+  kRegionBDataOffset = (kRegionSlots * kUcdStride + 4095) & ~4095U,
   kRegionBBytes = kRegionBDataOffset + kRegionSlots * kDataMax,
 };
 // Region A offsets of slot s < kRegionSlots.
@@ -32,5 +32,16 @@ static constexpr uint32_t ufsSlotDataOffset (unsigned slot) { return slot ? kExt
 // The request list entry of slot s with the list in region A.
 static constexpr uint32_t ufsSlotEntry (unsigned slot) { return 2 * slot; }
 static constexpr uint32_t ufsSlotUtrdOffset (unsigned slot) { return 32 * ufsSlotEntry (slot); }
-static_assert (ufsSlotUcdOffset (kRegionSlots - 1) + kPrdtOffset + 16 <= kExtraDataOffset, "slot descriptors overlap data");
+static constexpr bool ufsRangeFitsRead10 (uint64_t first, uint64_t blocks)
+{
+  return blocks && first <= 0xffffffffULL && blocks - 1 <= 0xffffffffULL - first;
+}
+static_assert (!ufsRangeFitsRead10 (0, 0) && ufsRangeFitsRead10 (0xffffffffULL, 1) &&
+               !ufsRangeFitsRead10 (0xffffffffULL, 2) && !ufsRangeFitsRead10 (0x100000000ULL, 1) &&
+               ufsRangeFitsRead10 (0, 0x100000000ULL) && !ufsRangeFitsRead10 (0, 0x100000001ULL),
+               "READ(10) LBA/length bounds");
+static_assert (kUcdOffset + kUcdStride <= kDataOffset, "slot 0 descriptor overlaps slot 0 data");
+static_assert ((kUcdStride & 127) == 0 && (kDataOffset & 4095) == 0 && (kRegionBDataOffset & 4095) == 0,
+               "UCD and data region alignments");
+static_assert (ufsSlotUcdOffset (kRegionSlots - 1) + kUcdStride <= kExtraDataOffset, "slot descriptors overlap data");
 static_assert (ufsSlotUtrdOffset (kRegionSlots - 1) + 32 <= kUcdOffset, "request list overlaps slot 0's descriptor");
