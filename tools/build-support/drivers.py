@@ -309,7 +309,7 @@ def backlight():
         compile_driver('PianoDpu', [dpu / n for n in ('PianoDpu.cpp', 'DpuFlip.cpp', 'DpuSlices.cpp')],
                        [INCLUDE, adapter], ['PIANO_DPU_IOSURFACE_CACHE_MODE=1'], descriptor=adapter / 'PianoDpu.json')
         compile_driver('NativeGopDisplay', [stage / 'package/NativeGopDisplay/NativeGopDisplay.cpp'],
-                       [INCLUDE], ['NATIVE_GOP_IOMFB_ABI=2'])
+                       [INCLUDE, DRIVERS / 'soc/display'], ['NATIVE_GOP_IOMFB_ABI=2'])
 
 
 def storage_driver(persistent=False):
