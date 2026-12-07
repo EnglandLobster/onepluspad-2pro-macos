@@ -636,6 +636,11 @@ paths = ["userland/menubar/ErhaiVersion.h", "userland/menubar/tests/"]
 run = "cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Iuserland/menubar userland/menubar/tests/version_test.c -o $OUT/t && $OUT/t"
 
 [[test]]
+name = "menubar-format"
+paths = ["userland/menubar/StatusFormat.h", "userland/menubar/tests/"]
+run = "cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Iuserland/menubar userland/menubar/tests/format_test.c -lm -o $OUT/t && $OUT/t"
+
+[[test]]
 name = "usb-shell-relay"
 paths = ["userland/usb-shell/", "pins/kernel.lock.toml"]
 needs = ["BUILD"]
