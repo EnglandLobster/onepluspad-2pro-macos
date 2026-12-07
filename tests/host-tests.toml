@@ -100,6 +100,19 @@ c++ -std=c++17 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-
 '''
 
 [[test]]
+name = "piano-policy"
+paths = ["drivers/common/policy/", "pins/kernel.lock.toml"]
+needs = ["BUILD"]
+run = '''
+c=$(python3 -c 'import tomllib; print([o["commit"] for o in tomllib.load(open("pins/kernel.lock.toml", "rb"))["origin"] if o["name"] == "native"][0])')
+git -C "$BUILD/driver-inputs/native" archive "$c" package/PianoPolicy package/PianoThermal | tar -x -C "$OUT"
+patch -s --batch --forward --fuzz=0 -p1 -d "$OUT" -i "$PWD/drivers/common/policy/policy-hardening.patch"
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$OUT/package/PianoPolicy" "$OUT/package/PianoPolicy/tests/policy_host.cpp" -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "bluetooth-hci-shim"
 paths = ["drivers/soc/bluetooth/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/bluetooth drivers/soc/bluetooth/tests/hci_shim.cpp -o $OUT/t && $OUT/t"
@@ -757,6 +770,29 @@ grep -q 'armcpu_spi_attach' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-add
 grep -q 'armcpu_spi_set_enabled' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-add-unified-PDC-wakeup-for-Hall-GPIO-PMK8550-RTC-and-P.patch"
 cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
   -I"$OUT/xnu/osfmk/arm64" tests/kernel/test_pdc_wake.c -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
+name = "kernel-pm-wake-cancel"
+paths = [
+  "kernel/patches/xnu-12377.121.6/local/arm64-harden-s2idle-pon-kbd-wake-and-lid-reopen-cancel.patch",
+  "tests/kernel/test_pm_wake_and_cancel.c",
+]
+run = '''
+git init -q "$OUT/xnu"
+git -C "$OUT/xnu" apply --include=osfmk/arm64/piano_pm_policy.h \
+  "$PWD/kernel/patches/xnu-12377.121.6/sm8750/k27/0061-k27-piano-cpuidle-N-the-idle-loop-s-WFI-becomes-a-PS.patch"
+git -C "$OUT/xnu" apply --include=osfmk/arm64/piano_s2idle_policy.h \
+  "$PWD/kernel/patches/xnu-12377.121.6/sm8750/k27/0064-k27-piano-llcc-island-live-1-and-piano-sleep-cancel-1.patch"
+git -C "$OUT/xnu" apply --include=osfmk/arm64/piano_pm_policy.h --include=osfmk/arm64/piano_s2idle_policy.h \
+  "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-harden-s2idle-pon-kbd-wake-and-lid-reopen-cancel.patch"
+grep -q 'piano_kbd_status\[3\] = 0u' \
+  "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-harden-s2idle-pon-kbd-wake-and-lid-reopen-cancel.patch"
+grep -q 'cover reopened before lid sleep' \
+  "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-harden-s2idle-pon-kbd-wake-and-lid-reopen-cancel.patch"
+cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$OUT/xnu/osfmk/arm64" tests/kernel/test_pm_wake_and_cancel.c -o "$OUT/t"
 "$OUT/t"
 '''
 
