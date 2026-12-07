@@ -301,23 +301,22 @@ static void testSleepClocksGdsc()
   {
     SleepPowerModel m;
     const SleepPowerResult down = sleepPowerDown(m);
-    CHECK(down.ok() && down.branchesGated == 8 && down.gdscsCollapsed == 2);
+    CHECK(down.ok() && down.branchesGated == 8 && down.gdscsCollapsed == 0);
     for (unsigned i = 0; i < kSleepBranchCount; ++i)
       CHECK(!(m.gcc(kSleepBranches[i].offset) & kCbcrClkEnable) && (m.gcc(kSleepBranches[i].offset) & kCbcrClkOff));
-    CHECK((m.gcc(kGccUsb30Gdsc) & (kGdscPwrOn | kGdscSwCollapse | kGdscRetainFf)) == (kGdscSwCollapse | kGdscRetainFf));
+    // PWRSTS_RET_ON GDSCs (Linux gcc-sm8750.c, gdsc.c): keep RETAIN_FF_ENABLE, never write SW_COLLAPSE.
+    CHECK((m.gcc(kGccUsb30Gdsc) & (kGdscPwrOn | kGdscSwCollapse | kGdscRetainFf)) == (kGdscPwrOn | kGdscRetainFf));
     CHECK((m.gcc(kGccUsb3PhyGdsc) & (kGdscPwrOn | kGdscSwCollapse | kGdscRetainFf | kGdscWaitMask)) ==
-          (kGdscSwCollapse | kGdscRetainFf | SleepPowerModel::kPhyGdscFields));
-    CHECK((m.tcsrUsb2() & 1u) == 0 && (m.tcsrUsb3() & 1u) == 0 && m.ops.size() == 12);
+          (kGdscPwrOn | kGdscRetainFf | SleepPowerModel::kPhyGdscFields));
+    CHECK((m.tcsrUsb2() & 1u) == 0 && (m.tcsrUsb3() & 1u) == 0 && m.ops.size() == 10);
     for (unsigned i = 0; i < 8; ++i) CHECK(m.ops[i].kind == OpKind::gccOff && m.ops[i].reg == expectedDown[i]);
-    CHECK(m.ops[8].kind == OpKind::gdscCollapse && m.ops[8].reg == kGccUsb30Gdsc);
-    CHECK(m.ops[9].kind == OpKind::gdscCollapse && m.ops[9].reg == kGccUsb3PhyGdsc);
-    CHECK(m.ops[10].kind == OpKind::tcsr2Off && m.ops[11].kind == OpKind::tcsr3Off);
+    CHECK(m.ops[8].kind == OpKind::tcsr2Off && m.ops[9].kind == OpKind::tcsr3Off);
 
     m.ops.clear();
     m.pipeStaysClkOff = true;
     const SleepWakeResult wake = sleepPowerUp(m);
-    CHECK(wake.ok() && wake.usb30WasCollapsed && wake.branchesEnabled == 8);
-    CHECK((m.tcsrUsb2() & 1u) == 1u && (m.tcsrUsb3() & 1u) == 1u && m.ops.size() == 12);
+    CHECK(wake.ok() && !wake.usb30WasCollapsed && wake.branchesEnabled == 8);
+    CHECK((m.tcsrUsb2() & 1u) == 1u && (m.tcsrUsb3() & 1u) == 1u && m.ops.size() == 10);
     CHECK((m.gcc(kGccUsb3PhyGdsc) & (kGdscPwrOn | kGdscSwCollapse | kGdscRetainFf | kGdscWaitMask)) ==
           (kGdscPwrOn | kGdscRetainFf | SleepPowerModel::kPhyGdscFields));
     CHECK((m.gcc(kGccUsb30Gdsc) & (kGdscPwrOn | kGdscSwCollapse | kGdscRetainFf | kGdscWaitMask)) ==
@@ -326,21 +325,19 @@ static void testSleepClocksGdsc()
       CHECK((m.gcc(kSleepBranches[i].offset) & kCbcrClkEnable) &&
             (kSleepBranches[i].halt == HaltCheck::kSkip || !(m.gcc(kSleepBranches[i].offset) & kCbcrClkOff)));
     CHECK(m.ops[0].kind == OpKind::tcsr2On && m.ops[1].kind == OpKind::tcsr3On);
-    CHECK(m.ops[2].kind == OpKind::gdscEnable && m.ops[2].reg == kGccUsb3PhyGdsc);
-    CHECK(m.ops[3].kind == OpKind::gdscEnable && m.ops[3].reg == kGccUsb30Gdsc);
-    for (unsigned i = 0; i < 8; ++i) CHECK(m.ops[4 + i].kind == OpKind::gccOn && m.ops[4 + i].reg == expectedDown[7 - i]);
+    for (unsigned i = 0; i < 8; ++i) CHECK(m.ops[2 + i].kind == OpKind::gccOn && m.ops[2 + i].reg == expectedDown[7 - i]);
     CHECK(sleepPowerDown(m).ok() && sleepPowerUp(m).ok());
   }
   {
     // BRANCH_HALT_VOTED + hwcg_bit=1 (aggre_usb3_prim_axi, cfg_noc_usb3_prim_axi): CLK_OFF staying 0 after
-    // clearing ENABLE must NOT trigger rollback and must still collapse both USB GDSCs (Linux clk-branch.c).
+    // clearing ENABLE must NOT trigger rollback and must still gate TCSR clkrefs (Linux clk-branch.c).
     SleepPowerModel mv;
     mv.branchStuckOn[kGccAggreUsb3Axi] = true;
     mv.branchStuckOn[kGccCfgNocUsb3Axi] = true;
     const SleepPowerResult dv = sleepPowerDown(mv);
-    CHECK(dv.ok() && dv.clocksOff && dv.gdscCollapsed && !dv.rolledBack && dv.branchesGated == 8 && dv.gdscsCollapsed == 2);
+    CHECK(dv.ok() && dv.clocksOff && dv.gdscCollapsed && !dv.rolledBack && dv.branchesGated == 8 && dv.gdscsCollapsed == 0);
     CHECK(!(mv.gcc(kGccAggreUsb3Axi) & kCbcrClkEnable) && !(mv.gcc(kGccCfgNocUsb3Axi) & kCbcrClkEnable));
-    CHECK(!(mv.gcc(kGccUsb30Gdsc + kGdscCfgOff) & kGdscPowerUpComplete) && (mv.tcsrUsb2() & 1u) == 0);
+    CHECK((mv.gcc(kGccUsb30Gdsc + kGdscCfgOff) & kGdscPowerUpComplete) != 0 && (mv.tcsrUsb2() & 1u) == 0);
     // Wake with HW_CTL set on voted NoC branches succeeds even if hardware clock-gating keeps CLK_OFF=1.
     mv.regs[kGccAggreUsb3Axi] |= kCbcrHwCtl;
     mv.regs[kGccCfgNocUsb3Axi] |= kCbcrHwCtl;
@@ -355,18 +352,30 @@ static void testSleepClocksGdsc()
     CHECK(!d1.ok() && !d1.clocksOff && d1.rolledBack && d1.gdscsCollapsed == 0);
     CHECK((m.gcc(kGccUsb30Gdsc + kGdscCfgOff) & kGdscPowerUpComplete) && (m.tcsrUsb2() & 1u));
     for (unsigned i = 0; i < kSleepBranchCount; ++i) CHECK(m.gcc(kSleepBranches[i].offset) & kCbcrClkEnable);
-    // Partial GDSC failure (usb30 collapsed, phy stuck on) un-collapses usb30 and re-enables all 8 clocks.
+    // PWRSTS_RET_ON: if RETAIN_FF_ENABLE was cleared before sleep, sleepPowerDown restores it without SW_COLLAPSE.
     SleepPowerModel m2;
-    m2.gdscStuckOn[kGccUsb3PhyGdsc] = true;
+    m2.regs[kGccUsb30Gdsc] &= ~kGdscRetainFf;
+    m2.regs[kGccUsb3PhyGdsc] &= ~kGdscRetainFf;
     const SleepPowerResult d2 = sleepPowerDown(m2);
-    CHECK(!d2.ok() && d2.clocksOff && !d2.gdscCollapsed && d2.rolledBack && d2.gdscsCollapsed == 1);
-    CHECK((m2.gcc(kGccUsb30Gdsc + kGdscCfgOff) & kGdscPowerUpComplete) != 0 && (m2.tcsrUsb2() & 1u));
+    CHECK(d2.ok() && d2.clocksOff && d2.gdscCollapsed && !d2.rolledBack);
+    CHECK(d2.branchesGated == 8 && d2.gdscsCollapsed == 0);
+    CHECK((m2.gcc(kGccUsb30Gdsc) & kGdscRetainFf) != 0);
+    CHECK((m2.gcc(kGccUsb3PhyGdsc) & kGdscRetainFf) != 0);
     CHECK(!(m2.gcc(kGccUsb30Gdsc) & kGdscSwCollapse));
-    for (unsigned i = 0; i < kSleepBranchCount; ++i) CHECK(m2.gcc(kSleepBranches[i].offset) & kCbcrClkEnable);
+    CHECK(!(m2.gcc(kGccUsb3PhyGdsc) & kGdscSwCollapse));
+    CHECK((m2.tcsrUsb2() & 1u) == 0 && (m2.tcsrUsb3() & 1u) == 0);
   }
   {
+    // If firmware/CX collapse left USB30 GDSC powered down, sleepPowerUp uncollapses it and flags usb30WasCollapsed.
     SleepPowerModel m;
     CHECK(sleepPowerDown(m).ok());
+    m.regs[kGccUsb30Gdsc] &= ~kGdscPwrOn;
+    m.regs[kGccUsb30Gdsc + kGdscCfgOff] = 0u;
+    const SleepWakeResult w0 = sleepPowerUp(m);
+    CHECK(w0.ok() && w0.usb30WasCollapsed && w0.branchesEnabled == 8);
+    CHECK(sleepPowerDown(m).ok());
+    m.regs[kGccUsb30Gdsc] &= ~kGdscPwrOn;
+    m.regs[kGccUsb30Gdsc + kGdscCfgOff] = 0u;
     m.gdscStuckOff[kGccUsb30Gdsc] = true;
     const SleepWakeResult w1 = sleepPowerUp(m);
     CHECK(!w1.ok() && !w1.gdscOn && w1.branchesEnabled == 0);

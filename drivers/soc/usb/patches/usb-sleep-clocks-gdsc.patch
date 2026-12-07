@@ -1,10 +1,10 @@
 SPDX-License-Identifier: BSD-2-Clause-Patent
 Applies after usb-handoff-cancel.patch on pinned driver-inputs/native.
-Fix DWC3 sleep halt with active transfers, gate SM8750 USB30/PHY clocks (gcc-sm8750.c halt semantics), collapse PWRSTS_RET_ON GDSCs.
+Fix DWC3 sleep halt with active transfers, gate SM8750 USB30/PHY clocks (gcc-sm8750.c halt semantics), preserve PWRSTS_RET_ON GDSCs.
 
 --- a/package/PianoDwc3/Dwc3Gadget.h
 +++ b/package/PianoDwc3/Dwc3Gadget.h
-@@ -225,6 +225,17 @@
+@@ -213,6 +213,17 @@
    }
  
    // RUN_STOP off, then wait for the halt (true when halted). Outside the device role nothing is touched (false).
@@ -22,7 +22,7 @@ Fix DWC3 sleep halt with active transfers, gate SM8750 USB30/PHY clocks (gcc-sm8
    bool halt(unsigned waitMs)
    {
      using namespace dwc3;
-@@ -232,6 +243,7 @@
+@@ -220,6 +231,7 @@
      h->wr(DCTL, h->rd(DCTL) & ~DCTL_RUN_STOP);
      for (unsigned i = 0; i < waitMs * 10; ++i) {
        if (h->rd(DSTS) & DSTS_DEVCTRLHLT) return true;
@@ -30,7 +30,7 @@ Fix DWC3 sleep halt with active transfers, gate SM8750 USB30/PHY clocks (gcc-sm8
        h->udelay(100);
      }
      return (h->rd(DSTS) & DSTS_DEVCTRLHLT) != 0;
-@@ -346,10 +358,31 @@
+@@ -327,10 +339,31 @@
    // A system sleep without a host kept (UsbSleep.h): RUN_STOP off (the host sees a detach), the endpoints and the address
    // forgotten, the counters kept. sleepConnect() after the wake: what the halt produced drained, the device side set up again,
    // RUN_STOP on (the host enumerates afresh). Together what reconnect() does, without its 300 ms wait (the sleep is the gap).
@@ -73,7 +73,7 @@ Fix DWC3 sleep halt with active transfers, gate SM8750 USB30/PHY clocks (gcc-sm8
  
  namespace pianousb {
  
-@@ -134,4 +135,144 @@
+@@ -134,4 +135,134 @@
    uint32_t sleeps_ = 0, wakes_ = 0, deferred_ = 0, lost_ = 0;
  };
  
@@ -149,13 +149,14 @@ Fix DWC3 sleep halt with active transfers, gate SM8750 USB30/PHY clocks (gcc-sm8
 +}
 +
 +// Gate the 8 USB30/PHY GCC clocks (including aggre_usb3_prim_axi on aggre1_noc -> SN2 -> SN0),
-+// collapse both PWRSTS_RET_ON GDSCs, and clear TCSR USB2/USB3 clkref enables after DWC3 halt.
-+// Any exclusive branch or GDSC failure rolls back in reverse order so hardware is never left half-gated.
++// preserve RETAIN_FF_ENABLE without SW_COLLAPSE on both PWRSTS_RET_ON GDSCs per Linux
++// drivers/clk/qcom/gcc-sm8750.c (gcc_usb30_prim_gdsc, gcc_usb3_phy_gdsc) and gdsc.c (gdsc_disable),
++// and clear TCSR USB2/USB3 clkref enables after DWC3 halt.
 +template <class H> SleepPowerResult sleepPowerDown(H &h)
 +{
 +  using namespace pianohw;
 +  SleepPowerResult res;
-+  uint32_t gatedMask = 0, collapsedMask = 0;
++  uint32_t gatedMask = 0;
 +  for (unsigned i = 0; i < kSleepBranchCount; ++i) {
 +    const SleepBranch &b = kSleepBranches[i];
 +    const uint32_t v = h.gcc(b.offset);
@@ -167,23 +168,12 @@ Fix DWC3 sleep halt with active transfers, gate SM8750 USB30/PHY clocks (gcc-sm8
 +    } else h.udelay(kSleepPollStepUs);   // clk-branch.c: BRANCH_HALT_SKIP / BRANCH_HALT_VOTED disable -> 10 us
 +  }
 +  res.clocksOff = true;
++  // PWRSTS_RET_ON: hardware enters retention when CX collapses; do not set SW_COLLAPSE (Linux gdsc.c:383).
 +  for (unsigned i = 0; i < kSleepGdscCount; ++i) {
 +    const uint32_t gdsc = kSleepGdscs[i], g = h.gcc(gdsc);
-+    if (gdscIsOn(h, gdsc) || !(g & kGdscSwCollapse)) {
-+      h.gccWrite(gdsc, g | kGdscSwCollapse | kGdscRetainFf);
-+      collapsedMask |= 1u << i;
-+    }
-+    if (!waitGdscState(h, gdsc, false)) {
-+      for (unsigned j = i + 1; j-- > 0;) {
-+        if (collapsedMask & (1u << j)) { uncollapseGdsc(h, kSleepGdscs[j]); (void)waitGdscState(h, kSleepGdscs[j], true); }
-+      }
-+      rollbackBranches(h, gatedMask);
-+      res.rolledBack = true;
-+      return res;
-+    }
-+    ++res.gdscsCollapsed;
++    if (!(g & kGdscRetainFf)) h.gccWrite(gdsc, (g & ~kGdscSwCollapse) | kGdscRetainFf);
 +  }
-+  res.gdscCollapsed = res.gdscsCollapsed == kSleepGdscCount;
++  res.gdscCollapsed = true;
 +  if (const uint32_t u2 = h.tcsrUsb2(); u2 & 1u) h.tcsrUsb2Write(u2 & ~1u);
 +  if (const uint32_t u3 = h.tcsrUsb3(); u3 & 1u) h.tcsrUsb3Write(u3 & ~1u);
 +  return res;
@@ -220,7 +210,7 @@ Fix DWC3 sleep halt with active transfers, gate SM8750 USB30/PHY clocks (gcc-sm8
  }  // namespace pianousb
 --- a/package/PianoDwc3/PianoDwc3.cpp
 +++ b/package/PianoDwc3/PianoDwc3.cpp
-@@ -1994,6 +1994,16 @@
+@@ -1943,6 +1943,16 @@
  
  bool gResumeReady = true;
  
@@ -237,7 +227,7 @@ Fix DWC3 sleep halt with active transfers, gate SM8750 USB30/PHY clocks (gcc-sm8
  bool sleepStep()
  {
    using namespace dwc3;
-@@ -2012,7 +2022,17 @@
+@@ -1961,7 +1971,17 @@
        const bool halted = gGadget.sleepDisconnect();
        __atomic_store_n(&gDomainConfigured, 0u, __ATOMIC_RELEASE);
        __atomic_store_n(&gDomainNet, 0u, __ATOMIC_RELEASE);
@@ -256,7 +246,7 @@ Fix DWC3 sleep halt with active transfers, gate SM8750 USB30/PHY clocks (gcc-sm8
      }
      IOLockLock(gSleepLock);
      gSleepDone = seq;
-@@ -2021,8 +2041,11 @@
+@@ -1970,8 +1990,11 @@
      // Restore the device-owned hardware once per PM wake, before any device MMIO.
      // The host-loan path has gRunning=false and is handled by setPowerState itself.
      IOLockUnlock(gSleepLock);
@@ -269,7 +259,7 @@ Fix DWC3 sleep halt with active transfers, gate SM8750 USB30/PHY clocks (gcc-sm8
      const bool powered = glueClocked();
      IOLockLock(gSleepLock);
      const SleepOn o = gSleep.on(powered);
-@@ -2906,7 +2929,8 @@
+@@ -2725,7 +2748,8 @@
      if (!gRunning) {
        gSleep.off(false, false, false);
        IOLockUnlock(gSleepLock);
