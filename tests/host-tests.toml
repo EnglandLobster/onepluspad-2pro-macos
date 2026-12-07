@@ -78,6 +78,11 @@ needs = ["BUILD"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I\"$BUILD/driver-inputs/native/package/common\" drivers/board/erhai/touch/tests/irq.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
+name = "erhai-backlight"
+paths = ["drivers/board/erhai/backlight/"]
+run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/board/erhai/backlight drivers/board/erhai/backlight/tests/backlight.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
 name = "ramblock-data-unmap"
 paths = ["drivers/common/ramblock/", "drivers/soc/ufs/RootUnmap.h"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all drivers/common/ramblock/tests/data-unmap.cpp -o $OUT/t && $OUT/t"

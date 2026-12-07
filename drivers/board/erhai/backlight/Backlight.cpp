@@ -4,6 +4,7 @@
 // Hardware reference: linux-sm8750 658c139dd9f3f51acd019545febb65f7a7956be2,
 // drivers/video/backlight/ktz8866.c (KTZ8868) and sm8750-erhai.dts.
 #include <IOKit/IOService.h>
+#include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
 #include <libkern/c++/OSBoolean.h>
@@ -11,14 +12,23 @@
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSSymbol.h>
+#include <kern/clock.h>
 #include <kern/thread_call.h>
 #include <pexpert/pexpert.h>
 #include "BitI2c.h"
+#include "BacklightLogic.h"
 #include "ErhaiBacklightBoard.h"
 
 namespace {
 using pianobacklight::BitI2c;
 using pianobacklight::I2c;
+
+void delayUs(void *, unsigned us) {
+    uint64_t interval = 0;
+    nanoseconds_to_absolutetime(uint64_t(us) * 1000ULL, &interval);
+    const uint64_t start = mach_absolute_time();
+    while (mach_absolute_time() - start < interval) asm volatile("yield");
+}
 
 struct Pin {
     IOMemoryMap *map = nullptr;
@@ -38,22 +48,33 @@ struct Pin {
         if (!map) return false;
         regs = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
         original = regs[0];
-        output = regs[1] & 2;
+        output = regs[1] & 2u;
         // The other TLMM owns an eGPIO pin when its AP enable bit is clear.
-        if ((original & (1u << 11)) && !(original & (1u << 12))) return false;
-        released = (original & ~0x23fu) | 3;
-        write(0, released);
-        write(1, 0);
+        if ((original & (1u << 11)) && !(original & (1u << 12))) {
+            OSSafeReleaseNULL(map);
+            regs = nullptr;
+            return false;
+        }
+        released = (original & ~0x23fu) | 3u;
         owned = true;
         return true;
     }
-    void line(bool high) { write(0, high ? released : released | (1u << 9)); }
-    bool high() const { return regs[1] & 1; }
+    void mux() {
+        if (!owned) return;
+        write(1, 0);
+        write(0, released);
+    }
+    void restore() {
+        if (!owned) return;
+        write(0, released);
+        write(1, output);
+        write(0, original);
+    }
+    void line(bool high) { write(0, high ? released : (released | (1u << 9))); }
+    bool high() const { return regs[1] & 1u; }
     void close() {
         if (owned) {
-            write(0, released);
-            write(1, output);
-            write(0, original);
+            restore();
             owned = false;
         }
         OSSafeReleaseNULL(map);
@@ -61,10 +82,14 @@ struct Pin {
     }
 };
 
+// Shared i2c_master_hub_0 (0x9c0000) carries ADSP charger_pd and audio buses alongside primary
+// backlight GPIO 64/65: mux TLMM pins only for the duration of an I2C burst and restore pin.ctl
+// immediately afterwards (including before any IOSleep inside applyLamps).
 struct Lamp {
     Pin sda, scl;
     BitI2c bus;
-    struct State { unsigned code; uint8_t control, sinks; bool on() const { return (control & 1) && (sinks & 0x40) && (sinks & 0x3f); } };
+    bool muxed = false;
+    using State = pianobacklight::LampState;
     bool acquire(unsigned i) {
         if (!sda.acquire(kPins[i][0]) || !scl.acquire(kPins[i][1])) return false;
         bus.configure({this,
@@ -72,24 +97,43 @@ struct Lamp {
             [](void *ctx, bool high) { static_cast<Lamp *>(ctx)->scl.line(high); },
             [](void *ctx) { return static_cast<Lamp *>(ctx)->sda.high(); },
             [](void *ctx) { return static_cast<Lamp *>(ctx)->scl.high(); },
-            [](void *, unsigned us) { IODelay(us); }}, 5, 2000);
+            delayUs}, 5, 2000);
         return true;
     }
-    void close() { scl.close(); sda.close(); }
+    void ensureMuxed() {
+        if (muxed) return;
+        sda.mux();
+        scl.mux();
+        muxed = true;
+        delayUs(nullptr, 12);
+    }
+    void finishBurst() {
+        if (!muxed) return;
+        sda.restore();
+        scl.restore();
+        muxed = false;
+    }
+    void close() { finishBurst(); scl.close(); sda.close(); }
     bool write(uint8_t reg, uint8_t value) {
+        ensureMuxed();
         const uint8_t tx[] = {reg, value};
         return bus.write(kAddress, tx, sizeof(tx)) == I2c::ok;
     }
     bool read(uint8_t reg, uint8_t &value) {
+        ensureMuxed();
         return bus.writeRead(kAddress, &reg, 1, &value, 1) == I2c::ok;
     }
-    bool state(State &s) {
-        uint8_t lo, hi;
-        if (!read(0x01, s.control) || !read(0x08, s.sinks) || !read(0x04, lo) || !read(0x05, hi))
-            return false;
-        s.code = (unsigned(hi) << 3) | (lo & 7);
-        return true;
+};
+
+struct LampArrayIo {
+    Lamp *lamps;
+    ~LampArrayIo() { finishBurst(); }
+    void finishBurst() {
+        lamps[0].finishBurst();
+        lamps[1].finishBurst();
     }
+    bool read(unsigned i, uint8_t reg, uint8_t &value) { return lamps[i].read(reg, value); }
+    bool write(unsigned i, uint8_t reg, uint8_t value) { return lamps[i].write(reg, value); }
 };
 
 unsigned nearest(uint32_t value, bool byCode) {
@@ -147,21 +191,23 @@ class NativeProperties {
 class PianoBacklight : public IOService {
     OSDeclareDefaultStructors(PianoBacklight)
     Lamp lamps[2];
-    IOLock *lock = nullptr;
+    IOLock *stateLock = nullptr;
+    IOLock *hwLock = nullptr;
     thread_call_t work = nullptr;
-    bool ready = false, power = false;
-    unsigned target = 0;
-    uint64_t requests = 0;
+    bool pmJoined = false;
+    pianobacklight::PolicyState policy{};
     uint64_t failures = 0;
     static void applyCall(thread_call_param_t self, thread_call_param_t);
-    bool apply(unsigned code, bool on);
     bool publish(unsigned code, bool calibration);
-    IOReturn request(bool powerRequest, int64_t value);
+    void recordReadback(const Lamp::State readback[2], bool ok, unsigned code, bool on, uint64_t seq);
+    bool syncNow(Lamp::State readback[2], bool *okOut = nullptr);
+    IOReturn request(bool powerRequest, int64_t value, bool sync);
     void shutdown();
 public:
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
     void free() override;
+    IOReturn setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice) override;
     using IOService::callPlatformFunction;
     IOReturn callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4) override;
 };
@@ -190,94 +236,92 @@ bool PianoBacklight::publish(unsigned code, bool calibration) {
         setProperty("backlight-control", true);
 }
 
-bool PianoBacklight::apply(unsigned code, bool on) {
-    Lamp::State initial[2];
-    if (!lamps[0].state(initial[0]) || !lamps[1].state(initial[1])) return false;
-    bool ok = true;
-    // Writes within an operation go to master then slave, before the panel-wide delay.
-    bool transition[2];
-    for (unsigned i = 0; i < 2; ++i)
-        transition[i] = on ? !initial[i].on() : (initial[i].control & 1) != 0;
-    auto write = [&](uint8_t reg, uint8_t value, const bool selected[2]) {
-        for (unsigned i = 0; i < 2; ++i)
-            if (selected[i] && !lamps[i].write(reg, value)) ok = false;
-    };
-    if (on && (transition[0] || transition[1])) {
-        const uint8_t setup[][2] = {{0x02,0xb3}, {0x03,0xeb}, {0x11,0x76}, {0x15,0xf8}, {0x08,uint8_t(0x40 | kSinks)}};
-        for (const auto &setting : setup) {
-            write(setting[0], setting[1], transition);
-            if (!ok) return false;
-        }
-    }
-    if (!on && (transition[0] || transition[1])) {
-        write(0x01, 0, transition);
-        if (!ok) return false;
-        IOSleep(9);
-    }
-    const unsigned actual = on ? code : 0;
-    bool changed[2];
-    for (unsigned i = 0; i < 2; ++i)
-        changed[i] = transition[i] || initial[i].code != actual;
-    write(0x04, actual & 7, changed);
-    if (!ok) return false;
-    write(0x05, actual >> 3, changed);
-    if (!ok) return false;
-    if (on && (transition[0] || transition[1])) {
-        IOSleep(15);
-        write(0x01, 1, transition);
-    }
-    if (!on) {
-        bool enabled[2] = {initial[0].sinks != 0, initial[1].sinks != 0};
-        write(0x08, 0, enabled);
-    }
-    bool complete = ok;
+void PianoBacklight::recordReadback(const Lamp::State readback[2], bool ok, unsigned code, bool on, uint64_t seq) {
     for (unsigned i = 0; i < 2; ++i) {
-        Lamp::State s{};
-        if (!lamps[i].state(s)) { complete = false; continue; }
-        setProperty(i == 0 ? "erhai-primary-code" : "erhai-secondary-code", uint64_t(s.code), 32);
-        setProperty(i == 0 ? "erhai-primary-control" : "erhai-secondary-control", uint64_t(s.control), 32);
-        setProperty(i == 0 ? "erhai-primary-sinks" : "erhai-secondary-sinks", uint64_t(s.sinks), 32);
-        // Running lamps keep the ABL's active sink configuration; cold starts use the board wiring.
-        const uint8_t expectedSinks = on ? (transition[i] ? uint8_t(0x40 | kSinks) : initial[i].sinks) : 0;
-        if (s.code != actual || bool(s.control & 1) != on || s.sinks != expectedSinks)
-            complete = false;
+        setProperty(i == 0 ? "erhai-primary-code" : "erhai-secondary-code", uint64_t(readback[i].code), 32);
+        setProperty(i == 0 ? "erhai-primary-control" : "erhai-secondary-control", uint64_t(readback[i].control), 32);
+        setProperty(i == 0 ? "erhai-primary-sinks" : "erhai-secondary-sinks", uint64_t(readback[i].sinks), 32);
     }
-    return complete;
+    const bool done = ok && publish(on ? code : 0, false);
+    if (!done) {
+        IOLockLock(stateLock);
+        const uint64_t errs = ++failures;
+        IOLockUnlock(stateLock);
+        setProperty("erhai-backlight-errors", errs, 64);
+    }
+    setProperty("erhai-backlight-applied", done);
+    setProperty("erhai-backlight-request", seq, 64);
+}
+
+bool PianoBacklight::syncNow(Lamp::State readback[2], bool *okOut) {
+    IOLockLock(hwLock);
+    LampArrayIo io{lamps};
+    const bool ok = pianobacklight::syncLamps(
+        io, [&io](unsigned ms) { io.finishBurst(); IOSleep(ms); }, kSinks,
+        [this](bool &r, unsigned &c, bool &o, uint64_t &s) {
+            IOLockLock(stateLock);
+            r = policy.ready;
+            c = policy.wantCode();
+            o = policy.wantOn();
+            s = policy.seq;
+            IOLockUnlock(stateLock);
+        },
+        [this](uint64_t seq, bool appliedOk, unsigned code, bool on, const Lamp::State rb[2]) {
+            IOLockLock(stateLock);
+            policy.appliedSeq = seq;
+            IOLockUnlock(stateLock);
+            recordReadback(rb, appliedOk, code, on, seq);
+        },
+        readback);
+    IOLockUnlock(hwLock);
+    if (okOut) *okOut = ok;
+    return ok;
 }
 
 void PianoBacklight::applyCall(thread_call_param_t arg, thread_call_param_t) {
     auto *self = static_cast<PianoBacklight *>(arg);
-    IOLockLock(self->lock);
-    const bool active = self->ready, on = self->power && self->target != 0;
-    const unsigned code = self->target;
-    const uint64_t serial = self->requests;
-    IOLockUnlock(self->lock);
-    if (!active) return;
-    const bool done = self->apply(code, on) && self->publish(on ? code : 0, false);
-    if (!done) {
-        ++self->failures;
-        self->setProperty("erhai-backlight-errors", self->failures, 64);
-    }
-    self->setProperty("erhai-backlight-applied", done);
-    self->setProperty("erhai-backlight-request", serial, 64);
+    Lamp::State readback[2]{};
+    (void)self->syncNow(readback);
 }
 
-IOReturn PianoBacklight::request(bool powerRequest, int64_t value) {
-    IOLockLock(lock);
-    if (!ready) { IOLockUnlock(lock); return kIOReturnNotReady; }
-    if (powerRequest) power = value != 0;
-    else if (value > 0) target = kPanel[nearest(value > INT32_MAX ? INT32_MAX : uint32_t(value), false)].code;
-    else if (value == 0) target = 0;
-    else { IOLockUnlock(lock); return kIOReturnBadArgument; }
-    ++requests;
-    thread_call_enter(work);
-    IOLockUnlock(lock);
-    return kIOReturnSuccess;
+IOReturn PianoBacklight::request(bool powerRequest, int64_t value, bool sync) {
+    IOLockLock(stateLock);
+    if (!policy.ready) { IOLockUnlock(stateLock); return kIOReturnNotReady; }
+    if (powerRequest) policy.displayPower = value != 0;
+    else if (value > 0) policy.target = kPanel[nearest(value > INT32_MAX ? INT32_MAX : uint32_t(value), false)].code;
+    else if (value == 0) policy.target = 0;
+    else { IOLockUnlock(stateLock); return kIOReturnBadArgument; }
+    ++policy.seq;
+    if (!sync) thread_call_enter(work);
+    IOLockUnlock(stateLock);
+    if (!sync) return kIOReturnSuccess;
+    Lamp::State readback[2]{};
+    return syncNow(readback) ? kIOReturnSuccess : kIOReturnIOError;
+}
+
+IOReturn PianoBacklight::setPowerState(unsigned long powerStateOrdinal, IOService *) {
+    const bool wake = powerStateOrdinal != 0;
+    IOLockLock(stateLock);
+    if (!policy.ready) { IOLockUnlock(stateLock); return kIOPMAckImplied; }
+    policy.systemAwake = wake;
+    ++policy.seq;
+    const uint32_t sleepId = wake ? 0u : ++policy.sleepSeq;
+    IOLockUnlock(stateLock);
+
+    Lamp::State readback[2]{};
+    bool ok = false;
+    (void)syncNow(readback, &ok);
+    if (!wake) {
+        char line[160];
+        pianobacklight::formatSleepLine(line, sizeof(line), sleepId, ok, readback);
+        IOLog("%s\n", line);
+    }
+    return kIOPMAckImplied;
 }
 
 IOReturn PianoBacklight::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4) {
-    if (name && name->isEqualTo("PianoBacklightNits")) return request(false, int32_t(uintptr_t(p1)));
-    if (name && name->isEqualTo("PianoBacklightDisplay")) return request(true, uintptr_t(p1) != 0);
+    if (name && name->isEqualTo("PianoBacklightNits")) return request(false, int32_t(uintptr_t(p1)), false);
+    if (name && name->isEqualTo("PianoBacklightDisplay")) return request(true, uintptr_t(p1) != 0, p4 != nullptr);
     return IOService::callPlatformFunction(name, wait, p1, p2, p3, p4);
 }
 
@@ -285,38 +329,79 @@ bool PianoBacklight::start(IOService *provider) {
     unsigned enabled = 0;
     if (!PE_parse_boot_argn("piano-backlight", &enabled, sizeof(enabled)) || enabled != 2) return false;
     if (!IOService::start(provider)) return false;
-    lock = IOLockAlloc();
+    stateLock = IOLockAlloc();
+    hwLock = IOLockAlloc();
     work = thread_call_allocate_with_options(applyCall, this, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
     Lamp::State s[2]{};
-    if (!lock || !work || !lamps[0].acquire(0) || !lamps[1].acquire(1) ||
-        !lamps[0].state(s[0]) || !lamps[1].state(s[1])) { shutdown(); return false; }
-    target = s[0].code ? s[0].code : kPanel[kBootLevel].code;
-    power = s[0].on();
-    if (!apply(target, power) || !publish(power ? target : 0, true)) { shutdown(); return false; }
-    IOLockLock(lock);
-    ready = true;
-    IOLockUnlock(lock);
+    LampArrayIo io{lamps};
+    if (!stateLock || !hwLock || !work || !lamps[0].acquire(0) || !lamps[1].acquire(1) ||
+        !pianobacklight::readLampState(io, 0, s[0]) || !pianobacklight::readLampState(io, 1, s[1])) {
+        shutdown();
+        return false;
+    }
+    policy.target = s[0].code ? s[0].code : kPanel[kBootLevel].code;
+    policy.displayPower = s[0].on();
+    policy.systemAwake = true;
+    Lamp::State rb[2]{};
+    if (!pianobacklight::applyLamps(io, [&io](unsigned ms) { io.finishBurst(); IOSleep(ms); }, policy.target, policy.displayPower, kSinks, rb) ||
+        !publish(policy.displayPower ? policy.target : 0, true)) {
+        shutdown();
+        return false;
+    }
+    recordReadback(rb, true, policy.target, policy.displayPower, 0u);
+    IOLockLock(stateLock);
+    policy.ready = true;
+    IOLockUnlock(stateLock);
+
+    // Join IOKit's power tree so system sleep/shutdown waits for synchronous lamp-off + readback.
+    static IOPMPowerState states[2] = {
+        {kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+        {kIOPMPowerStateVersion1, kIOPMPowerOn | kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0},
+    };
+    PMinit();
+    pmJoined = true;
+    if (auto *plat = IOService::getPlatform()) plat->PMRegisterDevice(provider, this);
+    if (registerPowerDriver(this, states, 2) == kIOReturnSuccess) changePowerStateTo(1);
+
     registerService();
-    IOLog("ErhaiBacklight: paired KTZ8868 ready, inherited code %u, display power %u\n", target, unsigned(power));
+    IOLog("ErhaiBacklight: paired KTZ8868 ready, inherited code %u, display power %u\n",
+          policy.target, unsigned(policy.displayPower));
     return true;
 }
 
 void PianoBacklight::shutdown() {
-    if (lock) {
-        IOLockLock(lock);
-        ready = false;
-        IOLockUnlock(lock);
+    bool wasReady = false;
+    if (stateLock) {
+        IOLockLock(stateLock);
+        wasReady = policy.ready;
+        policy.systemAwake = false;
+        ++policy.seq;
+        IOLockUnlock(stateLock);
+    }
+    if (wasReady && hwLock) {
+        Lamp::State rb[2]{};
+        (void)syncNow(rb);
+    }
+    if (stateLock) {
+        IOLockLock(stateLock);
+        policy.ready = false;
+        IOLockUnlock(stateLock);
     }
     if (work) {
         thread_call_cancel_wait(work);
         thread_call_free(work);
         work = nullptr;
     }
+    if (pmJoined) {
+        pmJoined = false;
+        PMstop();
+    }
     for (Lamp &lamp : lamps) lamp.close();
 }
 void PianoBacklight::stop(IOService *provider) { shutdown(); IOService::stop(provider); }
 void PianoBacklight::free() {
     shutdown();
-    if (lock) { IOLockFree(lock); lock = nullptr; }
+    if (stateLock) { IOLockFree(stateLock); stateLock = nullptr; }
+    if (hwLock) { IOLockFree(hwLock); hwLock = nullptr; }
     IOService::free();
 }
