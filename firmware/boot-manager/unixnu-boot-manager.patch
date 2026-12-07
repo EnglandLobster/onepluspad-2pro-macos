@@ -94,12 +94,13 @@ diff --git a/package/UniXNUPkg/Library/UniXNULib/Config.c b/package/UniXNUPkg/Li
 index 59db487..f776d34 100644
 --- a/package/UniXNUPkg/Library/UniXNULib/Config.c
 +++ b/package/UniXNUPkg/Library/UniXNULib/Config.c
-@@ -20,6 +20,8 @@
+@@ -20,6 +20,9 @@
  
  #define UNIXNU_ARCH_NAME        "AARCH64"
  #define UNIXNU_FALLBACK_LOADER  L"\\EFI\\BOOT\\BOOTAA64.EFI"
-+#define UNIXNU_DARWIN_BUNDLE    L"\\EFI\\DARWIN\\BOOT.BIN"
-+#define UNIXNU_RAM_BUNDLE       L"\\ram:bundle"
++#define UNIXNU_DARWIN_BUNDLE       L"\\EFI\\DARWIN\\BOOT.BIN"
++#define UNIXNU_DARWIN_PREV_BUNDLE  L"\\EFI\\DARWIN\\BOOT.PREV.BIN"
++#define UNIXNU_RAM_BUNDLE          L"\\ram:bundle"
  
  #define UNIXNU_CONFIG_DIR  L"\\EFI\\UniXNU"
  #define UNIXNU_KITS_DIR    "Kits"
@@ -182,7 +183,7 @@ index 59db487..f776d34 100644
    UINTN                      Actions;
    UINTN                      Found;
    CHAR16                     Title[48];
-@@ -1316,6 +1329,35 @@ AddFallbackLoaders (
+@@ -1316,6 +1330,37 @@ AddFallbackLoaders (
    Config->EntryCount -= Actions;
  
    Found = 0;
@@ -199,7 +200,9 @@ index 59db487..f776d34 100644
 +    }
 +  } else {
 +    for (Index = 0; Index < Count; Index++) {
-+      if (!UniXNUFileExists (Handles[Index], UNIXNU_DARWIN_BUNDLE)) {
++      if (!UniXNUFileExists (Handles[Index], UNIXNU_DARWIN_BUNDLE) &&
++          !UniXNUFileExists (Handles[Index], UNIXNU_DARWIN_PREV_BUNDLE))
++      {
 +        continue;
 +      }
 +      Entry = GrowArray ((VOID **)&Config->Entries, &Config->EntryCount, sizeof (UNIXNU_ENTRY));
@@ -218,13 +221,6 @@ index 59db487..f776d34 100644
    for (Index = 0; Index < Count; Index++) {
      if (!UniXNUFileExists (Handles[Index], UNIXNU_FALLBACK_LOADER)) {
        continue;
-@@ -1643,4 +1685,6 @@ UniXNUConfigLoad (
-       }
-     }
-   }
-+
-+  ErhaiApplyStage0Handoff (Config);
- }
 diff --git a/package/UniXNUPkg/Library/UniXNULib/Inject.c b/package/UniXNUPkg/Library/UniXNULib/Inject.c
 index 08f07b8..b56b407 100644
 --- a/package/UniXNUPkg/Library/UniXNULib/Inject.c
@@ -263,7 +259,7 @@ index e3a1220..c7ae418 100644
    CHAR16           *Confirm;    ///< NULL, or the question shown before this entry boots (it never boots by countdown).
    CHAR16           **ConfirmTitles;  ///< Optional choices offered with the question; each adds ConfirmArgs[i] to Args.
    CHAR16           **ConfirmArgs;
-@@ -314,6 +317,87 @@ UniXNUConfigLoad (
+@@ -314,6 +317,92 @@ UniXNUConfigLoad (
    OUT UNIXNU_CONFIG   *Config
    );
  
@@ -280,6 +276,11 @@ index e3a1220..c7ae418 100644
 +VOID
 +ErhaiApplyStage0Handoff (
 +  IN OUT UNIXNU_CONFIG  *Config
++  );
++
++UINT32
++ErhaiGetInstalledOs (
++  VOID
 +  );
 +
 +VOID
@@ -427,7 +428,16 @@ index c54a57a..6df1e8f 100644
  
    //
    // A boot manager waits for people; the 5 minute BDS watchdog does not.
-@@ -118,18 +118,18 @@ UniXNURun (
+@@ -104,6 +104,8 @@ UniXNURun (
+   ZeroMem (&Stats, sizeof (Stats));
+   UniXNUInjectDrivers (ImageHandle, &Config, &Stats);
+   UniXNUInjectAcpi (&Config, &Stats);
++
++  ErhaiApplyStage0Handoff (&Config);
+ 
+   UniXNUUiInit (&Config, &Ui);
+ 
+@@ -118,18 +120,18 @@ UniXNURun (
      (UINT32)Stats.AcpiInstalled
      );
  

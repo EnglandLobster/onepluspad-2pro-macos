@@ -128,13 +128,10 @@ def write_identity_with_tail(src, dst, tail, persistent=False):
     injected = ''.join(f'{key} = {json.dumps(value)}\n' for key, value in values.items())
     out = text.replace(needle, needle + injected, 1)
     stage0 = cfg.get("boot", {}).get("stage0", {})
-    mailbox_base = stage0.get("mailbox_base")
     sdam_ppid = stage0.get("sdam_ppid")
     sdam_offset = stage0.get("sdam_offset")
     sdam_stage_offset = stage0.get("sdam_stage_offset")
     erhai_boot_u64 = []
-    if mailbox_base is not None:
-        erhai_boot_u64.append(f"mailbox-base = {mailbox_base:#x}\nmailbox-size = 0x1000\n")
     if sdam_ppid is not None:
         erhai_boot_u64.append(f"sdam-ppid = {sdam_ppid:#x}\n")
     if sdam_offset is not None:
@@ -142,7 +139,12 @@ def write_identity_with_tail(src, dst, tail, persistent=False):
     if sdam_stage_offset is not None:
         erhai_boot_u64.append(f"sdam-stage-offset = {sdam_stage_offset:#x}\n")
     if erhai_boot_u64:
-        out = out.rstrip("\n") + "\n\n[adt.chosen.erhai-boot.u64]\n" + "".join(erhai_boot_u64)
+        out = (
+            out.rstrip("\n")
+            + "\n\n[adt.chosen.erhai-boot.u32]\ninstalled-os = 0\n"
+            + "\n[adt.chosen.erhai-boot.u64]\n"
+            + "".join(erhai_boot_u64)
+        )
     dst.write_text(out)
 
 

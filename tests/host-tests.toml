@@ -551,6 +551,11 @@ paths = ["firmware/boot-manager/", "boot/stage0/handoff.h"]
 run = "cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all firmware/boot-manager/tests/test_boot_manager.c -o $OUT/t && $OUT/t"
 
 [[test]]
+name = "boot-mailbox-inventory"
+paths = ["drivers/common/boot-mailbox/", "boot/stage0/handoff.h"]
+run = "c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all drivers/common/boot-mailbox/tests/inventory.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
 name = "boot-switch"
 paths = ["tools/boot-switch/", "boot/menu/", "boot/stage0/", "boards/erhai/board.toml", "tests/boot/"]
 run = "python3 tests/boot/test_boot_switch.py"

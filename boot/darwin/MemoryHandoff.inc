@@ -23,6 +23,35 @@ static UINT8 *chosen_property(UINT8 *tree, UINTN *pos, UINTN depth, CONST CHAR8 
     return NULL;
 }
 
+static UINT8 *chosen_child_property(
+    UINT8 *tree, UINTN *pos, UINTN depth, BOOLEAN in_chosen,
+    CONST CHAR8 *child, CONST CHAR8 *key, UINTN *length)
+{
+    UINTN props = U32(tree + *pos), children = U32(tree + *pos + 4);
+    *pos += 8;
+    BOOLEAN is_chosen = FALSE;
+    BOOLEAN is_target = FALSE;
+    UINT8 *value = NULL;
+    UINTN bytes = 0;
+    UINTN child_size = AsciiStrLen(child) + 1;
+    for (UINTN i = 0; i < props; ++i) {
+        CHAR8 *name = (CHAR8 *)(tree + *pos);
+        UINTN n = U32(tree + *pos + 32);
+        UINT8 *data = tree + *pos + 36;
+        if (depth == 1 && !AsciiStrCmp(name, "name") && n == 7 && !CompareMem(data, "chosen", 7)) is_chosen = TRUE;
+        if (depth == 2 && in_chosen && !AsciiStrCmp(name, "name") && n == child_size && !CompareMem(data, child, child_size))
+            is_target = TRUE;
+        if (!AsciiStrCmp(name, key)) { value = data; bytes = n; }
+        *pos += 36 + ALIGN_VALUE(n, 4);
+    }
+    if (is_target && value) { *length = bytes; return value; }
+    for (UINTN i = 0; i < children; ++i) {
+        UINT8 *found = chosen_child_property(tree, pos, depth + 1, is_chosen, child, key, length);
+        if (found) return found;
+    }
+    return NULL;
+}
+
 static UINT8 *match_chosen(UINT8 *tree, CONST CHAR8 *name, CONST VOID *values, UINTN used, UINTN size)
 {
     UINTN pos = 0, bytes = 0;

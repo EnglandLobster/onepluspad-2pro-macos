@@ -2317,7 +2317,6 @@ bool NativeUfs::startRoot (IOService *provider)
     IOFree (layout, sizeof (RootLayout));
     return false;
   }
-  setProperty ("have-linux", layout->haveLinux ? kOSBooleanTrue : kOSBooleanFalse);
   // Prepare all windows or publish none. Diagnostics never decide policy.
   gPending = 0;
   gPendingProvider = this;

@@ -163,14 +163,14 @@ static void test_handoff_menu_policy(void)
     h.attempts[STAGE0_ID_LINUX] = 2U;
     d = boot_apply_handoff_policy(triple_ids, 6, 1, 3, &h);
     assert(d.menu_countdown_sec == -1);
-    at = boot_select_auto_target(triple_ids, 6, d.default_index, 0ULL, &h, 0);
+    at = boot_select_auto_target(triple_ids, 6, d.default_index, 0ULL, &h, 0, STAGE0_OS_ALL_MASK);
     assert(at.kind == BOOT_AUTO_ENTRY && at.entry_index == 0U);
 
     memset(&h, 0, sizeof(h));
     h.target = STAGE0_ID_LINUX;
     d = boot_apply_handoff_policy(single_ids, 4, 0, 0, &h);
     assert(d.menu_countdown_sec == -1 && d.default_index == 0U);
-    at = boot_select_auto_target(single_ids, 4, d.default_index, 0ULL, &h, 0);
+    at = boot_select_auto_target(single_ids, 4, d.default_index, 0ULL, &h, 0, STAGE0_OS_MACOS);
     assert(at.kind == BOOT_AUTO_ENTRY && at.entry_index == 0U);
 
     memset(&h, 0, sizeof(h));
@@ -178,14 +178,14 @@ static void test_handoff_menu_policy(void)
     h.target = STAGE0_ID_LINUX;
     d = boot_apply_handoff_policy(triple_ids, 6, 0, 3, &h);
     assert(d.menu_countdown_sec == -1 && d.default_index == 0U);
-    at = boot_select_auto_target(triple_ids, 6, d.default_index, 0ULL, &h, 0);
+    at = boot_select_auto_target(triple_ids, 6, d.default_index, 0ULL, &h, 0, STAGE0_OS_ALL_MASK);
     assert(at.kind == BOOT_AUTO_ENTRY && at.entry_index == 0U);
 
     memset(&h, 0, sizeof(h));
     h.target = STAGE0_ID_MENU;
     d = boot_apply_handoff_policy(triple_ids, 6, 0, 0, &h);
     assert(d.menu_countdown_sec == -1);
-    at = boot_select_auto_target(triple_ids, 6, d.default_index, 0ULL, &h, 0);
+    at = boot_select_auto_target(triple_ids, 6, d.default_index, 0ULL, &h, 0, STAGE0_OS_ALL_MASK);
     assert(at.kind == BOOT_AUTO_ENTRY && at.entry_index == 0U);
 }
 
@@ -349,7 +349,7 @@ static void test_incident_replay_and_failure_fallback(void)
     assert(h.target == STAGE0_ID_NONE && h.attempts[STAGE0_ID_LINUX] == 1U);
     d = boot_apply_handoff_policy_ex(triple_ids, 6, 0, 3, &h, 0);
     assert(d.default_index == 0U && d.menu_countdown_sec == 3);
-    struct boot_auto_target at = boot_select_auto_target(triple_ids, 6, d.default_index, 0ULL, &h, 0);
+    struct boot_auto_target at = boot_select_auto_target(triple_ids, 6, d.default_index, 0ULL, &h, 0, STAGE0_OS_ALL_MASK);
     assert(at.kind == BOOT_AUTO_ENTRY && at.entry_index == 0U);
 
     /* 2. Default linux failing twice pauses linux and switches auto target to macos -> android -> terminal. */
@@ -366,21 +366,21 @@ static void test_incident_replay_and_failure_fallback(void)
 
     /* Paused default linux fails manually -> menu fallback (no infinite reset loop). */
     assert(boot_decide_after_failure("linux", 1U, d.default_index, 0, 1) == BOOT_FAIL_MENU_FALLBACK);
-    at = boot_select_auto_target(triple_ids, 6, d.default_index, (1ULL << 1), &h, 0);
+    at = boot_select_auto_target(triple_ids, 6, d.default_index, (1ULL << 1), &h, 0, STAGE0_OS_ALL_MASK);
     assert(at.kind == BOOT_AUTO_ENTRY && at.entry_index == 0U);
 
     /* Non-default macOS fails -> menu fallback, counter increments once, next target is Android. */
     assert(boot_decide_after_failure("macos", 0U, d.default_index, 0, 0) == BOOT_FAIL_MENU_FALLBACK);
     assert(boot_record_entry_failure(&sdam, "macos", 0) == 0);
     assert(stage0_sdam_guard_read(&sdam, &g) == 1 && g.macos == 1U && g.boot_bin == 1U);
-    at = boot_select_auto_target(triple_ids, 6, d.default_index, (1ULL << 0) | (1ULL << 1), &h, 0);
+    at = boot_select_auto_target(triple_ids, 6, d.default_index, (1ULL << 0) | (1ULL << 1), &h, 0, STAGE0_OS_ALL_MASK);
     assert(at.kind == BOOT_AUTO_ENTRY && at.entry_index == 2U);
 
     /* Action failure (android/fastboot) is uncounted and falls back to menu; once no OS remains -> terminal. */
     assert(boot_record_entry_failure(&sdam, "android", 0) == 0);
     assert(stage0_sdam_guard_read(&sdam, &g) == 1 && g.macos == 1U && g.linux_os == 2U);
     assert(boot_decide_after_failure("android", 2U, 2U, 1, 0) == BOOT_FAIL_MENU_FALLBACK);
-    at = boot_select_auto_target(triple_ids, 6, d.default_index, (1ULL << 0) | (1ULL << 1) | (1ULL << 2), &h, 0);
+    at = boot_select_auto_target(triple_ids, 6, d.default_index, (1ULL << 0) | (1ULL << 1) | (1ULL << 2), &h, 0, STAGE0_OS_ALL_MASK);
     assert(at.kind == BOOT_AUTO_TERMINAL);
     assert(boot_terminal_action_for(BOOT_VBUS_PRESENT) == BOOT_TERMINAL_FASTBOOT);
     assert(boot_terminal_action_for(BOOT_VBUS_UNKNOWN) == BOOT_TERMINAL_FASTBOOT);
@@ -500,6 +500,109 @@ static void verify_toml_file(const char *path, const char *expected_default, int
 }
 #endif
 
+static void test_installed_os_inventory_and_filtering(void)
+{
+    /* 1. Probe combinations -> installed-os bitmap. */
+    struct boot_os_probe p;
+    memset(&p, 0, sizeof(p));
+    assert(boot_compute_installed_os(NULL) == 0U);
+    assert(boot_compute_installed_os(&p) == 0U);
+
+    /* Android depends solely on Stage 0 have_android flag. */
+    p.have_android = 1;
+    assert(boot_compute_installed_os(&p) == STAGE0_OS_ANDROID);
+
+    /* macOS counts if any of RAM bundle, BOOT.BIN, or BOOT.PREV.BIN is present. */
+    memset(&p, 0, sizeof(p));
+    p.has_macos_bin = 1;
+    assert(boot_compute_installed_os(&p) == STAGE0_OS_MACOS);
+    memset(&p, 0, sizeof(p));
+    p.has_macos_prev = 1;
+    assert(boot_compute_installed_os(&p) == STAGE0_OS_MACOS);
+    memset(&p, 0, sizeof(p));
+    p.has_macos_ram = 1;
+    assert(boot_compute_installed_os(&p) == STAGE0_OS_MACOS);
+
+    /* Linux requires partition + all 4 files (vmlinuz, initrd, dtb, cmdline); missing any one drops it. */
+    memset(&p, 0, sizeof(p));
+    p.has_linux_part = p.has_linux_kernel = p.has_linux_initrd = p.has_linux_dtb = p.has_linux_cmdline = 1;
+    assert(boot_compute_installed_os(&p) == STAGE0_OS_LINUX);
+    for (int drop = 0; drop < 5; ++drop) {
+        struct boot_os_probe q = p;
+        if (drop == 0) q.has_linux_part = 0;
+        if (drop == 1) q.has_linux_kernel = 0;
+        if (drop == 2) q.has_linux_initrd = 0;
+        if (drop == 3) q.has_linux_dtb = 0;
+        if (drop == 4) q.has_linux_cmdline = 0;
+        assert(boot_compute_installed_os(&q) == 0U);
+    }
+
+    /* All three present. */
+    p.have_android = 1;
+    p.has_macos_bin = 1;
+    assert(boot_compute_installed_os(&p) == STAGE0_OS_ALL_MASK);
+
+    /* 2. Menu filtering and default index adjustment. */
+    const char *triple_ids[] = { "macos", "linux", "android", "reset", "shutdown", "fastboot" };
+    unsigned keep[6];
+    unsigned def = 2U; /* android */
+    unsigned n = boot_filter_installed_indices(triple_ids, 6, STAGE0_OS_MACOS | STAGE0_OS_ANDROID, &def, keep);
+    assert(n == 5U && def == 1U);
+    assert(strcmp(triple_ids[keep[0]], "macos") == 0);
+    assert(strcmp(triple_ids[keep[1]], "android") == 0);
+    assert(strcmp(triple_ids[keep[2]], "reset") == 0);
+
+    /* Dropped default resets to 0. */
+    def = 1U; /* linux */
+    n = boot_filter_installed_indices(triple_ids, 6, STAGE0_OS_MACOS | STAGE0_OS_ANDROID, &def, keep);
+    assert(n == 5U && def == 0U);
+
+    /* No OS installed leaves only utility actions; auto-target enters terminal. */
+    def = 0U;
+    n = boot_filter_installed_indices(triple_ids, 6, 0U, &def, keep);
+    assert(n == 3U && def == 0U);
+    const char *filtered_none[3] = { triple_ids[keep[0]], triple_ids[keep[1]], triple_ids[keep[2]] };
+    struct boot_auto_target at = boot_select_auto_target(filtered_none, n, def, 0ULL, NULL, 0, 0U);
+    assert(at.kind == BOOT_AUTO_TERMINAL);
+
+    /* Auto-target never selects an OS missing from installed_os even if still listed. */
+    at = boot_select_auto_target(triple_ids, 6, 1U, 0ULL, NULL, 0, STAGE0_OS_ANDROID);
+    assert(at.kind == BOOT_AUTO_ENTRY && at.entry_index == 2U);
+
+    /* 3. 03:43 incident replay: linux_rootfs partition exists but /boot/erhai is empty.
+     *    Linux is absent from the inventory and filtered out of the menu; a one-shot
+     *    STAGE0_ID_LINUX request is treated as "not installed" and bounded auto-target
+     *    resumes to default macOS. */
+    memset(&p, 0, sizeof(p));
+    p.have_android   = 1;
+    p.has_macos_bin  = 1;
+    p.has_linux_part = 1; /* partition present, all 4 files missing */
+    stage0_u32 inv = boot_compute_installed_os(&p);
+    assert(inv == (STAGE0_OS_MACOS | STAGE0_OS_ANDROID));
+    assert(!stage0_os_installed(inv, STAGE0_ID_LINUX));
+
+    def = 0U;
+    n = boot_filter_installed_indices(triple_ids, 6, inv, &def, keep);
+    assert(n == 5U && def == 0U);
+    const char *filtered_ids[6];
+    for (unsigned i = 0U; i < n; ++i) {
+        filtered_ids[i] = triple_ids[keep[i]];
+        assert(strcmp(filtered_ids[i], "linux") != 0);
+    }
+
+    struct stage0_record h;
+    memset(&h, 0, sizeof(h));
+    h.flags  = STAGE0_HF_HAVE_ANDROID | STAGE0_HF_REQ_CLEARED;
+    h.target = STAGE0_ID_LINUX;
+    struct boot_menu_decision d = boot_apply_handoff_policy_ex(filtered_ids, n, def, 3, &h, 0);
+    assert(d.default_index == 0U && d.menu_countdown_sec == -1 && d.notice != NULL);
+    assert(strstr(d.notice, "not installed") != NULL);
+
+    at = boot_select_auto_target(filtered_ids, n, d.default_index, 0ULL, &h, 0, inv);
+    assert(at.kind == BOOT_AUTO_ENTRY && at.entry_index == 0U);
+    assert(strcmp(filtered_ids[at.entry_index], "macos") == 0);
+}
+
 int main(int argc, char **argv)
 {
     test_handoff_menu_policy();
@@ -507,6 +610,7 @@ int main(int argc, char **argv)
     test_launcher_and_darwin_fallback_guard();
     test_terminal_and_launcher_outcomes();
     test_erhai_buttons_logic();
+    test_installed_os_inventory_and_filtering();
 
 #ifdef UNIXNU_TOML_SRC
     if (argc == 5) {

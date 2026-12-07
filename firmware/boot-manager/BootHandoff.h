@@ -290,11 +290,100 @@ static inline struct boot_menu_decision boot_apply_handoff_policy(
         entry_ids, entry_count, current_default, current_countdown_sec, handoff, 0);
 }
 
+/* Inputs observed by UEFI after driver injection to compute the installed-OS bitmap. */
+struct boot_os_probe {
+    int have_android;      /* Stage 0 STAGE0_HF_HAVE_ANDROID flag */
+    int has_macos_ram;     /* embedded RAM Darwin bundle present in SEC handoff */
+    int has_macos_bin;     /* ESP \EFI\DARWIN\BOOT.BIN readable */
+    int has_macos_prev;    /* ESP \EFI\DARWIN\BOOT.PREV.BIN readable */
+    int has_linux_part;    /* linux_rootfs partition handle present */
+    int has_linux_kernel;  /* linux entry Path (vmlinuz) readable */
+    int has_linux_initrd;  /* linux entry Initrd (initrd.img) readable */
+    int has_linux_dtb;     /* linux entry Dtb (dtb) readable */
+    int has_linux_cmdline; /* linux entry ArgsFile (cmdline) readable */
+};
+
+static inline stage0_u32 boot_compute_installed_os(const struct boot_os_probe *p)
+{
+    stage0_u32 mask = 0U;
+    if (!p) {
+        return 0U;
+    }
+    if (p->have_android) {
+        mask |= STAGE0_OS_ANDROID;
+    }
+    if (p->has_macos_ram || p->has_macos_bin || p->has_macos_prev) {
+        mask |= STAGE0_OS_MACOS;
+    }
+    if (p->has_linux_part && p->has_linux_kernel && p->has_linux_initrd &&
+        p->has_linux_dtb && p->has_linux_cmdline) {
+        mask |= STAGE0_OS_LINUX;
+    }
+    return mask;
+}
+
+static inline unsigned boot_entry_os_id(const char *entry_id)
+{
+    if (bh_str_eq(entry_id, "macos")) {
+        return STAGE0_ID_MACOS;
+    }
+    if (bh_str_eq(entry_id, "linux")) {
+        return STAGE0_ID_LINUX;
+    }
+    if (bh_str_eq(entry_id, "android")) {
+        return STAGE0_ID_ANDROID;
+    }
+    return STAGE0_ID_NONE;
+}
+
 static inline int boot_entry_is_system(const char *entry_id)
 {
-    return bh_str_eq(entry_id, "macos") ||
-           bh_str_eq(entry_id, "linux") ||
-           bh_str_eq(entry_id, "android");
+    return boot_entry_os_id(entry_id) != STAGE0_ID_NONE;
+}
+
+static inline int boot_entry_is_installed(const char *entry_id, stage0_u32 installed_os)
+{
+    unsigned os_id = boot_entry_os_id(entry_id);
+    if (os_id == STAGE0_ID_NONE) {
+        return 1;
+    }
+    return stage0_os_installed(installed_os, os_id);
+}
+
+/*
+ * Filter `entry_ids[0..entry_count-1]` against `installed_os`, dropping any OS
+ * entry whose bit is clear while keeping non-OS utility actions. Updates
+ * `*default_index` to follow the original default if kept, or 0 if dropped.
+ */
+static inline unsigned boot_filter_installed_indices(
+    const char *const *entry_ids,
+    unsigned entry_count,
+    stage0_u32 installed_os,
+    unsigned *default_index,
+    unsigned *keep_indices_out)
+{
+    unsigned out      = 0U;
+    unsigned def      = (default_index != (unsigned *)0) ? *default_index : 0U;
+    unsigned new_def  = 0U;
+    int      def_kept = 0;
+
+    for (unsigned i = 0U; i < entry_count; ++i) {
+        if (!boot_entry_is_installed(entry_ids[i], installed_os)) {
+            continue;
+        }
+        if (i == def) {
+            new_def  = out;
+            def_kept = 1;
+        }
+        if (keep_indices_out != (unsigned *)0) {
+            keep_indices_out[out] = i;
+        }
+        ++out;
+    }
+    if (default_index != (unsigned *)0) {
+        *default_index = def_kept ? new_def : 0U;
+    }
+    return out;
 }
 
 static inline int boot_entry_is_counted_os(const char *entry_id)
@@ -308,9 +397,14 @@ static inline int boot_entry_is_bootable_os(
     unsigned index,
     stage0_u64 failed_mask,
     const struct stage0_record *handoff,
-    int has_macos_prev)
+    int has_macos_prev,
+    stage0_u32 installed_os)
 {
-    if (!boot_entry_is_system(entry_id)) {
+    unsigned os_id = boot_entry_os_id(entry_id);
+    if (os_id == STAGE0_ID_NONE) {
+        return 0;
+    }
+    if (!stage0_os_installed(installed_os, os_id)) {
         return 0;
     }
     if (index < 64U && (failed_mask & (1ULL << index)) != 0ULL) {
@@ -334,9 +428,10 @@ struct boot_auto_target {
 
 /*
  * Select the automatic boot target when countdown expires or resumes after an
- * idle menu wait: prefer `default_index` if it is a bootable OS (not failed
- * this boot and not paused by cross-reset guard counters), otherwise the first
- * bootable OS in menu order, or terminal recovery when none remain.
+ * idle menu wait: prefer `default_index` if it is an installed, bootable OS
+ * (not failed this boot and not paused by cross-reset guard counters),
+ * otherwise the first bootable OS in menu order, or terminal recovery when
+ * none remain.
  */
 static inline struct boot_auto_target boot_select_auto_target(
     const char *const *entry_ids,
@@ -344,7 +439,8 @@ static inline struct boot_auto_target boot_select_auto_target(
     unsigned default_index,
     stage0_u64 failed_mask,
     const struct stage0_record *handoff,
-    int has_macos_prev)
+    int has_macos_prev,
+    stage0_u32 installed_os)
 {
     struct boot_auto_target out;
     out.kind        = BOOT_AUTO_TERMINAL;
@@ -354,13 +450,15 @@ static inline struct boot_auto_target boot_select_auto_target(
         return out;
     }
     if (default_index < entry_count &&
-        boot_entry_is_bootable_os(entry_ids[default_index], default_index, failed_mask, handoff, has_macos_prev)) {
+        boot_entry_is_bootable_os(entry_ids[default_index], default_index, failed_mask,
+                                  handoff, has_macos_prev, installed_os)) {
         out.kind        = BOOT_AUTO_ENTRY;
         out.entry_index = default_index;
         return out;
     }
     for (unsigned i = 0U; i < entry_count; ++i) {
-        if (boot_entry_is_bootable_os(entry_ids[i], i, failed_mask, handoff, has_macos_prev)) {
+        if (boot_entry_is_bootable_os(entry_ids[i], i, failed_mask,
+                                      handoff, has_macos_prev, installed_os)) {
             out.kind        = BOOT_AUTO_ENTRY;
             out.entry_index = i;
             return out;

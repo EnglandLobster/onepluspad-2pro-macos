@@ -5,26 +5,25 @@
 //   - sdam-ppid (u64, required, 0x001..0xFFF)
 //   - sdam-offset (u64, required, 0x40..0x78)
 //   - sdam-stage-offset (u64, optional, 0x45..0x7E): 2-byte boot-stage marker (+0 current, +1 previous)
-//   - mailbox-base (u64, optional) / mailbox-size (u64, optional, default 4096):
-//     same-boot Stage 0 DRAM handoff page used once at start() for "have-android".
+//   - installed-os (u32 LE, optional, default 0): bit STAGE0_ID_* bitmap written
+//     by UEFI DarwinLoader once per boot.
 //
 // Actions via IORegistryEntrySetCFProperties:
 //   - "request-next" = "macos" | "linux" | "android" | "menu" | "none"
-//     (kIOClientPrivilegeAdministrator or "console"): writes the Stage 0
-//     one-shot request to PMIC SDAM2 via serialized kernel SPMI helpers and
-//     clears the guard, or clears the one-shot request when given "none".
+//     (kIOClientPrivilegeAdministrator or "console"): rejects OS targets not
+//     present in installed-os, writes the Stage 0 one-shot request to PMIC
+//     SDAM2 via serialized kernel SPMI helpers and clears the guard, or clears
+//     the one-shot request when given "none".
 //   - "clear-attempts" = true (kIOClientPrivilegeAdministrator or "console"
 //     for the LoginWindow/Aqua LaunchAgent, matching Nt36536.cpp): clears the
 //     SDAM2 attempt counters once macOS reaches the login window or desktop.
 //
 // Read-only IORegistry properties:
-//   - "have-android" (boolean): STAGE0_HF_HAVE_ANDROID from the validated
-//     Stage 0 handoff record at +0x40 (accepts both unconsumed magic and the
-//     UEFI-consumed zeroed magic verified against the record's CRC-32).
+//   - "have-android" (boolean): STAGE0_ID_ANDROID bit from installed-os.
+//   - "have-linux" (boolean): STAGE0_ID_LINUX bit from installed-os.
 //   - "pending-next" (string, present only while a valid SDAM2 request exists):
 //     "macos" | "linux" | "android" | "menu".
 
-#include <IOKit/IODeviceMemory.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
@@ -37,6 +36,7 @@
 #include <libkern/libkern.h>
 
 #include "../../../boot/stage0/handoff.h"
+#include "BootInventory.h"
 
 extern "C" {
 int piano_sdam_read8(uint16_t ppid, uint8_t reg, uint8_t *val);
@@ -66,39 +66,14 @@ const char *targetName(unsigned id)
     }
 }
 
-bool readHaveAndroid(uint64_t base, uint64_t size)
+bool readDtU32(IORegistryEntry *node, const char *name, uint32_t &out)
 {
-    if (base == 0 || size < STAGE0_HANDOFF_OFFSET + STAGE0_RECORD_BYTES) return false;
-    IODeviceMemory *mem = IODeviceMemory::withRange(base, size);
-    IOMemoryMap *map = mem ? mem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
-    if (mem) mem->release();
-    if (!map) return false;
-    const auto *mailbox = reinterpret_cast<const volatile void *>(map->getVirtualAddress());
-    bool haveAndroid = false;
-    if (mailbox) {
-        const volatile stage0_u32 *src =
-            reinterpret_cast<const volatile stage0_u32 *>(
-                reinterpret_cast<const volatile stage0_u8 *>(mailbox) + STAGE0_HANDOFF_OFFSET);
-        struct stage0_record rec;
-        stage0_record_zero(&rec);
-        for (unsigned i = 0; i < STAGE0_RECORD_BYTES / 4u; ++i) {
-            reinterpret_cast<stage0_word_a *>(&rec)[i] = src[i];
-        }
-        // ErhaiBootBridge.c consumes the Stage 0 handoff via stage0_handoff_consume(),
-        // which zeroes only the 8-byte magic at +0x40..+0x47 and leaves +0x48..+0x7F
-        // (including the CRC-32 computed over STAGE0_HANDOFF_MAGIC) intact.
-        if (rec.magic == 0ULL) {
-            rec.magic = STAGE0_HANDOFF_MAGIC;
-        } else if (rec.magic != STAGE0_HANDOFF_MAGIC) {
-            map->release();
-            return false;
-        }
-        if (stage0_record_valid(&rec, STAGE0_HANDOFF_MAGIC)) {
-            haveAndroid = (rec.flags & STAGE0_HF_HAVE_ANDROID) != 0u;
-        }
-    }
-    map->release();
-    return haveAndroid;
+    auto *data = OSDynamicCast(OSData, node->getProperty(name));
+    if (!data) return false;
+    return erhai_boot_decode_installed_os(
+        static_cast<const uint8_t *>(data->getBytesNoCopy()),
+        data->getLength(),
+        &out);
 }
 
 bool readDtU64(IORegistryEntry *node, const char *name, uint64_t &out)
@@ -122,6 +97,7 @@ private:
     IOLock   *fLock;
     uint16_t  fSdamPpid;
     uint8_t   fSdamOffset;
+    uint32_t  fInstalledOs;
 
     static int sdamRead8(void *ctx, stage0_u8 reg, stage0_u8 *val);
     static int sdamWrite8(void *ctx, stage0_u8 reg, stage0_u8 val);
@@ -178,13 +154,11 @@ bool ErhaiBootMailbox::start(IOService *provider)
     uint64_t ppid = 0;
     uint64_t offset = 0;
     uint64_t stageOffset = 0;
-    uint64_t base = 0;
-    uint64_t size = STAGE0_MAILBOX_BYTES;
+    uint32_t installedOs = 0;
     const bool hasPpid = readDtU64(node, "sdam-ppid", ppid);
     const bool hasOffset = readDtU64(node, "sdam-offset", offset);
     const bool hasStageOffset = readDtU64(node, "sdam-stage-offset", stageOffset);
-    const bool hasBase = readDtU64(node, "mailbox-base", base);
-    (void)readDtU64(node, "mailbox-size", size);
+    (void)readDtU32(node, "installed-os", installedOs);
     node->release();
 
     if (!hasPpid || !hasOffset || ppid == 0 || ppid > 0xFFFULL ||
@@ -198,7 +172,9 @@ bool ErhaiBootMailbox::start(IOService *provider)
 
     fSdamPpid = static_cast<uint16_t>(ppid);
     fSdamOffset = static_cast<uint8_t>(offset);
-    setProperty("have-android", (hasBase && readHaveAndroid(base, size)) ? kOSBooleanTrue : kOSBooleanFalse);
+    fInstalledOs = installedOs;
+    setProperty("have-android", erhai_boot_have_android(fInstalledOs) ? kOSBooleanTrue : kOSBooleanFalse);
+    setProperty("have-linux", erhai_boot_have_linux(fInstalledOs) ? kOSBooleanTrue : kOSBooleanFalse);
     IOLockLock(fLock);
     if (hasStageOffset && stageOffset <= 0xFFULL &&
         stage0_sdam_stage_valid_offset(static_cast<stage0_u8>(stageOffset))) {
@@ -230,6 +206,7 @@ void ErhaiBootMailbox::free()
 {
     fSdamPpid = 0;
     fSdamOffset = 0;
+    fInstalledOs = 0;
     if (fLock) {
         IOLockFree(fLock);
         fLock = nullptr;
@@ -265,6 +242,7 @@ IOReturn ErhaiBootMailbox::setProperties(OSObject *properties)
 
         const unsigned target = parseTargetName(name);
         if (!stage0_id_is_request_target(target)) return kIOReturnBadArgument;
+        if (!erhai_boot_request_allowed(fInstalledOs, target)) return kIOReturnNotFound;
 
         IOLockLock(fLock);
         const struct stage0_sdam_io io = sdamIo();

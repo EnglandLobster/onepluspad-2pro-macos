@@ -33,6 +33,7 @@
 #include "../BootManager/ErhaiSdam.h"
 
 extern EFI_GUID gSiliciumEntryArgHobGuid;
+extern UINT32 ErhaiGetInstalledOs(VOID);
 VOID EFIAPI DarwinEnter(UINT64, UINT64, UINT64, UINT64, UINT64, UINT64);
 
 STATIC EFI_HANDLE       mLoaderImage;
@@ -264,6 +265,18 @@ TryBundle:
     }
 
     refresh_seed(box, tree);
+    {
+        UINT32 installed = ErhaiGetInstalledOs();
+        UINTN ipos = 0, ibytes = 0;
+        UINT8 *slot = chosen_child_property(tree, &ipos, 0, FALSE, "erhai-boot", "installed-os", &ibytes);
+        if (slot && ibytes == sizeof(installed)) {
+            WriteUnaligned32((UINT32 *)slot, installed);
+            checkpoint(box, "DarwinBoot installed-os applied\n");
+        } else {
+            checkpoint(box, slot ? "DarwinBoot installed-os kept: length differs\n"
+                                 : "DarwinBoot installed-os kept: missing\n");
+        }
+    }
     const UINT8 *seed_data = adt + input->tree_bytes;
     if (input->seed_bytes) {
         if (!packed || seed == MAX_UINTN) {

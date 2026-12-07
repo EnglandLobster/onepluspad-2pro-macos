@@ -17,35 +17,23 @@ static NSString *canonicalSwitchTarget(NSString *target) {
     return nil;
 }
 
-BOOL erhaiHaveLinux(void) {
-    // NativeUfs itself does not call registerService(), so IOServiceGetMatchingService
-    // cannot match it directly (kIOServiceMatchedState). Match a registered NativeUfsBlock
-    // child whose NativeUfs parent carries have-linux = true in a single IOKit lookup.
-    CFMutableDictionaryRef parent = IOServiceMatching("NativeUfs");
-    CFMutableDictionaryRef match = IOServiceMatching("NativeUfsBlock");
-    if (!parent || !match) {
-        if (parent) CFRelease(parent);
-        if (match) CFRelease(match);
-        return NO;
-    }
-    CFDictionarySetValue(parent, CFSTR(kIOPropertyMatchKey), (__bridge CFDictionaryRef)@{ @"have-linux": @YES });
-    CFDictionarySetValue(match, CFSTR(kIOParentMatchKey), parent);
-    CFRelease(parent);
-    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, match);
-    if (!svc) return NO;
-    IOObjectRelease(svc);
-    return YES;
-}
-
-BOOL erhaiHaveAndroid(void) {
+static BOOL readMailboxBool(CFStringRef key) {
     io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("ErhaiBootMailbox"));
     if (!svc) return NO;
-    CFTypeRef prop = IORegistryEntryCreateCFProperty(svc, CFSTR("have-android"), kCFAllocatorDefault, 0);
+    CFTypeRef prop = IORegistryEntryCreateCFProperty(svc, key, kCFAllocatorDefault, 0);
     IOObjectRelease(svc);
     if (!prop) return NO;
     BOOL have = CFGetTypeID(prop) == CFBooleanGetTypeID() && CFBooleanGetValue((CFBooleanRef)prop);
     CFRelease(prop);
     return have;
+}
+
+BOOL erhaiHaveLinux(void) {
+    return readMailboxBool(CFSTR("have-linux"));
+}
+
+BOOL erhaiHaveAndroid(void) {
+    return readMailboxBool(CFSTR("have-android"));
 }
 
 NSString *erhaiPendingNext(void) {

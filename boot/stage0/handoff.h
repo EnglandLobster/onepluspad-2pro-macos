@@ -48,6 +48,24 @@ static inline int stage0_id_is_request_target(unsigned id)
 	return id >= STAGE0_ID_ANDROID && id <= STAGE0_ID_MENU;
 }
 
+/* ---- Installed-OS bitmap (bit STAGE0_ID_*, u32 LE in ADT, u32 BE in FDT) ---- */
+
+#define STAGE0_OS_BIT(id)      (1u << (unsigned)(id))
+#define STAGE0_OS_ANDROID      STAGE0_OS_BIT(STAGE0_ID_ANDROID)
+#define STAGE0_OS_MACOS        STAGE0_OS_BIT(STAGE0_ID_MACOS)
+#define STAGE0_OS_LINUX        STAGE0_OS_BIT(STAGE0_ID_LINUX)
+#define STAGE0_OS_ALL_MASK     (STAGE0_OS_ANDROID | STAGE0_OS_MACOS | STAGE0_OS_LINUX)
+
+static inline int stage0_id_is_os(unsigned id)
+{
+	return id == STAGE0_ID_ANDROID || id == STAGE0_ID_MACOS || id == STAGE0_ID_LINUX;
+}
+
+static inline int stage0_os_installed(stage0_u32 mask, unsigned id)
+{
+	return stage0_id_is_os(id) && ((mask & STAGE0_OS_BIT(id)) != 0u);
+}
+
 /* ---- PMIC SDAM2 cross-reset layout (+0 request, +2..+7 guard) ---- */
 
 #define STAGE0_SDAM_BYTES           8u

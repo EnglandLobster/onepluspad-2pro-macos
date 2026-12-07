@@ -25,18 +25,25 @@
 #include "ErhaiBootTerminal.h"
 #include "LinuxFdtTransplant.h"
 
+#define DARWIN_BUNDLE_PATH      L"\\EFI\\DARWIN\\BOOT.BIN"
 #define DARWIN_PREV_BUNDLE_PATH L"\\EFI\\DARWIN\\BOOT.PREV.BIN"
 
 extern EFI_GUID gSiliciumEntryArgHobGuid;
 
 STATIC BOOLEAN              mHandoffSeen;
 STATIC BOOLEAN              mHaveAndroid;
+STATIC stage0_u32           mInstalledOs;
 STATIC BOOLEAN              mHaveHandoffRecord;
 STATIC struct stage0_record mHandoffRecord;
 STATIC BOOLEAN              mHasMacosPrev;
 STATIC INTN                 mConfiguredTimeout;
 STATIC UINT64               mFailedMask;
 STATIC BOOLEAN              mCountedCurrentEntry;
+
+UINT32 ErhaiGetInstalledOs(VOID)
+{
+    return (UINT32)mInstalledOs;
+}
 
 STATIC struct mailbox *GetEntryMailbox(VOID)
 {
@@ -245,7 +252,7 @@ BOOLEAN ErhaiSelectAutoTarget(CONST UNIXNU_CONFIG *Config, OUT UINTN *OutIndex)
     }
     struct boot_auto_target Target = boot_select_auto_target(
         Ids, (unsigned)Config->EntryCount, (unsigned)Config->DefaultIndex,
-        mFailedMask, mHaveHandoffRecord ? &mHandoffRecord : NULL, mHasMacosPrev ? 1 : 0);
+        mFailedMask, mHaveHandoffRecord ? &mHandoffRecord : NULL, mHasMacosPrev ? 1 : 0, mInstalledOs);
     FreePool(Ids);
 
     if (Target.kind == BOOT_AUTO_ENTRY) {
@@ -295,40 +302,75 @@ EFI_STATUS ErhaiBootActionFastboot(VOID)
     return ErhaiEnterFastboot(GetEntryMailbox(), "Menu");
 }
 
-// Drop entries that cannot work on this installation: without an Android
-// kernel in boot_a the request would only come back to this menu.
-STATIC VOID DropAndroidEntries(UNIXNU_CONFIG *Config)
+STATIC stage0_u32 ProbeInstalledOs(
+    CONST UNIXNU_CONFIG *Config,
+    BOOLEAN HaveAndroid,
+    BOOLEAN *HasMacosPrevOut)
 {
-    UINTN Out = 0;
-    UINTN Default = Config->DefaultIndex;
-    for (UINTN In = 0; In < Config->EntryCount; ++In) {
-        UNIXNU_ENTRY *Entry = &Config->Entries[In];
-        if (Entry->Type == UniXNUEntryAction && Entry->Action == UniXNUActionAndroid && Config->EntryCount - (In - Out) > 1) {
-            if (In < Config->DefaultIndex) {
-                --Default;
-            } else if (In == Config->DefaultIndex) {
-                Default = 0;
-            }
-            continue;
-        }
-        if (Out != In) {
-            CopyMem(&Config->Entries[Out], Entry, sizeof(*Entry));
-        }
-        ++Out;
-    }
-    Config->EntryCount   = Out;
-    Config->DefaultIndex = Default < Out ? Default : 0;
-}
+    struct boot_os_probe Probe;
+    ZeroMem(&Probe, sizeof(Probe));
+    Probe.have_android  = HaveAndroid ? 1 : 0;
+    Probe.has_macos_ram = ErhaiHasEmbeddedDarwinBundle() ? 1 : 0;
 
-STATIC BOOLEAN HasMacosFallbackBundle(CONST UNIXNU_CONFIG *Config)
-{
+    EFI_HANDLE MacosVol = Config->Volume;
     for (UINTN i = 0; i < Config->EntryCount; ++i) {
         CONST UNIXNU_ENTRY *Entry = &Config->Entries[i];
-        if (Entry->Id != NULL && AsciiStrCmp(Entry->Id, "macos") == 0 && Entry->Volume != NULL) {
-            return UniXNUFileExists(Entry->Volume, DARWIN_PREV_BUNDLE_PATH);
+        if (Entry->Id == NULL) {
+            continue;
+        }
+        if (AsciiStrCmp(Entry->Id, "macos") == 0 && Entry->Volume != NULL) {
+            MacosVol = Entry->Volume;
+        } else if (AsciiStrCmp(Entry->Id, "linux") == 0 && Entry->Type == UniXNUEntryLinux) {
+            Probe.has_linux_part = (Entry->Volume != NULL) ? 1 : 0;
+            if (Entry->Volume != NULL) {
+                Probe.has_linux_kernel  = (Entry->Path != NULL && UniXNUFileExists(Entry->Volume, Entry->Path)) ? 1 : 0;
+                Probe.has_linux_initrd  = (Entry->Initrd != NULL && UniXNUFileExists(Entry->Volume, Entry->Initrd)) ? 1 : 0;
+                Probe.has_linux_dtb     = (Entry->Dtb != NULL && UniXNUFileExists(Entry->Volume, Entry->Dtb)) ? 1 : 0;
+                Probe.has_linux_cmdline = (Entry->ArgsFile != NULL && UniXNUFileExists(Entry->Volume, Entry->ArgsFile)) ? 1 : 0;
+            }
         }
     }
-    return FALSE;
+
+    if (MacosVol != NULL) {
+        Probe.has_macos_bin  = UniXNUFileExists(MacosVol, DARWIN_BUNDLE_PATH) ? 1 : 0;
+        Probe.has_macos_prev = UniXNUFileExists(MacosVol, DARWIN_PREV_BUNDLE_PATH) ? 1 : 0;
+    }
+    if (HasMacosPrevOut != NULL) {
+        *HasMacosPrevOut = (Probe.has_macos_prev != 0);
+    }
+    return boot_compute_installed_os(&Probe);
+}
+
+STATIC VOID FilterUninstalledEntries(UNIXNU_CONFIG *Config, stage0_u32 InstalledOs)
+{
+    if (Config->EntryCount == 0) {
+        return;
+    }
+    CONST CHAR8 **Ids = AllocateZeroPool(Config->EntryCount * sizeof(CHAR8 *));
+    unsigned *Keep    = AllocateZeroPool(Config->EntryCount * sizeof(unsigned));
+    if (Ids == NULL || Keep == NULL) {
+        if (Ids != NULL) FreePool(Ids);
+        if (Keep != NULL) FreePool(Keep);
+        return;
+    }
+    for (UINTN i = 0; i < Config->EntryCount; ++i) {
+        Ids[i] = Config->Entries[i].Id;
+    }
+    unsigned Default = (unsigned)Config->DefaultIndex;
+    unsigned NewCount = boot_filter_installed_indices(
+        Ids, (unsigned)Config->EntryCount, InstalledOs, &Default, Keep);
+    if (NewCount > 0) {
+        for (unsigned Out = 0; Out < NewCount; ++Out) {
+            UINTN In = (UINTN)Keep[Out];
+            if ((UINTN)Out != In) {
+                CopyMem(&Config->Entries[Out], &Config->Entries[In], sizeof(Config->Entries[Out]));
+            }
+        }
+        Config->EntryCount   = (UINTN)NewCount;
+        Config->DefaultIndex = (UINTN)Default;
+    }
+    FreePool(Keep);
+    FreePool(Ids);
 }
 
 VOID ErhaiApplyStage0Handoff(UNIXNU_CONFIG *Config)
@@ -341,6 +383,10 @@ VOID ErhaiApplyStage0Handoff(UNIXNU_CONFIG *Config)
     mFailedMask          = 0;
     mCountedCurrentEntry = FALSE;
     mHaveHandoffRecord   = FALSE;
+    mHandoffSeen         = FALSE;
+    mHaveAndroid         = FALSE;
+    mInstalledOs         = 0U;
+    mHasMacosPrev        = FALSE;
     stage0_record_zero(&mHandoffRecord);
 
     struct stage0_record  Handoff;
@@ -351,10 +397,13 @@ VOID ErhaiApplyStage0Handoff(UNIXNU_CONFIG *Config)
     if (HaveSdam) {
         (VOID)stage0_sdam_stage_write(&Sdam, (stage0_u8)ERHAI_SDAM_STAGE_OFFSET, STAGE0_BOOT_STAGE_UEFI);
     }
-    volatile void        *Mailbox  = ERHAI_MAILBOX_BASE != 0 ? (volatile void *)(UINTN)ERHAI_MAILBOX_BASE : NULL;
+
+    BOOLEAN HavePolicyRecord = FALSE;
+    volatile void *Mailbox = ERHAI_MAILBOX_BASE != 0 ? (volatile void *)(UINTN)ERHAI_MAILBOX_BASE : NULL;
     if (Mailbox != NULL && stage0_handoff_consume(Mailbox, &Handoff)) {
-        mHandoffSeen = TRUE;
-        mHaveAndroid = (Handoff.flags & STAGE0_HF_HAVE_ANDROID) != 0;
+        mHandoffSeen     = TRUE;
+        mHaveAndroid     = (Handoff.flags & STAGE0_HF_HAVE_ANDROID) != 0;
+        HavePolicyRecord = TRUE;
 
         CHAR8 Line[144];
         AsciiSPrint(Line, sizeof(Line),
@@ -362,24 +411,36 @@ VOID ErhaiApplyStage0Handoff(UNIXNU_CONFIG *Config)
                     Handoff.target, Handoff.request_target, Handoff.keys, Handoff.flags, Handoff.boot_mode,
                     Handoff.attempts[0], Handoff.attempts[1], Handoff.attempts[2], Handoff.attempts[3]);
         MenuCheckpoint(Line);
-
-        if (!mHaveAndroid) {
-            DropAndroidEntries(Config);
-        }
     } else if (HaveSdam && stage0_sdam_guard_read(&Sdam, &Guard)) {
         // Temporary RAM boots enter UEFI without Stage 0; still honor active guard counts.
         stage0_record_zero(&Handoff);
         Handoff.attempts[STAGE0_ATTEMPT_BOOT_BIN] = Guard.boot_bin;
         Handoff.attempts[STAGE0_ID_MACOS]         = Guard.macos;
         Handoff.attempts[STAGE0_ID_LINUX]         = Guard.linux_os;
+        HavePolicyRecord                          = TRUE;
         MenuCheckpoint("Menu handoff absent; guard record active\n");
     } else {
-        mHasMacosPrev = HasMacosFallbackBundle(Config);
         MenuCheckpoint("Menu handoff absent\n");
+    }
+
+    mInstalledOs = ProbeInstalledOs(Config, mHaveAndroid, &mHasMacosPrev);
+    {
+        CHAR8 Line[96];
+        AsciiSPrint(Line, sizeof(Line), "Menu installed%a%a%a%a (0x%x)\n",
+                    stage0_os_installed(mInstalledOs, STAGE0_ID_MACOS)   ? " macos"   : "",
+                    stage0_os_installed(mInstalledOs, STAGE0_ID_LINUX)   ? " linux"   : "",
+                    stage0_os_installed(mInstalledOs, STAGE0_ID_ANDROID) ? " android" : "",
+                    mInstalledOs == 0U                                   ? " none"    : "",
+                    (UINT32)mInstalledOs);
+        MenuCheckpoint(Line);
+    }
+
+    FilterUninstalledEntries(Config, mInstalledOs);
+
+    if (!HavePolicyRecord) {
         return;
     }
 
-    mHasMacosPrev      = HasMacosFallbackBundle(Config);
     mHandoffRecord     = Handoff;
     mHaveHandoffRecord = TRUE;
 
