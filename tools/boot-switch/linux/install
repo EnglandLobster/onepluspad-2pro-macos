@@ -42,6 +42,7 @@ actions_dir="$root/usr/share/polkit-1/actions"
 apps_dir="$root/usr/share/applications"
 unit_dir="$root/etc/systemd/system"
 wants_dir="$unit_dir/graphical.target.wants"
+multi_wants_dir="$unit_dir/multi-user.target.wants"
 hooks_dir="$root/usr/lib/erhai/switch/ubuntu-set.d"
 uefi_hook="$hooks_dir/50-erhai-uefi"
 legacy_coexist_hook="$hooks_dir/50-erhai-macos"
@@ -50,6 +51,7 @@ store="$root/var/lib/erhai/switch"
 if [ "$mode" = uninstall ]; then
   rm -f "$uefi_hook"
   rm -f "$wants_dir/erhai-boot-healthy.service" "$unit_dir/erhai-boot-healthy.service"
+  rm -f "$multi_wants_dir/erhai-boot-inventory.service" "$unit_dir/erhai-boot-inventory.service"
   rm -f "$apps_dir/org.erhai.boot.macos.desktop" "$apps_dir/org.erhai.boot.android.desktop"
   rm -f "$actions_dir/org.erhai.boot.switch.policy"
   rm -f "$bin_dir/boot-switch"
@@ -108,22 +110,29 @@ if [ -z "$src_bin" ]; then
   python3 "$repo/tools/boot-switch/build.py" --host "$src_bin" "$repo/boards/erhai/board.toml"
 fi
 
-mkdir -p "$bin_dir" "$kit_dir" "$actions_dir" "$apps_dir" "$wants_dir" "$hooks_dir"
+mkdir -p "$bin_dir" "$kit_dir" "$actions_dir" "$apps_dir" "$wants_dir" "$multi_wants_dir" "$hooks_dir"
 
 install -D -m 0755 "$src_bin" "$bin_dir/boot-switch"
 install -D -m 0755 "$repo/boot/menu/config.py" "$kit_dir/config.py"
 install -D -m 0755 stage-uefi-linux "$kit_dir/stage-uefi-linux"
+install -D -m 0755 sync-desktop-links "$kit_dir/sync-desktop-links"
 install -D -m 0644 org.erhai.boot.switch.policy "$actions_dir/org.erhai.boot.switch.policy"
 install -D -m 0644 org.erhai.boot.macos.desktop "$apps_dir/org.erhai.boot.macos.desktop"
 install -D -m 0644 org.erhai.boot.android.desktop "$apps_dir/org.erhai.boot.android.desktop"
 install -D -m 0644 erhai-boot-healthy.service "$unit_dir/erhai-boot-healthy.service"
 ln -sfn ../erhai-boot-healthy.service "$wants_dir/erhai-boot-healthy.service"
+install -D -m 0644 erhai-boot-inventory.service "$unit_dir/erhai-boot-inventory.service"
+ln -sfn ../erhai-boot-inventory.service "$multi_wants_dir/erhai-boot-inventory.service"
 
 rm -f "$legacy_coexist_hook"
 ln -sfn "$kit/stage-uefi-linux" "$uefi_hook"
 
 if [ -z "$root" ] && command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
   systemctl daemon-reload || true
+fi
+
+if [ -z "$root" ] && [ -f /proc/device-tree/chosen/erhai,installed-os ]; then
+  "$kit_dir/sync-desktop-links" || true
 fi
 
 if [ -f "$store/ubuntu/kernel.json" ]; then

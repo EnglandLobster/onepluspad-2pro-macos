@@ -119,3 +119,25 @@ static inline int linux_fdt_transplant(const void *abl_fdt, void *linux_fdt)
     }
     return 0;
 }
+
+/*
+ * Publish the UEFI-computed installed-OS bitmap (bit STAGE0_ID_*) as a
+ * big-endian u32 at /chosen/erhai,installed-os in the Linux FDT.
+ */
+static inline int linux_fdt_set_installed_os(void *linux_fdt, lfdt_u32 installed_os)
+{
+    if (!linux_fdt || lfdt_check_header(linux_fdt) != 0) {
+        return -1;
+    }
+    lfdt_i32 chosen = lfdt_subnode_offset(linux_fdt, 0, "chosen");
+    if (chosen < 0) {
+        chosen = lfdt_add_subnode(linux_fdt, 0, "chosen");
+        if (chosen < 0) return chosen;
+    }
+    unsigned char be[4];
+    be[0] = (unsigned char)((installed_os >> 24) & 0xFFu);
+    be[1] = (unsigned char)((installed_os >> 16) & 0xFFu);
+    be[2] = (unsigned char)((installed_os >> 8) & 0xFFu);
+    be[3] = (unsigned char)(installed_os & 0xFFu);
+    return lfdt_setprop(linux_fdt, chosen, "erhai,installed-os", be, 4);
+}

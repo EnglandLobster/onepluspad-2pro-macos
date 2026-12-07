@@ -113,13 +113,16 @@ EFI_STATUS ErhaiTransplantLinuxFdt(VOID *Tree)
     struct handoff *Handoff = GetEntryHandoff();
     if (!HANDOFF_HAS(Handoff, fdt) || Handoff->fdt == NULL || lfdt_check_header(Handoff->fdt) != 0) {
         MenuCheckpoint("Menu linux FDT missing in handoff\n");
-        return EFI_SUCCESS;
-    }
-    if (linux_fdt_transplant(Handoff->fdt, Tree) != 0) {
+    } else if (linux_fdt_transplant(Handoff->fdt, Tree) != 0) {
         MenuCheckpoint("Menu linux FDT transplant failed\n");
         return EFI_VOLUME_CORRUPTED;
+    } else {
+        MenuCheckpoint("Menu linux FDT transplanted\n");
     }
-    MenuCheckpoint("Menu linux FDT transplanted\n");
+    if (linux_fdt_set_installed_os(Tree, (lfdt_u32)mInstalledOs) != 0) {
+        MenuCheckpoint("Menu linux FDT installed-os failed\n");
+        return EFI_VOLUME_CORRUPTED;
+    }
     return EFI_SUCCESS;
 }
 

@@ -3,6 +3,7 @@
 """Host unit tests for tools/boot-switch (config.py delegation, lsblk ESP gate, request write/readback and clear-attempts)."""
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -362,6 +363,99 @@ class BootSwitchTests(unittest.TestCase):
                 self.run_switch("boot-stage", "--mailbox-file", str(mb)).stdout.strip(),
                 f"boot-stage: previous={expected_prev} current={expected_cur} offset=0x{SDAM_STAGE_OFFSET:02x}",
             )
+
+    def test_installed_os_inventory_from_device_tree(self):
+        dt = self.work / "fake-dt"
+        chosen = dt / "chosen"
+        chosen.mkdir(parents=True)
+        prop = chosen / "erhai,installed-os"
+
+        cfg = self.work / "inv-unixnu.toml"
+        cfg.write_text(
+            menu_config.generate_unixnu_toml(("macos", "linux", "android"), default="macos", timeout=3, title="Pad"),
+            encoding="utf-8",
+        )
+        mb = self.work / "inv-sdam2.bin"
+        mb.write_bytes(self._make_sdam_blob())
+        env = {"BOOT_SWITCH_DT_DIR": str(dt)}
+
+        # macOS + Linux only (0x0c = (1<<2) | (1<<3)): android is filtered out of list and rejected by default/next.
+        prop.write_bytes(struct.pack(">I", (1 << 2) | (1 << 3)))
+        self.assertEqual(
+            self.run_switch("list", "--config", str(cfg), extra_env=env).stdout,
+            "* macos\n  linux\ntimeout=3\n",
+        )
+
+        rej_def = self.run_switch("default", "android", "--config", str(cfg), extra_env=env, check=False)
+        self.assertNotEqual(rej_def.returncode, 0)
+        self.assertIn("not installed", rej_def.stderr)
+        self.assertEqual(menu_config.parse_unixnu_toml(cfg.read_text(encoding="utf-8"))["default"], "macos")
+
+        self.run_switch("default", "ubuntu", "--config", str(cfg), extra_env=env)
+        self.assertEqual(menu_config.parse_unixnu_toml(cfg.read_text(encoding="utf-8"))["default"], "linux")
+
+        rej_next = self.run_switch("next", "android", "--no-reboot", "--mailbox-file", str(mb), extra_env=env, check=False)
+        self.assertNotEqual(rej_next.returncode, 0)
+        self.assertIn("not installed", rej_next.stderr)
+        self.assertEqual(
+            subprocess.check_output([str(self.helper), "read", str(mb)], text=True).strip(),
+            "req=0:0 guard=0:0/0/0/0",
+        )
+
+        # Installed OS and `menu` are accepted by `next`.
+        self.run_switch("next", "macos", "--no-reboot", "--mailbox-file", str(mb), extra_env=env)
+        self.assertEqual(
+            subprocess.check_output([str(self.helper), "read", str(mb)], text=True).strip(),
+            "req=1:2 guard=0:0/0/0/0",
+        )
+        self.run_switch("next", "menu", "--no-reboot", "--mailbox-file", str(mb), extra_env=env)
+        self.assertEqual(
+            subprocess.check_output([str(self.helper), "read", str(mb)], text=True).strip(),
+            "req=1:4 guard=0:0/0/0/0",
+        )
+
+        # Empty mask (0): list omits all OS entries; next rejects macos/linux/android.
+        prop.write_bytes(struct.pack(">I", 0))
+        self.assertEqual(self.run_switch("list", "--config", str(cfg), extra_env=env).stdout, "timeout=3\n")
+        for target in ("macos", "linux", "android"):
+            res = self.run_switch("next", target, "--no-reboot", "--mailbox-file", str(mb), extra_env=env, check=False)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("not installed", res.stderr)
+
+        # Malformed (non-4-byte) erhai,installed-os fails closed.
+        prop.write_bytes(b"\x00\x0c")
+        for args in (
+            ("list", "--config", str(cfg)),
+            ("default", "macos", "--config", str(cfg)),
+            ("next", "macos", "--no-reboot", "--mailbox-file", str(mb)),
+        ):
+            res = self.run_switch(*args, extra_env=env, check=False)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("expected 4 bytes", res.stderr)
+
+        # sync-desktop-links manages /run/erhai/boot/<os> TryExec symlinks matching the .desktop files.
+        sync_tool = REPO / "tools/boot-switch/linux/sync-desktop-links"
+        run_dir = self.work / "run-boot"
+        prop.write_bytes(struct.pack(">I", (1 << 2) | (1 << 3)))  # macOS + Linux, no Android
+        subprocess.run(
+            [sys.executable, str(sync_tool), "--dt-prop", str(prop), "--run-dir", str(run_dir), "--target", str(self.bin)],
+            check=True,
+        )
+        self.assertEqual(os.readlink(run_dir / "macos"), str(self.bin))
+        self.assertFalse((run_dir / "android").exists())
+
+        prop.write_bytes(struct.pack(">I", (1 << 1) | (1 << 3)))  # Android + Linux, no macOS
+        subprocess.run(
+            [sys.executable, str(sync_tool), "--dt-prop", str(prop), "--run-dir", str(run_dir), "--target", str(self.bin)],
+            check=True,
+        )
+        self.assertFalse((run_dir / "macos").exists())
+        self.assertEqual(os.readlink(run_dir / "android"), str(self.bin))
+
+        self.assertIn("TryExec=/run/erhai/boot/macos",
+                      (REPO / "tools/boot-switch/linux/org.erhai.boot.macos.desktop").read_text(encoding="utf-8"))
+        self.assertIn("TryExec=/run/erhai/boot/android",
+                      (REPO / "tools/boot-switch/linux/org.erhai.boot.android.desktop").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

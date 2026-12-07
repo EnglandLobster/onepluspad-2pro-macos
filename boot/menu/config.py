@@ -282,6 +282,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     lst = sub.add_parser("list", help="list installed systems and default from unixnu.toml")
     lst.add_argument("config", type=Path)
+    lst.add_argument("--installed", help="comma-separated installed OS IDs from firmware inventory")
 
     sdef = sub.add_parser("default", help="update the persistent default OS in unixnu.toml")
     sdef.add_argument("config", type=Path)
@@ -313,7 +314,10 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.cmd == "list":
         info = parse_unixnu_toml(args.config.read_text(encoding="utf-8"))
+        allowed = None if args.installed is None else {s.strip().lower() for s in args.installed.split(",") if s.strip()}
         for sys_id in info["systems"]:
+            if allowed is not None and sys_id not in allowed:
+                continue
             mark = "*" if sys_id == info["default"] else " "
             print(f"{mark} {sys_id}")
         print(f"timeout={info['timeout']}")

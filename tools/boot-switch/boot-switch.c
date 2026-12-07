@@ -151,7 +151,75 @@ static int capture_lsblk(const char *prog, const char *dev, char *out, size_t ca
     return (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 0 : -1;
 }
 
-static int run_config_py(int is_write, const char *toml_path, const char *target_os)
+/*
+ * Read /proc/device-tree/chosen/erhai,installed-os (big-endian u32 bitmap).
+ * Returns:
+ *   1: present and valid; *mask_out receives the decoded bitmap.
+ *   0: absent (ENOENT/ENOTDIR, e.g. older firmware or host test without DT).
+ *  -1: present but unreadable or malformed (length != 4).
+ */
+static int read_installed_os(stage0_u32 *mask_out)
+{
+    const char *dt_dir = "/proc/device-tree";
+    if (getenv("PKEXEC_UID") == NULL) {
+        const char *override = getenv("BOOT_SWITCH_DT_DIR");
+        if (override && override[0]) dt_dir = override;
+    }
+    char path[PATH_MAX];
+    if (snprintf(path, sizeof(path), "%s/chosen/erhai,installed-os", dt_dir) >= (int)sizeof(path))
+        return -1;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        if (errno == ENOENT || errno == ENOTDIR) return 0;
+        fprintf(stderr, "boot-switch: open %s: %s\n", path, strerror(errno));
+        return -1;
+    }
+    unsigned char buf[5];
+    ssize_t n = read(fd, buf, sizeof(buf));
+    int saved = errno;
+    close(fd);
+    if (n != 4) {
+        fprintf(stderr, "boot-switch: invalid %s (%s)\n",
+                path, n < 0 ? strerror(saved) : "expected 4 bytes");
+        return -1;
+    }
+    *mask_out = ((stage0_u32)buf[0] << 24) |
+                ((stage0_u32)buf[1] << 16) |
+                ((stage0_u32)buf[2] << 8)  |
+                (stage0_u32)buf[3];
+    return 1;
+}
+
+static void format_installed_csv(stage0_u32 mask, char *out, size_t cap)
+{
+    out[0] = '\0';
+    const struct { unsigned id; const char *name; } entries[] = {
+        { STAGE0_ID_MACOS,   "macos" },
+        { STAGE0_ID_LINUX,   "linux" },
+        { STAGE0_ID_ANDROID, "android" },
+    };
+    size_t used = 0;
+    for (size_t i = 0; i < sizeof(entries) / sizeof(entries[0]); ++i) {
+        if (!stage0_os_installed(mask, entries[i].id)) continue;
+        int n = snprintf(out + used, cap - used, "%s%s", used ? "," : "", entries[i].name);
+        if (n > 0 && (size_t)n < cap - used) used += (size_t)n;
+    }
+}
+
+static int check_target_installed(unsigned target_id, const char *canonical)
+{
+    if (!stage0_id_is_os(target_id)) return 0;
+    stage0_u32 mask = 0;
+    int inv = read_installed_os(&mask);
+    if (inv < 0) return -1;
+    if (inv > 0 && !stage0_os_installed(mask, target_id)) {
+        fprintf(stderr, "boot-switch: operating system '%s' is not installed\n", canonical);
+        return -1;
+    }
+    return 0;
+}
+
+static int run_config_py(int is_write, const char *toml_path, const char *target_os, int have_inv, stage0_u32 inv_mask)
 {
     const char *canonical = NULL;
     unsigned id = 0;
@@ -173,6 +241,14 @@ static int run_config_py(int is_write, const char *toml_path, const char *target
             fprintf(stderr, "boot-switch: boot/menu/config.py not found\n");
             return -1;
         }
+    }
+    char installed_csv[32];
+    if (!is_write && have_inv) {
+        format_installed_csv(inv_mask, installed_csv, sizeof(installed_csv));
+        char *args[] = {
+            "/usr/bin/python3", script, "list", (char *)toml_path, "--installed", installed_csv, NULL
+        };
+        return run_argv(args);
     }
     char *args[] = {
         "/usr/bin/python3", script, is_write ? "default" : "list",
@@ -222,7 +298,7 @@ static int find_existing_mount(const char *part_dev, int need_rw, char *mnt_out,
     return found;
 }
 
-static int linux_esp_config_op(int is_write, const char *target_os)
+static int linux_esp_config_op(int is_write, const char *target_os, int have_inv, stage0_u32 inv_mask)
 {
     char part_dev[PATH_MAX], mnt[PATH_MAX], toml_path[PATH_MAX];
     if (resolve_verified_esp_device(part_dev, sizeof(part_dev)) != 0) return -1;
@@ -240,7 +316,8 @@ static int linux_esp_config_op(int is_write, const char *target_os)
         mounted_temp = 1;
     }
     int tn = snprintf(toml_path, sizeof(toml_path), "%s/EFI/UniXNU/unixnu.toml", mnt);
-    int rc = (tn > 0 && (size_t)tn < sizeof(toml_path)) ? run_config_py(is_write, toml_path, target_os) : -1;
+    int rc = (tn > 0 && (size_t)tn < sizeof(toml_path))
+        ? run_config_py(is_write, toml_path, target_os, have_inv, inv_mask) : -1;
     if (is_write) sync();
     if (mounted_temp && umount2(mnt, 0) == 0) rmdir(mnt);
     return rc;
@@ -492,10 +569,25 @@ int main(int argc, char **argv)
 
 #ifdef __linux__
     if (strcmp(opts.cmd, "list") == 0) {
-        return (opts.config_path ? run_config_py(0, opts.config_path, NULL) : linux_esp_config_op(0, NULL)) == 0 ? 0 : 1;
+        stage0_u32 inv_mask = 0;
+        int inv = read_installed_os(&inv_mask);
+        if (inv < 0) return 1;
+        int rc = opts.config_path
+            ? run_config_py(0, opts.config_path, NULL, inv > 0, inv_mask)
+            : linux_esp_config_op(0, NULL, inv > 0, inv_mask);
+        return rc == 0 ? 0 : 1;
     }
     if (strcmp(opts.cmd, "default") == 0) {
-        int rc = opts.config_path ? run_config_py(1, opts.config_path, opts.target) : linux_esp_config_op(1, opts.target);
+        const char *canonical = NULL;
+        unsigned target_id = STAGE0_ID_NONE;
+        if (parse_target(opts.target, &canonical, &target_id) != 0 || target_id == STAGE0_ID_MENU) {
+            fprintf(stderr, "boot-switch: unknown operating system '%s' (expected macos, linux or android)\n", opts.target);
+            return 1;
+        }
+        if (check_target_installed(target_id, canonical) != 0) return 1;
+        int rc = opts.config_path
+            ? run_config_py(1, opts.config_path, canonical, 0, 0)
+            : linux_esp_config_op(1, canonical, 0, 0);
         return rc == 0 ? 0 : 1;
     }
 #endif
@@ -508,6 +600,7 @@ int main(int argc, char **argv)
             return 2;
         }
 #ifdef __linux__
+        if (check_target_installed(target_id, canonical) != 0) return 1;
         if (linux_sdam_op(opts.mailbox_file, 1, target_id) != 0) return 1;
         if (!opts.no_reboot && trigger_os_reboot() != 0) {
             (void)linux_sdam_op(opts.mailbox_file, 2, 0);
