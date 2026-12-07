@@ -3,6 +3,19 @@
 
 [中文](CHANGELOG.md)
 
+## 0.6.1
+
+2026-12-07
+
+A fix release: fixes the screen staying black after waking from the first deep sleep on 0.6.0; moves UFS storage to 31-slot interrupt-driven async I/O with a zero-copy concurrent block path, matching Linux sequential read throughput on the same hardware; and adds sleep clock/domain power-downs, per-context GPU hang isolation, a −60 dB audio volume curve and unified installed-OS detection. Upgrading from 0.6.0 only updates the boot files on the ESP.
+
+- **Sleep and wake**: fixed 0.6.0 waking to a black or frozen screen after its first `s2idle` sleep because dropping `mmcx.lvl` lost the display pipeline state configured by UEFI; `mmcx.lvl` is now kept across sleep so the panel resumes cleanly at 120 Hz. The backlight driver joins the IOKit power tree, turns off both KTZ8868 lamps synchronously with register readback before sleep, and keeps them off across dark wakes. During sleep, DPU scanout stops and the GPU display floor is dropped (PR #50, by bigshezhang), Wi‑Fi PCIe0 clocks and GDSCs (PR #43, by bigshezhang), USB30 clocks (PR #44, by bigshezhang) and UFS clocks (PR #48, by bigshezhang) are gated, and GPU slumber sends a zero bandwidth/frequency request; ADSP IPCC doorbells are drained in `s2idle` without waking the system, reopening the cover cancels an in-progress lid sleep, and stale keyboard wake latches are cleared (also thanking bigshezhang for the 0.6.0 sleep RPMh/PDC series in PRs #49, #87, #88 and #89). The SoC still does not reach CX power collapse, so standby drain remains higher than stock.
+- **Storage**: the UFS driver moves from single-command polling to interrupt-driven 31-slot asynchronous submission (up to 1 MiB scatter-gather per command, a 44 µs CPU exit-latency vote, direction-specific DMA cache maintenance and READ(10)/WRITE(10) LBA bounds checks), paired with a 31-deep unordered `NativeRamBlock` queue and a page-aligned zero-copy fast path with barrier-drained dual cache flushes on sync, sleep and shutdown. Sequential 1 MiB QD8 reads rise from about 1.38 GB/s to about 4.35 GB/s (99% of Linux on the same tablet), sequential writes from about 526 MB/s to about 2.55 GB/s, and 4 KiB QD32 random reads from about 16k IOPS to about 107k IOPS.
+- **Video**: zero-copy direct `IOSurface` output is active from the first frame with write locking; HEVC Open-GOP streams starting at CRA or BLA frames are admitted, dropping initial RASL leading frames cleanly.
+- **Graphics**: GPU hangs are isolated to the faulting context and orphaned slots reclaimed while healthy apps and `WindowServer` keep running; CX is power-cycled when the GMU cannot stop during recovery.
+- **Audio**: the output volume curve follows a −60..0 dB logarithmic scale for smooth low-volume steps.
+- **Boot and multi-boot**: `UniXNU.efi` computes the installed-OS bitmap once in UEFI and passes it to both macOS and Ubuntu via the device tree so the boot menu and `boot-switch` hide or refuse uninstalled targets; `INSTALL` now documents that `boot-switch` writes its one-shot request to PMIC SDAM2.
+
 ## 0.6.0
 
 2026-12-07
