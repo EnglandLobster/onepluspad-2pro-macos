@@ -183,10 +183,125 @@ static void testStopResumeLifecycle()
   }
 }
 
+static void testMeasureRateAndFormat()
+{
+  // 1. Healthy ~120 Hz dual-DSI scanout over 200 ms window (24 frames -> 120 Hz)
+  {
+    FakeIntf hw;
+    uint64_t now = 1000000ULL;
+    auto rd = [&](uint32_t o) { return hw.rd(o); };
+    auto sleepMs = [&](uint32_t ms) {
+      now += uint64_t(ms) * 1000ULL;
+      hw.f[0] += (ms * 120u) / 1000u;
+      hw.f[1] += (ms * 120u) / 1000u;
+    };
+    auto nowUs = [&]() { return now; };
+    const RateMeasurement m = measureRate(rd, sleepMs, nowUs, true, "open", 200u);
+    CHECK(!m.clockClosed && !m.busDead && m.elapsedUs == 200000ULL);
+    CHECK(m.intf[0].te == 1u && m.intf[0].st == 1u && m.intf[0].cen == 1u && m.intf[0].df == 24u && m.intf[0].hz == 120u);
+    CHECK(m.intf[1].te == 1u && m.intf[1].st == 1u && m.intf[1].cen == 1u && m.intf[1].df == 24u && m.intf[1].hz == 120u);
+    char line[200];
+    formatRate(line, sizeof line, m);
+    CHECK(!std::strcmp(line, "dt=200ms intf1[te=1 st=1 cen=1 df=24 hz=120] intf2[te=1 st=1 cen=1 df=24 hz=120]"));
+  }
+
+  // 2. Dead / POR-reset scanout (te=0 st=0 cen=0 df=0 hz=0)
+  {
+    FakeIntf hw;
+    hw.te[0] = hw.te[1] = 0u;
+    hw.st[0] = hw.st[1] = 0u;
+    hw.cen[0] = hw.cen[1] = 0u;
+    hw.f[0] = hw.f[1] = 0u;
+    uint64_t now = 5000000ULL;
+    auto rd = [&](uint32_t o) { return hw.rd(o); };
+    auto sleepMs = [&](uint32_t ms) { now += uint64_t(ms) * 1000ULL; };
+    auto nowUs = [&]() { return now; };
+    const RateMeasurement m = measureRate(rd, sleepMs, nowUs, true, "open", 200u);
+    CHECK(!m.clockClosed && !m.busDead);
+    CHECK(m.intf[0].hz == 0u && m.intf[1].hz == 0u && m.intf[0].df == 0u);
+    char line[200];
+    formatRate(line, sizeof line, m);
+    CHECK(!std::strcmp(line, "dt=200ms intf1[te=0 st=0 cen=0 df=0 hz=0] intf2[te=0 st=0 cen=0 df=0 hz=0]"));
+  }
+
+  // 3. Closed clock gate skips INTF reads and formats clk=<why>
+  {
+    FakeIntf hw;
+    hw.busDead = true;
+    unsigned reads = 0;
+    uint64_t now = 0ULL;
+    auto rd = [&](uint32_t o) { ++reads; return hw.rd(o); };
+    auto sleepMs = [&](uint32_t ms) { now += uint64_t(ms) * 1000ULL; };
+    auto nowUs = [&]() { return now; };
+    const RateMeasurement m = measureRate(rd, sleepMs, nowUs, false, "mdss-gdsc", 200u);
+    CHECK(m.clockClosed && !m.busDead && reads == 0u);
+    char line[200];
+    formatRate(line, sizeof line, m);
+    CHECK(!std::strcmp(line, "clk=mdss-gdsc"));
+  }
+
+  // 4. Dead bus (0xffffffff) reports busDead and clk=bus-dead
+  {
+    FakeIntf hw;
+    hw.busDead = true;
+    uint64_t now = 0ULL;
+    auto rd = [&](uint32_t o) { return hw.rd(o); };
+    auto sleepMs = [&](uint32_t ms) { now += uint64_t(ms) * 1000ULL; };
+    auto nowUs = [&]() { return now; };
+    const RateMeasurement m = measureRate(rd, sleepMs, nowUs, true, "open", 200u);
+    CHECK(!m.clockClosed && m.busDead);
+    char line[200];
+    formatRate(line, sizeof line, m);
+    CHECK(!std::strcmp(line, "clk=bus-dead"));
+  }
+
+  // 5. Wrap-around of 32-bit frame counter computes unsigned delta accurately
+  {
+    FakeIntf hw;
+    hw.f[0] = 0xfffffff4u;
+    hw.f[1] = 0xfffffff4u;
+    uint64_t now = 1000ULL;
+    auto rd = [&](uint32_t o) { return hw.rd(o); };
+    auto sleepMs = [&](uint32_t ms) {
+      now += uint64_t(ms) * 1000ULL;
+      hw.f[0] += 24u;
+      hw.f[1] += 24u;
+    };
+    auto nowUs = [&]() { return now; };
+    const RateMeasurement m = measureRate(rd, sleepMs, nowUs, true, "open", 200u);
+    CHECK(m.intf[0].df == 24u && m.intf[0].hz == 120u && m.intf[1].df == 24u && m.intf[1].hz == 120u);
+  }
+
+  // 6. Clock gate closing during the 200 ms sleep window aborts before the second INTF MMIO read
+  {
+    FakeIntf hw;
+    bool gateOpen = true;
+    unsigned reads = 0;
+    uint64_t now = 1000ULL;
+    auto rd = [&](uint32_t o) { ++reads; return hw.rd(o); };
+    auto sleepMs = [&](uint32_t ms) {
+      now += uint64_t(ms) * 1000ULL;
+      gateOpen = false;
+      hw.busDead = true;
+    };
+    auto nowUs = [&]() { return now; };
+    auto checkOpen = [&](const char **whyOut) {
+      if (whyOut) *whyOut = gateOpen ? "open" : "mdss-gdsc";
+      return gateOpen;
+    };
+    const RateMeasurement m = measureRateGate(rd, sleepMs, nowUs, checkOpen, 200u);
+    CHECK(m.clockClosed && !m.busDead && reads == 8u);
+    char line[200];
+    formatRate(line, sizeof line, m);
+    CHECK(!std::strcmp(line, "clk=mdss-gdsc"));
+  }
+}
+
 int main()
 {
   testPolicyAndGate();
   testStopResumeLifecycle();
+  testMeasureRateAndFormat();
   if (gFailures) {
     std::fprintf(stderr, "sleep-scanout: %u failures in %u checks\n", gFailures, gChecks);
     return 1;

@@ -2,7 +2,13 @@
 // SM8750 DPU scanout sleep/wake state machine for s2idle (PreSleep / PostResume).
 // Register offsets: Linux dpu_hw_intf.c, gcc-sm8750.c, dispcc-sm8750.c.
 #pragma once
+#include <stddef.h>
 #include <stdint.h>
+#ifdef KERNEL
+#include <libkern/libkern.h>
+#else
+#include <stdio.h>
+#endif
 
 namespace pianodpu {
 namespace sleep_scanout {
@@ -112,6 +118,112 @@ inline Outcome start(Rd rd, Wr wr, DelayUs delayUs, State &st)
   out.ok = (!(mask & 1u) || engineMoving(a, b, 0)) && (!(mask & 2u) || engineMoving(a, b, 1));
   out.why = out.ok ? "running" : "not-running";
   return out;
+}
+
+struct IntfRate {
+  uint32_t te = 0;
+  uint32_t st = 0;
+  uint32_t cen = 0;
+  uint32_t f0 = 0;
+  uint32_t f1 = 0;
+  uint32_t df = 0;
+  uint32_t hz = 0;
+};
+
+struct RateMeasurement {
+  bool busDead = false;
+  bool clockClosed = false;
+  uint64_t elapsedUs = 0;
+  const char *clockWhy = "open";
+  IntfRate intf[2];
+};
+
+// Linux drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c: measure INTF frame counter over a bounded 200 ms window.
+constexpr uint32_t kRateWindowMs = 200u;
+
+template <class Rd, class SleepMs, class NowUs, class CheckOpen>
+inline RateMeasurement measureRateGate(Rd rd, SleepMs sleepMs, NowUs nowUs, CheckOpen checkOpen,
+                                       uint32_t windowMs = kRateWindowMs)
+{
+  RateMeasurement m{};
+  const char *why = "open";
+  if (!checkOpen(&why)) {
+    m.clockWhy = why ? why : "closed";
+    m.clockClosed = true;
+    return m;
+  }
+  m.clockWhy = why ? why : "open";
+  const uint64_t t0 = nowUs();
+  for (unsigned i = 0; i < 2; ++i) {
+    const uint32_t base = i * kIntfStride;
+    m.intf[i].te = rd(base + kIntfTe);
+    m.intf[i].st = rd(base + kIntfStatus);
+    m.intf[i].cen = rd(base + kIntfCountEn);
+    m.intf[i].f0 = rd(base + kIntfFrames);
+    if (m.intf[i].te == 0xffffffffu && m.intf[i].st == 0xffffffffu) m.busDead = true;
+  }
+  if (m.busDead) return m;
+  sleepMs(windowMs);
+  why = "open";
+  if (!checkOpen(&why)) {
+    m.clockWhy = why ? why : "closed";
+    m.clockClosed = true;
+    return m;
+  }
+  const uint64_t t1 = nowUs();
+  m.elapsedUs = (t1 > t0) ? (t1 - t0) : uint64_t(windowMs) * 1000ULL;
+  for (unsigned i = 0; i < 2; ++i) {
+    const uint32_t base = i * kIntfStride;
+    const uint32_t te1 = rd(base + kIntfTe);
+    const uint32_t st1 = rd(base + kIntfStatus);
+    const uint32_t cen1 = rd(base + kIntfCountEn);
+    const uint32_t f1 = rd(base + kIntfFrames);
+    if (te1 == 0xffffffffu && st1 == 0xffffffffu) {
+      m.busDead = true;
+      return m;
+    }
+    m.intf[i].te = te1;
+    m.intf[i].st = st1;
+    m.intf[i].cen = cen1;
+    m.intf[i].f1 = f1;
+    m.intf[i].df = uint32_t(f1 - m.intf[i].f0);
+    m.intf[i].hz = m.elapsedUs
+                       ? uint32_t((uint64_t(m.intf[i].df) * 1000000ULL + m.elapsedUs / 2ULL) / m.elapsedUs)
+                       : 0u;
+  }
+  return m;
+}
+
+template <class Rd, class SleepMs, class NowUs>
+inline RateMeasurement measureRate(Rd rd, SleepMs sleepMs, NowUs nowUs, bool clockOpen, const char *clockWhy,
+                                   uint32_t windowMs = kRateWindowMs)
+{
+  return measureRateGate(
+      rd, sleepMs, nowUs,
+      [clockOpen, clockWhy](const char **whyOut) {
+        if (whyOut) *whyOut = clockWhy ? clockWhy : (clockOpen ? "open" : "closed");
+        return clockOpen;
+      },
+      windowMs);
+}
+
+inline void formatRate(char *buf, size_t sz, const RateMeasurement &m)
+{
+  if (!buf || !sz) return;
+  if (m.clockClosed) {
+    snprintf(buf, sz, "clk=%s", m.clockWhy ? m.clockWhy : "closed");
+    return;
+  }
+  if (m.busDead) {
+    snprintf(buf, sz, "clk=bus-dead");
+    return;
+  }
+  const unsigned dtMs = static_cast<unsigned>((m.elapsedUs + 500ULL) / 1000ULL);
+  snprintf(buf, sz,
+           "dt=%ums intf1[te=%x st=%x cen=%x df=%u hz=%u] intf2[te=%x st=%x cen=%x df=%u hz=%u]",
+           dtMs,
+           m.intf[0].te, m.intf[0].st, m.intf[0].cen, m.intf[0].df, m.intf[0].hz,
+           m.intf[1].te, m.intf[1].st, m.intf[1].cen, m.intf[1].df, m.intf[1].hz);
 }
 
 }  // namespace sleep_scanout
