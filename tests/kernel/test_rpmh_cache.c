@@ -804,6 +804,127 @@ test_disp_rsc_capture_and_format(bool emit_stdout)
 	assert(strstr(cap.lines[2], "tcs0[2] xo.lvl(0x3000c)=0x3") != NULL);
 }
 
+static void
+test_mmcx_sleep_preserved(void)
+{
+	struct {
+		struct piano_cmddb_header hdr;
+		struct piano_cmddb_entry arcs[3];
+		uint8_t aux[3 * 8];
+	} __attribute__((packed)) db;
+	memset(&db, 0, sizeof(db));
+	db.hdr.version = 1u;
+	db.hdr.magic[0] = 0xdbu;
+	db.hdr.magic[1] = 0x30u;
+	db.hdr.magic[2] = 0x03u;
+	db.hdr.magic[3] = 0x0cu;
+	db.hdr.header[0].slv_id = PIANO_CMD_DB_SLV_ARC;
+	db.hdr.header[0].header_offset = (uint16_t)((const uint8_t *)db.arcs - (const uint8_t *)&db.hdr - sizeof(db.hdr));
+	db.hdr.header[0].data_offset = (uint16_t)(db.aux - (const uint8_t *)&db.hdr - sizeof(db.hdr));
+	db.hdr.header[0].cnt = 3u;
+
+	const char *names[3] = { "cx.lvl", "mx.lvl", "mmcx.lvl" };
+	const uint32_t addrs[3] = { 0x30000u, 0x30010u, 0x30080u };
+	for (uint32_t i = 0u; i < 3u; i++) {
+		set_name8(db.arcs[i].id, names[i]);
+		db.arcs[i].addr = addrs[i];
+		db.arcs[i].len = 8u;
+		db.arcs[i].offset = (uint16_t)(i * 8u);
+	}
+
+	struct piano_rpmh_cache cache;
+	memset(&cache, 0, sizeof(cache));
+	assert(piano_rpmh_seed_from_cmddb(&cache, &db, sizeof(db)));
+	assert(cache.mmcx_addr == 0x30080u);
+
+	/* Simulate UEFI having seeded a sleep vote on mmcx.lvl too. */
+	piano_rpmh_seed_tcs_slot(&cache, PIANO_RPMH_STATE_SLEEP, 0x30080u, 0u);
+
+	/* Preserve mmcx.lvl across sleep (never emit in SLEEP TCS). */
+	piano_rpmh_preserve_mmcx_sleep(&cache);
+	struct piano_rpmh_flush_plan plan;
+	assert(piano_rpmh_plan_flush(&cache, 16u, &plan) == KERN_SUCCESS);
+	bool saw_cx = false, saw_mx = false, saw_mmcx = false;
+	for (uint32_t t = 0u; t < PIANO_RPMH_SLEEP_TCS_CNT; t++) {
+		for (uint32_t i = 0u; i < plan.sleep[t].count; i++) {
+			const uint32_t a = plan.sleep[t].cmds[i].addr;
+			if (a == 0x30000u) saw_cx = true;
+			if (a == 0x30010u) saw_mx = true;
+			if (a == 0x30080u) saw_mmcx = true;
+		}
+	}
+	assert(saw_cx && saw_mx && !saw_mmcx);
+
+	/* Active transaction touching mmcx.lvl keeps sleep preserve intact. */
+	assert(piano_rpmh_cache_update(&cache, PIANO_RPMH_STATE_ACTIVE, 0x30080u, 5u));
+	assert(piano_rpmh_plan_flush(&cache, 16u, &plan) == KERN_SUCCESS);
+	for (uint32_t t = 0u; t < PIANO_RPMH_SLEEP_TCS_CNT; t++) {
+		for (uint32_t i = 0u; i < plan.sleep[t].count; i++) {
+			assert(plan.sleep[t].cmds[i].addr != 0x30080u);
+		}
+	}
+}
+
+static void
+ddr_write_entry(uint32_t *base32, uint32_t idx, uint32_t name, uint32_t count, uint64_t dur)
+{
+	const uint32_t off = (PIANO_DDR_STATS_OFF + 8u + idx * 16u) / 4u;
+	base32[off + 0u] = name;
+	base32[off + 1u] = count;
+	base32[off + 2u] = (uint32_t)(dur & 0xffffffffu);
+	base32[off + 3u] = (uint32_t)(dur >> 32);
+}
+
+static void
+test_ddr_stats_capture_and_delta(void)
+{
+	uint32_t mem[0x1000u / 4u];
+	memset(mem, 0, sizeof(mem));
+
+	struct piano_ddr_stats_snap s0, s1;
+	struct captured_lines cap;
+
+	/* 1. NULL or bad magic -> invalid + unavailable message <= PIANO_PRINTF_LINE_MAX. */
+	piano_ddr_stats_capture(NULL, &s0);
+	assert(!s0.valid);
+	mem[PIANO_DDR_STATS_OFF / 4u] = 0x12345678u;
+	piano_ddr_stats_capture(mem, &s0);
+	assert(!s0.valid && s0.magic == 0x12345678u);
+	memset(&cap, 0, sizeof(cap));
+	piano_ddr_stats_format_delta(&s0, &s0, 1u, capture_emitted_line, &cap);
+	assert(cap.count == 1u && strstr(cap.lines[0], "piano-rpmh: suspend 1 delta ddr-stats: unavailable") != NULL);
+
+	/* 2. num_modes > MAX -> invalid. */
+	mem[PIANO_DDR_STATS_OFF / 4u] = PIANO_DDR_STATS_MAGIC;
+	mem[(PIANO_DDR_STATS_OFF + 4u) / 4u] = PIANO_DDR_STATS_MAX_MODES + 1u;
+	piano_ddr_stats_capture(mem, &s0);
+	assert(!s0.valid);
+
+	/* 3. Valid LPM + Freq entries and delta formatting. */
+	mem[(PIANO_DDR_STATS_OFF + 4u) / 4u] = 4u;
+	ddr_write_entry(mem, 0u, 0x00d0u, 10u, 1000ULL);              /* LPM 0xd0 */
+	ddr_write_entry(mem, 1u, 0x00d4u, 2u, 0ULL);                  /* LPM 0xd4 */
+	ddr_write_entry(mem, 2u, (1555u << 16) | (1u << 8) | 5u, 7u, 0ULL); /* 1555 MHz, unchanged */
+	ddr_write_entry(mem, 3u, (2092u << 16) | (1u << 8) | 7u, 3u, 0ULL); /* 2092 MHz, will increment */
+	piano_ddr_stats_capture(mem, &s0);
+	assert(s0.valid && s0.count == 4u);
+
+	ddr_write_entry(mem, 0u, 0x00d0u, 15u, 1500ULL);
+	ddr_write_entry(mem, 1u, 0x00d4u, 2u, 0ULL);
+	ddr_write_entry(mem, 3u, (2092u << 16) | (1u << 8) | 7u, 8u, 0ULL);
+	piano_ddr_stats_capture(mem, &s1);
+	assert(s1.valid && s1.count == 4u);
+
+	memset(&cap, 0, sizeof(cap));
+	piano_ddr_stats_format_delta(&s0, &s1, 2u, capture_emitted_line, &cap);
+	assert(cap.count >= 1u);
+	assert(strncmp(cap.lines[0], "piano-rpmh: suspend 2 delta ddr-stats:", 38) == 0);
+	assert(strstr(cap.lines[0], "lpm0xd0:+5/+500t") != NULL);
+	assert(strstr(cap.lines[0], "lpm0xd4:+0") != NULL);
+	assert(strstr(cap.lines[0], "2092MHz:+5") != NULL);
+	assert(strstr(cap.lines[0], "1555MHz") == NULL);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -819,6 +940,8 @@ main(int argc, char **argv)
 	test_non_keepalive_bcm_sleep_and_tcs_decode();
 	test_tcs_snap_dump_bounded_and_complete(emit_stdout);
 	test_disp_rsc_capture_and_format(emit_stdout);
+	test_mmcx_sleep_preserved();
+	test_ddr_stats_capture_and_delta();
 	if (!emit_stdout) {
 		puts("test_rpmh_cache: OK");
 	}
