@@ -225,6 +225,12 @@ Native build inputs
   223b22cc92e5acff648c715b906cb41df5c450a1 (tooling/metal/turnip-a830/frontend,
   commits 5fb214a6 and 5c12fd4b; MIT, Copyright (c) 2026, Leo Zhang) so shader
   compilation goes over com.apple.MTLCompilerService XPC out of process.
+  userland/metal/patches/metal-app-compat (with AppCompatHelpers.h) ports
+  frontend patches 0013, 0016 and 0019 of lenzhang/UniXNU-xiaomipad8pro
+  223b22cc92e5acff648c715b906cb41df5c450a1 (tooling/metal/turnip-a830/frontend,
+  commits a3cd6e5a, f5c5de0f and 1175c1ee; MIT, Copyright (c) 2026, Leo Zhang)
+  for SPI device answers, app MTLGPUFamilyMac2/barycentric queries,
+  MTLTargetDeviceArchitecture and 0xCAFEBABE fat AIR slice loading.
   userland/metal/patches/metal-device-startup.patch updates
   NativeAdrenoMetalPlugin.mm (with MetalCacheDir.h) to probe
   com.apple.metal/<owner>/m2v at m2v/v1 depth, following

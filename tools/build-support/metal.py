@@ -70,7 +70,8 @@ def main():
                        (METAL, 'metal-compositor-worker-adapt'), (BUILDER, 'metal-runtime-worker-start'),
                        (BUILDER, 'metal-scheduled-on-submit'),
                        (METAL, 'metal-display-hold'),
-                       (METAL, 'metal-oop-compiler-xpc')):
+                       (METAL, 'metal-oop-compiler-xpc'),
+                       (METAL, 'metal-app-compat')):
         run('patch', '--batch', '--fuzz=0', '-p1', '-d', base, '-i', PROJECT / f'userland/metal/patches/{name}.patch')
     units = [('plugin', BUILDER / 'overlay/metal/NativeAdrenoMetalPlugin.mm'),
              ('frontend', METAL / 'NativeBridgeMetalFrontend.mm'),

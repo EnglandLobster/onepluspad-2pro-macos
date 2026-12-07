@@ -661,3 +661,14 @@ grep -q 'com.apple.MTLCompilerService' "$PWD/userland/metal/patches/metal-oop-co
 c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT/metal" tests/metal/test_oop_compiler.cpp -o "$OUT/t"
 "$OUT/t"
 '''
+
+[[test]]
+name = "metal-app-compat"
+paths = ["userland/metal/patches/metal-app-compat.patch", "tests/metal/test_app_compat.cpp", "tools/build-support/metal.py"]
+run = '''
+git init -q "$OUT/metal"
+git -C "$OUT/metal" apply --include=AppCompatHelpers.h "$PWD/userland/metal/patches/metal-app-compat.patch"
+! grep -qE 'NMB_APP_MAC2|no-app-mac2|NMB_SYSTEM_IMAGE_ROOT' "$PWD/userland/metal/patches/metal-app-compat.patch"
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT/metal" tests/metal/test_app_compat.cpp -o "$OUT/t"
+"$OUT/t"
+'''
