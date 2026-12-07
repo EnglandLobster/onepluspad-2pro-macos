@@ -11,6 +11,7 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 
 from boot.menu import (  # noqa: E402
+    DEFAULT_FALLBACK_TIMEOUT,
     DEFAULT_MULTI_TIMEOUT,
     LAYOUTS,
     LinuxEntry,
@@ -29,6 +30,7 @@ class MenuConfigTests(unittest.TestCase):
         self.assertEqual(doc["version"], 1)
         self.assertEqual(doc["boot"]["default"], "macos")
         self.assertEqual(doc["boot"]["timeout"], 0)
+        self.assertEqual(doc["boot"]["fallback_timeout"], DEFAULT_FALLBACK_TIMEOUT)
         self.assertEqual(doc["ui"]["title"], "OnePlus Pad 2 Pro")
         ids = [e["id"] for e in doc["entry"]]
         self.assertEqual(ids, ["macos", "reset", "shutdown", "fastboot"])
@@ -134,6 +136,11 @@ class MenuConfigTests(unittest.TestCase):
             generate_unixnu_toml(("linux",), linux=LinuxEntry(dtb="firmware"))
         with self.assertRaises(ValueError):
             generate_unixnu_toml(("macos",), timeout=-2)
+        with self.assertRaises(ValueError):
+            generate_unixnu_toml(("macos",), fallback_timeout=0)
+
+        custom_fb = parse_unixnu_toml(generate_unixnu_toml(("macos",), fallback_timeout=20))
+        self.assertEqual(custom_fb["fallback_timeout"], 20)
 
     def test_cli_roundtrip(self):
         with tempfile.TemporaryDirectory() as tmp:

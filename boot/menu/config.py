@@ -16,6 +16,10 @@ DEFAULT_BOARD_CONFIG = REPO / "boards/erhai/board.toml"
 SCHEMA_VERSION = 1
 # Default multi-OS menu countdown in seconds (UniXNU unixnu.toml specification).
 DEFAULT_MULTI_TIMEOUT = 3
+# Idle wait limit before returning to countdown or cancelling Confirm/Tools.
+# 15 s fits inside the 30 s Gunyah watchdog bark (drivers/watchdog/gunyah_wdt.c)
+# even after a 5 s main-menu feed.
+DEFAULT_FALLBACK_TIMEOUT = 15
 SYSTEM_ORDER = ("macos", "linux", "android")
 UTILITY_ACTIONS = (
     ("reset", "Restart", "reset"),
@@ -101,6 +105,7 @@ def generate_unixnu_toml(
     *,
     default: str | None = None,
     timeout: int | None = None,
+    fallback_timeout: int | None = None,
     title: str | None = None,
     board_config: Path | None = None,
     macos: MacosEntry | None = None,
@@ -119,6 +124,13 @@ def generate_unixnu_toml(
             raise ValueError("timeout must be an integer >= -1")
         chosen_timeout = timeout
 
+    if fallback_timeout is None:
+        chosen_fallback_timeout = DEFAULT_FALLBACK_TIMEOUT
+    else:
+        if isinstance(fallback_timeout, bool) or not isinstance(fallback_timeout, int) or fallback_timeout < 1:
+            raise ValueError("fallback_timeout must be an integer >= 1")
+        chosen_fallback_timeout = fallback_timeout
+
     ui_title = title if title is not None else _board_title(board_config)
     macos_spec = macos or MacosEntry()
     linux_spec = linux or LinuxEntry()
@@ -130,6 +142,7 @@ def generate_unixnu_toml(
         "[boot]",
         f"default = {_toml_quote(chosen_default, 'default')}",
         f"timeout = {chosen_timeout}",
+        f"fallback_timeout = {chosen_fallback_timeout}",
         "connect_all = true",
         "",
         "[ui]",
@@ -215,6 +228,7 @@ def parse_unixnu_toml(text: str) -> dict:
         "version": SCHEMA_VERSION,
         "default": default,
         "timeout": int(boot.get("timeout", DEFAULT_MULTI_TIMEOUT)),
+        "fallback_timeout": int(boot.get("fallback_timeout", DEFAULT_FALLBACK_TIMEOUT)),
         "title": (doc.get("ui") or {}).get("title", "UniXNU"),
         "systems": systems,
         "entries": entries,

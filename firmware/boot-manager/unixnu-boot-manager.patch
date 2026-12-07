@@ -1,5 +1,5 @@
 diff --git a/package/UniXNUPkg/Library/UniXNULib/Boot.c b/package/UniXNUPkg/Library/UniXNULib/Boot.c
-index 4b1e737..2ded4d4 100644
+index 4b1e737..65ec1d9 100644
 --- a/package/UniXNUPkg/Library/UniXNULib/Boot.c
 +++ b/package/UniXNUPkg/Library/UniXNULib/Boot.c
 @@ -19,15 +19,23 @@ RunAction (
@@ -58,7 +58,7 @@ index 4b1e737..2ded4d4 100644
    if (Entry->Type == UniXNUEntryXnu) {
      Status = RunXnu (Config, Entry, Fdt, FdtSize, Initrd, InitrdSize);
      goto Done;
-@@ -189,17 +208,21 @@ UniXNUBootEntry (
+@@ -189,14 +208,17 @@ UniXNUBootEntry (
      goto Done;
    }
  
@@ -79,11 +79,7 @@ index 4b1e737..2ded4d4 100644
    ExitData     = NULL;
    ExitDataSize = 0;
    Status       = gBS->StartImage (Image, &ExitDataSize, &ExitData);
-+  ErhaiAfterEntryReturned (Entry->Id);
-   UniXNULog ("boot: %s returned %r", Entry->Path, Status);
-   if (ExitData != NULL) {
-     FreePool (ExitData);
-@@ -215,6 +238,10 @@ Done:
+@@ -215,6 +237,10 @@ Done:
    }
  
    UniXNUUninstallInitrd (InitrdHandle);
@@ -95,7 +91,7 @@ index 4b1e737..2ded4d4 100644
      FreePool (Initrd);
    }
 diff --git a/package/UniXNUPkg/Library/UniXNULib/Config.c b/package/UniXNUPkg/Library/UniXNULib/Config.c
-index 59db487..853b0c4 100644
+index 59db487..f776d34 100644
 --- a/package/UniXNUPkg/Library/UniXNULib/Config.c
 +++ b/package/UniXNUPkg/Library/UniXNULib/Config.c
 @@ -20,6 +20,8 @@
@@ -107,13 +103,14 @@ index 59db487..853b0c4 100644
  
  #define UNIXNU_CONFIG_DIR  L"\\EFI\\UniXNU"
  #define UNIXNU_KITS_DIR    "Kits"
-@@ -35,15 +37,14 @@
+@@ -35,15 +37,15 @@
  STATIC CONST CHAR8  mBuiltinConfig[] =
    "version = 1\n"
    "[boot]\n"
 -  "timeout = 10\n"
 -  "rotate = 2\n"
 +  "timeout = 3\n"
++  "fallback_timeout = 15\n"
    "[ui]\n"
 -  "title = \"UniXNU\"\n"
 +  "title = \"OnePlus Pad 2 Pro\"\n"
@@ -128,7 +125,7 @@ index 59db487..853b0c4 100644
    "[[entry]]\n"
    "id = \"reset\"\n"
    "title = \"Restart\"\n"
-@@ -55,10 +56,10 @@ STATIC CONST CHAR8  mBuiltinConfig[] =
+@@ -55,10 +57,10 @@ STATIC CONST CHAR8  mBuiltinConfig[] =
    "type = \"action\"\n"
    "action = \"shutdown\"\n"
    "[[entry]]\n"
@@ -142,7 +139,7 @@ index 59db487..853b0c4 100644
  
  STATIC
  VOID
-@@ -1131,6 +1132,12 @@ AddEntry (
+@@ -1131,6 +1133,12 @@ AddEntry (
    Entry->Title  = UniXNUAsciiToUnicode (TomlGetString (Table, "title", TomlGetString (Table, "id", "Untitled")));
    Entry->Volume = Config->Volume;
    AsciiSPrint (Origin, sizeof (Origin), "entry %a", (Entry->Id != NULL) ? Entry->Id : "?");
@@ -155,7 +152,7 @@ index 59db487..853b0c4 100644
  
    Type = TomlGetString (Table, "type", "efi");
    if (AsciiStrCmp (Type, "efi") == 0) {
-@@ -1148,6 +1155,10 @@ AddEntry (
+@@ -1148,6 +1156,10 @@ AddEntry (
        Entry->Action = UniXNUActionShutdown;
      } else if (AsciiStrCmp (Action, "exit") == 0) {
        Entry->Action = UniXNUActionExit;
@@ -166,7 +163,7 @@ index 59db487..853b0c4 100644
      } else if (AsciiStrCmp (Action, "tools") == 0) {
        Entry->Action = UniXNUActionTools;
      } else {
-@@ -1163,7 +1174,8 @@ AddEntry (
+@@ -1163,7 +1175,8 @@ AddEntry (
    }
  
    Entry->Path   = MakePath (UNIXNU_CONFIG_DIR, Path);
@@ -176,7 +173,7 @@ index 59db487..853b0c4 100644
    Entry->Confirm = UniXNUAsciiToUnicode (TomlGetString (Table, "confirm", NULL));
    {
      TOML_NODE  *Titles = TomlGet (Table, "confirm_titles");
-@@ -1289,7 +1301,7 @@ AddFallbackLoaders (
+@@ -1289,7 +1302,7 @@ AddFallbackLoaders (
    EFI_LOADED_IMAGE_PROTOCOL  *Self;
    CHAR16                     *SelfPath;
    UNIXNU_ENTRY                   *Entry;
@@ -185,7 +182,7 @@ index 59db487..853b0c4 100644
    UINTN                      Actions;
    UINTN                      Found;
    CHAR16                     Title[48];
-@@ -1316,6 +1328,35 @@ AddFallbackLoaders (
+@@ -1316,6 +1329,35 @@ AddFallbackLoaders (
    Config->EntryCount -= Actions;
  
    Found = 0;
@@ -221,7 +218,7 @@ index 59db487..853b0c4 100644
    for (Index = 0; Index < Count; Index++) {
      if (!UniXNUFileExists (Handles[Index], UNIXNU_FALLBACK_LOADER)) {
        continue;
-@@ -1643,4 +1684,6 @@ UniXNUConfigLoad (
+@@ -1643,4 +1685,6 @@ UniXNUConfigLoad (
        }
      }
    }
@@ -244,7 +241,7 @@ index 08f07b8..b56b407 100644
      //
      // Global (config + kits) first, then the entry's own, /chosen last.
 diff --git a/package/UniXNUPkg/Library/UniXNULib/Internal.h b/package/UniXNUPkg/Library/UniXNULib/Internal.h
-index e3a1220..f49af50 100644
+index e3a1220..c7ae418 100644
 --- a/package/UniXNUPkg/Library/UniXNULib/Internal.h
 +++ b/package/UniXNUPkg/Library/UniXNULib/Internal.h
 @@ -203,7 +203,9 @@ typedef enum {
@@ -266,7 +263,7 @@ index e3a1220..f49af50 100644
    CHAR16           *Confirm;    ///< NULL, or the question shown before this entry boots (it never boots by countdown).
    CHAR16           **ConfirmTitles;  ///< Optional choices offered with the question; each adds ConfirmArgs[i] to Args.
    CHAR16           **ConfirmArgs;
-@@ -314,6 +317,64 @@ UniXNUConfigLoad (
+@@ -314,6 +317,87 @@ UniXNUConfigLoad (
    OUT UNIXNU_CONFIG   *Config
    );
  
@@ -310,6 +307,29 @@ index e3a1220..f49af50 100644
 +  IN CONST CHAR8  *EntryId OPTIONAL
 +  );
 +
++VOID
++ErhaiHandleEntryFailed (
++  IN CONST UNIXNU_CONFIG  *Config,
++  IN UINTN                FailedIndex,
++  IN CONST UNIXNU_ENTRY   *Entry
++  );
++
++BOOLEAN
++ErhaiSelectAutoTarget (
++  IN  CONST UNIXNU_CONFIG  *Config,
++  OUT UINTN                *OutIndex
++  );
++
++UINTN
++ErhaiGetResumeCountdownSec (
++  IN CONST UNIXNU_CONFIG  *Config
++  );
++
++VOID
++ErhaiEnterTerminal (
++  VOID
++  );
++
 +EFI_HANDLE
 +ErhaiFindPartitionByName (
 +  IN CONST CHAR8  *Name
@@ -331,44 +351,306 @@ index e3a1220..f49af50 100644
  // ---------------------------------------------------------------------------
  // Volumes and files (Volume.c)
  // ---------------------------------------------------------------------------
+@@ -628,22 +712,28 @@ UniXNULogoRender (
+ // Menu (Menu.c)
+ // ---------------------------------------------------------------------------
+ 
++typedef enum {
++  UniXNUMenuDefault,
++  UniXNUMenuWait,
++  UniXNUMenuAfterFailure
++} UNIXNU_MENU_MODE;
++
+ /**
+   Show the menu and return the chosen entry index.
+ 
+-  @param[in] Countdown  FALSE disables the timeout (after a failed boot).
++  @param[in] Mode  Initial countdown/wait policy for this menu pass.
+ **/
+ UINTN
+ UniXNUMenuRun (
+-  IN UNIXNU_UI      *Ui,
+-  IN UNIXNU_CONFIG  *Config,
+-  IN BOOLEAN    Countdown
++  IN UNIXNU_UI         *Ui,
++  IN UNIXNU_CONFIG     *Config,
++  IN UNIXNU_MENU_MODE  Mode
+   );
+ 
+ /**
+   Show the Tools menu, run the selected plugin, and return when the user
+-  chooses Back. Tools are discovered through the menu plugin protocol, so no
+-  tool is hardcoded here.
++  chooses Back or when the idle timeout expires. Tools are discovered through
++  the menu plugin protocol, so no tool is hardcoded here.
+ **/
+ VOID
+ UniXNUMenuRunTools (
+@@ -654,16 +744,17 @@ UniXNUMenuRunTools (
+ /**
+   Ask the user to confirm an entry that has a `confirm` text. Without choices only the Enter key (the power key on a device with
+   hardware keys) confirms and any other key cancels. With choices, Up/Down step through them and a final Cancel (selected first),
+-  Enter picks the shown one. No input device at all cancels. Keys pressed before the question appeared are discarded.
++  Enter picks the shown one. No input device or idle timeout cancels. Keys pressed before the question appeared are discarded.
+ 
+   @retval TRUE   Confirmed.
+   @retval FALSE  Cancelled.
+ **/
+ BOOLEAN
+ UniXNUMenuConfirm (
+-  IN  UNIXNU_UI      *Ui,
+-  IN  UNIXNU_ENTRY   *Entry,
+-  OUT UINTN      *Choice
++  IN  UNIXNU_UI     *Ui,
++  IN  UNIXNU_ENTRY  *Entry,
++  IN  UINTN         FallbackTimeoutSec,
++  OUT UINTN         *Choice
+   );
+ 
+ #endif
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Main.c b/package/UniXNUPkg/Library/UniXNULib/Main.c
+index c54a57a..6df1e8f 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/Main.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Main.c
+@@ -57,10 +57,10 @@ UniXNURun (
+   UNIXNU_CONFIG        Config;
+   UNIXNU_UI            Ui;
+   UNIXNU_INJECT_STATS  Stats;
+-  UINTN            Index;
+-  BOOLEAN          Countdown;
+-  UNIXNU_ENTRY         *Entry;
+-  UNIXNU_ENTRY         BootCopy;
++  UINTN              Index;
++  UNIXNU_MENU_MODE   MenuMode;
++  UNIXNU_ENTRY       *Entry;
++  UNIXNU_ENTRY       BootCopy;
+ 
+   //
+   // A boot manager waits for people; the 5 minute BDS watchdog does not.
+@@ -118,18 +118,18 @@ UniXNURun (
+     (UINT32)Stats.AcpiInstalled
+     );
+ 
+-  Countdown = TRUE;
++  MenuMode = UniXNUMenuDefault;
+   for ( ; ;) {
+-    Index  = UniXNUMenuRun (&Ui, &Config, Countdown);
+-    Entry  = &Config.Entries[Index];
++    Index    = UniXNUMenuRun (&Ui, &Config, MenuMode);
++    Entry    = &Config.Entries[Index];
+     BootCopy = *Entry;
+     if (Entry->Confirm != NULL) {
+       UINTN  Choice;
+ 
+-      if (!UniXNUMenuConfirm (&Ui, Entry, &Choice)) {
++      if (!UniXNUMenuConfirm (&Ui, Entry, Config.FallbackTimeout, &Choice)) {
+         UniXNULog ("menu: entry %u not confirmed", (UINT32)Index);
+         UnicodeSPrint (Ui.Notice, sizeof (Ui.Notice), L"'%s' cancelled", Entry->Title);
+-        Countdown = FALSE;
++        MenuMode = UniXNUMenuWait;
+         continue;
+       }
+ 
+@@ -150,7 +150,7 @@ UniXNURun (
+ 
+     if ((Entry->Type == UniXNUEntryAction) && (Entry->Action == UniXNUActionTools)) {
+       UniXNUMenuRunTools (&Ui, &Config);
+-      Countdown = FALSE;
++      MenuMode = UniXNUMenuWait;
+       continue;
+     }
+ 
+@@ -160,12 +160,13 @@ UniXNURun (
+     }
+ 
+     //
+-    // The payload returned or failed: back to the menu, without the
+-    // countdown so a broken default cannot loop on a machine with input.
++    // The payload returned or failed: default failures reset (up to the
++    // pause limit); non-default failures fall back to a bounded countdown.
+     //
+     UnicodeSPrint (Ui.Notice, sizeof (Ui.Notice), L"'%s' returned: %r", Entry->Title, Status);
+     UniXNULog ("menu: entry %u returned %r", (UINT32)Index, Status);
++    ErhaiHandleEntryFailed (&Config, Index, Entry);
+     gBS->SetWatchdogTimer (0, 0, 0, NULL);
+-    Countdown = FALSE;
++    MenuMode = UniXNUMenuAfterFailure;
+   }
+ }
 diff --git a/package/UniXNUPkg/Library/UniXNULib/Menu.c b/package/UniXNUPkg/Library/UniXNULib/Menu.c
-index e3e4619..e9c29d9 100644
+index e3e4619..81d8246 100644
 --- a/package/UniXNUPkg/Library/UniXNULib/Menu.c
 +++ b/package/UniXNUPkg/Library/UniXNULib/Menu.c
-@@ -104,6 +104,7 @@ UniXNUMenuRun (
+@@ -62,20 +62,30 @@ VOID
+ DrawCountdown (
+   IN UNIXNU_UI      *Ui,
+   IN UNIXNU_CONFIG  *Config,
+-  IN INTN       RemainingMs,
+-  IN BOOLEAN    HasInput
++  IN UINTN          TargetIndex,
++  IN BOOLEAN        Terminal,
++  IN INTN           RemainingMs
+   )
+ {
+   CHAR16  Line[128];
+ 
+   if (RemainingMs >= 0) {
+-    UnicodeSPrint (
+-      Line,
+-      sizeof (Line),
+-      L"Booting %s in %u s",
+-      Config->Entries[Config->DefaultIndex].Title,
+-      (UINT32)((RemainingMs + 999) / 1000)
+-      );
++    if (Terminal) {
++      UnicodeSPrint (
++        Line,
++        sizeof (Line),
++        L"Entering recovery in %u s",
++        (UINT32)((RemainingMs + 999) / 1000)
++        );
++    } else {
++      UnicodeSPrint (
++        Line,
++        sizeof (Line),
++        L"Booting %s in %u s",
++        Config->Entries[TargetIndex].Title,
++        (UINT32)((RemainingMs + 999) / 1000)
++        );
++    }
+   } else {
+     UnicodeSPrint (Line, sizeof (Line), L"Select an entry");
+   }
+@@ -83,11 +93,13 @@ DrawCountdown (
+   UniXNUUiDrawStatus (Ui, 0, Line);
+ }
+ 
++STATIC
+ UINTN
+-UniXNUMenuRun (
+-  IN UNIXNU_UI      *Ui,
+-  IN UNIXNU_CONFIG  *Config,
+-  IN BOOLEAN    Countdown
++MenuRunInternal (
++  IN UNIXNU_UI         *Ui,
++  IN UNIXNU_CONFIG     *Config,
++  IN UNIXNU_MENU_MODE  Mode,
++  IN BOOLEAN           IsTools
+   )
+ {
+   EFI_STATUS     Status;
+@@ -101,22 +113,71 @@ UniXNUMenuRun (
+   UINTN          Index;
+   BOOLEAN        HasInput;
+   BOOLEAN        UserActive;
++  BOOLEAN        FeedWatchdog;
++  BOOLEAN        CountdownTerminal;
++  UINTN          CountdownTarget;
++  UINTN          AutoIndex;
    INTN           RemainingMs;
++  UINTN          IdleMs;
++  UINTN          IdleLimitMs;
    UINTN          RotateMs;
    UINTN          RotateAccum;
 +  UINTN          WatchdogTicks;
    INTN           LastShownSecond;
    UINTN          Count;
  
-@@ -124,6 +125,12 @@ UniXNUMenuRun (
-     RotateMs = DEFAULT_ROTATE_SEC * 1000;
+-  Count    = Config->EntryCount;
+-  Selected = Config->DefaultIndex;
+-  HasInput = (CountInputDevices () > 0);
+-
+-  if (!Countdown) {
+-    RemainingMs = HasInput ? -1 : (INTN)Config->FallbackTimeout * 1000;
+-  } else if (Config->Timeout < 0) {
+-    RemainingMs = HasInput ? -1 : (INTN)Config->FallbackTimeout * 1000;
++  Count             = Config->EntryCount;
++  Selected          = Config->DefaultIndex;
++  HasInput          = (CountInputDevices () > 0);
++  FeedWatchdog      = !IsTools;
++  CountdownTarget   = Config->DefaultIndex;
++  CountdownTerminal = FALSE;
++  IdleLimitMs       = ((Config->FallbackTimeout > 0) ? Config->FallbackTimeout : 1) * 1000;
++  IdleMs            = 0;
++
++  if (IsTools) {
++    RemainingMs = -1;
++  } else if (Mode == UniXNUMenuAfterFailure) {
++    if (ErhaiSelectAutoTarget (Config, &AutoIndex)) {
++      CountdownTarget   = AutoIndex;
++      CountdownTerminal = FALSE;
++    } else {
++      CountdownTerminal = TRUE;
++    }
++    RemainingMs = (INTN)IdleLimitMs;
++  } else if ((Mode == UniXNUMenuWait) || (Config->Timeout < 0)) {
++    if (HasInput) {
++      RemainingMs = -1;
++    } else {
++      if (ErhaiSelectAutoTarget (Config, &AutoIndex)) {
++        CountdownTarget   = AutoIndex;
++        CountdownTerminal = FALSE;
++      } else {
++        CountdownTerminal = TRUE;
++      }
++      RemainingMs = (INTN)IdleLimitMs;
++    }
++  } else if (Config->Timeout == 0) {
++    if (!ErhaiSelectAutoTarget (Config, &AutoIndex)) {
++      UniXNULog ("menu: timeout 0, no bootable system, entering terminal state");
++      ErhaiEnterTerminal ();
++      return Config->DefaultIndex;
++    }
++    UniXNULog (
++      "menu: timeout 0, booting %u '%a'",
++      (UINT32)AutoIndex,
++      (Config->Entries[AutoIndex].Id != NULL) ? Config->Entries[AutoIndex].Id : "?"
++      );
++    return AutoIndex;
+   } else {
+-    RemainingMs = Config->Timeout * 1000;
++    if (ErhaiSelectAutoTarget (Config, &AutoIndex)) {
++      CountdownTarget   = AutoIndex;
++      CountdownTerminal = FALSE;
++      RemainingMs       = Config->Timeout * 1000;
++    } else {
++      CountdownTerminal = TRUE;
++      RemainingMs       = (INTN)IdleLimitMs;
++    }
    }
  
-+  if (RemainingMs == 0) {
-+    UniXNULog ("menu: timeout 0, booting default %u '%a'", (UINT32)Config->DefaultIndex,
-+      (Config->Entries[Config->DefaultIndex].Id != NULL) ? Config->Entries[Config->DefaultIndex].Id : "?");
-+    return Config->DefaultIndex;
-+  }
-+
-   UniXNUUiDrawFrame (Ui, Config);
-   for (Index = 0; Index < Count; Index++) {
-     UniXNUUiDrawEntry (Ui, Config, Index, Index == Selected);
-@@ -149,11 +156,6 @@ UniXNUMenuRun (
+   RotateMs = Config->RotateSeconds * 1000;
+@@ -149,19 +210,25 @@ UniXNUMenuRun (
      (UINT32)RotateMs
      );
  
 -  if (RemainingMs == 0) {
 -    UniXNULog ("menu: timeout 0, booting default");
 -    return Config->DefaultIndex;
--  }
--
++  if (FeedWatchdog) {
++    ErhaiMenuWatchdogKick ();
+   }
+ 
    Status = gBS->CreateEvent (EVT_TIMER, TPL_CALLBACK, NULL, NULL, &Timer);
    if (EFI_ERROR (Status)) {
++    if (IsTools) {
++      return 0;
++    }
++    if (ErhaiSelectAutoTarget (Config, &AutoIndex)) {
++      return AutoIndex;
++    }
++    ErhaiEnterTerminal ();
      return Config->DefaultIndex;
-@@ -169,6 +171,7 @@ UniXNUMenuRun (
+   }
+ 
+   gBS->SetTimer (Timer, TimerPeriodic, EFI_TIMER_PERIOD_MILLISECONDS (TICK_MS));
+ 
+-  EventCount = 0;
++  EventCount           = 0;
+   Events[EventCount++] = Timer;
+   if (gST->ConIn != NULL) {
+     Events[EventCount++] = gST->ConIn->WaitForKey;
+@@ -169,12 +236,13 @@ UniXNUMenuRun (
  
    UserActive      = FALSE;
    RotateAccum     = 0;
@@ -376,19 +658,253 @@ index e3e4619..e9c29d9 100644
    LastShownSecond = -2;
    for ( ; ;) {
      INTN  Second = (RemainingMs < 0) ? -1 : (RemainingMs + 999) / 1000;
-@@ -185,6 +188,12 @@ UniXNUMenuRun (
+ 
+     if (Second != LastShownSecond) {
+-      DrawCountdown (Ui, Config, RemainingMs, HasInput);
++      DrawCountdown (Ui, Config, CountdownTarget, CountdownTerminal, RemainingMs);
+       LastShownSecond = Second;
+     }
+ 
+@@ -185,13 +253,59 @@ UniXNUMenuRun (
  
      Previous = Selected;
      if (Signaled == 0) {
-+      // Feed the 30 s bark / 32 s bite Gunyah watchdog (drivers/watchdog/gunyah_wdt.c) every 5 s.
-+      WatchdogTicks++;
-+      if (WatchdogTicks >= 50) {
-+        WatchdogTicks = 0;
-+        ErhaiMenuWatchdogKick ();
++      if (FeedWatchdog) {
++        // Feed the 30 s bark / 32 s bite Gunyah watchdog (drivers/watchdog/gunyah_wdt.c) every 5 s.
++        WatchdogTicks++;
++        if (WatchdogTicks >= 50) {
++          WatchdogTicks = 0;
++          ErhaiMenuWatchdogKick ();
++        }
 +      }
++
        if (RemainingMs > 0) {
          RemainingMs -= TICK_MS;
          if (RemainingMs <= 0) {
+-          UniXNULog ("menu: timeout, booting default %u", (UINT32)Config->DefaultIndex);
+-          Selected = Config->DefaultIndex;
++          if (CountdownTerminal) {
++            UniXNULog ("menu: timeout, no bootable system, entering terminal state");
++            gBS->SetTimer (Timer, TimerCancel, 0);
++            gBS->CloseEvent (Timer);
++            ErhaiEnterTerminal ();
++            return Config->DefaultIndex;
++          }
++          UniXNULog ("menu: timeout, booting %u", (UINT32)CountdownTarget);
++          Selected = CountdownTarget;
+           break;
+         }
++      } else {
++        IdleMs += TICK_MS;
++        if (IdleMs >= IdleLimitMs) {
++          IdleMs = 0;
++          if (IsTools) {
++            UniXNULog ("tools: idle timeout, returning to menu");
++            Selected = 0;
++            break;
++          }
++          if (!ErhaiSelectAutoTarget (Config, &AutoIndex)) {
++            UniXNULog ("menu: idle timeout, no bootable system, entering terminal state");
++            gBS->SetTimer (Timer, TimerCancel, 0);
++            gBS->CloseEvent (Timer);
++            ErhaiEnterTerminal ();
++            return Config->DefaultIndex;
++          }
++          UINTN  ResumeSec = ErhaiGetResumeCountdownSec (Config);
++          if (ResumeSec == 0) {
++            UniXNULog ("menu: idle timeout, booting %u", (UINT32)AutoIndex);
++            Selected = AutoIndex;
++            break;
++          }
++          UserActive        = FALSE;
++          CountdownTarget   = AutoIndex;
++          CountdownTerminal = FALSE;
++          Selected          = CountdownTarget;
++          RemainingMs       = (INTN)ResumeSec * 1000;
++          LastShownSecond   = -2;
++          UniXNULog ("menu: idle timeout, resuming %u s countdown to %u", (UINT32)ResumeSec, (UINT32)CountdownTarget);
++        }
+       }
+ 
+       if (!UserActive && (RotateMs > 0) && (Count > 1)) {
+@@ -206,14 +320,19 @@ UniXNUMenuRun (
+         continue;
+       }
+ 
++      IdleMs = 0;
+       if (!UserActive) {
+         //
+-        // The first key takes over: no more countdown or rotation, and the
+-        // highlight returns to the default before the key applies.
++        // The first key pauses the countdown and returns the highlight to the
++        // default entry before applying the key; idle timeout restarts it.
+         //
+-        UserActive  = TRUE;
+-        RemainingMs = -1;
+-        Selected    = Config->DefaultIndex;
++        UserActive        = TRUE;
++        RemainingMs       = -1;
++        CountdownTerminal = FALSE;
++        Selected          = Config->DefaultIndex;
++      } else if (RemainingMs >= 0) {
++        RemainingMs       = -1;
++        CountdownTerminal = FALSE;
+       }
+ 
+       if ((Key.ScanCode == SCAN_UP) || (Key.UnicodeChar == L'k')) {
+@@ -247,6 +366,16 @@ UniXNUMenuRun (
+   return Selected;
+ }
+ 
++UINTN
++UniXNUMenuRun (
++  IN UNIXNU_UI         *Ui,
++  IN UNIXNU_CONFIG     *Config,
++  IN UNIXNU_MENU_MODE  Mode
++  )
++{
++  return MenuRunInternal (Ui, Config, Mode, FALSE);
++}
++
+ //
+ // The Tools submenu reuses the ordinary menu loop against a temporary config
+ // whose entries are the installed menu plugins plus a leading Back entry. The
+@@ -365,7 +494,7 @@ UniXNUMenuRunTools (
+   CopyMem (SavedNotice, Ui->Notice, sizeof (SavedNotice));
+   Ui->Notice[0] = L'\0';
+   for ( ; ;) {
+-    Selected = UniXNUMenuRun (Ui, &Tools, FALSE);
++    Selected = MenuRunInternal (Ui, &Tools, UniXNUMenuWait, TRUE);
+     if ((Selected == 0) || (Selected > PluginCount)) {
+       break;
+     }
+@@ -403,15 +532,23 @@ Done:
+ 
+ BOOLEAN
+ UniXNUMenuConfirm (
+-  IN  UNIXNU_UI      *Ui,
+-  IN  UNIXNU_ENTRY   *Entry,
+-  OUT UINTN      *Choice
++  IN  UNIXNU_UI     *Ui,
++  IN  UNIXNU_ENTRY  *Entry,
++  IN  UINTN         FallbackTimeoutSec,
++  OUT UINTN         *Choice
+   )
+ {
++  EFI_STATUS     Status;
++  EFI_EVENT      Timer;
++  EFI_EVENT      Events[2];
+   EFI_INPUT_KEY  Key;
+-  UINTN          Index;
++  UINTN          Signaled;
+   UINTN          Shown;
+   UINTN          Items;
++  UINTN          IdleMs;
++  UINTN          IdleLimitMs;
++  BOOLEAN        Confirmed;
++  BOOLEAN        NeedsRedraw;
+   CHAR16         Line[160];
+ 
+   *Choice = 0;
+@@ -437,30 +574,64 @@ UniXNUMenuConfirm (
+   while (!EFI_ERROR (gST->ConIn->ReadKeyStroke (gST->ConIn, &Key))) {
+   }
+ 
++  Timer  = NULL;
++  Status = gBS->CreateEvent (EVT_TIMER, TPL_CALLBACK, NULL, NULL, &Timer);
++  if (EFI_ERROR (Status)) {
++    return FALSE;
++  }
++  Status = gBS->SetTimer (Timer, TimerPeriodic, EFI_TIMER_PERIOD_MILLISECONDS (TICK_MS));
++  if (EFI_ERROR (Status)) {
++    gBS->CloseEvent (Timer);
++    return FALSE;
++  }
++
++  Events[0]   = Timer;
++  Events[1]   = gST->ConIn->WaitForKey;
++  IdleLimitMs = ((FallbackTimeoutSec > 0) ? FallbackTimeoutSec : 1) * 1000;
++  IdleMs      = 0;
++  Confirmed   = FALSE;
++  NeedsRedraw = TRUE;
++
+   for ( ; ;) {
+-    if (Items > 0) {
+-      UnicodeSPrint (Line, sizeof (Line), L"<  %s  >", (Shown + 1 == Items) ? L"Cancel" : Entry->ConfirmTitles[Shown]);
+-      UniXNUUiDrawStatus (Ui, 1, Line);
+-    } else {
+-      UniXNUUiDrawStatus (Ui, 1, L"");
++    if (NeedsRedraw) {
++      if (Items > 0) {
++        UnicodeSPrint (Line, sizeof (Line), L"<  %s  >", (Shown + 1 == Items) ? L"Cancel" : Entry->ConfirmTitles[Shown]);
++        UniXNUUiDrawStatus (Ui, 1, Line);
++      } else {
++        UniXNUUiDrawStatus (Ui, 1, L"");
++      }
++      NeedsRedraw = FALSE;
++    }
++
++    if (EFI_ERROR (gBS->WaitForEvent (2, Events, &Signaled))) {
++      break;
+     }
+ 
+-    if (EFI_ERROR (gBS->WaitForEvent (1, &gST->ConIn->WaitForKey, &Index))) {
+-      return FALSE;
++    if (Signaled == 0) {
++      IdleMs += TICK_MS;
++      if (IdleMs >= IdleLimitMs) {
++        UniXNULog ("menu: confirmation timed out, cancelled");
++        break;
++      }
++      continue;
+     }
+ 
+     if (EFI_ERROR (gST->ConIn->ReadKeyStroke (gST->ConIn, &Key))) {
+       continue;
+     }
+ 
++    IdleMs = 0;
++
+     if (Items > 0) {
+       if (Key.ScanCode == SCAN_UP) {
+-        Shown = (Shown + Items - 1) % Items;
++        Shown       = (Shown + Items - 1) % Items;
++        NeedsRedraw = TRUE;
+         continue;
+       }
+ 
+       if (Key.ScanCode == SCAN_DOWN) {
+-        Shown = (Shown + 1) % Items;
++        Shown       = (Shown + 1) % Items;
++        NeedsRedraw = TRUE;
+         continue;
+       }
+     }
+@@ -468,16 +639,21 @@ UniXNUMenuConfirm (
+     if ((Key.UnicodeChar == CHAR_CARRIAGE_RETURN) || (Key.UnicodeChar == CHAR_LINEFEED)) {
+       if (Items > 0) {
+         if (Shown + 1 == Items) {
+-          return FALSE;
++          break;
+         }
+ 
+         *Choice = Shown;
+       }
+ 
+       UniXNULog ("menu: confirmed '%a' choice %u", (Entry->Id != NULL) ? Entry->Id : "?", (UINT32)*Choice);
+-      return TRUE;
++      Confirmed = TRUE;
++      break;
+     }
+ 
+-    return FALSE;
++    break;
+   }
++
++  gBS->SetTimer (Timer, TimerCancel, 0);
++  gBS->CloseEvent (Timer);
++  return Confirmed;
+ }
 diff --git a/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf b/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
 index 2128590..1c2d3bc 100644
 --- a/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf

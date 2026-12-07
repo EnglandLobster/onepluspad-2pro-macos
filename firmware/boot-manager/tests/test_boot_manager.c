@@ -128,10 +128,12 @@ static void test_handoff_menu_policy(void)
     d = boot_apply_handoff_policy(triple_ids, 6, 2, 0, &h);
     assert(d.default_index == 2 && d.menu_countdown_sec == -1 && d.notice == NULL);
 
-    /* A request that stage 0 could not clear pauses at the menu with an explanation. */
+    /* A request that stage 0 could not clear pauses at the menu with an explanation
+     * and never switches default_index to the uncleared request target. */
     memset(&h, 0, sizeof(h));
-    h.flags = STAGE0_HF_REQ_CLEAR_ERR;
-    d = boot_apply_handoff_policy(single_ids, 4, 0, 0, &h);
+    h.flags  = STAGE0_HF_REQ_CLEAR_ERR;
+    h.target = STAGE0_ID_LINUX;
+    d = boot_apply_handoff_policy(triple_ids, 6, 0, 0, &h);
     assert(d.default_index == 0 && d.menu_countdown_sec == -1 && d.notice != NULL);
 
     /* Two consecutive unconfirmed boot attempts pause automatic boot for that OS,
@@ -152,6 +154,39 @@ static void test_handoff_menu_policy(void)
     h.attempts[STAGE0_ID_ANDROID] = 2U;
     d = boot_apply_handoff_policy(triple_ids, 6, 2, 3, &h);
     assert(d.default_index == 2 && d.menu_countdown_sec == 3 && d.notice == NULL);
+
+    /* All four wait (-1) cases resolve to bounded auto-targets; not-installed and
+     * clear_err never target the requested OS. */
+    struct boot_auto_target at;
+
+    memset(&h, 0, sizeof(h));
+    h.attempts[STAGE0_ID_LINUX] = 2U;
+    d = boot_apply_handoff_policy(triple_ids, 6, 1, 3, &h);
+    assert(d.menu_countdown_sec == -1);
+    at = boot_select_auto_target(triple_ids, 6, d.default_index, 0ULL, &h, 0);
+    assert(at.kind == BOOT_AUTO_ENTRY && at.entry_index == 0U);
+
+    memset(&h, 0, sizeof(h));
+    h.target = STAGE0_ID_LINUX;
+    d = boot_apply_handoff_policy(single_ids, 4, 0, 0, &h);
+    assert(d.menu_countdown_sec == -1 && d.default_index == 0U);
+    at = boot_select_auto_target(single_ids, 4, d.default_index, 0ULL, &h, 0);
+    assert(at.kind == BOOT_AUTO_ENTRY && at.entry_index == 0U);
+
+    memset(&h, 0, sizeof(h));
+    h.flags  = STAGE0_HF_REQ_CLEAR_ERR;
+    h.target = STAGE0_ID_LINUX;
+    d = boot_apply_handoff_policy(triple_ids, 6, 0, 3, &h);
+    assert(d.menu_countdown_sec == -1 && d.default_index == 0U);
+    at = boot_select_auto_target(triple_ids, 6, d.default_index, 0ULL, &h, 0);
+    assert(at.kind == BOOT_AUTO_ENTRY && at.entry_index == 0U);
+
+    memset(&h, 0, sizeof(h));
+    h.target = STAGE0_ID_MENU;
+    d = boot_apply_handoff_policy(triple_ids, 6, 0, 0, &h);
+    assert(d.menu_countdown_sec == -1);
+    at = boot_select_auto_target(triple_ids, 6, d.default_index, 0ULL, &h, 0);
+    assert(at.kind == BOOT_AUTO_ENTRY && at.entry_index == 0U);
 }
 
 static int bm_sdam_read8(void *ctx, stage0_u8 reg, stage0_u8 *val)
@@ -275,6 +310,83 @@ static void test_launcher_and_darwin_fallback_guard(void)
     assert(d_with_prev.menu_countdown_sec == 0 && d_with_prev.notice == NULL);
 }
 
+static void test_incident_replay_and_failure_fallback(void)
+{
+    const char *triple_ids[] = { "macos", "linux", "android", "reset", "shutdown", "fastboot" };
+    stage0_u8 mailbox[STAGE0_MAILBOX_BYTES];
+    stage0_u8 sdam_regs[128];
+    struct stage0_sdam_io sdam = { bm_sdam_read8, bm_sdam_write8, sdam_regs, 0x60U };
+    struct stage0_guard g;
+    struct stage0_record h;
+    struct stage0_in in;
+    struct stage0_out out;
+    stage0_u32 flags;
+
+    /* 1. Incident replay: one-shot LINUX request fails before StartImage -> count + cold reset;
+     *    next boot has cleared request and boots default macOS. */
+    memset(mailbox, 0, sizeof(mailbox));
+    memset(sdam_regs, 0, sizeof(sdam_regs));
+    assert(stage0_sdam_request_write(&sdam, STAGE0_ID_LINUX) == 0);
+
+    in = (struct stage0_in){ 1, 1, 1, STAGE0_MODE_NORMAL, STAGE0_ID_LINUX, 0U };
+    stage0_decide(&in, &out);
+    flags = stage0_finalize_decision(&in, &out, stage0_sdam_request_clear(&sdam));
+    emit_handoff_from_sdam(mailbox, &sdam, &in, &out, flags);
+    assert(stage0_handoff_consume(mailbox, &h) == 1);
+
+    struct boot_menu_decision d = boot_apply_handoff_policy_ex(triple_ids, 6, 0, 3, &h, 0);
+    assert(d.default_index == 1U && d.menu_countdown_sec == 0);
+    assert(boot_record_entry_failure(&sdam, "linux", 0) == 0);
+    assert(stage0_sdam_guard_read(&sdam, &g) == 1 && g.linux_os == 1U);
+    assert(boot_decide_after_failure("linux", 1U, d.default_index, 0, 0) == BOOT_FAIL_COLD_RESET);
+
+    /* Next boot: request is clear, default macOS is bootable and selected. */
+    in = (struct stage0_in){ 1, 1, 1, STAGE0_MODE_NORMAL, STAGE0_ID_NONE, 0U };
+    stage0_decide(&in, &out);
+    flags = stage0_finalize_decision(&in, &out, 0);
+    emit_handoff_from_sdam(mailbox, &sdam, &in, &out, flags);
+    assert(stage0_handoff_consume(mailbox, &h) == 1);
+    assert(h.target == STAGE0_ID_NONE && h.attempts[STAGE0_ID_LINUX] == 1U);
+    d = boot_apply_handoff_policy_ex(triple_ids, 6, 0, 3, &h, 0);
+    assert(d.default_index == 0U && d.menu_countdown_sec == 3);
+    struct boot_auto_target at = boot_select_auto_target(triple_ids, 6, d.default_index, 0ULL, &h, 0);
+    assert(at.kind == BOOT_AUTO_ENTRY && at.entry_index == 0U);
+
+    /* 2. Default linux failing twice pauses linux and switches auto target to macos -> android -> terminal. */
+    assert(boot_record_entry_failure(&sdam, "linux", 0) == 0);
+    assert(stage0_sdam_guard_read(&sdam, &g) == 1 && g.linux_os == 2U);
+    /* Already-counted post-StartImage failure does not double-count. */
+    assert(boot_record_entry_failure(&sdam, "linux", 1) == 0);
+    assert(stage0_sdam_guard_read(&sdam, &g) == 1 && g.linux_os == 2U);
+
+    emit_handoff_from_sdam(mailbox, &sdam, &in, &out, STAGE0_HF_HAVE_ANDROID);
+    assert(stage0_handoff_consume(mailbox, &h) == 1);
+    d = boot_apply_handoff_policy_ex(triple_ids, 6, 1, 3, &h, 0);
+    assert(d.default_index == 1U && d.menu_countdown_sec == -1 && d.notice != NULL);
+
+    /* Paused default linux fails manually -> menu fallback (no infinite reset loop). */
+    assert(boot_decide_after_failure("linux", 1U, d.default_index, 0, 1) == BOOT_FAIL_MENU_FALLBACK);
+    at = boot_select_auto_target(triple_ids, 6, d.default_index, (1ULL << 1), &h, 0);
+    assert(at.kind == BOOT_AUTO_ENTRY && at.entry_index == 0U);
+
+    /* Non-default macOS fails -> menu fallback, counter increments once, next target is Android. */
+    assert(boot_decide_after_failure("macos", 0U, d.default_index, 0, 0) == BOOT_FAIL_MENU_FALLBACK);
+    assert(boot_record_entry_failure(&sdam, "macos", 0) == 0);
+    assert(stage0_sdam_guard_read(&sdam, &g) == 1 && g.macos == 1U && g.boot_bin == 1U);
+    at = boot_select_auto_target(triple_ids, 6, d.default_index, (1ULL << 0) | (1ULL << 1), &h, 0);
+    assert(at.kind == BOOT_AUTO_ENTRY && at.entry_index == 2U);
+
+    /* Action failure (android/fastboot) is uncounted and falls back to menu; once no OS remains -> terminal. */
+    assert(boot_record_entry_failure(&sdam, "android", 0) == 0);
+    assert(stage0_sdam_guard_read(&sdam, &g) == 1 && g.macos == 1U && g.linux_os == 2U);
+    assert(boot_decide_after_failure("android", 2U, 2U, 1, 0) == BOOT_FAIL_MENU_FALLBACK);
+    at = boot_select_auto_target(triple_ids, 6, d.default_index, (1ULL << 0) | (1ULL << 1) | (1ULL << 2), &h, 0);
+    assert(at.kind == BOOT_AUTO_TERMINAL);
+    assert(boot_terminal_action_for(BOOT_VBUS_PRESENT) == BOOT_TERMINAL_FASTBOOT);
+    assert(boot_terminal_action_for(BOOT_VBUS_UNKNOWN) == BOOT_TERMINAL_FASTBOOT);
+    assert(boot_terminal_action_for(BOOT_VBUS_ABSENT) == BOOT_TERMINAL_SHUTDOWN);
+}
+
 static void test_terminal_and_launcher_outcomes(void)
 {
     assert(boot_terminal_action_for(BOOT_VBUS_PRESENT) == BOOT_TERMINAL_FASTBOOT);
@@ -378,6 +490,7 @@ static void verify_toml_file(const char *path, const char *expected_default, int
     const char *def = TomlGetString(boot, "default", "");
     assert(strcmp(def, expected_default) == 0);
     assert(TomlGetInteger(boot, "timeout", -99) == expected_timeout);
+    assert(TomlGetInteger(boot, "fallback_timeout", -99) == 15);
 
     TOML_NODE *entries = TomlGet(root, "entry");
     assert(entries != NULL && TomlCount(entries) == expected_entries);
@@ -390,6 +503,7 @@ static void verify_toml_file(const char *path, const char *expected_default, int
 int main(int argc, char **argv)
 {
     test_handoff_menu_policy();
+    test_incident_replay_and_failure_fallback();
     test_launcher_and_darwin_fallback_guard();
     test_terminal_and_launcher_outcomes();
     test_erhai_buttons_logic();

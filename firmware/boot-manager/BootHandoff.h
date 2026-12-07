@@ -242,26 +242,26 @@ static inline struct boot_menu_decision boot_apply_handoff_policy_ex(
     if (clear_err) {
         d.menu_countdown_sec = -1;
         d.notice             = "One-shot request could not be cleared";
-    }
-
-    const char *wanted = boot_target_id(handoff->target);
-    if (wanted) {
-        unsigned found = entry_count;
-        for (unsigned i = 0U; i < entry_count; ++i) {
-            if (bh_str_eq(entry_ids[i], wanted)) {
-                found = i;
-                break;
+    } else {
+        const char *wanted = boot_target_id(handoff->target);
+        if (wanted) {
+            unsigned found = entry_count;
+            for (unsigned i = 0U; i < entry_count; ++i) {
+                if (bh_str_eq(entry_ids[i], wanted)) {
+                    found = i;
+                    break;
+                }
             }
-        }
-        if (found < entry_count) {
-            d.default_index      = found;
-            d.menu_countdown_sec = (force_menu || clear_err) ? -1 : 0;
-        } else {
+            if (found < entry_count) {
+                d.default_index      = found;
+                d.menu_countdown_sec = force_menu ? -1 : 0;
+            } else {
+                d.menu_countdown_sec = -1;
+                d.notice             = "Requested system is not installed";
+            }
+        } else if (force_menu) {
             d.menu_countdown_sec = -1;
-            d.notice             = "Requested system is not installed";
         }
-    } else if (force_menu) {
-        d.menu_countdown_sec = -1;
     }
 
     if (entry_count > 0U) {
@@ -288,6 +288,125 @@ static inline struct boot_menu_decision boot_apply_handoff_policy(
 {
     return boot_apply_handoff_policy_ex(
         entry_ids, entry_count, current_default, current_countdown_sec, handoff, 0);
+}
+
+static inline int boot_entry_is_system(const char *entry_id)
+{
+    return bh_str_eq(entry_id, "macos") ||
+           bh_str_eq(entry_id, "linux") ||
+           bh_str_eq(entry_id, "android");
+}
+
+static inline int boot_entry_is_counted_os(const char *entry_id)
+{
+    return bh_str_eq(entry_id, "macos") ||
+           bh_str_eq(entry_id, "linux");
+}
+
+static inline int boot_entry_is_bootable_os(
+    const char *entry_id,
+    unsigned index,
+    stage0_u64 failed_mask,
+    const struct stage0_record *handoff,
+    int has_macos_prev)
+{
+    if (!boot_entry_is_system(entry_id)) {
+        return 0;
+    }
+    if (index < 64U && (failed_mask & (1ULL << index)) != 0ULL) {
+        return 0;
+    }
+    if (boot_entry_should_pause(entry_id, handoff, has_macos_prev)) {
+        return 0;
+    }
+    return 1;
+}
+
+enum boot_auto_kind {
+    BOOT_AUTO_ENTRY    = 0,
+    BOOT_AUTO_TERMINAL = 1
+};
+
+struct boot_auto_target {
+    enum boot_auto_kind kind;
+    unsigned            entry_index;
+};
+
+/*
+ * Select the automatic boot target when countdown expires or resumes after an
+ * idle menu wait: prefer `default_index` if it is a bootable OS (not failed
+ * this boot and not paused by cross-reset guard counters), otherwise the first
+ * bootable OS in menu order, or terminal recovery when none remain.
+ */
+static inline struct boot_auto_target boot_select_auto_target(
+    const char *const *entry_ids,
+    unsigned entry_count,
+    unsigned default_index,
+    stage0_u64 failed_mask,
+    const struct stage0_record *handoff,
+    int has_macos_prev)
+{
+    struct boot_auto_target out;
+    out.kind        = BOOT_AUTO_TERMINAL;
+    out.entry_index = 0U;
+
+    if (!entry_ids || entry_count == 0U) {
+        return out;
+    }
+    if (default_index < entry_count &&
+        boot_entry_is_bootable_os(entry_ids[default_index], default_index, failed_mask, handoff, has_macos_prev)) {
+        out.kind        = BOOT_AUTO_ENTRY;
+        out.entry_index = default_index;
+        return out;
+    }
+    for (unsigned i = 0U; i < entry_count; ++i) {
+        if (boot_entry_is_bootable_os(entry_ids[i], i, failed_mask, handoff, has_macos_prev)) {
+            out.kind        = BOOT_AUTO_ENTRY;
+            out.entry_index = i;
+            return out;
+        }
+    }
+    return out;
+}
+
+enum boot_failure_action {
+    BOOT_FAIL_MENU_FALLBACK = 0,
+    BOOT_FAIL_COLD_RESET    = 1
+};
+
+static inline enum boot_failure_action boot_decide_after_failure(
+    const char *entry_id,
+    unsigned failed_index,
+    unsigned default_index,
+    int is_action_entry,
+    int was_paused)
+{
+    if (!is_action_entry && !was_paused &&
+        failed_index == default_index &&
+        boot_entry_is_counted_os(entry_id)) {
+        return BOOT_FAIL_COLD_RESET;
+    }
+    return BOOT_FAIL_MENU_FALLBACK;
+}
+
+static inline int boot_record_entry_failure(
+    const struct stage0_sdam_io *sdam,
+    const char *entry_id,
+    int already_counted)
+{
+    if (!sdam || !entry_id || already_counted) {
+        return 0;
+    }
+    if (bh_str_eq(entry_id, "linux")) {
+        return stage0_sdam_guard_note_linux(sdam) != 0U ? 0 : -1;
+    }
+    if (bh_str_eq(entry_id, "macos")) {
+        struct stage0_guard g;
+        (void)stage0_sdam_guard_read(sdam, &g);
+        int used_prev = (boot_darwin_select_bundle(g.boot_bin) == BOOT_DARWIN_USE_PREV) ? 1 : 0;
+        return boot_darwin_record_attempt(sdam, used_prev);
+    }
+    return 0;
 }
 
 #ifdef __cplusplus

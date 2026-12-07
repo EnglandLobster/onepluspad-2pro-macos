@@ -2,6 +2,7 @@
 """UEFI boot menu configuration generation and updates for unixnu.toml."""
 
 from .config import (
+    DEFAULT_FALLBACK_TIMEOUT,
     DEFAULT_MULTI_TIMEOUT,
     LAYOUTS,
     SYSTEM_ORDER,
@@ -13,6 +14,7 @@ from .config import (
 )
 
 __all__ = [
+    "DEFAULT_FALLBACK_TIMEOUT",
     "DEFAULT_MULTI_TIMEOUT",
     "LAYOUTS",
     "SYSTEM_ORDER",
