@@ -27,8 +27,9 @@
 #include <kern/sched_prim.h>
 #include <mach/thread_policy.h>
 #include <sys/random.h>
-#include <PianoIrq.h>
+#include <Sm8750TlmmIrq.h>
 #include "PumpSession.h"
+#include "ErhaiPumpCpuHold.h"
 #include "PumpLink.h"
 #include "TimedI2c.h"
 #include "ErhaiPumpBoard.h"
@@ -36,6 +37,9 @@
 
 // PianoThermal: the last good reading of a connector thermistor by its name, with its uptime in ms; 0 or negative.
 extern "C" int piano_thermal_connector(const char *name, int32_t *milliC, uint64_t *atMs);
+// Kernel PSCI cpuidle exit-latency hold (piano_pm.c / piano_pm.h, matched with NativeUfs.cpp).
+extern "C" int piano_cpuidle_latency_hold(uint32_t max_exit_us);
+extern "C" void piano_cpuidle_latency_release(int handle);
 
 namespace erhaipump {
 namespace {
@@ -56,9 +60,16 @@ constexpr uint32_t kStretchNs = 1000000;          // a clock held low this long 
 constexpr uint32_t kSleepAckUs = 5000000;         // the answer to a sleep notification comes within this
 constexpr uint64_t kSleepRetryMs = 1100;          // a failed stop is over once the pumps' 1 s watchdog ran out
 constexpr uint32_t kTelemetryMs = 1000;
+// Bounded idle wait when no pump or telemetry deadline is active (PianoIrq.h wakeLogMs 60 s window).
+constexpr uint32_t kIdleWaitMs = 60000;
 // The highest fixed priority a kernel thread gets: the kernel task's base (BASEPRI_KERNEL 81) plus this importance
 // reaches its maximum, MAXPRI_KERNEL 95 (thread_policy.c thread_recompute_priority clamps there).
 constexpr integer_t kImportance = 95 - 81;
+
+struct KernelCpuLatencyPort {
+    int hold(uint32_t limitUs) { return piano_cpuidle_latency_hold(limitUs); }
+    void release(int handle) { piano_cpuidle_latency_release(handle); }
+};
 
 uint64_t uptimeMs()
 {
@@ -260,10 +271,12 @@ class ErhaiPump : public IOService {
     // The pump thread's, once it runs.
     Bus pumps[2], usbss;
     Gpio irqGpio;
-    pianoirq::tlmm::Pin irqPin{};
+    sm8750tlmm::Pin irqPin{};
     pianoirq::Waiter own{};
     volatile uint32_t *word = nullptr;   // the thread's wake-up word: the pin's while it has one
     Session *session = nullptr;
+    CpuLatencyHold cpuHold{};
+    KernelCpuLatencyPort cpuPort{};
     bool ready = false, irqAttached = false, switchPresent = false, held = false;
     bool usable = false;         // a session of either kind can open: SUPERVOOC (ready) or PPS (the primary pump)
     PumpStatus status{};
@@ -451,7 +464,7 @@ void ErhaiPump::setUp()
             irqGpio.write(0, (irqGpio.ctl & ~kCtlConfig) | kCtlPullUp);
             char why[160] = {};
             irqAttached = irqPin.open("ErhaiPump", kIrqGpio, reinterpret_cast<uintptr_t>(irqGpio.regs),
-                                      pianoirq::tlmm::Trigger::falling, why, sizeof why);
+                                      pianoirq::tlmm::Trigger::falling, why, sizeof why, true);
             if (irqAttached) __atomic_store_n(&word, &irqPin.s->gen[irqPin.slot], __ATOMIC_RELEASE);
             else irq.text("why", why);
         }
@@ -555,6 +568,7 @@ void ErhaiPump::sleepRequest(uint64_t now, uint64_t &retryAt)
         return;
     }
     held = true;
+    cpuHold.release(cpuPort);
     if (irqAttached) irqPin.mask();
     acknowledgeSleepWakeNotification(ref);
 }
@@ -597,13 +611,22 @@ void ErhaiPump::wakeEntry(void *target)
     self->kick();
 }
 
-// Sleeps until the word moves past `seen` or the deadline (absolute time, 0: none) passes.
+// Sleeps until the word moves past `seen` or the deadline (absolute time, 0: bounded idle wait) passes.
+// Active deadlines use TIMEOUT_URGENCY_SYS_CRITICAL with zero leeway so DarkWake timer coalescing
+// (osfmk/kern/timer_call.c timer_call_slop) never stretches SUPERVOOC pump ticks into multi-second gaps.
 void ErhaiPump::sleepUntil(uint32_t seen, uint64_t deadline)
 {
     event_t event = reinterpret_cast<event_t>(const_cast<uint32_t *>(word));
     if (pianoirq::generation(word) != seen) return;
-    if (deadline) assert_wait_deadline(event, THREAD_UNINT, deadline);
-    else assert_wait(event, THREAD_UNINT);
+    if (deadline) {
+        assert_wait_deadline_with_leeway(event, THREAD_UNINT, TIMEOUT_URGENCY_SYS_CRITICAL, deadline, 0);
+    } else {
+        const uint64_t now = mach_absolute_time();
+        const uint64_t waitTicks = ticks(uint64_t(kIdleWaitMs) * 1000000ULL);
+        assert_wait_deadline_with_leeway(event, THREAD_UNINT,
+                                         TIMEOUT_URGENCY_SYS_NORMAL | TIMEOUT_URGENCY_LEEWAY,
+                                         now + waitTicks, waitTicks / 8);
+    }
     if (pianoirq::generation(word) != seen) {
         clear_wait(current_thread(), THREAD_AWAKENED);
         return;
@@ -745,6 +768,10 @@ void ErhaiPump::run()
         sleepRequest(uptimeMs(), sleepRetryAt);
         erhai_power_pump_sync(&status, false, &feed);
         if (usable && !held && (stepDue || (nextAt && mach_absolute_time() >= nextAt))) {
+            const bool openingSvooc = feed.want.session &&
+                                      feed.want.kind == erhaipower::PumpWant::Svooc &&
+                                      status.seen != feed.want.sequence;
+            cpuHold.sync(cpuPort, CpuLatencyHold::shouldHold(usable, held, status, session->kind(), openingSvooc));
             Input in;
             in.want = feed.want;
             in.gauge = {feed.gaugeKnown, feed.soc, feed.temp, feed.mv, feed.ma, feed.gaugeAgeMs};
@@ -761,6 +788,9 @@ void ErhaiPump::run()
             status = out.status;
             erhai_power_pump_sync(&status, out.recheck, &feed);
         }
+        cpuHold.sync(cpuPort,
+                     CpuLatencyHold::shouldHold(usable, held, status,
+                                                session ? session->kind() : erhaipower::PumpWant::Svooc));
         telemetry(uptimeMs());
         if (usable && !held && stepDue) continue;
         uint64_t deadline = held ? 0 : nextAt;
@@ -800,6 +830,7 @@ void ErhaiPump::tearDown()
         }
     }
     status = {};
+    cpuHold.release(cpuPort);
     PumpFeed feed = {};
     erhai_power_pump_sync(&status, true, &feed);
     erhai_power_pump_detach();
@@ -861,6 +892,7 @@ void ErhaiPump::stop(IOService *provider)
         if (ref) acknowledgeSleepWakeNotification(ref);
         threadStarted = false;
     }
+    cpuHold.release(cpuPort);
     IOService::stop(provider);
 }
 

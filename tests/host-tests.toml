@@ -433,6 +433,12 @@ paths = ["drivers/soc/power/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/power/pump -Idrivers/soc/power drivers/soc/power/pump/tests/session.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
+name = "pump-cpu-hold"
+paths = ["drivers/soc/power/pump/", "drivers/common/tlmm/"]
+needs = ["BUILD"]
+run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/power/pump -Idrivers/soc/power -Idrivers/common/tlmm -I\"$BUILD/driver-inputs/native/package/common\" drivers/soc/power/pump/tests/cpu_hold.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
 name = "sensors-lifecycle"
 paths = ["drivers/soc/sensors/", "pins/sensors.lock.toml"]
 needs = ["BUILD"]
