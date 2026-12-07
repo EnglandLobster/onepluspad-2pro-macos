@@ -198,7 +198,7 @@ needs = ["BUILD"]
 run = '''
 c=$(sed -n 's/^commit = "\(.*\)"$/\1/p' pins/gpu.lock.toml | head -n1)
 git -C "$BUILD/gpu-source" archive "$c" package/PianoA830 package/include | tar -x -C "$OUT"
-for p in a830-board smoothness irq-platform fault-report diagnostics-sysctl frame-trace hangcheck-timeout display-hold hang-containment gmu-cold-recovery rscc-dump sleep-drop-display-floor; do
+for p in a830-board smoothness irq-platform fault-report diagnostics-sysctl frame-trace hangcheck-timeout display-hold hang-containment gmu-cold-recovery rscc-dump sleep-drop-display-floor slumber-zero-vote; do
   patch -s --batch --fuzz=0 -p1 -d "$OUT" -i "$PWD/drivers/soc/gpu/$p.patch"
 done
 a="$OUT/package/PianoA830/adreno830"
@@ -214,7 +214,7 @@ needs = ["BUILD"]
 run = '''
 c=$(sed -n 's/^commit = "\(.*\)"$/\1/p' pins/gpu.lock.toml | head -n1)
 git -C "$BUILD/gpu-source" archive "$c" package/PianoA830 package/include | tar -x -C "$OUT"
-for p in a830-board smoothness irq-platform fault-report diagnostics-sysctl frame-trace hangcheck-timeout display-hold hang-containment gmu-cold-recovery rscc-dump sleep-drop-display-floor; do
+for p in a830-board smoothness irq-platform fault-report diagnostics-sysctl frame-trace hangcheck-timeout display-hold hang-containment gmu-cold-recovery rscc-dump sleep-drop-display-floor slumber-zero-vote; do
   patch -s --batch --fuzz=0 -p1 -d "$OUT" -i "$PWD/drivers/soc/gpu/$p.patch"
 done
 a="$OUT/package/PianoA830/adreno830"
@@ -236,7 +236,7 @@ needs = ["BUILD"]
 run = '''
 c=$(sed -n 's/^commit = "\(.*\)"$/\1/p' pins/gpu.lock.toml | head -n1)
 git -C "$BUILD/gpu-source" archive "$c" package/PianoA830 package/include | tar -x -C "$OUT"
-for p in a830-board smoothness irq-platform fault-report diagnostics-sysctl frame-trace hangcheck-timeout display-hold hang-containment gmu-cold-recovery rscc-dump sleep-drop-display-floor; do
+for p in a830-board smoothness irq-platform fault-report diagnostics-sysctl frame-trace hangcheck-timeout display-hold hang-containment gmu-cold-recovery rscc-dump sleep-drop-display-floor slumber-zero-vote; do
   patch -s --batch --fuzz=0 -p1 -d "$OUT" -i "$PWD/drivers/soc/gpu/$p.patch"
 done
 a="$OUT/package/PianoA830/adreno830"
@@ -270,7 +270,7 @@ needs = ["BUILD"]
 run = '''
 c=$(sed -n 's/^commit = "\(.*\)"$/\1/p' pins/gpu.lock.toml | head -n1)
 git -C "$BUILD/gpu-source" archive "$c" package/PianoA830 package/include | tar -x -C "$OUT"
-for p in a830-board smoothness irq-platform fault-report diagnostics-sysctl frame-trace hangcheck-timeout display-hold hang-containment gmu-cold-recovery rscc-dump sleep-drop-display-floor; do
+for p in a830-board smoothness irq-platform fault-report diagnostics-sysctl frame-trace hangcheck-timeout display-hold hang-containment gmu-cold-recovery rscc-dump sleep-drop-display-floor slumber-zero-vote; do
   patch -s --batch --fuzz=0 -p1 -d "$OUT" -i "$PWD/drivers/soc/gpu/$p.patch"
 done
 a="$OUT/package/PianoA830/adreno830"
@@ -302,7 +302,7 @@ needs = ["BUILD"]
 run = '''
 c=$(sed -n 's/^commit = "\(.*\)"$/\1/p' pins/gpu.lock.toml | head -n1)
 git -C "$BUILD/gpu-source" archive "$c" package/PianoA830 package/include | tar -x -C "$OUT"
-for p in a830-board smoothness irq-platform fault-report diagnostics-sysctl frame-trace hangcheck-timeout display-hold hang-containment gmu-cold-recovery rscc-dump sleep-drop-display-floor; do
+for p in a830-board smoothness irq-platform fault-report diagnostics-sysctl frame-trace hangcheck-timeout display-hold hang-containment gmu-cold-recovery rscc-dump sleep-drop-display-floor slumber-zero-vote; do
   patch -s --batch --fuzz=0 -p1 -d "$OUT" -i "$PWD/drivers/soc/gpu/$p.patch"
 done
 a="$OUT/package/PianoA830/adreno830"

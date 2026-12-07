@@ -156,6 +156,13 @@ static void testSlumberCaptureOrderingAndFormatting()
     CHECK(power.suspend(100000, &info) == kIOReturnSuccess);
     CHECK(hwAtRsccSleep != size_t(-1) && hwAtCxPowerOff != size_t(-1) && hwAtRsccSleep < hwAtCxPowerOff);
 
+    bool sawPrepZero = false, sawPrepNonzero = false;
+    for (const auto &c : gOps.calls) {
+        if (c == "hfi:33:00000000:00000000") sawPrepZero = true;
+        if (c == "hfi:33:ffff0002:00000002") sawPrepNonzero = true;
+    }
+    CHECK(sawPrepZero && !sawPrepNonzero);
+
     // Ensure capture reads occurred after rsccSleep and ZERO RSCC reads occurred after cxPowerOff.
     bool sawDrvIdBetween = false;
     for (size_t i = hwAtRsccSleep; i < hwAtCxPowerOff; ++i) {
