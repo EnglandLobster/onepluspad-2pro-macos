@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
 //
-// The wire format of VideoToolbox's paravirtualization messages (PianoVideoVTHost.cpp), as iPadOS 27 / macOS 27 VideoToolbox writes
+// The wire format of VideoToolbox's paravirtualization messages (Sm8750VideoVTHost.cpp), as iPadOS 27 / macOS 27 VideoToolbox writes
 // and reads them (VTParavirtualizationCreateMessageAndByteStream, VTParavirtualizationMessageAppend*/Get*), recorded both ways
 // by a loopback of its own guest and host halves. Big endian throughout.
 //   A message: top-level FigAtoms (32-bit size, FourCC type, body). The first is 'vtpv', 48 bytes: the message type, flags

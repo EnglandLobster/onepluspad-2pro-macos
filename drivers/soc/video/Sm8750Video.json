@@ -1,10 +1,10 @@
 {
   "copyright": "Copyright © 2026 UniXNU contributors; Copyright © 2026 Leo Zhang; Copyright © 2026 NativeAdreno contributors; Copyright © 2026 UniXNU-droidvm contributors",
   "SPDX-License-Identifier": "BSD-2-Clause-Patent",
-  "name": "PianoVideo",
-  "bundle": "com.unixnu.driver.PianoVideo",
+  "name": "Sm8750Video",
+  "bundle": "org.erhai.driver.Sm8750Video",
   "version": "1.0.0",
-  "objects": "@OUT@/native-kexts/PianoVideo/objects.json",
+  "objects": "@OUT@/native-kexts/Sm8750Video/objects.json",
   "start": "_native_kext_start",
   "stop": "_native_kext_stop",
   "libraries": {
@@ -18,12 +18,12 @@
     "com.unixnu.driver.ARMPlatformStandIn": "1.0.0"
   },
   "personalities": {
-    "PianoVideo": {
-      "CFBundleIdentifier": "com.unixnu.driver.PianoVideo",
-      "IOClass": "PianoVideo",
+    "Sm8750Video": {
+      "CFBundleIdentifier": "org.erhai.driver.Sm8750Video",
+      "IOClass": "Sm8750Video",
       "IOProviderClass": "IOPlatformExpertDevice",
       "IOProbeScore": 100,
-      "IOMatchCategory": "PianoVideo"
+      "IOMatchCategory": "Sm8750Video"
     }
   }
 }

@@ -8,7 +8,7 @@
 #include "../VideoFixture.h"
 #include "../VideoZeroCopy.h"
 #include "Sm8750VideoCodec.h"
-namespace pianovideo { namespace vtcontract {
+namespace sm8750video { namespace vtcontract {
 constexpr uint32_t kMaxAuBytes = 8u << 20;
 // Bound snapshots independently of the native AU limit. Rejected frames still
 // need completion; a dfrm error reply alone does not retire a VT frame.
@@ -16,7 +16,7 @@ constexpr uint32_t kMaxMessageBytes = 16u << 20;
 constexpr uint32_t kMaxSurfaceBytes = 128u << 20; // supports up to 8K P010 IOSurface
 constexpr uint32_t kParameterBytes = 35; // start4+SPS22+start4+PPS5
 
-// Authoritative VT capability/inventory metadata generated directly from PianoVideoCaps.h.
+// Authoritative VT capability/inventory metadata generated directly from Sm8750VideoCaps.h.
 inline int capabilities(vtwire::Plist &p, const caps::CodecCaps &caps) {
   int profileValues[4] = {}, perKeys[4] = {}, perValues[4] = {};
   const int keys[] = {p.string("VTIsHardwareAccelerated"), p.string("VTMaxDecodeLevel"), p.string("VTMaxPlaybackLevel")};

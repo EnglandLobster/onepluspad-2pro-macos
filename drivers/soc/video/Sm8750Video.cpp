@@ -1,35 +1,35 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
-// PianoVideo: piano's video core (SM8750 Iris, VPU 3.5: H.264/HEVC/VP9 decode, H.264/HEVC encode) for macOS 27, native at EL1.
+// Sm8750Video: SM8750's video core (SM8750 Iris, VPU 3.5: H.264/HEVC/VP9 decode, H.264/HEVC encode) for macOS 27, native at EL1.
 // Design, the ladder (power, firmware via PAS, HFI, one H.264 frame, VideoToolbox through the VM-era paravirtual decoder, HEVC/VP9,
 // encode) and the test plan: docs/drivers/video.md. Facts and their sources: VideoHw.h.
-//   piano-video=1  a read-only survey, logged as "PianoVideo: ..." lines: GCC's four video branches; VIDEO_CC (only with GCC's
+//   sm8750-video=1  a read-only survey, logged as "Sm8750Video: ..." lines: GCC's four video branches; VIDEO_CC (only with GCC's
 //                  video AHB on): PLL0, the core clock's RCG and dividers (the rate and the OPP it matches), both GDSCs, every
 //                  branch; the core's controller registers (version, CTRL_INIT/CTRL_STATUS, the queue table and UC region words,
 //                  the interrupt, LPI and power-status words) only with the controller GDSC powered and its clocks on, the codec's
 //                  idle words only with the codec domain on too; the apps SMMU's entries for streams 0x1940..0x194f, the free
 //                  stream-match groups and the banks in use. Nothing is written: every MMIO access is a load (VideoSurvey.h has no
 //                  store), and the two registers whose access acts (A2HSOFTINTCLR, IC_SOFTINT) are never loaded.
-//   piano-video=2  V1: the survey, then the core powered on and off at its lowest operating point (VideoPower.h, VideoRpmh.h):
+//   sm8750-video=2  V1: the survey, then the core powered on and off at its lowest operating point (VideoPower.h, VideoRpmh.h):
 //                  MXC/MMCX and BCM MM1 by RPMh under PianoA830's DRV-2 lock, GCC's video branches, VIDEO_CC's PLL0 at 720 MHz,
 //                  the controller then the codec GDSC and clocks at 240 MHz, the readout with the gate open, off in Linux's order;
-//                  piano-video-cycles=N times (default 1; the test plan's 20), piano-video-hold-ms=MS powered (default 50)
-//   piano-video=3  V2: + the firmware (VideoFirmware.h): vpu35_4v.mbn read from the mounted project image via kernel VFS
-//                  (/Library/Firmware/PianoVideo/vpu35_4v.mbn, checked against the pinned size and SHA-256), PAS 9
+//                  sm8750-video-cycles=N times (default 1; the test plan's 20), sm8750-video-hold-ms=MS powered (default 50)
+//   sm8750-video=3  V2: + the firmware (VideoFirmware.h): vpu35_4v.mbn read from the mounted project image via kernel VFS
+//                  (/Library/Firmware/Sm8750Video/vpu35_4v.mbn, checked against the pinned size and SHA-256), PAS 9
 //                  init_image / mem_setup / segments / auth_and_reset and MP_VIDEO_VAR under one hold of the kernel-wide
 //                  secure-call lock (package/include/PianoScmLock.h), then PAS shutdown before the power-off
-//   piano-video=4  V3: + the streams' own SMMU bank and the UC region (VideoSmmu.h), the boot words and the HFI handshake
-//                  (VideoHfi.h: SYS_INIT, IMAGE_VERSION, the version string), the collapse piano-video-idle-ms (1500) after the
-//                  last activity with the firmware kept, piano-video-resumes=N collapse/resume cycles, piano-video-unload=1 to end
+//   sm8750-video=4  V3: + the streams' own SMMU bank and the UC region (VideoSmmu.h), the boot words and the HFI handshake
+//                  (VideoHfi.h: SYS_INIT, IMAGE_VERSION, the version string), the collapse sm8750-video-idle-ms (1500) after the
+//                  last activity with the firmware kept, sm8750-video-resumes=N collapse/resume cycles, sm8750-video-unload=1 to end
 //                  with PAS shutdown and the bank released
 // Levels 2-4 write registers only through VideoBringup.h (each (address, value) pair logged the first time it is written; every
-// wait bounded; any failure powers everything down). Other arguments: piano-video-cc=0 (skip VIDEO_CC and the core in the survey:
-// the fallback if a load there stalls; default 1), piano-video-smmu=N (0 skip the SMMU survey, 1 its global pages only, 2 (default)
-// also the matching banks' registers), piano-video-carveout=1 (also load the first 32 bytes of the firmware carveout 0x9c300000,
-// memory XNU does not own; default 0), piano-video-delay=S (wait S s first, default 0), piano-video-repeat=S with
-// piano-video-samples=N (read the clock words again every S s, N times, default 3), piano-video-stop=STEP (levels 2-4: power
-// everything down after that step), piano-video-mmcx-floor=VLVL (default 0x140: MMCX is never voted or lowered below the boot
-// display's NOM_L1). Without piano-video the driver declines in probe() and maps nothing.
+// wait bounded; any failure powers everything down). Other arguments: sm8750-video-cc=0 (skip VIDEO_CC and the core in the survey:
+// the fallback if a load there stalls; default 1), sm8750-video-smmu=N (0 skip the SMMU survey, 1 its global pages only, 2 (default)
+// also the matching banks' registers), sm8750-video-carveout=1 (also load the first 32 bytes of the firmware carveout 0x9c300000,
+// memory XNU does not own; default 0), sm8750-video-delay=S (wait S s first, default 0), sm8750-video-repeat=S with
+// sm8750-video-samples=N (read the clock words again every S s, N times, default 3), sm8750-video-stop=STEP (levels 2-4: power
+// everything down after that step), sm8750-video-mmcx-floor=VLVL (default 0x140: MMCX is never voted or lowered below the boot
+// display's NOM_L1). Without sm8750-video the driver declines in probe() and maps nothing.
 #include <IOKit/IOService.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
@@ -52,15 +52,15 @@
 extern "C" {
 #include "Sm8750Scm.h"
 // PianoA830's DRV-2 owner word (package/PianoA830/adreno830/platform/sm8750/Sm8750Rpmh.h, "DRV-2 lock"): one 32-bit word, 0 =
-// free, else the holder's tag. PianoA830 is listed before PianoVideo in configs/k27-native-kexts.txt and named as a library in
-// PianoVideo.json, so the KC linker resolves it (and sm8750_scm_owner, PianoScmLock.h) to A830's single copy.
+// free, else the holder's tag. PianoA830 is listed before Sm8750Video in configs/k27-native-kexts.txt and named as a library in
+// Sm8750Video.json, so the KC linker resolves it (and sm8750_scm_owner, PianoScmLock.h) to A830's single copy.
 extern volatile uint32_t sm8750_rpmh_drv2_owner;
-// The shared multimedia votes (package/include/PianoMmVotes.h): MXC, MMCX and MM1 reference-counted with PianoCamera; the words are
+// The shared multimedia votes (package/include/Sm8750MmVotes.h): MXC, MMCX and MM1 reference-counted with Sm8750Camera; the words are
 // PianoA830's too (board/PianoA830.cpp).
 extern volatile uint32_t piano_mm_votes_owner;
 extern volatile uint32_t piano_mm_votes[32];
 // Post-mortem breadcrumb (also in the console log): the last stage reached, negative when it failed there.
-volatile int32_t piano_video_stage = 0;
+volatile int32_t sm8750_video_stage = 0;
 }
 #include "VideoBringup.h"
 #include "VideoEncSession.h"
@@ -76,11 +76,11 @@ extern "C" IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)
                                       uint32_t *readback, uint64_t *router);
 extern "C" IOReturn armcpu_spi_set_enabled(uint32_t intid, bool enabled);
 
-namespace pianovideo {
+namespace sm8750video {
 bool managedPage(uint64_t pa) { return pmap_valid_address(pa); }
 uint64_t dramEnd() { return gPhysBase + gPhysSize; }
 }
-using namespace pianovideo;
+using namespace sm8750video;
 
 namespace {
 
@@ -89,7 +89,7 @@ struct Args {
   uint32_t cycles, holdMs, idleMs, resumes, unload, stop, mmcxFloor;
 };
 Args gArgs;
-extern "C" int piano_video_vt_attach(void);
+extern "C" int sm8750_video_vt_attach(void);
 
 uint32_t bootArg(const char *name, uint32_t fallback)
 {
@@ -105,21 +105,21 @@ uint32_t clampArg(const char *name, uint32_t fallback, uint32_t most)
 
 void readArgs()
 {
-  gArgs.level = bootArg("piano-video", 0);
-  gArgs.cc = bootArg("piano-video-cc", 1) ? 1 : 0;
-  gArgs.smmu = clampArg("piano-video-smmu", 2, 2);
-  gArgs.carveout = bootArg("piano-video-carveout", 0) ? 1 : 0;
-  gArgs.delay = clampArg("piano-video-delay", 0, 600);
-  gArgs.repeat = clampArg("piano-video-repeat", 0, 3600);
-  gArgs.samples = clampArg("piano-video-samples", 3, 100);
-  gArgs.cycles = clampArg("piano-video-cycles", 1, 1000);
+  gArgs.level = bootArg("sm8750-video", 0);
+  gArgs.cc = bootArg("sm8750-video-cc", 1) ? 1 : 0;
+  gArgs.smmu = clampArg("sm8750-video-smmu", 2, 2);
+  gArgs.carveout = bootArg("sm8750-video-carveout", 0) ? 1 : 0;
+  gArgs.delay = clampArg("sm8750-video-delay", 0, 600);
+  gArgs.repeat = clampArg("sm8750-video-repeat", 0, 3600);
+  gArgs.samples = clampArg("sm8750-video-samples", 3, 100);
+  gArgs.cycles = clampArg("sm8750-video-cycles", 1, 1000);
   if (!gArgs.cycles) gArgs.cycles = 1;
-  gArgs.holdMs = clampArg("piano-video-hold-ms", 50, 60000);
-  gArgs.idleMs = clampArg("piano-video-idle-ms", kIdleCollapseMs, 600000);
-  gArgs.resumes = clampArg("piano-video-resumes", gArgs.level == 4 ? 10 : 0, 1000);
-  gArgs.unload = bootArg("piano-video-unload", gArgs.level == 4 ? 1 : 0) ? 1 : 0;
-  gArgs.stop = clampArg("piano-video-stop", 0, kStepDone);
-  const uint32_t requestedFloor = clampArg("piano-video-mmcx-floor", kMmcxDisplayFloor, 0x1000);
+  gArgs.holdMs = clampArg("sm8750-video-hold-ms", 50, 60000);
+  gArgs.idleMs = clampArg("sm8750-video-idle-ms", kIdleCollapseMs, 600000);
+  gArgs.resumes = clampArg("sm8750-video-resumes", gArgs.level == 4 ? 10 : 0, 1000);
+  gArgs.unload = bootArg("sm8750-video-unload", gArgs.level == 4 ? 1 : 0) ? 1 : 0;
+  gArgs.stop = clampArg("sm8750-video-stop", 0, kStepDone);
+  const uint32_t requestedFloor = clampArg("sm8750-video-mmcx-floor", kMmcxDisplayFloor, 0x1000);
   // Until a native display voter exists, V1 must not lower the boot framebuffer's MMCX rail.
   gArgs.mmcxFloor = requestedFloor < kMmcxDisplayFloor ? kMmcxDisplayFloor : requestedFloor;
 }
@@ -129,7 +129,7 @@ void vnote(const char *fmt, va_list ap)
 {
   char line[480];
   vsnprintf(line, sizeof line, fmt, ap);
-  IOLog("PianoVideo: %s\n", line);
+  IOLog("Sm8750Video: %s\n", line);
 }
 void note(const char *fmt, ...)
 {
@@ -141,7 +141,7 @@ void note(const char *fmt, ...)
 
 void stage(int32_t value, const char *what)
 {
-  piano_video_stage = value;
+  sm8750_video_stage = value;
   note("%s %d: %s", value < 0 ? "FAILED at stage" : "stage", value < 0 ? -value : value, what);
 }
 
@@ -323,7 +323,7 @@ void scmSleepUs(void *, uint32_t us)
   if (us >= 1000) IOSleep(us / 1000);
   else IODelay(us);
 }
-PIANO_SCM_KERNEL_LOCK(gScmShared, PianoScmTagVideo, "PianoVideo");
+PIANO_SCM_KERNEL_LOCK(gScmShared, PianoScmTagVideo, "Sm8750Video");
 void scmLock(void *)
 {
   IOLockLock(gScmLock);
@@ -968,7 +968,7 @@ struct SnapshotText {
     char line[480];va_list ap;va_start(ap,fmt);vsnprintf(line,sizeof line,fmt,ap);va_end(ap);
     ::note("%s",line);
     if(used>=sizeof text-1){truncated=true;return;}
-    const int n=snprintf(text+used,sizeof text-used,"PianoVideo: %s\n",line);
+    const int n=snprintf(text+used,sizeof text-used,"Sm8750Video: %s\n",line);
     if(n<0||unsigned(n)>=sizeof text-used){truncated=true;used=sizeof text-1;}
     else used+=unsigned(n);
   }
@@ -986,7 +986,7 @@ void nativeSnapshot(NativeOwner &owner, bool sampleMmio)
   s.note("V6f native owner prepared %u attempted %u phase %u serial %u previous-valid %u",
     unsigned(owner.prepared),unsigned(owner.attempted),unsigned(gNativeState.phase),gNativeState.serial,unsigned(gPreviousNative.sid!=0));
   session::printTimeoutObservation(s,gTimeoutHardware,gPreviousNative,gTimeoutCurrent,owner.history);
-  const bool exported=gVideoService&&gVideoService->setProperty("piano-video-first-error",s.text);
+  const bool exported=gVideoService&&gVideoService->setProperty("sm8750-video-first-error",s.text);
   ::note("V6f snapshot exported IORegistry %u bytes %u truncated %u",unsigned(exported),s.used,unsigned(s.truncated));
 }
 void nativeTimeoutSnapshot(void *context,const session::SelfTest<Bringup<KernelHw>> &)
@@ -1008,14 +1008,14 @@ void nativeStartTrace(Bringup<KernelHw> &core, uint32_t sid, bool resident, int 
 
 }  // namespace
 
-extern "C" bool piano_video_native_ready(void)
+extern "C" bool sm8750_video_native_ready(void)
 {
   return gArgs.level == 6 && gNativeLock && gBringup.dmaHeld;
 }
 
-extern "C" int piano_video_native_open(uint32_t *sessionId)
+extern "C" int sm8750_video_native_open(uint32_t *sessionId)
 {
-  if (!piano_video_native_ready()) return -45;
+  if (!sm8750_video_native_ready()) return -45;
   IOLockLock(gNativeLock);
   const int rc = gNativeState.acquire(sessionId);
   const unsigned phase = unsigned(gNativeState.phase);
@@ -1028,11 +1028,11 @@ extern "C" int piano_video_native_open(uint32_t *sessionId)
   return rc;
 }
 
-extern "C" int piano_video_native_prepare(uint32_t sid, const codec::Config *format)
+extern "C" int sm8750_video_native_prepare(uint32_t sid, const codec::Config *format)
 {
   // All work here depends on the validated format, not an access unit. VT's
   // synchronous StartSession must finish it before item/window eligibility.
-  if (!piano_video_native_ready() || !format || !codec::nativeAdmitted(*format)) return -22;
+  if (!sm8750_video_native_ready() || !format || !codec::nativeAdmitted(*format)) return -22;
   IOLockLock(gNativeLock);
   const bool ours=gNativeState.owns(sid);
   IOLockUnlock(gNativeLock);
@@ -1112,11 +1112,11 @@ extern "C" int piano_video_native_prepare(uint32_t sid, const codec::Config *for
   return rc;
 }
 
-extern "C" int piano_video_native_submit(uint32_t sid, const uint8_t *bytes, uint32_t size, uint64_t token,
+extern "C" int sm8750_video_native_submit(uint32_t sid, const uint8_t *bytes, uint32_t size, uint64_t token,
                                          const codec::Config *format)
 {
   codec::Picture pic;
-  if (!piano_video_native_ready() || !format || !codec::nativeAdmitted(*format) ||
+  if (!sm8750_video_native_ready() || !format || !codec::nativeAdmitted(*format) ||
       !codec::normalized(bytes, size, *format, &pic)) return -22;
   const bool expectNoShow = format->isAv1() && !pic.showFrame;
   IOLockLock(gNativeLock);
@@ -1139,7 +1139,7 @@ extern "C" int piano_video_native_submit(uint32_t sid, const uint8_t *bytes, uin
   }
   return rc;
 }
-extern "C" int piano_video_native_poll(uint32_t sid,native::Frame *frame)
+extern "C" int sm8750_video_native_poll(uint32_t sid,native::Frame *frame)
 {
   if(!frame||!gNativeOwner||!gNativeState.owns(sid))return -22;
   NativeOwner &o=*gNativeOwner;
@@ -1208,7 +1208,7 @@ static void freeZeroCopyPin(void *h)
   }
   delete pin;
 }
-extern "C" bool piano_video_native_layout(uint32_t sid, native::Layout *out)
+extern "C" bool sm8750_video_native_layout(uint32_t sid, native::Layout *out)
 {
   if (!out || !gNativeOwner || !gNativeState.owns(sid) || !gNativeOwner->tx.rawStarted) return false;
   NativeOwner &o = *gNativeOwner;
@@ -1232,7 +1232,7 @@ extern "C" bool piano_video_native_layout(uint32_t sid, native::Layout *out)
   out->rawCount = o.tx.rawQueueCount();
   return true;
 }
-extern "C" bool piano_video_native_zerocopy_init(uint32_t sid)
+extern "C" bool sm8750_video_native_zerocopy_init(uint32_t sid)
 {
   if (!gCoreLock) return false;
   IOLockLock(gCoreLock);
@@ -1247,7 +1247,7 @@ extern "C" bool piano_video_native_zerocopy_init(uint32_t sid)
   IOLockUnlock(gCoreLock);
   return ok;
 }
-extern "C" int piano_video_native_zerocopy_bind(uint32_t sid, IOMemoryDescriptor *md, uint64_t offset,
+extern "C" int sm8750_video_native_zerocopy_bind(uint32_t sid, IOMemoryDescriptor *md, uint64_t offset,
                                                 uint32_t bytes, uint32_t *outIova, int *outSlot)
 {
   if (!gCoreLock || !gNativeOwner || !gNativeState.owns(sid) || !md || !bytes || (bytes & 4095u) ||
@@ -1314,7 +1314,7 @@ extern "C" int piano_video_native_zerocopy_bind(uint32_t sid, IOMemoryDescriptor
   }
   return rc;
 }
-extern "C" void piano_video_native_zerocopy_release_inflight(uint32_t sid, int slot)
+extern "C" void sm8750_video_native_zerocopy_release_inflight(uint32_t sid, int slot)
 {
   if (!gCoreLock) return;
   IOLockLock(gCoreLock);
@@ -1322,17 +1322,17 @@ extern "C" void piano_video_native_zerocopy_release_inflight(uint32_t sid, int s
     (void)gNativeOwner->core.releaseExternalBufferInFlight(slot);
   IOLockUnlock(gCoreLock);
 }
-extern "C" int piano_video_native_raw_free_index(uint32_t sid)
+extern "C" int sm8750_video_native_raw_free_index(uint32_t sid)
 {
   if (!gNativeOwner || !gNativeState.owns(sid)) return -22;
   return gNativeOwner->tx.findFreeRaw();
 }
-extern "C" int piano_video_native_raw_requeue(uint32_t sid, uint32_t index, uint32_t extIova, int extSlot)
+extern "C" int sm8750_video_native_raw_requeue(uint32_t sid, uint32_t index, uint32_t extIova, int extSlot)
 {
   if (!gNativeOwner || !gNativeState.owns(sid) || index >= stream::Raws) return -22;
   return gNativeOwner->tx.requeueRaw(index, extIova, extSlot);
 }
-extern "C" int piano_video_native_frame_release_ext(uint32_t sid, native::Frame *frame,
+extern "C" int sm8750_video_native_frame_release_ext(uint32_t sid, native::Frame *frame,
                                                     uint32_t nextExtIova, int nextSlot, bool requeue)
 {
   if(!frame||!gNativeOwner||!gNativeState.owns(sid))return -22;
@@ -1348,20 +1348,20 @@ extern "C" int piano_video_native_frame_release_ext(uint32_t sid, native::Frame 
   if(oldSlot>=0 && (!requeue || oldSlot!=nextSlot)) (void)o.core.releaseExternalBufferInFlight(oldSlot);
   return o.tx.releaseOutput(index,token,nextExtIova,nextSlot,requeue);
 }
-extern "C" int piano_video_native_frame_release(uint32_t sid,native::Frame *frame)
+extern "C" int sm8750_video_native_frame_release(uint32_t sid,native::Frame *frame)
 {
-  return piano_video_native_frame_release_ext(sid, frame, 0, -1, true);
+  return sm8750_video_native_frame_release_ext(sid, frame, 0, -1, true);
 }
-extern "C" void piano_video_native_cancel(uint32_t sid)
+extern "C" void sm8750_video_native_cancel(uint32_t sid)
 {
   if(gNativeOwner&&gNativeState.owns(sid))gNativeOwner->tx.cleanup=true;
 }
-extern "C" int piano_video_native_drain(uint32_t sid)
+extern "C" int sm8750_video_native_drain(uint32_t sid)
 {
   if(!gNativeState.owns(sid))return -22;
   return gNativeOwner?gNativeOwner->tx.beginDrain():0;
 }
-extern "C" int piano_video_native_drain_status(uint32_t sid,uint64_t *noOutputToken)
+extern "C" int sm8750_video_native_drain_status(uint32_t sid,uint64_t *noOutputToken)
 {
   if(!gNativeState.owns(sid))return -22;
   if(!gNativeOwner)return 1;
@@ -1379,7 +1379,7 @@ extern "C" int piano_video_native_drain_status(uint32_t sid,uint64_t *noOutputTo
   return 0;
 }
 
-extern "C" int piano_video_native_close(uint32_t sid)
+extern "C" int sm8750_video_native_close(uint32_t sid)
 {
   if (!gNativeLock) return -45;
   IOLockLock(gNativeLock);
@@ -1487,17 +1487,17 @@ extern "C" int piano_video_native_close(uint32_t sid)
   return rc;
 }
 
-extern "C" uint32_t piano_video_native_event_seq(void)
+extern "C" uint32_t sm8750_video_native_event_seq(void)
 {
   return __atomic_load_n(&gIrisIrq.eventGen, __ATOMIC_SEQ_CST);
 }
 
-extern "C" void piano_video_native_wake(void)
+extern "C" void sm8750_video_native_wake(void)
 {
   irisWake();
 }
 
-extern "C" int piano_video_native_wait(uint32_t seen, uint64_t deadlineUs)
+extern "C" int sm8750_video_native_wait(uint32_t seen, uint64_t deadlineUs)
 {
   IrisIrq &q = gIrisIrq;
   if (__atomic_load_n(&q.eventGen, __ATOMIC_SEQ_CST) != seen) return 0;
@@ -1525,20 +1525,20 @@ extern "C" int piano_video_native_wait(uint32_t seen, uint64_t deadlineUs)
   return (r == THREAD_AWAKENED || __atomic_load_n(&q.eventGen, __ATOMIC_SEQ_CST) != seen) ? 1 : 2;
 }
 
-extern "C" uint64_t piano_video_native_deadline_us(uint32_t sid)
+extern "C" uint64_t sm8750_video_native_deadline_us(uint32_t sid)
 {
   if (!gNativeOwner || !gNativeState.owns(sid)) return UINT64_MAX;
   return gNativeOwner->tx.deadline;
 }
 
-extern "C" uint64_t piano_video_native_irq_count(void)
+extern "C" uint64_t sm8750_video_native_irq_count(void)
 {
   return __atomic_load_n(&gIrisIrq.count, __ATOMIC_RELAXED);
 }
 
-extern "C" int piano_video_native_enc_prepare(uint32_t sid, const session::EncParams *params)
+extern "C" int sm8750_video_native_enc_prepare(uint32_t sid, const session::EncParams *params)
 {
-  if (!piano_video_native_ready() || !params) return -22;
+  if (!sm8750_video_native_ready() || !params) return -22;
   session::EncGeometry geom;
   if (!geom.configure(params->width, params->height, params->stage1,
                       params->rateControl == 2 || params->rateControl == 3, params->hevc, params->bitDepth))
@@ -1602,25 +1602,25 @@ extern "C" int piano_video_native_enc_prepare(uint32_t sid, const session::EncPa
   return rc;
 }
 
-extern "C" int piano_video_native_enc_acquire_input(uint32_t sid, uint32_t *index, uint8_t **cpu, uint32_t *capacity)
+extern "C" int sm8750_video_native_enc_acquire_input(uint32_t sid, uint32_t *index, uint8_t **cpu, uint32_t *capacity)
 {
   if (!index || !cpu || !capacity || !gNativeEncOwner || !gNativeState.owns(sid)) return -22;
   return gNativeEncOwner->tx.acquireInput(*index, *cpu, *capacity);
 }
 
-extern "C" void piano_video_native_enc_abort_input(uint32_t sid, uint32_t index)
+extern "C" void sm8750_video_native_enc_abort_input(uint32_t sid, uint32_t index)
 {
   if (gNativeEncOwner && gNativeState.owns(sid)) gNativeEncOwner->tx.abortInput(index);
 }
 
-extern "C" int piano_video_native_enc_submit_input(uint32_t sid, uint32_t index, uint64_t token, bool forceKeyFrame,
+extern "C" int sm8750_video_native_enc_submit_input(uint32_t sid, uint32_t index, uint64_t token, bool forceKeyFrame,
                                                    uint32_t dynamicBitrate, int32_t dynamicGop, uint32_t dynamicColorInfo)
 {
   if (!gNativeEncOwner || !gNativeState.owns(sid)) return -22;
   return gNativeEncOwner->tx.submitInput(index, token, forceKeyFrame, dynamicBitrate, dynamicGop, dynamicColorInfo);
 }
 
-extern "C" int piano_video_native_enc_poll(uint32_t sid, native::EncOutput *out)
+extern "C" int sm8750_video_native_enc_poll(uint32_t sid, native::EncOutput *out)
 {
   if (!gNativeEncOwner || !gNativeState.owns(sid)) return -22;
   auto &o = *gNativeEncOwner;
@@ -1641,18 +1641,18 @@ extern "C" int piano_video_native_enc_poll(uint32_t sid, native::EncOutput *out)
   return 0;
 }
 
-extern "C" int piano_video_native_enc_release_output(uint32_t sid, uint32_t index)
+extern "C" int sm8750_video_native_enc_release_output(uint32_t sid, uint32_t index)
 {
   if (!gNativeEncOwner || !gNativeState.owns(sid)) return -22;
   return gNativeEncOwner->tx.releaseOutput(index);
 }
 
-extern "C" void piano_video_native_enc_cancel(uint32_t sid)
+extern "C" void sm8750_video_native_enc_cancel(uint32_t sid)
 {
   if (gNativeEncOwner && gNativeState.owns(sid)) gNativeEncOwner->tx.cleanup = true;
 }
 
-extern "C" int piano_video_native_enc_close(uint32_t sid)
+extern "C" int sm8750_video_native_enc_close(uint32_t sid)
 {
   if (!gNativeLock) return -45;
   IOLockLock(gNativeLock);
@@ -1706,15 +1706,15 @@ extern "C" int piano_video_native_enc_close(uint32_t sid)
   return rc;
 }
 
-extern "C" uint64_t piano_video_native_enc_deadline_us(uint32_t sid)
+extern "C" uint64_t sm8750_video_native_enc_deadline_us(uint32_t sid)
 {
   if (!gNativeEncOwner || !gNativeState.owns(sid)) return UINT64_MAX;
   return gNativeEncOwner->tx.deadlineUs();
 }
 
 // ------------------------------------------------------------------------------------------------------------ the service
-class PianoVideo : public IOService {
-  OSDeclareDefaultStructors(PianoVideo)
+class Sm8750Video : public IOService {
+  OSDeclareDefaultStructors(Sm8750Video)
   void run();
   void bringup();
   static void thread(void *self, wait_result_t);
@@ -1726,16 +1726,16 @@ class PianoVideo : public IOService {
   IOReturn setPowerState(unsigned long state, IOService *device) override;
 };
 
-OSDefineMetaClassAndStructors(PianoVideo, IOService)
+OSDefineMetaClassAndStructors(Sm8750Video, IOService)
 
-IOService *PianoVideo::probe(IOService *provider, SInt32 *score)
+IOService *Sm8750Video::probe(IOService *provider, SInt32 *score)
 {
   readArgs();
   if (!gArgs.level || !OSDynamicCast(IOPlatformExpertDevice, provider)) return nullptr;
   return IOService::probe(provider, score);
 }
 
-bool PianoVideo::start(IOService *provider)
+bool Sm8750Video::start(IOService *provider)
 {
   if (!IOService::start(provider)) return false;
   if (gArgs.level == 6) {
@@ -1749,8 +1749,8 @@ bool PianoVideo::start(IOService *provider)
     gVideoService=this;
     gBringup.dma.session = true;
     gBringup.dma.arenaBytes = 0;
-    if (!bootArg("piano-video-vt", 0)) {
-      note("V11 boot core reservation skipped: piano-video-vt=0, no session can open");
+    if (!bootArg("sm8750-video-vt", 0)) {
+      note("V11 boot core reservation skipped: sm8750-video-vt=0, no session can open");
     } else if ((gBringup.dmaHeld = gHw.dmaAllocCore(gBringup.dma))) {
       gHw.dmaOwners("core-ready");
       note("V11 boot core-only DMA ready (no session arena allocated at idle)");
@@ -1766,27 +1766,27 @@ bool PianoVideo::start(IOService *provider)
     note("V9c native-failure quarantine no-reopen no-cleanup-MMIO owning-task identity");
     note("V9d HEVC admission1080 level120 before-native no4K quarantine-preserved");
   }
-  if (bootArg("piano-video-vt", 0)) {
-    const int vt = piano_video_vt_attach();
-    note("vt attach: piano-video-vt=1 result=%d", vt);
+  if (bootArg("sm8750-video-vt", 0)) {
+    const int vt = sm8750_video_vt_attach();
+    note("vt attach: sm8750-video-vt=1 result=%d", vt);
   }
-  note("start: piano-video=%u cc=%u smmu=%u carveout=%u delay=%u repeat=%u samples=%u (Iris %#llx, VIDEO_CC %#llx, SPI %u, streams "
+  note("start: sm8750-video=%u cc=%u smmu=%u carveout=%u delay=%u repeat=%u samples=%u (Iris %#llx, VIDEO_CC %#llx, SPI %u, streams "
        "%#x/%#x, carveout %#llx)",
        gArgs.level, gArgs.cc, gArgs.smmu, gArgs.carveout, gArgs.delay, gArgs.repeat, gArgs.samples, (unsigned long long)kIris,
        (unsigned long long)kVideoCc, kIrisSpi, kStreamFirst, kStreamSecond, (unsigned long long)kCarveout);
-  if (gArgs.level > 6) note("piano-video=%u: the highest level is 6; running the survey only", gArgs.level);
+  if (gArgs.level > 6) note("sm8750-video=%u: the highest level is 6; running the survey only", gArgs.level);
   if (gArgs.level >= 2 && gArgs.level <= 5)
     note("levels 2-4: cycles=%u hold-ms=%u idle-ms=%u resumes=%u unload=%u stop=%u mmcx-floor=%#x", gArgs.cycles, gArgs.holdMs,
          gArgs.idleMs, gArgs.resumes, gArgs.unload, gArgs.stop, gArgs.mmcxFloor);
   if (gArgs.level != 6) note("level 1: loads only, nothing written");
-  setProperty("piano-video", gArgs.level, 32);
+  setProperty("sm8750-video", gArgs.level, 32);
   if (gArgs.level == 6) {
     gPmJoined = (pianopower::join(this) == kIOReturnSuccess);
     note("sleep: PM tree %s", gPmJoined ? "joined" : "failed");
   }
   if (!gArgs.level || gArgs.level == 6) return true;
   thread_t t = nullptr;
-  if (kernel_thread_start(&PianoVideo::thread, this, &t) != KERN_SUCCESS) {
+  if (kernel_thread_start(&Sm8750Video::thread, this, &t) != KERN_SUCCESS) {
     stage(-1, "no thread");
     return true;
   }
@@ -1794,7 +1794,7 @@ bool PianoVideo::start(IOService *provider)
   return true;
 }
 
-void PianoVideo::stop(IOService *provider)
+void Sm8750Video::stop(IOService *provider)
 {
   if (gPmJoined) {
     PMstop();
@@ -1803,7 +1803,7 @@ void PianoVideo::stop(IOService *provider)
   IOService::stop(provider);
 }
 
-IOReturn PianoVideo::setPowerState(unsigned long state, IOService *)
+IOReturn Sm8750Video::setPowerState(unsigned long state, IOService *)
 {
   if (gArgs.level != 6 || !gCoreLock) return pianopower::kAckNow;
   IOLockLock(gCoreLock);
@@ -1832,13 +1832,13 @@ IOReturn PianoVideo::setPowerState(unsigned long state, IOService *)
   return pianopower::kAckNow;
 }
 
-void PianoVideo::thread(void *self, wait_result_t)
+void Sm8750Video::thread(void *self, wait_result_t)
 {
-  thread_set_thread_name(current_thread(), "piano-video");
-  static_cast<PianoVideo *>(self)->run();
+  thread_set_thread_name(current_thread(), "sm8750-video");
+  static_cast<Sm8750Video *>(self)->run();
 }
 
-void PianoVideo::run()
+void Sm8750Video::run()
 {
   if (gArgs.delay) {
     note("waiting %u s", gArgs.delay);
@@ -1855,7 +1855,7 @@ void PianoVideo::run()
   stage(1, "GCC video branches (read only)");
   surveyGcc(c, load, &loads);
   reportGcc(c);
-  stage(2, gArgs.cc ? "VIDEO_CC behind GCC's video AHB (read only)" : "VIDEO_CC skipped (piano-video-cc=0)");
+  stage(2, gArgs.cc ? "VIDEO_CC behind GCC's video AHB (read only)" : "VIDEO_CC skipped (sm8750-video-cc=0)");
   surveyVideoCc(c, load, gArgs.cc, &loads);
   if (c.ccRead) reportVideoCc(c);
   note("gate: %s", c.why);
@@ -1886,7 +1886,7 @@ void PianoVideo::run()
   }
   char summary[240];
   summarize(c, r, m, summary, sizeof summary);
-  setProperty("piano-video-survey", summary);
+  setProperty("sm8750-video-survey", summary);
   note("summary: %s", summary);
   for (uint32_t i = 1; gArgs.repeat && i <= gArgs.samples; ++i) {
     IOSleep(gArgs.repeat * 1000);
@@ -1902,7 +1902,7 @@ void PianoVideo::run()
   unmapAll();   // the register pages only: V3's steady state keeps its UC region and table (KernelHw), and a later level maps again
 }
 
-void PianoVideo::bringup()
+void Sm8750Video::bringup()
 {
   Options o;
   o.level = gArgs.level;
@@ -1916,7 +1916,7 @@ void PianoVideo::bringup()
   note("level %u: writes start here; every register write is logged the first time it is written", gArgs.level);
   const uint64_t loads0 = gLoads, stores0 = gStores;
   const int rc = gBringup.run(o);
-  setProperty("piano-video-bringup", gBringup.rep.summary);
+  setProperty("sm8750-video-bringup", gBringup.rep.summary);
   note("bring-up: %s", gBringup.rep.summary);
   note("bring-up %s: %llu MMIO loads, %llu stores (%u distinct writes logged, %u repeats); %u pages mapped, %u map failures; DRV-2 "
        "requests %u",

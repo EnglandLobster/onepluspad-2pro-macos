@@ -13,8 +13,8 @@
 #include <string>
 #include <CommonCrypto/CommonDigest.h>
 #include "VideoSession.h"
-using namespace pianovideo;
-using namespace pianovideo::session;
+using namespace sm8750video;
+using namespace sm8750video::session;
 static unsigned failures;
 #define CHECK(x) do { if (!(x)) {std::printf("FAIL line %u: %s\n",__LINE__,#x);++failures;} } while(0)
 struct Hardware {

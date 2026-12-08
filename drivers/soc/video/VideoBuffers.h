@@ -7,7 +7,7 @@
 #include "VideoHw.h"
 #include "VideoGeometry.h"
 
-namespace pianovideo
+namespace sm8750video
 {
 namespace session
 {
@@ -199,4 +199,4 @@ inline bool sameText(const char *a, const char *b)
   return true;
 }
 } // namespace session
-} // namespace pianovideo
+} // namespace sm8750video

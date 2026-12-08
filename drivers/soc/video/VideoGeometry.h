@@ -11,7 +11,7 @@
 #include <stdint.h>
 #include "vt/Sm8750VideoCaps.h"
 
-namespace pianovideo { namespace session {
+namespace sm8750video { namespace session {
 
 struct CodecGeometry {
   static constexpr unsigned ScratchSlots = 5;

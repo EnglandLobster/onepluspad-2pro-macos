@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026 OnePlus Pad 2 Pro macOS Port Contributors.
-// Minimal host-only IOKit/XNU shims for compiling and running vt/PianoVideoVTEncHost.cpp
+// Minimal host-only IOKit/XNU shims for compiling and running vt/Sm8750VideoVTEncHost.cpp
 // under ASan+UBSan in tests/vt_enc_host_session.cpp.
 #pragma once
 #include <chrono>

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
-// PianoVideo: the hardware facts of piano's video core (SM8750 Iris, VPU 3.5, "qcom,sm8750-iris"), each with its source. Every
+// Sm8750Video: the hardware facts of SM8750's video core (SM8750 Iris, VPU 3.5, "qcom,sm8750-iris"), each with its source. Every
 // number here is a fact read from a source, never code: the piano boot DT (out/inputs/piano-boot.dtb, "DT"), the Linux iris driver,
 // SM8750 clock controllers and SCM driver in the Ubuntu piano kernel (unixnu-research/ubuntu-ref/kernel, GPL-2.0, read as the
 // specification only: "iris", "videocc", "gcc", "scm"), the Venus driver of the same tree for the wrapper's version word ("venus",
@@ -10,7 +10,7 @@
 #include <stdint.h>
 #include "ErhaiVideoBoard.h"
 
-namespace pianovideo {
+namespace sm8750video {
 
 // ----------------------------------------------------------------------------------------------------------------- blocks
 constexpr uint64_t kIris = 0x0aa00000;        // DT video-codec@aa00000 (len 0xf0000), compatible qcom,sm8750-iris, status okay
@@ -103,12 +103,12 @@ constexpr uint32_t kAonVideoCtlNocLpiCtl = 0xe002c, kAonVideoCtlNocLpiStatus = 0
 // SET_REMOTE_STATE (service 1, command 0x0a) with (0|1, 0); unload is PAS shutdown(9).
 // Every one of these calls (from level 3; level 1 makes none) holds the kernel-wide secure-call lock (package/include/PianoScmLock.h,
 // docs/scm-lock.md, tag PianoScmTagVideo): around each request through the Sm8750Scm ops, and once from init_image through
-// auth_and_reset and MP_VIDEO_VAR. PianoVideo.json names PianoA830 (the word's owner) as a library from then on.
+// auth_and_reset and MP_VIDEO_VAR. Sm8750Video.json names PianoA830 (the word's owner) as a library from then on.
 constexpr uint32_t kPasId = 9;
 // PAS 1/36 are PianoPower's ADSP images and PAS 13 is PianoA830's GPU ZAP.
 // Keep this guard next to the only video PAS constant so a copy/paste cannot
 // silently start or stop another subsystem.
-static_assert(kPasId == 9 && kPasId != 1 && kPasId != 13 && kPasId != 36, "PianoVideo must use PAS 9 only");
+static_assert(kPasId == 9 && kPasId != 1 && kPasId != 13 && kPasId != 36, "Sm8750Video must use PAS 9 only");
 constexpr uint32_t kCpStart = 0, kCpSize = 0x25800000, kCpNonPixelStart = 0x01000000, kCpNonPixelSize = 0x24800000;
 constexpr uint32_t kScmMpVideoVar = 0x42000c08;
 // The device address limit (iris_platform_vpu3x.c sm8750_data.dma_mask = 0xe0000000 - 1): every IOVA the core is given lies below.
@@ -124,7 +124,7 @@ constexpr uint32_t kHfiQueueBytes = 1024u * 64u * 16u;
 constexpr uint32_t kHfiCmdInit = 0x01000001, kHfiPropImageVersion = 0x03000001;
 
 // ============================================================================================================================
-// Levels 2-4 of piano-video (the ladder's V1-V3, docs/drivers/video.md section 8). The facts the writes take, each with its source.
+// Levels 2-4 of sm8750-video (the ladder's V1-V3, docs/drivers/video.md section 8). The facts the writes take, each with its source.
 // ============================================================================================================================
 
 // ------------------------------------------------------------------------------------------------- GCC: the video branches (V1)
@@ -217,7 +217,7 @@ constexpr uint32_t kMmcxDisplayFloor = kVlvlNomL1;
 // CPUs' own traffic, so necessarily on), SH0/MC0/ACV (DDR: PianoA830's host vote or the boot's, both above anything V1-V3 move) and
 // CN0 (cpu-cfg: keepalive) are not voted here (docs/drivers/video.md section 12.1).
 constexpr uint32_t kBcmMm1On = 0x60000001, kBcmMm1Off = 0x40000000;
-constexpr uint32_t kDrv2Tag = 0x56494445;                           // "VIDE": PianoVideo in sm8750_rpmh_drv2_owner
+constexpr uint32_t kDrv2Tag = 0x56494445;                           // "VIDE": Sm8750Video in sm8750_rpmh_drv2_owner
 
 // ------------------------------------------------------------------------------------------------- the firmware file (V2)
 constexpr uint32_t kScmPilShutdownCmd = 0x06;                       // QCOM_SCM_PIL_PAS_SHUTDOWN
@@ -264,4 +264,4 @@ constexpr uint32_t kUbwcMaxChannels = 8, kUbwcMalLength = 32, kUbwcHbb = 16, kUb
                    kUbwcBankSpreading = 1;
 constexpr uint32_t kIfaceqDefaultHeader = 0x0101;                   // IFACEQ_DFLT_QHDR
 
-}  // namespace pianovideo
+}  // namespace sm8750video

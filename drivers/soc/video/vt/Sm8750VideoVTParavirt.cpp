@@ -30,7 +30,7 @@ volatile uint32_t droidvm_vtpv_sent, droidvm_vtpv_dropped;
 
 namespace {
 constexpr uint32_t FirstSendBytes = 0x4000;       // the framework's first request
-constexpr uint64_t MaxSendBytes = pianovideo::vtcontract::kMaxMessageBytes;    // a message's limit (a compressed frame and its attachments)
+constexpr uint64_t MaxSendBytes = sm8750video::vtcontract::kMaxMessageBytes;    // a message's limit (a compressed frame and its attachments)
 constexpr uint32_t QueueBytes = 256 * 1024;       // the host's messages waiting for the guest
 constexpr uint32_t HeaderBytes = 48;              // the 'vtpv' atom
 constexpr uint32_t MaxSurfaces = 5;
@@ -60,7 +60,7 @@ volatile uint32_t droidvm_vtpv_notify_calls, droidvm_vtpv_notify_type, droidvm_v
 volatile uint32_t droidvm_vtpv_closes;
 struct droidvm_vtpv_record droidvm_vtpv_log[LogEntries];
 volatile uint64_t droidvm_vtpv_capture_pa;
-int piano_video_vt_attach(void);
+int sm8750_video_vt_attach(void);
 }
 
 // The first message of each type and direction, whole, into the capture region.
@@ -95,11 +95,11 @@ public:
         // The 27.3 support framework's guest gate matches this IOClass and then calls IOServiceOpen(type 0).
         // It does not read kern.hv_vmm_present or a guest boolean property.  Keep a diagnostic property so the
         // registry records exactly what this service implements; IOUserClientClass is consumed by IOServiceOpen.
-        setProperty("piano-video-vt-guest-gate", "IOServiceMatching(AppleVideoToolboxParavirtualizationDriver)+IOServiceOpen(type=0)");
-        IOLog("PianoVideo: vt guest property published: gate=IOServiceMatching(AppleVideoToolboxParavirtualizationDriver)+IOServiceOpen(type=0), kern.hv_vmm_present untouched\n");
-        // Synchronously: a process that writes kern.piano_video_vt finds the service as soon as the write returns.
+        setProperty("sm8750-video-vt-guest-gate", "IOServiceMatching(AppleVideoToolboxParavirtualizationDriver)+IOServiceOpen(type=0)");
+        IOLog("Sm8750Video: vt guest property published: gate=IOServiceMatching(AppleVideoToolboxParavirtualizationDriver)+IOServiceOpen(type=0), kern.hv_vmm_present untouched\n");
+        // Synchronously: a process that writes kern.sm8750_video_vt finds the service as soon as the write returns.
         registerService(kIOServiceSynchronous);
-        IOLog("PianoVideo: vt service started: AppleVideoToolboxParavirtualizationDriver user-client AppleVideoToolboxParavirtualizationUserClient\n");
+        IOLog("Sm8750Video: vt service started: AppleVideoToolboxParavirtualizationDriver user-client AppleVideoToolboxParavirtualizationUserClient\n");
         return true;
     }
 };
@@ -147,8 +147,8 @@ bool AppleVideoToolboxParavirtualizationUserClient::initWithTask(task_t task, vo
         ownerPid = proc_pid(process);
         proc_name(ownerPid,ownerName,sizeof ownerName);
     }
-    setProperty("piano-video-owner-pid",uint64_t(ownerPid),32);
-    setProperty("piano-video-owner-name",ownerName);
+    setProperty("sm8750-video-owner-pid",uint64_t(ownerPid),32);
+    setProperty("sm8750-video-owner-name",ownerName);
     lock = IOLockAlloc();
     sendLock = IOLockAlloc();
     return lock && sendLock;
@@ -157,8 +157,8 @@ bool AppleVideoToolboxParavirtualizationUserClient::initWithTask(task_t task, vo
 bool AppleVideoToolboxParavirtualizationUserClient::start(IOService *provider) {
     if (!super::start(provider)) return false;
     droidvm_vtpv_opens = droidvm_vtpv_opens + 1;
-    IOLog("PianoVideo: vt user client opened by pid %d (count %u)\n", ownerPid, droidvm_vtpv_opens);
-    IOLog("PianoVideoVT V9c: owner pid %d name %s source owning-task\n",ownerPid,ownerName);
+    IOLog("Sm8750Video: vt user client opened by pid %d (count %u)\n", ownerPid, droidvm_vtpv_opens);
+    IOLog("Sm8750VideoVT V9c: owner pid %d name %s source owning-task\n",ownerPid,ownerName);
     host = droidvm_vthost_client_open(this, sendToGuest, owner, ownerPid);
     return host != nullptr;
 }
@@ -218,7 +218,7 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::buffers(uint64_t size, u
     out[0] = capacity;
     out[1] = sendMap->getAddress();
     out[2] = queueMap->getAddress();
-    IOLog("PianoVideoVT V5a: selector0 pid %d capacity %llu shared-send-and-queue 1\n", ownerPid, capacity);
+    IOLog("Sm8750VideoVT V5a: selector0 pid %d capacity %llu shared-send-and-queue 1\n", ownerPid, capacity);
     return kIOReturnSuccess;
 }
 
@@ -228,26 +228,26 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::message(uint64_t length,
                                                                uint64_t *status) {
     if (!send || length < HeaderBytes || length > capacity || length > MaxSendBytes) {
         droidvm_vtpv_refused = droidvm_vtpv_refused + 1;
-        IOLog("PianoVideoVT V5c: send-event decision envelope-rejected status %08x\n",kIOReturnBadArgument);
+        IOLog("Sm8750VideoVT V5c: send-event decision envelope-rejected status %08x\n",kIOReturnBadArgument);
         return kIOReturnBadArgument;
     }
     // The caller controls this shared mapping. Snapshot once and parse only the
     // private copy; a concurrent userspace mutation cannot change checked lengths.
     uint8_t *bytes = static_cast<uint8_t *>(IOMalloc(length));
-    if (!bytes) { IOLog("PianoVideoVT V5c: send-event decision snapshot-no-memory status %08x\n",kIOReturnNoMemory);return kIOReturnNoMemory; }
+    if (!bytes) { IOLog("Sm8750VideoVT V5c: send-event decision snapshot-no-memory status %08x\n",kIOReturnNoMemory);return kIOReturnNoMemory; }
     memcpy(bytes, send->getBytesNoCopy(), length);
     vtwire::Header checked;
     if (!vtwire::header(bytes, uint32_t(length), checked)) {
-        IOLog("PianoVideoVT V5c: send-event decision header-rejected status %08x\n",kIOReturnBadArgument);
+        IOLog("Sm8750VideoVT V5c: send-event decision header-rejected status %08x\n",kIOReturnBadArgument);
         IOFree(bytes, length); return kIOReturnBadArgument;
     }
-    if (!pianovideo::vtcontract::message(bytes, uint32_t(length))) {
-        IOLog("PianoVideoVT V5c: send-event request %llu decision atom-layout-rejected status %08x\n",checked.request,kIOReturnBadArgument);
+    if (!sm8750video::vtcontract::message(bytes, uint32_t(length))) {
+        IOLog("Sm8750VideoVT V5c: send-event request %llu decision atom-layout-rejected status %08x\n",checked.request,kIOReturnBadArgument);
         IOFree(bytes, length); return kIOReturnBadArgument;
     }
     bool owned = checked.type == vtwire::cc("decs") || checked.type == vtwire::cc("encs");
     for (unsigned i = 0; i < uuidCount; ++i) if (!memcmp(uuids[i], checked.uuid, 16)) owned = true;
-    if (!owned) { IOLog("PianoVideoVT V5c: send-event request %llu decision uuid-rejected status %08x\n",checked.request,kIOReturnNotPermitted);IOFree(bytes, length); return kIOReturnNotPermitted; }
+    if (!owned) { IOLog("Sm8750VideoVT V5c: send-event request %llu decision uuid-rejected status %08x\n",checked.request,kIOReturnNotPermitted);IOFree(bytes, length); return kIOReturnNotPermitted; }
     const uint32_t seq = droidvm_vtpv_messages;
     droidvm_vtpv_record &r = droidvm_vtpv_log[seq % LogEntries];
     r.seq = seq;
@@ -267,7 +267,7 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::message(uint64_t length,
     for (unsigned i = 0; i < r.surface_count; ++i) ids[i] = r.surfaces[i];
     const int rc = host ? droidvm_vthost_message(host, bytes, uint32_t(length), ids, r.surface_count) : -1;
     if (!host || rc)
-        IOLog("PianoVideoVT V5c: send-event request %llu flags %u decision %s status %d\n",checked.request,checked.flags,host?"host-transport-rejected":"host-closed",rc);
+        IOLog("Sm8750VideoVT V5c: send-event request %llu flags %u decision %s status %d\n",checked.request,checked.flags,host?"host-transport-rejected":"host-closed",rc);
     IOFree(bytes, length);
     *status = uint64_t(int64_t(rc));
     if (rc) droidvm_vtpv_refused = droidvm_vtpv_refused + 1;
@@ -282,7 +282,7 @@ bool AppleVideoToolboxParavirtualizationUserClient::sendToGuest(void *transport,
     const bool sent = self->queue && self->queue->enqueue(const_cast<uint8_t *>(bytes), size);
     IOLockUnlock(self->sendLock);
     if (sent) droidvm_vtpv_sent = droidvm_vtpv_sent + 1;
-    else { droidvm_vtpv_dropped = droidvm_vtpv_dropped + 1; IOLog("PianoVideoVT V5a: transport DROP size %u\n", size); }
+    else { droidvm_vtpv_dropped = droidvm_vtpv_dropped + 1; IOLog("Sm8750VideoVT V5a: transport DROP size %u\n", size); }
     return sent;
 }
 
@@ -316,7 +316,7 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::externalMethod(uint32_t 
         break;
     case 3:
         if (a->scalarInputCount < 1 || a->scalarInputCount > 1 + MaxSurfaces || a->scalarOutputCount < 1) {
-            IOLog("PianoVideoVT V5c: send-event decision scalar-shape-rejected inputs %u outputs %u status %08x\n",a->scalarInputCount,a->scalarOutputCount,kIOReturnBadArgument);
+            IOLog("Sm8750VideoVT V5c: send-event decision scalar-shape-rejected inputs %u outputs %u status %08x\n",a->scalarInputCount,a->scalarOutputCount,kIOReturnBadArgument);
             result = kIOReturnBadArgument;
             break;
         }
@@ -347,7 +347,7 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::registerNotificationPort
     }
     IOLockUnlock(lock);
     droidvm_vtpv_notify_result = uint32_t(result);
-    IOLog("PianoVideoVT V5a: notification type %u pid %d status %08x\n", type, ownerPid, result);
+    IOLog("Sm8750VideoVT V5a: notification type %u pid %d status %08x\n", type, ownerPid, result);
     return result;
 }
 
@@ -394,10 +394,10 @@ static int droidvm_vtpv_sysctl(struct sysctl_oid *oidp, void *, int, struct sysc
 
 static struct sysctl_oid droidvm_vtpv_oid;
 
-// Registers the sysctl and, with piano-video-vt=1, publishes the service. The classes are registered at boot with the kernel's
+// Registers the sysctl and, with sm8750-video-vt=1, publishes the service. The classes are registered at boot with the kernel's
 // other C++ initialisers: registering them here (preModLoad, then postModLoad's kext lookup) took OSMetaClass's stalled-classes
 // lock before the kext lock, the kext loader's reverse order, and deadlocked against a kext loading at the same time.
-int piano_video_vt_attach(void) {
+int sm8750_video_vt_attach(void) {
     if (droidvm_vtpv_stage) return -1;
     droidvm_vtpv_stage = 1;
     if (!(publishLock = IOLockAlloc())) return -1;
@@ -405,13 +405,13 @@ int piano_video_vt_attach(void) {
     droidvm_vtpv_oid.oid_number = OID_AUTO;
     // CTLFLAG_OID2: the structure carries oid_descr and oid_version (SYSCTL_OID sets it; arm64 panics without it).
     droidvm_vtpv_oid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
-    droidvm_vtpv_oid.oid_name = "piano_video_vt";
+    droidvm_vtpv_oid.oid_name = "sm8750_video_vt";
     droidvm_vtpv_oid.oid_handler = droidvm_vtpv_sysctl;
     droidvm_vtpv_oid.oid_fmt = "I";
     droidvm_vtpv_oid.oid_descr = "VideoToolbox paravirtualization: 1 classes registered, 2 service published; write 1 to publish";
     droidvm_vtpv_oid.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&droidvm_vtpv_oid);
     uint32_t enabled = 0;
-    PE_parse_boot_argn("piano-video-vt", &enabled, sizeof enabled);
+    PE_parse_boot_argn("sm8750-video-vt", &enabled, sizeof enabled);
     return enabled ? publish() : 0;
 }

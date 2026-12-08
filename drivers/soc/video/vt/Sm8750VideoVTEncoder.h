@@ -14,13 +14,13 @@
 #include "../VideoEncGeometry.h"
 #include "../VideoEncSession.h"
 
-namespace pianovideo {
+namespace sm8750video {
 namespace vtenc {
 
-constexpr const char *kAvcEncoderId = "com.unixnu.pianovideo.encoder.avc";
-constexpr const char *kAvcEncoderName = "PianoVideo native H.264 (HW)";
-constexpr const char *kHevcEncoderId = "com.unixnu.pianovideo.encoder.hevc";
-constexpr const char *kHevcEncoderName = "PianoVideo native HEVC (HW)";
+constexpr const char *kAvcEncoderId = "org.erhai.sm8750video.encoder.avc";
+constexpr const char *kAvcEncoderName = "Sm8750Video native H.264 (HW)";
+constexpr const char *kHevcEncoderId = "org.erhai.sm8750video.encoder.hevc";
+constexpr const char *kHevcEncoderName = "Sm8750Video native HEVC (HW)";
 constexpr uint32_t kEemtChunkLimit = 0x4000u; // 16 KiB paravirtualized fragment ceiling (macOS 27.3)
 constexpr uint32_t kMaxSpsPps = 256;
 constexpr uint32_t kMaxAvcC = 640;
@@ -304,7 +304,7 @@ struct EncSettings {
     hfiLevel = 0;
     bitDepth = 8;
     if (isHevc) {
-      hfiProfile = 0; // HEVC Main (8-bit), matching PianoVideoHEVC.h hfiProfile()
+      hfiProfile = 0; // HEVC Main (8-bit), matching Sm8750VideoHEVC.h hfiProfile()
       strncpy(profileLevelName, "HEVC_Main_AutoLevel", sizeof(profileLevelName) - 1);
     } else {
       hfiProfile = 4; // H.264 High
@@ -328,7 +328,7 @@ struct EncSettings {
 
   static uint32_t autoHevcLevel(uint32_t w, uint32_t h, uint32_t fps)
   {
-    // HFI HEVC level indices matching PianoVideoHEVC.h level():
+    // HFI HEVC level indices matching Sm8750VideoHEVC.h level():
     // L3.1=4, L4.0=5, L4.1=6, L5.0=7, L5.1=8, L5.2=9.
     const uint64_t px = uint64_t(w) * uint64_t(h);
     const uint64_t pps = px * (fps ? fps : 30);
@@ -1416,4 +1416,4 @@ inline bool copySurfaceToRaw(const vtcontract::Surface &s, const uint8_t *src,
 }
 
 } // namespace vtenc
-} // namespace pianovideo
+} // namespace sm8750video

@@ -10,7 +10,7 @@
 #include "VideoHfi.h"
 #include "VideoEncGeometry.h"
 
-namespace pianovideo {
+namespace sm8750video {
 namespace session {
 
 namespace enc_hfi {
@@ -597,4 +597,4 @@ public:
 };
 
 } // namespace session
-} // namespace pianovideo
+} // namespace sm8750video

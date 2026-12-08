@@ -10,8 +10,8 @@
 #include <vector>
 #include "HEVCFixture.h"
 using namespace hevcfixture;
-namespace h = pianovideo::hevc;
-namespace c = pianovideo::codec;
+namespace h = sm8750video::hevc;
+namespace c = sm8750video::codec;
 static Bytes readFile(const char *path) { std::ifstream in(path, std::ios::binary); assert(in); return Bytes(std::istreambuf_iterator<char>(in), {}); }
 static void unit() {
   for (unsigned depth : {8u, 10u}) for (bool wave : {false, true}) {
@@ -71,8 +71,8 @@ static void unit() {
     Bytes bytes = f.hvcc; bytes[bit / 8] ^= 1u << (bit & 7); c::Config candidate;
     if (c::parseHevc(bytes.data(), bytes.size(), candidate)) {
       assert(candidate.valid() && (candidate.depth == 8 || candidate.depth == 10));
-      assert(pianovideo::caps::dimensionsSupported(candidate.s.width, candidate.s.height) &&
-             pianovideo::caps::codedDimensionsSupported(candidate.s.codedWidth, candidate.s.codedHeight) &&
+      assert(sm8750video::caps::dimensionsSupported(candidate.s.width, candidate.s.height) &&
+             sm8750video::caps::codedDimensionsSupported(candidate.s.codedWidth, candidate.s.codedHeight) &&
              candidate.s.maxDpb <= h::MaxDpb);
     } else assert(!candidate.valid());
   }

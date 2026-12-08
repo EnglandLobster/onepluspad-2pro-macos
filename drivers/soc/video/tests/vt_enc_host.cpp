@@ -4,8 +4,8 @@
 //   - encs / esup / Epba / Efds / Eemt wire builders & 16 KiB fragmentation
 //   - bplist00 PlistView (bool/int/IEEE-754 float&double/string/array/dict)
 //   - EncSettings compression property mapping & AutoLevel calculation
-//   - Annex-B -> AVCC conversion & avcC cross-checked by PianoVideoAVC.h
-//   - sbuf (=sbf) serialization cross-checked by PianoVideoVTContract.h
+//   - Annex-B -> AVCC conversion & avcC cross-checked by Sm8750VideoAVC.h
+//   - sbuf (=sbf) serialization cross-checked by Sm8750VideoVTContract.h
 //   - NV12 (420v / 420f) IOSurface -> HFI RAW active-plane copy
 #include <cassert>
 #include <cstdio>
@@ -20,8 +20,8 @@
 #include "HEVCFixture.h"
 
 using namespace vtwire;
-using namespace pianovideo;
-using namespace pianovideo::vtenc;
+using namespace sm8750video;
+using namespace sm8750video::vtenc;
 
 namespace {
 
@@ -291,7 +291,7 @@ void testInventoryAndProperties()
 
 void testAnnexBAndAvccAndSbuf()
 {
-  // Real Baseline 320x240 SPS/PPS + IDR from VideoFixture.h (known valid for PianoVideoAVC.h!).
+  // Real Baseline 320x240 SPS/PPS + IDR from VideoFixture.h (known valid for Sm8750VideoAVC.h!).
   // Use the exact H.264 320x240 Baseline SPS/PPS and IDR slice from session::kAccessUnit.
   const uint8_t *fix = session::kAccessUnit;
   const uint32_t fixLen = sizeof(session::kAccessUnit);
@@ -313,7 +313,7 @@ void testAnnexBAndAvccAndSbuf()
   assert(convertAnnexBToAvcc(annexb.data(), uint32_t(annexb.size()), avcc, sizeof avcc, avccLen, ps, isSync, psUpdated));
   assert(isSync && psUpdated && ps.valid());
 
-  // Build avcC and cross-verify against PianoVideoAVC.h::config() and ::accessUnit()!
+  // Build avcC and cross-verify against Sm8750VideoAVC.h::config() and ::accessUnit()!
   uint8_t avcC[kMaxAvcC];
   const uint32_t avcCLen = buildAvcC(ps, avcC, sizeof avcC);
   assert(avcCLen > 11);
@@ -324,7 +324,7 @@ void testAnnexBAndAvccAndSbuf()
   assert(codec::accessUnit(avcc, avccLen, decodedCfg, &pic));
   assert(pic.idr);
 
-  // Serialize IDR =sbf (with fdsc) and cross-verify against PianoVideoVTContract.h!
+  // Serialize IDR =sbf (with fdsc) and cross-verify against Sm8750VideoVTContract.h!
   EncSettings settings;
   settings.width = 320; settings.height = 240;
   const Time pts{0, 90000, 1, 0}, dur{3000, 90000, 1, 0};
@@ -336,7 +336,7 @@ void testAnnexBAndAvccAndSbuf()
   Atom sbufAtom, fdscAtom, saryAtom, arayAtom, dictAtom, attVal;
   assert(vtcontract::unique(sbuf, sbufLen, cc("sbuf"), sbufAtom));
   assert(vtcontract::unique(sbufAtom.body, sbufAtom.size, cc("fdsc"), fdscAtom));
-  // PianoVideoVTContract::sampleFormat validates mdia/codc/vdim/extn/dict/idxk(49)/idxk(105)/avcC!
+  // Sm8750VideoVTContract::sampleFormat validates mdia/codc/vdim/extn/dict/idxk(49)/idxk(105)/avcC!
   assert(vtcontract::sampleFormat(fdscAtom, decodedCfg));
   // Verify sary -> aray -> dict -> idxk(4) DependsOnOthers = false.
   assert(vtcontract::unique(sbufAtom.body, sbufAtom.size, cc("sary"), saryAtom));
@@ -402,17 +402,17 @@ void testHevcSettingsAnnexBHvcCAndSbuf()
     assert(sawId && sawCodec && sawName && sawRating);
   }
 
-  // 2. HEVC settings & auto-level matching PianoVideoHEVC.h level().
+  // 2. HEVC settings & auto-level matching Sm8750VideoHEVC.h level().
   {
     EncSettings st;
     st.configureCodec(true);
     st.width = 3840; st.height = 2160; st.fps = 60;
     auto hp = st.toHfiParams();
-    assert(hp.hevc && hp.profile == 0 && hp.tier == 0 && hp.level == pianovideo::hevc::level(153));
-    assert(EncSettings::autoHevcLevel(1280, 720, 30) == pianovideo::hevc::level(93));
-    assert(EncSettings::autoHevcLevel(1920, 1080, 30) == pianovideo::hevc::level(120));
-    assert(EncSettings::autoHevcLevel(1920, 1080, 60) == pianovideo::hevc::level(123));
-    assert(EncSettings::autoHevcLevel(3840, 2160, 30) == pianovideo::hevc::level(150));
+    assert(hp.hevc && hp.profile == 0 && hp.tier == 0 && hp.level == sm8750video::hevc::level(153));
+    assert(EncSettings::autoHevcLevel(1280, 720, 30) == sm8750video::hevc::level(93));
+    assert(EncSettings::autoHevcLevel(1920, 1080, 30) == sm8750video::hevc::level(120));
+    assert(EncSettings::autoHevcLevel(1920, 1080, 60) == sm8750video::hevc::level(123));
+    assert(EncSettings::autoHevcLevel(3840, 2160, 30) == sm8750video::hevc::level(150));
 
     auto setStr = [&](const char *k, const char *val) {
       Plist p; uint8_t b[256]; const uint32_t n = p.write(p.string(val), b, sizeof b);
@@ -423,9 +423,9 @@ void testHevcSettingsAnnexBHvcCAndSbuf()
     assert(setStr("ProfileLevel", "HEVC_Main12_AutoLevel") == -12902);
     assert(setStr("ProfileLevel", "HEVC_Main10_5_1") == 0);
     assert(st.bitDepth == 10 && st.toHfiParams().profile == 2 && st.toHfiParams().bitDepth == 10 &&
-           st.toHfiParams().level == pianovideo::hevc::level(153));
+           st.toHfiParams().level == sm8750video::hevc::level(153));
     assert(setStr("ProfileLevel", "HEVC_Main_4_1") == 0);
-    assert(st.bitDepth == 8 && st.toHfiParams().profile == 0 && st.toHfiParams().level == pianovideo::hevc::level(123));
+    assert(st.bitDepth == 8 && st.toHfiParams().profile == 0 && st.toHfiParams().level == sm8750video::hevc::level(123));
     Plist cp; int outNode = -1;
     assert(st.copyProperty("H264EntropyMode", true, cp, outNode) == -12900);
 
@@ -469,7 +469,7 @@ void testHevcSettingsAnnexBHvcCAndSbuf()
   }
 
   // 3. Real HEVC Annex-B (AUD + VPS + SPS + PPS + Filler + IDR_W_RADL) -> HVCC + hvcC,
-  //    reverse-verified through PianoVideoHEVC.h::config() & accessUnit() AND vtcontract::sampleFormat()!
+  //    reverse-verified through Sm8750VideoHEVC.h::config() & accessUnit() AND vtcontract::sampleFormat()!
   {
     hevcfixture::Fixture fx(8, true, 1920, 1080, 120);
     const auto idrSlice = fx.slice(19, 2); // IDR_W_RADL
@@ -506,13 +506,13 @@ void testHevcSettingsAnnexBHvcCAndSbuf()
     assert(hvcCLen == fx.hvcc.size());
     assert(memcmp(hvcC, fx.hvcc.data(), hvcCLen) == 0);
 
-    // Reverse-validate through existing PianoVideoHEVC.h admission parser!
-    pianovideo::hevc::Config cfg;
-    assert(pianovideo::hevc::config(hvcC, hvcCLen, cfg));
+    // Reverse-validate through existing Sm8750VideoHEVC.h admission parser!
+    sm8750video::hevc::Config cfg;
+    assert(sm8750video::hevc::config(hvcC, hvcCLen, cfg));
     assert(cfg.s.width == 1920 && cfg.s.height == 1080 && cfg.s.depth == 8);
     assert(cfg.hfiProfile() == 0 && cfg.hfiTier() == 0 && cfg.hfiLevel() == 5);
-    pianovideo::hevc::Picture pic;
-    assert(pianovideo::hevc::accessUnit(hvcc, hvccLen, cfg, &pic) && pic.idr);
+    sm8750video::hevc::Picture pic;
+    assert(sm8750video::hevc::accessUnit(hvcc, hvccLen, cfg, &pic) && pic.idr);
 
     // Serialize HEVC IDR sbuf and reverse-validate through vtcontract::sampleFormat()!
     codec::Config decodedCfg;
@@ -534,7 +534,7 @@ void testHevcSettingsAnnexBHvcCAndSbuf()
     assert(convertHevcAnnexBToHvcc(pAnnex.data(), uint32_t(pAnnex.size()),
                                    hvcc, sizeof hvcc, pLen, ps, pSync, pUpd));
     assert(!pSync && !pUpd);
-    assert(pianovideo::hevc::accessUnit(hvcc, pLen, cfg, &pic) && !pic.idr);
+    assert(sm8750video::hevc::accessUnit(hvcc, pLen, cfg, &pic) && !pic.idr);
 
     std::vector<uint8_t> craAnnex{0, 0, 0, 1};
     craAnnex.insert(craAnnex.end(), craSlice.begin(), craSlice.end());
@@ -554,7 +554,7 @@ void testHevcSettingsAnnexBHvcCAndSbuf()
     assert(paramS32(efds, efdsLen, cc(",cod"), cod) && uint32_t(cod) == cc("hvc1"));
   }
 
-  // 4. Real HEVC 10-bit Main10 Annex-B -> HVCC + 10-bit hvcC, reverse-verified by PianoVideoHEVC.h!
+  // 4. Real HEVC 10-bit Main10 Annex-B -> HVCC + 10-bit hvcC, reverse-verified by Sm8750VideoHEVC.h!
   {
     hevcfixture::Fixture fx10(10, true, 3840, 2160, 153);
     const auto idr10 = fx10.slice(19, 2);
@@ -573,13 +573,13 @@ void testHevcSettingsAnnexBHvcCAndSbuf()
     assert(hvcCLen == fx10.hvcc.size() && memcmp(hvcC, fx10.hvcc.data(), hvcCLen) == 0);
     assert((hvcC[1] & 31) == 2 && (hvcC[17] & 7) == 2 && (hvcC[18] & 7) == 2); // Main10 + 10-bit luma/chroma
 
-    pianovideo::hevc::Config cfg;
-    assert(pianovideo::hevc::config(hvcC, hvcCLen, cfg));
+    sm8750video::hevc::Config cfg;
+    assert(sm8750video::hevc::config(hvcC, hvcCLen, cfg));
     assert(cfg.s.depth == 10 && cfg.hfiProfile() == 2 && cfg.hfiLevel() == 8 && cfg.s.width == 3840 && cfg.s.height == 2160);
-    pianovideo::hevc::Picture pic;
-    assert(pianovideo::hevc::accessUnit(hvcc, hvccLen, cfg, &pic) && pic.idr);
+    sm8750video::hevc::Picture pic;
+    assert(sm8750video::hevc::accessUnit(hvcc, hvccLen, cfg, &pic) && pic.idr);
   }
-  std::printf("vt_enc_host: HEVC 8+10-bit encs, settings, Annex-B -> HVCC/hvcC (PianoVideoHEVC.h) & sbuf PASS\n");
+  std::printf("vt_enc_host: HEVC 8+10-bit encs, settings, Annex-B -> HVCC/hvcC (Sm8750VideoHEVC.h) & sbuf PASS\n");
 }
 
 void testEfdsAndEemtFragmentation()

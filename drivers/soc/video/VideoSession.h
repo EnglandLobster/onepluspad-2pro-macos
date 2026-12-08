@@ -12,7 +12,7 @@
 #include "VideoFixture.h"
 #include "VideoStreamState.h"
 #include "VideoDiagnostics.h"
-namespace pianovideo
+namespace sm8750video
 {
 namespace session
 {
@@ -1221,4 +1221,4 @@ public:
   }
 };
 } // namespace session
-} // namespace pianovideo
+} // namespace sm8750video

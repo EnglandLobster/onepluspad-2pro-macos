@@ -18,8 +18,8 @@
 #include "../VideoStreamState.h"
 
 using namespace vtwire;
-namespace enc = pianovideo::vtenc;
-namespace contract = pianovideo::vtcontract;
+namespace enc = sm8750video::vtenc;
+namespace contract = sm8750video::vtcontract;
 
 namespace {
 
@@ -34,7 +34,7 @@ constexpr int kUnsupported = -12910;
 constexpr int kEncodeMalfunction = -12911;
 constexpr int kEncoderBusy = -12915; // kVTVideoEncoderNotAvailableNowErr
 
-// Bounded waits matching VideoStreamState.h (Guest 2 s) and PianoVideoVTHost.cpp (900 ms hold).
+// Bounded waits matching VideoStreamState.h (Guest 2 s) and Sm8750VideoVTHost.cpp (900 ms hold).
 constexpr uint64_t kGuestReplyWaitMs = 2000;
 constexpr uint64_t kQueueRetryWaitMs = 2000;
 constexpr uint64_t kHoldReplyMs = 900;
@@ -72,7 +72,7 @@ struct EncHostSession {
   uint8_t uuid[16] = {};
   IOLock *lock = nullptr;
   enc::EncSettings settings;
-  pianovideo::session::EncGeometry geom;
+  sm8750video::session::EncGeometry geom;
   enc::AvcParamSets paramSets;
   enc::HevcParamSets hevcParamSets;
   uint8_t avcC[enc::kMaxHvcC] = {};
@@ -100,7 +100,7 @@ struct EncHostSession {
 
   // Worker -> Guest synchronous host request state (Efds / Eemt).
   uint64_t nextRequest = 200;
-  pianovideo::stream::Guest guest;
+  sm8750video::stream::Guest guest;
   int guestReplyErr = 0;
 
   // Frame queue & CompleteFrames barrier.
@@ -114,7 +114,7 @@ struct EncHostSession {
   // IOSurface lookup client (opened lazily for the owning task).
   IOUserClient *surfaces = nullptr;
   bool surfacesBorrowed = false;
-  pianovideo::vtsurface::Lease surfaceLease;
+  sm8750video::vtsurface::Lease surfaceLease;
   unsigned surfaceDiagLogs = 0;
   bool kernelSurfaceLogged = false;
 
@@ -152,9 +152,9 @@ void noteFailure(EncHostSession *s, uint32_t stage, int err)
   IOLockLock(s->lock);
   if (!s->firstError) { s->firstError = err; first = true; }
   IOLockUnlock(s->lock);
-  piano_video_native_wake();
+  sm8750_video_native_wake();
   if (first)
-    IOLog("PianoVideoVTEnc: first-error stage %u status %d session %08x pid %d\n",
+    IOLog("Sm8750VideoVTEnc: first-error stage %u status %d session %08x pid %d\n",
           stage, err, s->native, s->cb.pid);
 }
 
@@ -164,7 +164,7 @@ void noteFailure(EncHostSession *s, uint32_t stage, int err)
 IOService *findSurfaceRoot()
 {
   OSDictionary *m = IOService::nameMatching("IOSurfaceRoot");
-  // 1 s bounded lookup matching PianoVideoVTHost.cpp surfaceRoot().
+  // 1 s bounded lookup matching Sm8750VideoVTHost.cpp surfaceRoot().
   IOService *root = m ? IOService::waitForMatchingService(m, 1000000000ULL) : nullptr;
   OSSafeReleaseNULL(m);
   return root;
@@ -191,7 +191,7 @@ IOReturn surfaceScalarMethod(IOUserClient *client, uint32_t selector, uint32_t i
 IOReturn surfaceLockMethod(IOUserClient *client, uint32_t selector, uint32_t id,
                            uint32_t options, void *out, uint32_t &bytes)
 {
-  const pianovideo::vtsurface::WriteRequest req = {id, options, 0};
+  const sm8750video::vtsurface::WriteRequest req = {id, options, 0};
   IOExternalMethodArguments a = {};
   a.version = kIOExternalMethodArgumentsCurrentVersion;
   a.selector = selector;
@@ -217,11 +217,11 @@ void closeSurfaceClient(EncHostSession *s)
 }
 
 // Direct IOSurface table lookup fallback for sandboxed clients (same verified macOS 27.3
-// IOSurface.kext offsets as PianoVideoVTHost.cpp kernelSurfaceFor, controlled by piano-video-vt-borrow).
+// IOSurface.kext offsets as Sm8750VideoVTHost.cpp kernelSurfaceFor, controlled by sm8750-video-vt-borrow).
 OSObject *kernelSurfaceRead(uint32_t id, contract::Surface &v)
 {
   uint32_t borrow = 3;
-  PE_parse_boot_argn("piano-video-vt-borrow", &borrow, sizeof borrow);
+  PE_parse_boot_argn("sm8750-video-vt-borrow", &borrow, sizeof borrow);
   if (borrow == 0) return nullptr;
   IOService *root = findSurfaceRoot();
   if (!root) return nullptr;
@@ -310,12 +310,12 @@ bool readSurfaceIntoRaw(EncHostSession *s, uint32_t id, uint8_t *rawDst, uint32_
           memset(res, 0, kLookupBytes);
           outBytes = kLookupBytes;
           // kIOSurfaceLockReadOnly = 1 (IOKit/IOSurface/IOSurfaceTypes.h).
-          lockRc = surfaceLockMethod(s->surfaces, pianovideo::vtsurface::WriteLock, id, 1u, res, outBytes);
+          lockRc = surfaceLockMethod(s->surfaces, sm8750video::vtsurface::WriteLock, id, 1u, res, outBytes);
           locked = (lockRc == kIOReturnSuccess);
           contract::Surface v;
           if (locked && outBytes == kLookupBytes && parseRawSurface(res, outBytes, v)) {
             lastSurf = v;
-            // Match PianoVideoVTHost.cpp copyFrame(): kIODirectionInOut + default prepare()/complete().
+            // Match Sm8750VideoVTHost.cpp copyFrame(): kIODirectionInOut + default prepare()/complete().
             IOMemoryDescriptor *mem = IOMemoryDescriptor::withAddressRange(v.base, v.size, kIODirectionInOut, s->cb.task);
             if (mem && !mem->prepare()) {
               IOMemoryMap *map = mem->createMappingInTask(kernel_task, 0, kIOMapAnywhere);
@@ -330,7 +330,7 @@ bool readSurfaceIntoRaw(EncHostSession *s, uint32_t id, uint8_t *rawDst, uint32_
         }
         if (locked) {
           uint32_t seed = 0, sbytes = sizeof seed;
-          (void)surfaceLockMethod(s->surfaces, pianovideo::vtsurface::WriteUnlock, id, 1u, &seed, sbytes);
+          (void)surfaceLockMethod(s->surfaces, sm8750video::vtsurface::WriteUnlock, id, 1u, &seed, sbytes);
         }
         struct Disposer {
           EncHostSession *s;
@@ -344,7 +344,7 @@ bool readSurfaceIntoRaw(EncHostSession *s, uint32_t id, uint8_t *rawDst, uint32_
   if (ok) return true;
 
   // Fallback for sandboxed/cross-task surfaces (e.g. VTEncoderXPCService): read straight from
-  // the IOSurfaceRoot kernel table using the same verified path as PianoVideoVTHost.cpp copyFrameKernel().
+  // the IOSurfaceRoot kernel table using the same verified path as Sm8750VideoVTHost.cpp copyFrameKernel().
   contract::Surface k;
   OSObject *surf = kernelSurfaceRead(id, k);
   if (surf) {
@@ -368,7 +368,7 @@ bool readSurfaceIntoRaw(EncHostSession *s, uint32_t id, uint8_t *rawDst, uint32_
   if (ok) {
     if (!s->kernelSurfaceLogged) {
       s->kernelSurfaceLogged = true;
-      IOLog("PianoVideoVTEnc: B3 kernel surface read id %u fmt %08x %ux%u OK (lookup %08x lock %08x)\n",
+      IOLog("Sm8750VideoVTEnc: B3 kernel surface read id %u fmt %08x %ux%u OK (lookup %08x lock %08x)\n",
             id, k.format, s->geom.width, s->geom.height, lookupRc, lockRc);
     }
     return true;
@@ -376,7 +376,7 @@ bool readSurfaceIntoRaw(EncHostSession *s, uint32_t id, uint8_t *rawDst, uint32_
 
   if (s->surfaceDiagLogs < 4) {
     ++s->surfaceDiagLogs;
-    IOLog("PianoVideoVTEnc: surface read failed id %u lookup %08x lock %08x kfound %u fmt %08x planes %u "
+    IOLog("Sm8750VideoVTEnc: surface read failed id %u lookup %08x lock %08x kfound %u fmt %08x planes %u "
           "p0 %llux%llu off %llu bpr %llu p1 %llux%llu off %llu bpr %llu sz %llu want %ux%u %ub raw %u\n",
           id, lookupRc, lockRc, unsigned(surf != nullptr), lastSurf.format, lastSurf.planes,
           (unsigned long long)lastSurf.plane[0].width, (unsigned long long)lastSurf.plane[0].height,
@@ -447,7 +447,7 @@ bool waitGuestReply(EncHostSession *s, uint64_t reqId, uint32_t type, int &reply
   const uint64_t endMs = nowMs() + kGuestReplyWaitMs;
   const uint64_t endUs = endMs * 1000ull;
   for (;;) {
-    const uint32_t seen = piano_video_native_event_seq();
+    const uint32_t seen = sm8750_video_native_event_seq();
     IOLockLock(s->lock);
     const bool stop = s->stopping || s->invalidating || s->firstError;
     const bool done = s->guest.type == type && s->guest.request == reqId && s->guest.replied;
@@ -460,13 +460,13 @@ bool waitGuestReply(EncHostSession *s, uint64_t reqId, uint32_t type, int &reply
     if (stop || nowMs() >= endMs) return false;
     uint64_t deadlineUs = endUs;
     if (s->nativePrepared) {
-      const int prc = piano_video_native_enc_poll(s->native, nullptr);
+      const int prc = sm8750_video_native_enc_poll(s->native, nullptr);
       if (prc < 0) { noteFailure(s, 32, prc); return false; }
-      const uint64_t natDl = piano_video_native_enc_deadline_us(s->native);
+      const uint64_t natDl = sm8750_video_native_enc_deadline_us(s->native);
       if (natDl < deadlineUs) deadlineUs = natDl;
     }
     // Bounded event-driven wait for Guest paravirtualized reply (kVTParavirtualizationDefaultReplyTimeout).
-    piano_video_native_wait(seen, deadlineUs);
+    sm8750_video_native_wait(seen, deadlineUs);
   }
 }
 
@@ -488,7 +488,7 @@ int ensureNativePrepared(EncHostSession *s)
 {
   if (s->nativePrepared) return 0;
   if (!s->native) {
-    const int openRc = piano_video_native_open(&s->native);
+    const int openRc = sm8750_video_native_open(&s->native);
     if (openRc) return openRc == -16 ? kEncoderBusy : kEncodeMalfunction;
   }
   IOLockLock(s->lock);
@@ -496,13 +496,13 @@ int ensureNativePrepared(EncHostSession *s)
   IOLockUnlock(s->lock);
   if (!s->geom.configure(params.width, params.height, params.stage1,
                          params.rateControl == 2 || params.rateControl == 3, params.hevc, params.bitDepth)) {
-    piano_video_native_enc_close(s->native);
+    sm8750_video_native_enc_close(s->native);
     s->native = 0;
     return kParamErr;
   }
-  const int prepRc = piano_video_native_enc_prepare(s->native, &params);
+  const int prepRc = sm8750_video_native_enc_prepare(s->native, &params);
   if (prepRc) {
-    piano_video_native_enc_close(s->native);
+    sm8750_video_native_enc_close(s->native);
     s->native = 0;
     return kEncodeMalfunction;
   }
@@ -513,12 +513,12 @@ int ensureNativePrepared(EncHostSession *s)
   if (!s->avccScratch || !s->sbufScratch) {
     if (s->avccScratch) { IOFree(s->avccScratch, s->avccScratchCap); s->avccScratch = nullptr; }
     if (s->sbufScratch) { IOFree(s->sbufScratch, s->sbufScratchCap); s->sbufScratch = nullptr; }
-    piano_video_native_enc_close(s->native);
+    sm8750_video_native_enc_close(s->native);
     s->native = 0;
     return kNoMemory;
   }
   s->nativePrepared = true;
-  IOLog("PianoVideoVTEnc: HFI %s %u-bit encoder started session %08x %ux%u fps %u br %u rc %u gop %u stage %u\n",
+  IOLog("Sm8750VideoVTEnc: HFI %s %u-bit encoder started session %08x %ux%u fps %u br %u rc %u gop %u stage %u\n",
         params.hevc ? "HEVC" : "H.264", params.bitDepth, s->native, params.width, params.height, params.fps, params.bitrate,
         params.rateControl, params.gopFrames, params.stage1 ? 1u : 2u);
   return 0;
@@ -527,10 +527,10 @@ int ensureNativePrepared(EncHostSession *s)
 void encWorker(void *arg, wait_result_t)
 {
   EncHostSession *s = static_cast<EncHostSession *>(arg);
-  thread_set_thread_name(current_thread(), "piano-video-enc");
+  thread_set_thread_name(current_thread(), "sm8750-video-enc");
 
   for (;;) {
-    const uint32_t seen = piano_video_native_event_seq();
+    const uint32_t seen = sm8750_video_native_event_seq();
     bool didWork = false;
     bool rawFull = false;
     IOLockLock(s->lock);
@@ -553,8 +553,8 @@ void encWorker(void *arg, wait_result_t)
 
     // 1. Poll HFI for completed BITSTREAM frames and emit Efds / Eemt.
     if (s->nativePrepared) {
-      pianovideo::native::EncOutput out;
-      const int prc = piano_video_native_enc_poll(s->native, &out);
+      sm8750video::native::EncOutput out;
+      const int prc = sm8750_video_native_enc_poll(s->native, &out);
       if (prc < 0) { noteFailure(s, 41, prc); break; }
       if (prc == 0) {
         didWork = true;
@@ -572,7 +572,7 @@ void encWorker(void *arg, wait_result_t)
               const_cast<const uint8_t *>(out.cpu), out.bytes,
               s->avccScratch, s->avccScratchCap, avccLen,
               s->paramSets, isSync, psUpdated);
-        const int relRc = piano_video_native_enc_release_output(s->native, out.index);
+        const int relRc = sm8750_video_native_enc_release_output(s->native, out.index);
         if (relRc) { noteFailure(s, 42, relRc); break; }
 
         IOLockLock(s->lock);
@@ -663,13 +663,13 @@ void encWorker(void *arg, wait_result_t)
       }
       uint32_t rawIdx = 0, rawCap = 0;
       uint8_t *rawDst = nullptr;
-      const int acq = piano_video_native_enc_acquire_input(s->native, &rawIdx, &rawDst, &rawCap);
+      const int acq = sm8750_video_native_enc_acquire_input(s->native, &rawIdx, &rawDst, &rawCap);
       if (acq < 0) { noteFailure(s, 54, acq); break; }
       if (acq == 0) {
         bool surfFullRange = false;
         const bool copied = readSurfaceIntoRaw(s, nextIn.surfaceId, rawDst, rawCap, surfFullRange);
         if (!copied) {
-          piano_video_native_enc_abort_input(s->native, rawIdx);
+          sm8750_video_native_enc_abort_input(s->native, rawIdx);
           noteFailure(s, 55, kBadData);
           break;
         }
@@ -680,7 +680,7 @@ void encWorker(void *arg, wait_result_t)
           dynColorInfo = s->settings.packedColorInfo(surfFullRange);
         }
         IOLockUnlock(s->lock);
-        const int subRc = piano_video_native_enc_submit_input(
+        const int subRc = sm8750_video_native_enc_submit_input(
           s->native, rawIdx, uint64_t(nextIn.token), nextIn.forceKeyFrame,
           nextIn.dynBitrate, nextIn.dynGop, dynColorInfo);
         if (subRc) { noteFailure(s, 56, subRc); break; }
@@ -727,10 +727,10 @@ void encWorker(void *arg, wait_result_t)
     IOLockUnlock(s->lock);
     if (wakeNow) continue;
     if (s->nativePrepared) {
-      const uint64_t natDl = piano_video_native_enc_deadline_us(s->native);
+      const uint64_t natDl = sm8750_video_native_enc_deadline_us(s->native);
       if (natDl < deadlineUs) deadlineUs = natDl;
     }
-    piano_video_native_wait(seen, deadlineUs);
+    sm8750_video_native_wait(seen, deadlineUs);
   }
 
   // Fail-closed cleanup on exit.
@@ -778,9 +778,9 @@ void encWorker(void *arg, wait_result_t)
     sendStatus(s->cb, h, err);
   }
   if (s->native) {
-    piano_video_native_enc_cancel(s->native);
-    s->closeError = piano_video_native_enc_close(s->native);
-    IOLog("PianoVideoVTEnc: worker close session %08x status %d frames-in %u frames-out %u\n",
+    sm8750_video_native_enc_cancel(s->native);
+    s->closeError = sm8750_video_native_enc_close(s->native);
+    IOLog("Sm8750VideoVTEnc: worker close session %08x status %d frames-in %u frames-out %u\n",
           s->native, s->closeError, s->framesIn, s->framesOut);
     s->native = 0;
     s->nativePrepared = false;
@@ -803,11 +803,11 @@ void teardownEncSession(EncHostSession *s)
   s->invalidating = true;
   s->stopping = true;
   IOLockWakeup(s->lock, &s->busyWake, false);
-  piano_video_native_wake();
+  sm8750_video_native_wake();
   while (s->workerRunning) IOLockSleep(s->lock, &s->workerRunning, THREAD_UNINT);
   IOLockUnlock(s->lock);
   if (s->native) {
-    s->closeError = piano_video_native_enc_close(s->native);
+    s->closeError = sm8750_video_native_enc_close(s->native);
     s->native = 0;
     s->nativePrepared = false;
   }
@@ -838,16 +838,16 @@ bool startEncWorker(EncHostSession *s)
 
 extern "C" {
 
-unsigned piano_video_vtenc_inventory(vtwire::Plist *plist, int *entries, unsigned maxEntries)
+unsigned sm8750_video_vtenc_inventory(vtwire::Plist *plist, int *entries, unsigned maxEntries)
 {
-  if (!plist || !entries || !maxEntries || !piano_video_native_ready()) return 0;
+  if (!plist || !entries || !maxEntries || !sm8750_video_native_ready()) return 0;
   unsigned n = 0;
   entries[n++] = enc::inventoryEntry(*plist, false);
   if (maxEntries >= 2) entries[n++] = enc::inventoryEntry(*plist, true);
   return n;
 }
 
-void piano_video_vtenc_destroy(void **sessionSlot)
+void sm8750_video_vtenc_destroy(void **sessionSlot)
 {
   if (!sessionSlot || !*sessionSlot) return;
   auto *s = static_cast<EncHostSession *>(*sessionSlot);
@@ -857,7 +857,7 @@ void piano_video_vtenc_destroy(void **sessionSlot)
   delete s;
 }
 
-int piano_video_vtenc_message(void **sessionSlot, const enc::HostCallbacks *cb,
+int sm8750_video_vtenc_message(void **sessionSlot, const enc::HostCallbacks *cb,
                               const uint8_t *m, uint32_t n,
                               const uint32_t *surfaces, unsigned surfaceCount)
 {
@@ -886,7 +886,7 @@ int piano_video_vtenc_message(void **sessionSlot, const enc::HostCallbacks *cb,
         }
       }
       IOLockUnlock(s->lock);
-      if (dropSid) piano_video_native_enc_close(dropSid);
+      if (dropSid) sm8750_video_native_enc_close(dropSid);
       if (!match) return -1;
       Header rep;
       rep.type = cc("esta");
@@ -902,7 +902,7 @@ int piano_video_vtenc_message(void **sessionSlot, const enc::HostCallbacks *cb,
       s->guest.reply(h.request, h.type);
     }
     IOLockUnlock(s->lock);
-    if (expected) piano_video_native_wake();
+    if (expected) sm8750_video_native_wake();
     return expected ? 0 : -1;
   }
 
@@ -919,7 +919,7 @@ int piano_video_vtenc_message(void **sessionSlot, const enc::HostCallbacks *cb,
     const uint32_t wantCodec = isHevc ? cc("hvc1") : cc("avc1");
     const bool codOk = !param(m, n, cc(",cod"), cidParam) ||
                        (paramS32(m, n, cc(",cod"), codec) && uint32_t(codec) == wantCodec);
-    if (s || (!isAvc && !isHevc) || !codOk || !piano_video_native_ready()) {
+    if (s || (!isAvc && !isHevc) || !codOk || !sm8750_video_native_ready()) {
       sendStatus(*cb, h, kUnsupported);
       return 0;
     }
@@ -942,7 +942,7 @@ int piano_video_vtenc_message(void **sessionSlot, const enc::HostCallbacks *cb,
     }
     uint8_t b[320];
     const int k = p->string("VTHostBuildVersion");
-    const int v = p->string(isHevc ? "PianoVideo native HEVC encoder" : "PianoVideo native H.264 encoder");
+    const int v = p->string(isHevc ? "Sm8750Video native HEVC encoder" : "Sm8750Video native H.264 encoder");
     const int info = p->dict(&k, &v, 1);
     Writer w(b, sizeof b);
     w.header(h.type, FlagReply, h.uuid, h.request);
@@ -951,7 +951,7 @@ int piano_video_vtenc_message(void **sessionSlot, const enc::HostCallbacks *cb,
     w.plist(cc(",hin"), *p, info);
     sendWriter(*cb, w, b);
     delete p;
-    IOLog("PianoVideoVTEnc: +enc opened %s pid %d\n", isHevc ? enc::kHevcEncoderId : enc::kAvcEncoderId, cb->pid);
+    IOLog("Sm8750VideoVTEnc: +enc opened %s pid %d\n", isHevc ? enc::kHevcEncoderId : enc::kAvcEncoderId, cb->pid);
     return 0;
   }
 
@@ -1058,10 +1058,10 @@ int piano_video_vtenc_message(void **sessionSlot, const enc::HostCallbacks *cb,
   }
   case cc("esta"): {
     int32_t w = 0, ht = 0;
-    if (!paramWxh(m, n, cc(",vdi"), w, ht) || w < int32_t(pianovideo::session::EncGeometry::kMinWidth) ||
-        ht < int32_t(pianovideo::session::EncGeometry::kMinHeight) ||
-        w > int32_t(pianovideo::session::EncGeometry::kMaxWidth) ||
-        ht > int32_t(pianovideo::session::EncGeometry::kMaxHeight) || ((w | ht) & 1)) {
+    if (!paramWxh(m, n, cc(",vdi"), w, ht) || w < int32_t(sm8750video::session::EncGeometry::kMinWidth) ||
+        ht < int32_t(sm8750video::session::EncGeometry::kMinHeight) ||
+        w > int32_t(sm8750video::session::EncGeometry::kMaxWidth) ||
+        ht > int32_t(sm8750video::session::EncGeometry::kMaxHeight) || ((w | ht) & 1)) {
       sendStatus(*cb, h, kUnsupported);
       break;
     }
@@ -1073,7 +1073,7 @@ int piano_video_vtenc_message(void **sessionSlot, const enc::HostCallbacks *cb,
       break;
     }
     uint32_t reservedSid = 0;
-    const int openRc = piano_video_native_open(&reservedSid);
+    const int openRc = sm8750_video_native_open(&reservedSid);
     if (openRc) {
       sendStatus(*cb, h, openRc == -16 ? kEncoderBusy : kEncodeMalfunction);
       break;
@@ -1081,7 +1081,7 @@ int piano_video_vtenc_message(void **sessionSlot, const enc::HostCallbacks *cb,
     IOLockLock(s->lock);
     if (s->startedSession || s->estaPending || s->stopping || s->native != 0) {
       IOLockUnlock(s->lock);
-      piano_video_native_enc_close(reservedSid);
+      sm8750_video_native_enc_close(reservedSid);
       sendStatus(*cb, h, kBadState);
       break;
     }
@@ -1104,7 +1104,7 @@ int piano_video_vtenc_message(void **sessionSlot, const enc::HostCallbacks *cb,
       const uint32_t dropSid = s->native;
       s->native = 0;
       IOLockUnlock(s->lock);
-      if (dropSid) piano_video_native_enc_close(dropSid);
+      if (dropSid) sm8750_video_native_enc_close(dropSid);
       sendStatus(*cb, h, kNoMemory);
       break;
     }
@@ -1122,7 +1122,7 @@ int piano_video_vtenc_message(void **sessionSlot, const enc::HostCallbacks *cb,
       const uint32_t dropSid = s->native;
       s->native = 0;
       IOLockUnlock(s->lock);
-      if (dropSid) piano_video_native_enc_close(dropSid);
+      if (dropSid) sm8750_video_native_enc_close(dropSid);
       sendStatus(*cb, h, kEncodeMalfunction);
     }
     break;
@@ -1197,7 +1197,7 @@ int piano_video_vtenc_message(void **sessionSlot, const enc::HostCallbacks *cb,
       sent = answerEfrmAdmission(s, *slot, h.request);
     }
     IOLockUnlock(s->lock);
-    piano_video_native_wake();
+    sm8750_video_native_wake();
     if (!defer && !sent) return kEncodeMalfunction;
     break;
   }
@@ -1227,7 +1227,7 @@ int piano_video_vtenc_message(void **sessionSlot, const enc::HostCallbacks *cb,
     s->completeWanted = true;
     s->completeRequest = h.request;
     IOLockUnlock(s->lock);
-    piano_video_native_wake();
+    sm8750_video_native_wake();
     break;
   }
   case cc("einv"):
@@ -1235,7 +1235,7 @@ int piano_video_vtenc_message(void **sessionSlot, const enc::HostCallbacks *cb,
     sendStatus(*cb, h, s->closeError ? kEncodeMalfunction : 0);
     break;
   case cc("-enc"):
-    piano_video_vtenc_destroy(sessionSlot);
+    sm8750_video_vtenc_destroy(sessionSlot);
     break;
   // Multi-pass, tile, and multi-image encode paths are explicitly declined.
   case cc("ebps"): case cc("eeps"): case cc("ests"): case cc("etil"):

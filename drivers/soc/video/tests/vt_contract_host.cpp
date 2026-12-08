@@ -8,7 +8,7 @@
 #include <cstring>
 #include <tuple>
 #include <vector>
-using namespace pianovideo;
+using namespace sm8750video;
 static int failures;
 #define CHECK(x) do { if(!(x)){std::printf("FAIL line %d: %s\n",__LINE__,#x); ++failures;} } while(0)
 // Our synthesized headers isolate each admission boundary; actual Apple wire
@@ -831,5 +831,5 @@ int main() {
       CHECK(codec::accessUnit(stillFrame, sizeof stillFrame, av1Still, &p) && p.idr && p.showFrame);
     }
   }
-  if(failures)return 1;std::puts("PianoVideo V9 contract: AVC regression HEVC fdsc index112/string profiles metadata sync flags protection DRC layout PASS");return 0;
+  if(failures)return 1;std::puts("Sm8750Video V9 contract: AVC regression HEVC fdsc index112/string profiles metadata sync flags protection DRC layout PASS");return 0;
 }

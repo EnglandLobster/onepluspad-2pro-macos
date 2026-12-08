@@ -7,7 +7,7 @@
 #pragma once
 #include <stdint.h>
 
-namespace pianovideo { namespace caps {
+namespace sm8750video { namespace caps {
 
 enum class CodecId : uint8_t { Avc = 1, Hevc = 2, Vp9 = 3, Av1 = 4 };
 
@@ -60,8 +60,8 @@ constexpr CodecCaps kCodecs[kCodecCount] = {
     {"66", "77", "100", ""},
     "avc1",
     "avcC",
-    "PianoVideo native AVC",
-    "com.unixnu.pianovideo.decoder.avc",
+    "Sm8750Video native AVC",
+    "org.erhai.sm8750video.decoder.avc",
     "avc",
   },
   {
@@ -78,8 +78,8 @@ constexpr CodecCaps kCodecs[kCodecCount] = {
     {"1", "2", "", ""},
     "hvc1",
     "hvcC",
-    "PianoVideo native HEVC Main Main10",
-    "com.unixnu.pianovideo.decoder.hevc",
+    "Sm8750Video native HEVC Main Main10",
+    "org.erhai.sm8750video.decoder.hevc",
     "hevc",
   },
   {
@@ -96,8 +96,8 @@ constexpr CodecCaps kCodecs[kCodecCount] = {
     {"0", "2", "", ""},
     "vp09",
     "vpcC",
-    "PianoVideo native VP9",
-    "com.unixnu.pianovideo.decoder.vp9",
+    "Sm8750Video native VP9",
+    "org.erhai.sm8750video.decoder.vp9",
     "vp9",
   },
   {
@@ -114,8 +114,8 @@ constexpr CodecCaps kCodecs[kCodecCount] = {
     {"0", "", "", ""},
     "av01",
     "av1C",
-    "PianoVideo native AV1 Main",
-    "com.unixnu.pianovideo.decoder.av1",
+    "Sm8750Video native AV1 Main",
+    "org.erhai.sm8750video.decoder.av1",
     "av1",
   },
 };

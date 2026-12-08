@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
-// PianoVideo V3 (piano-video=4), the memory part: the video streams 0x1940 and 0x1947 through a stage-1 context bank of their own
+// Sm8750Video V3 (sm8750-video=4), the memory part: the video streams 0x1940 and 0x1947 through a stage-1 context bank of their own
 // on the apps SMMU, with our table mapping the UC region (queue table, three queues, SFR) at IOVA 0x80000000. Portable (host tests
 // in tests/bringup_host.cpp: the plan against SMMU models, the table walked as the SMMU would, the routes, the teardown, and a
 // firmware model that reaches the queues only through this table).
@@ -27,7 +27,7 @@
 #include <stdint.h>
 #include "VideoHw.h"
 
-namespace pianovideo {
+namespace sm8750video {
 namespace vsmmu {
 
 constexpr uint32_t kScr0 = 0x000, kIdr0 = 0x020, kIdr1 = 0x024, kIdr2 = 0x028, kTlbiAllNsnh = 0x068, kTlbGsync = 0x070,
@@ -115,7 +115,7 @@ Plan plan(Read rd)
       continue;
     }
     if (covers(smr, kStreamFirst) || covers(smr, kStreamSecond)) {
-      p.error = "a video stream already has a stream-match entry (piano-video=1 lists it): not replaced";
+      p.error = "a video stream already has a stream-match entry (sm8750-video=1 lists it): not replaced";
       return p;
     }
     const uint32_t s2cr = rd(s2crOffset(i));
@@ -566,4 +566,4 @@ Fault fault(const Plan &p, O &ops)
 }
 
 }  // namespace vsmmu
-}  // namespace pianovideo
+}  // namespace sm8750video

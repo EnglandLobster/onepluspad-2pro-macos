@@ -13,7 +13,7 @@
 #include "HEVCFixture.h"
 #include "../vt/Sm8750VideoVTContract.h"
 using namespace vtwire;
-namespace contract=pianovideo::vtcontract;
+namespace contract=sm8750video::vtcontract;
 int main(){
   using Create=OSStatus(*)(uint32_t,uint32_t,const uint8_t*,uint64_t,CMBlockBufferRef*,CFTypeRef*);
   using Append=OSStatus(*)(CFTypeRef,uint32_t,uint32_t,uint32_t,CMSampleBufferRef,void*,CMBlockBufferRef*);
@@ -37,7 +37,7 @@ int main(){
     Writer w(message.data(),uint32_t(message.size()));w.header(cc("dsta"),FlagRequest,uuid,41);
     auto *parameter=message.data()+HeaderBytes;put32(parameter,uint32_t(16+bytes));put32(parameter+4,cc("para"));put32(parameter+8,cc(",fds"));put32(parameter+12,cc("=fds"));
     assert(!CMBlockBufferCopyDataBytes(description,0,bytes,parameter+16));CFRelease(description);
-    pianovideo::codec::Config config;contract::FormatReport report;
+    sm8750video::codec::Config config;contract::FormatReport report;
     const bool accepted=contract::formatRequest(message.data(),uint32_t(message.size()),report,&config);
     std::printf("V9_REAL_FORMAT depth=%u accepted=%u codec=%08x bytes=%zu decision=%s\n",depth,unsigned(accepted),report.codec,bytes,report.decision);
     if(envelope){

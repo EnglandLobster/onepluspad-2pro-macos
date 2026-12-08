@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
-// PianoVideo V1: the rails (MXC, MMCX) and the video bus (BCM MM1) by RPMh, from apps DRV-2, under PianoA830's DRV-2 owner word.
+// Sm8750Video V1: the rails (MXC, MMCX) and the video bus (BCM MM1) by RPMh, from apps DRV-2, under PianoA830's DRV-2 owner word.
 // Portable (host tests in tests/bringup_host.cpp against a cmd-db image and a DRV-2 model).
 //
 // - cmd-db: the resources by name in a snapshot of the AOP command database (the layout of Linux drivers/soc/qcom/cmd-db.c as
@@ -17,8 +17,8 @@
 // - the votes this driver holds (docs/drivers/video.md section 12.1): MXC at svs and MMCX at max(low_svs, the display's floor)
 //   while the core is powered; MXC back to 0 at power-off, MMCX never below the floor (the boot framebuffer's display needs NOM_L1
 //   and a DRV-2 vote replaces the DRV's earlier one); MM1 on while powered, off after. Only what changes is sent. Since 2026-11-12
-//   these needs go through the shared multimedia-vote helper (package/include/PianoMmVotes.h): the vote is the maximum of every
-//   client's need (PianoCamera's level 3 is the other client) with the highest floor any client declares; alone, the same commands.
+//   these needs go through the shared multimedia-vote helper (package/include/Sm8750MmVotes.h): the vote is the maximum of every
+//   client's need (Sm8750Camera's level 3 is the other client) with the highest floor any client declares; alone, the same commands.
 // The Hw adds to VideoOps.h's: bool drv2Take(uint32_t *waits) (the owner word; false after 2 s), void drv2Give(), and the shared
 // votes' words: volatile uint32_t *mmWords(), volatile uint32_t *mmLock().
 #pragma once
@@ -31,7 +31,7 @@ struct piano_rpmh_cmd { uint32_t addr; uint32_t data; uint32_t wait; };
 extern "C" int piano_rpmh_write_batch(uint32_t state, const struct piano_rpmh_cmd *cmds, uint32_t count);
 #endif
 
-namespace pianovideo {
+namespace sm8750video {
 namespace rpmh {
 
 // --------------------------------------------------------------------------------------------------------------------- cmd-db
@@ -290,22 +290,22 @@ inline Resources resources(const uint8_t *db, uint32_t bytes)
   return r;
 }
 
-// The votes go through the shared multimedia-vote helper (package/include/PianoMmVotes.h, PianoA830's words): the video core is
-// one client; PianoCamera's level 3 is another; the display's floor is the highest MMCX floor any client declares. With PianoVideo
+// The votes go through the shared multimedia-vote helper (package/include/Sm8750MmVotes.h, PianoA830's words): the video core is
+// one client; Sm8750Camera's level 3 is another; the display's floor is the highest MMCX floor any client declares. With Sm8750Video
 // alone the commands are exactly those this file sent before the helper (railsUp: MXC svs and MMCX max(low_svs, floor) in one TCS,
 // only what changes; railsDown: MXC 0, MMCX to the floor, only what changes and only for what was sent; bus: MM1 on/off when it
 // changes); with another client the maximum of the needs is voted, so the video core's release never drops the camera's need.
 // The Hw adds: volatile uint32_t *mmWords() (piano_mm_votes), volatile uint32_t *mmLock() (piano_mm_votes_owner).
 struct Votes {
-  uint32_t floorVlvl = kMmcxDisplayFloor;   // MMCX is never voted or lowered below this (piano-video-mmcx-floor)
+  uint32_t floorVlvl = kMmcxDisplayFloor;   // MMCX is never voted or lowered below this (sm8750-video-mmcx-floor)
   bool mm1On = false;                       // the video core's own MM1 need
   bool stuck[kRscActiveTcs] = {};
   uint32_t requests = 0, unchanged = 0;
   TcsResult last;
-  PianoMmVotes mm{};                        // this client's view of the shared votes (its counters persist)
+  Sm8750MmVotes mm{};                        // this client's view of the shared votes (its counters persist)
 };
-static_assert(kDrv2Tag == PianoMmTagVideo, "the shared votes' video tag is PianoVideo's DRV-2 tag");
-static_assert(kBcmMm1On == PIANO_MM_BCM_ON && kBcmMm1Off == PIANO_MM_BCM_OFF, "MM1's command words");
+static_assert(kDrv2Tag == Sm8750MmTagVideo, "the shared votes' video tag is Sm8750Video's DRV-2 tag");
+static_assert(kBcmMm1On == SM8750_MM_BCM_ON && kBcmMm1Off == SM8750_MM_BCM_OFF, "MM1's command words");
 
 template <class O>
 struct MmContext {
@@ -315,46 +315,46 @@ struct MmContext {
   static uint32_t address(void *c, unsigned r)
   {
     const Resources &x = *static_cast<MmContext *>(c)->res;
-    return r == PIANO_MM_MXC ? x.mxc.addr : r == PIANO_MM_MMCX ? x.mmcx.addr : r == PIANO_MM_MM1 ? x.mm1 : 0;
+    return r == SM8750_MM_MXC ? x.mxc.addr : r == SM8750_MM_MMCX ? x.mmcx.addr : r == SM8750_MM_MM1 ? x.mm1 : 0;
   }
   static int arcLevel(void *c, unsigned r, uint32_t vlvl, uint32_t *hlvl)
   {
     const Resources &x = *static_cast<MmContext *>(c)->res;
-    if (r != PIANO_MM_MXC && r != PIANO_MM_MMCX) return -3;
-    return level(r == PIANO_MM_MXC ? x.mxc : x.mmcx, vlvl, hlvl) ? 0 : -3;
+    if (r != SM8750_MM_MXC && r != SM8750_MM_MMCX) return -3;
+    return level(r == SM8750_MM_MXC ? x.mxc : x.mmcx, vlvl, hlvl) ? 0 : -3;
   }
-  static int sendCmds(void *c, const PianoMmCmd *cmds, unsigned n)
+  static int sendCmds(void *c, const Sm8750MmCmd *cmds, unsigned n)
   {
     MmContext &k = *static_cast<MmContext *>(c);
-    Cmd out[PIANO_MM_RESOURCES];
-    for (unsigned i = 0; i < n && i < PIANO_MM_RESOURCES; ++i) out[i] = {cmds[i].addr, cmds[i].data};
+    Cmd out[SM8750_MM_RESOURCES];
+    for (unsigned i = 0; i < n && i < SM8750_MM_RESOURCES; ++i) out[i] = {cmds[i].addr, cmds[i].data};
     ++k.v->requests;
     return send(*k.ops, out, n, (1u << n) - 1, k.v->stuck, &k.v->last) ? -1 : 0;
   }
   static void sleepMs(void *c, uint32_t ms) { static_cast<MmContext *>(c)->ops->hw.sleepMs(ms); }
   static void report(void *c, uint32_t event, uint32_t a, uint32_t b)
   {
-    if (event == PianoMmLockWaiting || event == PianoMmLockBusy || event == PianoMmLockLost)
-      static_cast<MmContext *>(c)->ops->hw.note("rpmh: the shared multimedia-vote lock %s %#x%s", event == PianoMmLockWaiting ? "is held by"
-                                                : event == PianoMmLockBusy ? "stayed held by" : "was lost to", a,
-                                                event == PianoMmLockBusy ? ": nothing voted" : "");
+    if (event == Sm8750MmLockWaiting || event == Sm8750MmLockBusy || event == Sm8750MmLockLost)
+      static_cast<MmContext *>(c)->ops->hw.note("rpmh: the shared multimedia-vote lock %s %#x%s", event == Sm8750MmLockWaiting ? "is held by"
+                                                : event == Sm8750MmLockBusy ? "stayed held by" : "was lost to", a,
+                                                event == Sm8750MmLockBusy ? ": nothing voted" : "");
     (void)b;
   }
 };
 // One update of the video client's needs (mask: the resources it changes). 0 or kErrRpmh.
 template <class O>
-int mmUpdate(O &ops, const Resources &res, Votes &v, uint32_t mask, const uint32_t need[PIANO_MM_RESOURCES])
+int mmUpdate(O &ops, const Resources &res, Votes &v, uint32_t mask, const uint32_t need[SM8750_MM_RESOURCES])
 {
   MmContext<O> ctx{&ops, &res, &v};
-  const PianoMmVotesOps mmOps = {&ctx, MmContext<O>::address, MmContext<O>::arcLevel, MmContext<O>::sendCmds, MmContext<O>::sleepMs,
+  const Sm8750MmVotesOps mmOps = {&ctx, MmContext<O>::address, MmContext<O>::arcLevel, MmContext<O>::sendCmds, MmContext<O>::sleepMs,
                                  MmContext<O>::report};
   v.mm.words = ops.hw.mmWords();
   v.mm.lock = ops.hw.mmLock();
-  v.mm.tag = PianoMmTagVideo;
-  v.mm.client = PIANO_MM_VIDEO;
-  v.mm.floor[PIANO_MM_MMCX] = v.floorVlvl;
+  v.mm.tag = Sm8750MmTagVideo;
+  v.mm.client = SM8750_MM_VIDEO;
+  v.mm.floor[SM8750_MM_MMCX] = v.floorVlvl;
   v.mm.ops = &mmOps;
-  const int rc = piano_mm_votes_update(&v.mm, mask, need);
+  const int rc = sm8750_mm_votes_update(&v.mm, mask, need);
   v.mm.ops = nullptr;
   if (!rc && !v.mm.count) ++v.unchanged;
   return rc ? kErrRpmh : kOk;
@@ -365,16 +365,16 @@ template <class O>
 int railsUp(O &ops, const Resources &res, Votes &v)
 {
   if (res.error) return kErrRpmh;
-  const uint32_t need[PIANO_MM_RESOURCES] = {kMxcNeed, kMmcxNeed, 0};
-  const int rc = mmUpdate(ops, res, v, 1u << PIANO_MM_MXC | 1u << PIANO_MM_MMCX, need);
-  const PianoMmVotes &m = v.mm;
+  const uint32_t need[SM8750_MM_RESOURCES] = {kMxcNeed, kMmcxNeed, 0};
+  const int rc = mmUpdate(ops, res, v, 1u << SM8750_MM_MXC | 1u << SM8750_MM_MMCX, need);
+  const Sm8750MmVotes &m = v.mm;
   if (m.count)
     ops.hw.note("rpmh: rails up: mxc.lvl hlvl %u (vlvl %#x), mmcx.lvl hlvl %u (vlvl %#x, floor %#x; others mxc %#x mmcx %#x): %u "
                 "command(s), TCS %d, %s after %u ms",
-                m.level[PIANO_MM_MXC], m.vote[PIANO_MM_MXC], m.level[PIANO_MM_MMCX], m.vote[PIANO_MM_MMCX], v.floorVlvl,
-                m.others[PIANO_MM_MXC], m.others[PIANO_MM_MMCX], m.count, int(v.last.tcs), rc ? "FAILED" : "completed", v.last.polls);
+                m.level[SM8750_MM_MXC], m.vote[SM8750_MM_MXC], m.level[SM8750_MM_MMCX], m.vote[SM8750_MM_MMCX], v.floorVlvl,
+                m.others[SM8750_MM_MXC], m.others[SM8750_MM_MMCX], m.count, int(v.last.tcs), rc ? "FAILED" : "completed", v.last.polls);
   else if (rc)
-    ops.hw.note("rpmh: rails up: nothing sent (%s)", m.error == PianoMmBusy ? "the shared vote lock stayed held" : "no level or address");
+    ops.hw.note("rpmh: rails up: nothing sent (%s)", m.error == Sm8750MmBusy ? "the shared vote lock stayed held" : "no level or address");
   return rc;
 }
 // After the power-off: MXC to hlvl 0, MMCX to the floor (nothing when it already is there: the usual case). Only what changes; with
@@ -383,12 +383,12 @@ template <class O>
 int railsDown(O &ops, const Resources &res, Votes &v)
 {
   if (res.error) return kErrRpmh;
-  const uint32_t need[PIANO_MM_RESOURCES] = {0, 0, 0};
-  const int rc = mmUpdate(ops, res, v, 1u << PIANO_MM_MXC | 1u << PIANO_MM_MMCX, need);
-  const PianoMmVotes &m = v.mm;
+  const uint32_t need[SM8750_MM_RESOURCES] = {0, 0, 0};
+  const int rc = mmUpdate(ops, res, v, 1u << SM8750_MM_MXC | 1u << SM8750_MM_MMCX, need);
+  const Sm8750MmVotes &m = v.mm;
   if (m.count)
     ops.hw.note("rpmh: rails down: mxc.lvl hlvl %u (others %#x), mmcx.lvl hlvl %u (vlvl %#x): %u command(s), TCS %d, %s after %u ms",
-                m.level[PIANO_MM_MXC], m.others[PIANO_MM_MXC], m.level[PIANO_MM_MMCX], m.vote[PIANO_MM_MMCX], m.count,
+                m.level[SM8750_MM_MXC], m.others[SM8750_MM_MXC], m.level[SM8750_MM_MMCX], m.vote[SM8750_MM_MMCX], m.count,
                 int(v.last.tcs), rc ? "FAILED" : "completed", v.last.polls);
   return rc;
 }
@@ -397,17 +397,17 @@ template <class O>
 int bus(O &ops, const Resources &res, Votes &v, bool on)
 {
   if (res.error) return kErrRpmh;
-  const uint32_t need[PIANO_MM_RESOURCES] = {0, 0, on ? kBcmMm1On : 0u};
-  const int rc = mmUpdate(ops, res, v, 1u << PIANO_MM_MM1, need);
-  const PianoMmVotes &m = v.mm;
+  const uint32_t need[SM8750_MM_RESOURCES] = {0, 0, on ? kBcmMm1On : 0u};
+  const int rc = mmUpdate(ops, res, v, 1u << SM8750_MM_MM1, need);
+  const Sm8750MmVotes &m = v.mm;
   if (m.count)
-    ops.hw.note("rpmh: MM1 %s (%08x): TCS %d, %s after %u ms", on ? "on" : "off", m.level[PIANO_MM_MM1], int(v.last.tcs),
+    ops.hw.note("rpmh: MM1 %s (%08x): TCS %d, %s after %u ms", on ? "on" : "off", m.level[SM8750_MM_MM1], int(v.last.tcs),
                 rc ? "FAILED" : "completed", v.last.polls);
-  else if (!rc && !on && m.others[PIANO_MM_MM1])
+  else if (!rc && !on && m.others[SM8750_MM_MM1])
     ops.hw.note("rpmh: MM1 stays on (another client needs it)");
   if (!rc) v.mm1On = on;
   return rc;
 }
 
 }  // namespace rpmh
-}  // namespace pianovideo
+}  // namespace sm8750video

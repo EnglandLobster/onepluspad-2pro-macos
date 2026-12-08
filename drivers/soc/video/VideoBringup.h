@@ -1,21 +1,21 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
-// PianoVideo levels 2-4 (the ladder's V1-V3, docs/drivers/video.md sections 8 and 12) as one portable sequence over the owner's Hw:
-//   piano-video=2  V1: N power cycles (piano-video-cycles, default 1; the test plan's 20): on (VideoPower.h), the level 1 readout
-//                  with the gate open and its verdict, hold (piano-video-hold-ms), off; every cycle must pass
-//   piano-video=3  V2: N cycles of on, the firmware (VideoFirmware.h: the pinned file, PAS 9, MP_VIDEO_VAR), hold, PAS
+// Sm8750Video levels 2-4 (the ladder's V1-V3, docs/drivers/video.md sections 8 and 12) as one portable sequence over the owner's Hw:
+//   sm8750-video=2  V1: N power cycles (sm8750-video-cycles, default 1; the test plan's 20): on (VideoPower.h), the level 1 readout
+//                  with the gate open and its verdict, hold (sm8750-video-hold-ms), off; every cycle must pass
+//   sm8750-video=3  V2: N cycles of on, the firmware (VideoFirmware.h: the pinned file, PAS 9, MP_VIDEO_VAR), hold, PAS
 //                  shutdown, off
-//   piano-video=4  V3: the SMMU bank (VideoSmmu.h) and the UC region, on, the firmware, the boot words, MVS0 to hardware mode, the
+//   sm8750-video=4  V3: the SMMU bank (VideoSmmu.h) and the UC region, on, the firmware, the boot words, MVS0 to hardware mode, the
 //                  handshake (SYS_INIT, IMAGE_VERSION, interframe power collapse; the answers within 1 s; the version string), no
-//                  SMMU fault; then idle: the core collapses piano-video-idle-ms (1.5 s) after its last activity (prepare-PC,
-//                  SET_REMOTE_STATE(0), off; the firmware stays in the carveout); piano-video-resumes=N more resume (on,
+//                  SMMU fault; then idle: the core collapses sm8750-video-idle-ms (1.5 s) after its last activity (prepare-PC,
+//                  SET_REMOTE_STATE(0), off; the firmware stays in the carveout); sm8750-video-resumes=N more resume (on,
 //                  SET_REMOTE_STATE(1), boot words, hardware mode, interframe power collapse, IMAGE_VERSION as a ping) / idle /
-//                  collapse cycles; piano-video-unload=1 ends with Linux's deinit (resume, PAS shutdown, off, the bank released).
+//                  collapse cycles; sm8750-video-unload=1 ends with Linux's deinit (resume, PAS shutdown, off, the bank released).
 // V3 failures capture evidence, stop PAS, release the domain with power/NoC held, then off/free. An unconfirmed quiesce/detach/TLB
-// completion keeps DMA and available dependencies, and reports the cleanup failure. V1/V2 retain their power/PAS sequence; piano-video-stop=STEP stops the same way after that step (the bisecting aid). Every register write is
+// completion keeps DMA and available dependencies, and reports the cleanup failure. V1/V2 retain their power/PAS sequence; sm8750-video-stop=STEP stops the same way after that step (the bisecting aid). Every register write is
 // logged once (VideoOps.h); every wait is bounded.
 //
-// The Hw (a duck type: the kernel's in PianoVideo.cpp, the model in tests/bringup_host.cpp): VideoOps.h's rd/wr/delayUs/sleepMs/
+// The Hw (a duck type: the kernel's in Sm8750Video.cpp, the model in tests/bringup_host.cpp): VideoOps.h's rd/wr/delayUs/sleepMs/
 // nowUs/note/stage, VideoRpmh.h's drv2Take/drv2Give, VideoFirmware.h's firmware, carveout and secure-call members, and:
 //   const uint8_t *cmdDb(uint32_t *bytes)   the AOP command database (a snapshot, kCmdDbBytes; nullptr when not readable)
 //   bool dmaAlloc(Dma &d) / void dmaFree(Dma &d)   V3's memory (below); zeroed, the tables cleaned by cleanToPoc
@@ -30,17 +30,17 @@
 #include "VideoSession.h"
 #include "VideoZeroCopy.h"
 
-namespace pianovideo {
+namespace sm8750video {
 
 struct Options {
-  unsigned level = 0;                     // piano-video
-  unsigned cycles = 1;                    // piano-video-cycles (V1, V2)
-  unsigned holdMs = 50;                   // piano-video-hold-ms (V1, V2)
-  unsigned idleMs = kIdleCollapseMs;      // piano-video-idle-ms (V3)
-  unsigned resumes = 0;                   // piano-video-resumes (V3)
-  bool unload = false;                    // piano-video-unload (V3)
-  int stop = 0;                           // piano-video-stop
-  uint32_t mmcxFloor = kMmcxDisplayFloor; // piano-video-mmcx-floor
+  unsigned level = 0;                     // sm8750-video
+  unsigned cycles = 1;                    // sm8750-video-cycles (V1, V2)
+  unsigned holdMs = 50;                   // sm8750-video-hold-ms (V1, V2)
+  unsigned idleMs = kIdleCollapseMs;      // sm8750-video-idle-ms (V3)
+  unsigned resumes = 0;                   // sm8750-video-resumes (V3)
+  bool unload = false;                    // sm8750-video-unload (V3)
+  int stop = 0;                           // sm8750-video-stop
+  uint32_t mmcxFloor = kMmcxDisplayFloor; // sm8750-video-mmcx-floor
 };
 
 // V3's memory, the owner's: the UC region (kUcBytes) as 4 KiB physical pages and a cacheable coherent CPU view; one zeroed scratch
@@ -228,7 +228,7 @@ class Bringup {
     opt = o;
     rep = Report{};
     rep.level = int(o.level);
-    if (o.level < 2 || o.level > 6) return kErrArgument;   // inert below piano-video=2: nothing is read or written
+    if (o.level < 2 || o.level > 6) return kErrArgument;   // inert below sm8750-video=2: nothing is read or written
     power.stopAt = o.stop;
     firmware.stopAt = o.stop;
     // The boot framebuffer owns the display rail until a native display voter exists.  Keep
@@ -1196,4 +1196,4 @@ class Bringup {
   }
 };
 
-}  // namespace pianovideo
+}  // namespace sm8750video

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
-// PianoVideo V1 (piano-video=2): the video core powered on and off in Linux's VPU 3.5 order, at the lowest operating point (PLL0
+// Sm8750Video V1 (sm8750-video=2): the video core powered on and off in Linux's VPU 3.5 order, at the lowest operating point (PLL0
 // 720 MHz, mvs0 / 3 = 240 MHz, MXC svs). Portable (host tests in tests/bringup_host.cpp against a register model that refuses an
 // access to a block whose rail, GDSC or clock is off, and that can make every wait fail).
 //
@@ -34,7 +34,7 @@
 #include "VideoRpmh.h"
 #include "VideoSurvey.h"
 
-namespace pianovideo {
+namespace sm8750video {
 
 struct PowerState {
   bool pasUnloaded = false; // PAS shutdown revokes CPU_CS access on this board.
@@ -59,7 +59,7 @@ class Power {
   const rpmh::Resources &res;
   rpmh::Votes &votes;
   PowerState &st;
-  int stopAt = 0;   // piano-video-stop: power everything down after this step
+  int stopAt = 0;   // sm8750-video-stop: power everything down after this step
   bool traceOff = false;   // V3 only: raw observations, no change to the V2 power contract
 
   bool controllerReadable() const { return st.ctrlGdsc && st.axi1 && st.ctrlFreerun && st.ctrlClk; }
@@ -561,4 +561,4 @@ inline const char *poweredVerdict(const Clocks &c, const Core &r)
   return nullptr;
 }
 
-}  // namespace pianovideo
+}  // namespace sm8750video

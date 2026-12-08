@@ -6,7 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <vector>
-using namespace pianovideo::vtsurface;
+using namespace sm8750video::vtsurface;
 
 // The independently decoded 27.3 contract: lookup installs two references;
 // invalidate removes the handle, release removes the buffer, stop revokes the
@@ -30,7 +30,7 @@ struct Peer {
   void close() { creator=handle=buffer=false; }
 };
 static void copyTest(bool ten) {
-  using namespace pianovideo;
+  using namespace sm8750video;
   native::Layout l;
   if(ten){
     l.codec=vtwire::cc("hvc1");l.width=l.codedWidth=3840;l.height=l.codedHeight=2160;
@@ -237,5 +237,5 @@ int main() {
     bad.close(); pending.closed(); assert(!pending.held());
   }
   p.close(); lease.closed();
-  puts("PianoVideo VT surface tests: NV12/P010 gradients arbitrary-stride/offset padding 4K/64MiB bounds reused-noncoherent-publication repeated-ID/ref-pair/error/cancel pass");
+  puts("Sm8750Video VT surface tests: NV12/P010 gradients arbitrary-stride/offset padding 4K/64MiB bounds reused-noncoherent-publication repeated-ID/ref-pair/error/cancel pass");
 }

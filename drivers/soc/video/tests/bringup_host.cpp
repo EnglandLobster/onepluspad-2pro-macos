@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
-// Host tests of PianoVideo levels 2-4 (V1-V3: VideoBringup.h and the headers under it) against one model of the SoC:
+// Host tests of Sm8750Video levels 2-4 (V1-V3: VideoBringup.h and the headers under it) against one model of the SoC:
 //   - GCC's video branches; VIDEO_CC (PLL0 that locks only when configured and running, the shared RCG whose update completes only
 //     on a running source, GDSCs whose CFG reports power-up/down, branches that run only inside a powered GDSC on a running RCG, the
 //     free-running clock's memory enable); the core's controller and codec registers, refused (a violation) whenever their GDSC or
@@ -28,12 +28,12 @@
 #include <CommonCrypto/CommonDigest.h>
 #include "VideoBringup.h"
 
-using namespace pianovideo;
+using namespace sm8750video;
 static int failures;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++failures; } } while (0)
 
 // ------------------------------------------------------------------------------------------------------------- the cmd-db
-// ARC tables (vlvl per hlvl) and BCM addresses as piano's cmd-db has their shape.
+// ARC tables (vlvl per hlvl) and BCM addresses as SM8750's cmd-db has their shape.
 static const uint16_t kMxcLevels[] = {0x0, 0x10, 0x30, 0x40, 0x80, 0xc0, 0x100, 0x140, 0x180};
 static const uint16_t kMmcxLevels[] = {0x0, 0x10, 0x30, 0x38, 0x40, 0x80, 0xc0, 0x100, 0x140, 0x150, 0x180};
 static const uint16_t kCxLevels[] = {0x0, 0x10, 0x40, 0x80, 0x100, 0x140, 0x180};
@@ -103,7 +103,7 @@ static std::vector<uint8_t> makeCmdDb(const std::vector<DbEntry> &arcs, const st
   }
   return db;
 }
-static std::vector<uint8_t> pianoCmdDb()
+static std::vector<uint8_t> sm8750CmdDb()
 {
   return makeCmdDb({{"cx.lvl", kAddrCx, levelsAux(kCxLevels, 7, 9)}, {"mxc.lvl", kAddrMxc, levelsAux(kMxcLevels, 9, 7)},
                     {"mmcx.lvl", kAddrMmcx, levelsAux(kMmcxLevels, 11, 5)}},
@@ -252,7 +252,7 @@ struct Model {
     R(kVideoCc + kCcAhbClk) = 1;
     R(kVideoCc + kCcXoClk) = 1;
     R(kVideoCc + kCcSleepClk) = 1;
-    cmddb = pianoCmdDb();
+    cmddb = sm8750CmdDb();
     smmuInit();
     carve.assign(kCarveoutBytes, 0xaa);
     image = makeImage();
@@ -290,9 +290,9 @@ struct Model {
     if (!drv2Held) violation("the DRV-2 lock given without a hold");
     drv2Held = false;
   }
-  // The shared multimedia votes' words (PianoA830's piano_mm_votes / piano_mm_votes_owner in the kernel): PianoVideo the only client
+  // The shared multimedia votes' words (PianoA830's piano_mm_votes / piano_mm_votes_owner in the kernel): Sm8750Video the only client
   // unless a test adds the camera's needs.
-  volatile uint32_t mmWords_[PIANO_MM_WORDS] = {};
+  volatile uint32_t mmWords_[SM8750_MM_WORDS] = {};
   volatile uint32_t mmLock_ = 0;
   volatile uint32_t *mmWords() { return mmWords_; }
   volatile uint32_t *mmLock() { return &mmLock_; }
@@ -1264,23 +1264,23 @@ static void testMmcxFloor()
   quiet(*x.m, "V1 floor 0");
 }
 
-// The shared votes (package/include/PianoMmVotes.h) with the camera as the other client: the camera already holds MXC at low_svs
+// The shared votes (package/include/Sm8750MmVotes.h) with the camera as the other client: the camera already holds MXC at low_svs
 // (hlvl 3), MMCX at the floor (hlvl 8) and MM1 on. A V1 cycle raises MXC to svs and, at its power-off, gives MXC back to the
 // camera's level instead of 0 and leaves MM1 on: the video core's release never drops the camera's need. Then the camera's own
-// release (as PianoCamera makes it) takes MXC to 0 and MM1 off.
+// release (as Sm8750Camera makes it) takes MXC to 0 and MM1 off.
 static void testSharedVotes()
 {
   Run x(2);
   Model &m = *x.m;
   volatile uint32_t *w = m.mmWords();
-  w[piano_mm_need_index(PIANO_MM_MXC, PIANO_MM_CAMERA)] = 0x40;
-  w[piano_mm_need_index(PIANO_MM_MMCX, PIANO_MM_CAMERA)] = 0x40;
-  w[piano_mm_need_index(PIANO_MM_MM1, PIANO_MM_CAMERA)] = PIANO_MM_BCM_ON;
-  w[piano_mm_floor_index(PIANO_MM_MMCX)] = kVlvlNomL1;
-  w[piano_mm_sent_index(PIANO_MM_MXC)] = 3;
-  w[piano_mm_sent_index(PIANO_MM_MMCX)] = 8;
-  w[piano_mm_sent_index(PIANO_MM_MM1)] = PIANO_MM_BCM_ON;
-  w[PIANO_MM_SENT_VALID] = PIANO_MM_ALL;
+  w[sm8750_mm_need_index(SM8750_MM_MXC, SM8750_MM_CAMERA)] = 0x40;
+  w[sm8750_mm_need_index(SM8750_MM_MMCX, SM8750_MM_CAMERA)] = 0x40;
+  w[sm8750_mm_need_index(SM8750_MM_MM1, SM8750_MM_CAMERA)] = SM8750_MM_BCM_ON;
+  w[sm8750_mm_floor_index(SM8750_MM_MMCX)] = kVlvlNomL1;
+  w[sm8750_mm_sent_index(SM8750_MM_MXC)] = 3;
+  w[sm8750_mm_sent_index(SM8750_MM_MMCX)] = 8;
+  w[sm8750_mm_sent_index(SM8750_MM_MM1)] = SM8750_MM_BCM_ON;
+  w[SM8750_MM_SENT_VALID] = SM8750_MM_ALL;
   m.mxc = 3;
   m.mm1 = kBcmMm1On;
   CHECK(x.go() == kOk);
@@ -1289,33 +1289,33 @@ static void testSharedVotes()
   CHECK(m.count("mm1 on") == 0 && m.count("mm1 off") == 0 && m.mm1 == kBcmMm1On && m.mxc == 3);
   CHECK(m.count("vote mmcx 8") == 0 && m.mmcx == kMmcxNomL1);
   CHECK(x.b->votes.requests == 2);   // MXC up, MXC back to the camera's level; MM1 needed by the camera throughout
-  CHECK(piano_mm_need(&x.b->votes.mm, PIANO_MM_MXC, PIANO_MM_VIDEO) == 0 && w[piano_mm_sent_index(PIANO_MM_MXC)] == 3);
+  CHECK(sm8750_mm_need(&x.b->votes.mm, SM8750_MM_MXC, SM8750_MM_VIDEO) == 0 && w[sm8750_mm_sent_index(SM8750_MM_MXC)] == 3);
   // The camera's release through the same words (its kext's half, simulated with the video model's DRV-2 as the transport).
   struct Cam {
     Model *m;
-    static uint32_t addr(void *, unsigned r) { return r == PIANO_MM_MXC ? kAddrMxc : r == PIANO_MM_MMCX ? kAddrMmcx : kAddrMm1; }
+    static uint32_t addr(void *, unsigned r) { return r == SM8750_MM_MXC ? kAddrMxc : r == SM8750_MM_MMCX ? kAddrMmcx : kAddrMm1; }
     static int level(void *, unsigned, uint32_t vlvl, uint32_t *h)
     {
       *h = vlvl == 0 ? 0 : vlvl <= 0x40 ? 3 : 8;
       return 0;
     }
-    static int send(void *c, const PianoMmCmd *cmds, unsigned n)
+    static int send(void *c, const Sm8750MmCmd *cmds, unsigned n)
     {
       for (unsigned i = 0; i < n; ++i) static_cast<Cam *>(c)->m->vote(cmds[i].addr, cmds[i].data);
       return 0;
     }
     static void sleep(void *, uint32_t) {}
   } cam{&m};
-  const PianoMmVotesOps ops = {&cam, Cam::addr, Cam::level, Cam::send, Cam::sleep, nullptr};
-  PianoMmVotes c{};
+  const Sm8750MmVotesOps ops = {&cam, Cam::addr, Cam::level, Cam::send, Cam::sleep, nullptr};
+  Sm8750MmVotes c{};
   c.words = w;
   c.lock = m.mmLock();
-  c.tag = PianoMmTagCamera;
-  c.client = PIANO_MM_CAMERA;
-  c.floor[PIANO_MM_MMCX] = kVlvlNomL1;
+  c.tag = Sm8750MmTagCamera;
+  c.client = SM8750_MM_CAMERA;
+  c.floor[SM8750_MM_MMCX] = kVlvlNomL1;
   c.ops = &ops;
-  CHECK(piano_mm_votes_bus(&c, 0) == 0 && m.mm1 == kBcmMm1Off);
-  CHECK(piano_mm_votes_rails(&c, 0, 0) == 0 && m.mxc == 0 && m.mmcx == kMmcxNomL1);
+  CHECK(sm8750_mm_votes_bus(&c, 0) == 0 && m.mm1 == kBcmMm1Off);
+  CHECK(sm8750_mm_votes_rails(&c, 0, 0) == 0 && m.mxc == 0 && m.mmcx == kMmcxNomL1);
   CHECK(m.allOff() && *m.mmLock() == 0);
   quiet(m, "the camera's release");
 }
@@ -1407,7 +1407,7 @@ static void testV2Refusals()
     Run x(3);
     x.m->f.noFile = true;
     CHECK(x.go() == kErrFwFile && x.b->rep.failedStep == kStepFwFile && x.m->calls.empty() && x.m->allOff());
-    CHECK(x.m->logged("/Library/Firmware/PianoVideo/vpu35_4v.mbn not loaded"));
+    CHECK(x.m->logged("/Library/Firmware/Sm8750Video/vpu35_4v.mbn not loaded"));
   }
 }
 
@@ -1967,7 +1967,7 @@ static void testPackets()
 
 static void testRpmhPieces()
 {
-  const std::vector<uint8_t> db = pianoCmdDb();
+  const std::vector<uint8_t> db = sm8750CmdDb();
   rpmh::Arc a;
   CHECK(rpmh::arc(db.data(), uint32_t(db.size()), "mxc.lvl", &a) == rpmh::kFound && a.count == 9 && a.addr == kAddrMxc);
   uint32_t h = 0;
@@ -2217,12 +2217,12 @@ static void testRealFirmware()
 {
   const char *path = std::getenv("VIDEO_HOST_FW");
   if (!path || !*path) {
-    std::printf("PianoVideo bring-up host tests: the owner's vpu35_4v.mbn not given (VIDEO_HOST_FW): its check skipped\n");
+    std::printf("Sm8750Video bring-up host tests: the owner's vpu35_4v.mbn not given (VIDEO_HOST_FW): its check skipped\n");
     return;
   }
   FILE *f = std::fopen(path, "rb");
   if (!f) {
-    std::printf("PianoVideo bring-up host tests: %s not readable: its check skipped\n", path);
+    std::printf("Sm8750Video bring-up host tests: %s not readable: its check skipped\n", path);
     return;
   }
   std::vector<uint8_t> bytes;
@@ -2240,7 +2240,7 @@ static void testRealFirmware()
   uint64_t stored = 0;
   for (unsigned i = 0; i < st.mdt.count; ++i)
     if (st.mdt.segment[i].load) stored += st.mdt.segment[i].file_size;
-  std::printf("PianoVideo bring-up host tests: the owner's vpu35_4v.mbn: pin ok; %s; %llu bytes to store\n",
+  std::printf("Sm8750Video bring-up host tests: the owner's vpu35_4v.mbn: pin ok; %s; %llu bytes to store\n",
               m.lines.empty() ? "" : m.lines.back().c_str() + 10, (unsigned long long)stored);
 }
 
@@ -2281,9 +2281,9 @@ int main()
   testResidentSleepResume();
   testRealFirmware();
   if (failures) {
-    std::printf("PianoVideo bring-up host tests: %d failed\n", failures);
+    std::printf("Sm8750Video bring-up host tests: %d failed\n", failures);
     return 1;
   }
-  std::printf("PianoVideo bring-up host tests: all passed\n");
+  std::printf("Sm8750Video bring-up host tests: all passed\n");
   return 0;
 }

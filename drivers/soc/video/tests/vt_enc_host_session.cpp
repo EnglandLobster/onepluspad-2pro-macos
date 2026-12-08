@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026 OnePlus Pad 2 Pro macOS Port Contributors.
-// Host ASan+UBSan end-to-end state-machine test for vt/PianoVideoVTEncHost.cpp:
+// Host ASan+UBSan end-to-end state-machine test for vt/Sm8750VideoVTEncHost.cpp:
 // tests +enc, esup, eset/emul/ecop, esta->Epba->esta, epfr, efrm->Efds->Eemt
 // (both single-chunk and >16 KiB fragmented), ecfr, einv, -enc, busy core (-12915),
 // and explicit rejection of multi-pass/tile messages (-12910).
@@ -42,7 +42,7 @@ static bool gActiveHevc = false;
 static uint32_t gActiveDepth = 8;
 static uint32_t gNextSid = 0x56360100u;
 static uint32_t gActiveSid = 0;
-static pianovideo::session::EncGeometry gGeom;
+static sm8750video::session::EncGeometry gGeom;
 static std::vector<uint8_t> gRawArena[4];
 static std::vector<uint8_t> gBsArena[4];
 static bool gRawBusy[4] = {};
@@ -109,7 +109,7 @@ extern "C" {
 IOReturn enc_host_stub_surface_call(uint32_t selector, const IOExternalMethodArguments *args, uint32_t *outBytes)
 {
   // Selector 4 (lookup) and WriteLock(2) fill the 0xc68 IOSurface result struct; WriteUnlock(3) writes 4-byte seed; 56/1 succeed.
-  if (selector == 4 || selector == pianovideo::vtsurface::WriteLock) {
+  if (selector == 4 || selector == sm8750video::vtsurface::WriteLock) {
     if (!args->structureOutput || !outBytes || *outBytes < 0xc68) return -1;
     uint8_t *b = static_cast<uint8_t *>(args->structureOutput);
     memset(b, 0, 0xc68);
@@ -132,7 +132,7 @@ IOReturn enc_host_stub_surface_call(uint32_t selector, const IOExternalMethodArg
     *outBytes = 0xc68;
     return kIOReturnSuccess;
   }
-  if (selector == pianovideo::vtsurface::WriteUnlock) {
+  if (selector == sm8750video::vtsurface::WriteUnlock) {
     if (args->structureOutput && outBytes && *outBytes >= 4) {
       uint32_t seed = 1;
       memcpy(args->structureOutput, &seed, 4);
@@ -143,15 +143,15 @@ IOReturn enc_host_stub_surface_call(uint32_t selector, const IOExternalMethodArg
   return kIOReturnSuccess;
 }
 
-bool piano_video_native_ready(void) { return host_stub::gNativeReady; }
+bool sm8750_video_native_ready(void) { return host_stub::gNativeReady; }
 
-uint32_t piano_video_native_event_seq(void)
+uint32_t sm8750_video_native_event_seq(void)
 {
   std::lock_guard<std::mutex> lk(host_stub::gNativeMtx);
   return host_stub::gEventSeq;
 }
 
-void piano_video_native_wake(void)
+void sm8750_video_native_wake(void)
 {
   {
     std::lock_guard<std::mutex> lk(host_stub::gNativeMtx);
@@ -160,7 +160,7 @@ void piano_video_native_wake(void)
   host_stub::gNativeCv.notify_all();
 }
 
-int piano_video_native_wait(uint32_t seen, uint64_t deadlineUs)
+int sm8750_video_native_wait(uint32_t seen, uint64_t deadlineUs)
 {
   std::unique_lock<std::mutex> lk(host_stub::gNativeMtx);
   if (host_stub::gEventSeq != seen) return 0;
@@ -177,7 +177,7 @@ int piano_video_native_wait(uint32_t seen, uint64_t deadlineUs)
   return woke ? 0 : 1;
 }
 
-uint64_t piano_video_native_enc_deadline_us(uint32_t session)
+uint64_t sm8750_video_native_enc_deadline_us(uint32_t session)
 {
   std::lock_guard<std::mutex> lk(host_stub::gNativeMtx);
   if (session != host_stub::gActiveSid) return UINT64_MAX;
@@ -188,7 +188,7 @@ uint64_t piano_video_native_enc_deadline_us(uint32_t session)
   return UINT64_MAX;
 }
 
-int piano_video_native_open(uint32_t *session)
+int sm8750_video_native_open(uint32_t *session)
 {
   std::lock_guard<std::mutex> lk(host_stub::gNativeMtx);
   if (host_stub::gForceBusy || host_stub::gActiveSid) return -16;
@@ -197,7 +197,7 @@ int piano_video_native_open(uint32_t *session)
   return 0;
 }
 
-int piano_video_native_enc_prepare(uint32_t session, const pianovideo::session::EncParams *params)
+int sm8750_video_native_enc_prepare(uint32_t session, const sm8750video::session::EncParams *params)
 {
   std::lock_guard<std::mutex> lk(host_stub::gNativeMtx);
   if (!params || session != host_stub::gActiveSid) return -22;
@@ -214,7 +214,7 @@ int piano_video_native_enc_prepare(uint32_t session, const pianovideo::session::
   return 0;
 }
 
-int piano_video_native_enc_acquire_input(uint32_t session, uint32_t *index, uint8_t **cpu, uint32_t *capacity)
+int sm8750_video_native_enc_acquire_input(uint32_t session, uint32_t *index, uint8_t **cpu, uint32_t *capacity)
 {
   std::lock_guard<std::mutex> lk(host_stub::gNativeMtx);
   if (session != host_stub::gActiveSid) return -22;
@@ -231,13 +231,13 @@ int piano_video_native_enc_acquire_input(uint32_t session, uint32_t *index, uint
   return 1;
 }
 
-void piano_video_native_enc_abort_input(uint32_t session, uint32_t index)
+void sm8750_video_native_enc_abort_input(uint32_t session, uint32_t index)
 {
   std::lock_guard<std::mutex> lk(host_stub::gNativeMtx);
   if (session == host_stub::gActiveSid && index < 4) host_stub::gRawBusy[index] = false;
 }
 
-int piano_video_native_enc_submit_input(uint32_t session, uint32_t index, uint64_t token, bool, uint32_t, int32_t, uint32_t dynamicColorInfo)
+int sm8750_video_native_enc_submit_input(uint32_t session, uint32_t index, uint64_t token, bool, uint32_t, int32_t, uint32_t dynamicColorInfo)
 {
   bool wake = false;
   {
@@ -258,7 +258,7 @@ int piano_video_native_enc_submit_input(uint32_t session, uint32_t index, uint64
   return 0;
 }
 
-int piano_video_native_enc_poll(uint32_t session, pianovideo::native::EncOutput *out)
+int sm8750_video_native_enc_poll(uint32_t session, sm8750video::native::EncOutput *out)
 {
   std::lock_guard<std::mutex> lk(host_stub::gNativeMtx);
   if (session != host_stub::gActiveSid) return -22;
@@ -291,8 +291,8 @@ int piano_video_native_enc_poll(uint32_t session, pianovideo::native::EncOutput 
     out->bytes = uint32_t(total);
   } else if (tok == 1000) {
     // First frame: real Annex-B SPS+PPS+IDR from VideoFixture.h (+ optional SEI padding to force >16 KiB fragmentation).
-    const size_t baseLen = sizeof(pianovideo::session::kAccessUnit);
-    memcpy(bs.data(), pianovideo::session::kAccessUnit, baseLen);
+    const size_t baseLen = sizeof(sm8750video::session::kAccessUnit);
+    memcpy(bs.data(), sm8750video::session::kAccessUnit, baseLen);
     size_t total = baseLen;
     if (host_stub::gForceLargeBs) {
       // Append an SEI NALU (type 6) of 24 KiB so serialized sbuf exceeds 16 KiB and triggers fragmentation!
@@ -316,15 +316,15 @@ int piano_video_native_enc_poll(uint32_t session, pianovideo::native::EncOutput 
   return 0;
 }
 
-int piano_video_native_enc_release_output(uint32_t session, uint32_t index)
+int sm8750_video_native_enc_release_output(uint32_t session, uint32_t index)
 {
   std::lock_guard<std::mutex> lk(host_stub::gNativeMtx);
   return (session == host_stub::gActiveSid && index < 4) ? 0 : -22;
 }
 
-void piano_video_native_enc_cancel(uint32_t) {}
+void sm8750_video_native_enc_cancel(uint32_t) {}
 
-int piano_video_native_enc_close(uint32_t session)
+int sm8750_video_native_enc_close(uint32_t session)
 {
   std::lock_guard<std::mutex> lk(host_stub::gNativeMtx);
   if (session == host_stub::gActiveSid) {
@@ -338,7 +338,7 @@ int piano_video_native_enc_close(uint32_t session)
 namespace {
 
 using namespace vtwire;
-using namespace pianovideo::vtenc;
+using namespace sm8750video::vtenc;
 
 struct OutMsg {
   std::vector<uint8_t> bytes;
@@ -402,7 +402,7 @@ struct Transport {
         Writer w(rep, sizeof rep);
         w.header(h.type, FlagGuestReply, h.uuid, h.request);
         w.s32(cc(",err"), 0);
-        assert(piano_video_vtenc_message(&sessionSlot, &cb, rep, w.size(), nullptr, 0) == 0);
+        assert(sm8750_video_vtenc_message(&sessionSlot, &cb, rep, w.size(), nullptr, 0) == 0);
         if (h.type == cc("Epba")) ++epbaReplies;
         else if (h.type == cc("Efds")) ++efdsReplies;
       }
@@ -423,7 +423,7 @@ void runFullSession(bool largeFragmented, bool hevc = false, bool main10 = false
   {
     Plist p;
     int entries[2] = {};
-    assert(piano_video_vtenc_inventory(&p, entries, 2) == 2);
+    assert(sm8750_video_vtenc_inventory(&p, entries, 2) == 2);
   }
 
   // 2. +enc
@@ -434,7 +434,7 @@ void runFullSession(bool largeFragmented, bool hevc = false, bool main10 = false
     w.s32(cc(",cod"), int32_t(cc(hevc ? "hvc1" : "avc1")));
     w.u32(cc(",ver"), 6);
     w.plist(cc(",cid"), p, cid);
-    assert(piano_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
+    assert(sm8750_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
     assert(t.sessionSlot != nullptr);
   }
 
@@ -442,7 +442,7 @@ void runFullSession(bool largeFragmented, bool hevc = false, bool main10 = false
   {
     uint8_t buf[256]; Writer w(buf, sizeof buf);
     w.header(cc("esup"), FlagRequest, uuid, req++);
-    assert(piano_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
+    assert(sm8750_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
   }
   {
     auto sendSet = [&](const char *key, auto buildVal) {
@@ -450,7 +450,7 @@ void runFullSession(bool largeFragmented, bool hevc = false, bool main10 = false
       w.header(cc("eset"), FlagRequest, uuid, req++);
       w.plist(cc(",key"), pk, pk.string(key));
       w.plist(cc(",val"), pv, buildVal(pv));
-      assert(piano_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
+      assert(sm8750_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
       std::lock_guard<std::mutex> lk(t.mtx);
       const auto &last = t.msgs.back().bytes;
       int32_t err = -1;
@@ -479,7 +479,7 @@ void runFullSession(bool largeFragmented, bool hevc = false, bool main10 = false
       uint8_t buf[256]; Writer w(buf, sizeof buf); Plist pk;
       w.header(cc("ecop"), FlagRequest, uuid, req++);
       w.plist(cc(",key"), pk, pk.string(k));
-      assert(piano_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
+      assert(sm8750_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
       std::lock_guard<std::mutex> lk(t.mtx);
       const auto &last = t.msgs.back().bytes;
       int32_t err = -1;
@@ -494,7 +494,7 @@ void runFullSession(bool largeFragmented, bool hevc = false, bool main10 = false
       uint8_t buf[256]; Writer w(buf, sizeof buf); Plist pk;
       w.header(cc("ecop"), FlagRequest, uuid, req++);
       w.plist(cc(",key"), pk, pk.string("Quality"));
-      assert(piano_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
+      assert(sm8750_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
       std::lock_guard<std::mutex> lk(t.mtx);
       const auto &last = t.msgs.back().bytes;
       int32_t err = -1; Param vp; PlistView pv; int64_t scaled = 0;
@@ -508,14 +508,14 @@ void runFullSession(bool largeFragmented, bool hevc = false, bool main10 = false
     w.header(cc("eset"), FlagRequest, uuid, req++);
     w.plist(cc(",key"), pk, pk.string("ProfileLevel"));
     w.plist(cc(",val"), pv, pv.string("HEVC_Main10_AutoLevel"));
-    assert(piano_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
+    assert(sm8750_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
   }
 
   // 4. Reject unsupported tile/multipass messages cleanly with -12910.
   {
     uint8_t buf[128]; Writer w(buf, sizeof buf);
     w.header(cc("ebps"), FlagRequest, uuid, req++);
-    assert(piano_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
+    assert(sm8750_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
     std::lock_guard<std::mutex> lk(t.mtx);
     const auto &last = t.msgs.back().bytes;
     int32_t err = 0; assert(paramS32(last.data(), uint32_t(last.size()), cc(",err"), err) && err == -12910);
@@ -527,7 +527,7 @@ void runFullSession(bool largeFragmented, bool hevc = false, bool main10 = false
     w.header(cc("esta"), FlagRequest, uuid, req++);
     uint8_t dim[8]; put32(dim, 320); put32(dim + 4, 240);
     w.raw(cc(",vdi"), cc("=wxh"), dim, 8);
-    assert(piano_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
+    assert(sm8750_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
     {
       std::lock_guard<std::mutex> lk(t.mtx);
       bool sawEpba = false;
@@ -571,7 +571,7 @@ void runFullSession(bool largeFragmented, bool hevc = false, bool main10 = false
     w.header(cc("eset"), FlagRequest, uuid, req++);
     w.plist(cc(",key"), pk, pk.string("ProfileLevel"));
     w.plist(cc(",val"), pv, pv.string("HEVC_Main10_AutoLevel"));
-    assert(piano_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
+    assert(sm8750_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
     std::lock_guard<std::mutex> lk(t.mtx);
     const auto &last = t.msgs.back().bytes;
     int32_t err = -1;
@@ -582,7 +582,7 @@ void runFullSession(bool largeFragmented, bool hevc = false, bool main10 = false
   {
     uint8_t buf[128]; Writer w(buf, sizeof buf);
     w.header(cc("epfr"), FlagRequest, uuid, req++);
-    assert(piano_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
+    assert(sm8750_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
   }
 
   // 6b. ProfileLevel must be rejected (-12901 kVTPropertyReadOnlyErr) after epfr (nativePrepared).
@@ -592,7 +592,7 @@ void runFullSession(bool largeFragmented, bool hevc = false, bool main10 = false
     w.header(cc("eset"), FlagRequest, uuid, req++);
     w.plist(cc(",key"), pk, pk.string("ProfileLevel"));
     w.plist(cc(",val"), pv, pv.string(newPl));
-    assert(piano_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
+    assert(sm8750_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
     std::lock_guard<std::mutex> lk(t.mtx);
     const auto &last = t.msgs.back().bytes;
     int32_t err = 0;
@@ -605,7 +605,7 @@ void runFullSession(bool largeFragmented, bool hevc = false, bool main10 = false
     const int v = pm.string(newPl);
     w.header(cc("emul"), FlagRequest, uuid, req++);
     w.plist(cc(",pro"), pm, pm.dict(&k, &v, 1));
-    assert(piano_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
+    assert(sm8750_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
     std::lock_guard<std::mutex> lk(t.mtx);
     const auto &last = t.msgs.back().bytes;
     int32_t err = 0;
@@ -629,7 +629,7 @@ void runFullSession(bool largeFragmented, bool hevc = false, bool main10 = false
     uint8_t inUuid[16] = {0xaa, 0xbb, uint8_t(f + 1)};
     w.uuid(cc(",uui"), inUuid);
     const uint32_t sid = host_stub::gFakeSurface.id;
-    assert(piano_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), &sid, 1) == 0);
+    assert(sm8750_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), &sid, 1) == 0);
     if (f == 0 && !largeFragmented) {
       // Wait briefly until frame 0 has been submitted before mutating shared fake surface format.
       const auto waitLim = std::chrono::steady_clock::now() + std::chrono::seconds(2);
@@ -648,7 +648,7 @@ void runFullSession(bool largeFragmented, bool hevc = false, bool main10 = false
     w.header(cc("ecfr"), FlagRequest, uuid, req++);
     uint8_t inv[24] = {};
     w.raw(cc(",pts"), cc("=tim"), inv, 24);
-    assert(piano_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
+    assert(sm8750_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
   }
 
   // Pump Guest replies until ecfr completes (bounded 3 s wait).
@@ -674,13 +674,13 @@ void runFullSession(bool largeFragmented, bool hevc = false, bool main10 = false
   {
     uint8_t buf[128]; Writer w(buf, sizeof buf);
     w.header(cc("einv"), FlagRequest, uuid, req++);
-    assert(piano_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
+    assert(sm8750_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
     assert(t.gotEinvOk);
   }
   {
     uint8_t buf[128]; Writer w(buf, sizeof buf);
     w.header(cc("-enc"), FlagRequest, uuid, req++);
-    assert(piano_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
+    assert(sm8750_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
     assert(t.sessionSlot == nullptr);
   }
 }
@@ -700,19 +700,19 @@ void testHardwareBusyFallback()
     uint8_t buf[256]; Writer w(buf, sizeof buf); Plist p;
     w.header(cc("+enc"), FlagRequest, uuid, req++);
     w.plist(cc(",cid"), p, p.string(kAvcEncoderId));
-    assert(piano_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
+    assert(sm8750_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
   }
   {
     uint8_t buf[128]; Writer w(buf, sizeof buf);
     w.header(cc("esta"), FlagRequest, uuid, req++);
     uint8_t dim[8]; put32(dim, 320); put32(dim + 4, 240);
     w.raw(cc(",vdi"), cc("=wxh"), dim, 8);
-    assert(piano_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
+    assert(sm8750_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
     std::lock_guard<std::mutex> lk(t.mtx);
     const auto &last = t.msgs.back().bytes;
     int32_t err = 0; assert(paramS32(last.data(), uint32_t(last.size()), cc(",err"), err) && err == -12915);
   }
-  piano_video_vtenc_destroy(&t.sessionSlot);
+  sm8750_video_vtenc_destroy(&t.sessionSlot);
   assert(t.sessionSlot == nullptr);
 }
 
@@ -736,28 +736,28 @@ void testPipelinedTwoSlotWaitAndMixedRange(bool main10 = false)
     uint8_t buf[256]; Writer w(buf, sizeof buf); Plist p;
     w.header(cc("+enc"), FlagRequest, uuid, req++);
     w.plist(cc(",cid"), p, p.string(main10 ? kHevcEncoderId : kAvcEncoderId));
-    assert(piano_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
+    assert(sm8750_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
   }
   if (main10) {
     uint8_t buf[256]; Writer w(buf, sizeof buf); Plist pk, pv;
     w.header(cc("eset"), FlagRequest, uuid, req++);
     w.plist(cc(",key"), pk, pk.string("ProfileLevel"));
     w.plist(cc(",val"), pv, pv.string("HEVC_Main10_AutoLevel"));
-    assert(piano_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
+    assert(sm8750_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
   }
   {
     uint8_t buf[128]; Writer w(buf, sizeof buf);
     w.header(cc("esta"), FlagRequest, uuid, req++);
     uint8_t dim[8]; put32(dim, 320); put32(dim + 4, 240);
     w.raw(cc(",vdi"), cc("=wxh"), dim, 8);
-    assert(piano_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
+    assert(sm8750_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
     t.pumpGuestReplies(cursor);
     assert(t.gotEstaOk);
   }
   {
     uint8_t buf[128]; Writer w(buf, sizeof buf);
     w.header(cc("epfr"), FlagRequest, uuid, req++);
-    assert(piano_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
+    assert(sm8750_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
   }
 
   auto sendFrame = [&](int f) {
@@ -772,7 +772,7 @@ void testPipelinedTwoSlotWaitAndMixedRange(bool main10 = false)
     uint8_t inUuid[16] = {0xcc, uint8_t(f + 1)};
     w.uuid(cc(",uui"), inUuid);
     const uint32_t sid = host_stub::gFakeSurface.id;
-    assert(piano_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), &sid, 1) == 0);
+    assert(sm8750_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), &sid, 1) == 0);
   };
 
   // Frame 0: limited range (420v). Wait until slot 0 is acquired & held.
@@ -818,7 +818,7 @@ void testPipelinedTwoSlotWaitAndMixedRange(bool main10 = false)
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
   assert(busy0 >= 1 && wait0 >= 1);
-  // Confirm worker sleeps in piano_video_native_wait rather than busy-spinning on Queued frame 2.
+  // Confirm worker sleeps in sm8750_video_native_wait rather than busy-spinning on Queued frame 2.
   std::this_thread::sleep_for(std::chrono::milliseconds(15));
   {
     std::lock_guard<std::mutex> lk(host_stub::gNativeMtx);
@@ -849,7 +849,7 @@ void testPipelinedTwoSlotWaitAndMixedRange(bool main10 = false)
     w.header(cc("ecfr"), FlagRequest, uuid, req++);
     uint8_t inv[24] = {};
     w.raw(cc(",pts"), cc("=tim"), inv, 24);
-    assert(piano_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
+    assert(sm8750_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
   }
   while (!t.gotEcfrOk && std::chrono::steady_clock::now() < lim) {
     t.pumpGuestReplies(cursor);
@@ -864,7 +864,7 @@ void testPipelinedTwoSlotWaitAndMixedRange(bool main10 = false)
     assert((host_stub::gSubmittedColorInfos[1] & (1u << 25)) != 0);
     assert(host_stub::gSubmittedColorInfos[2] != 0 && (host_stub::gSubmittedColorInfos[2] & (1u << 25)) == 0);
   }
-  piano_video_vtenc_destroy(&t.sessionSlot);
+  sm8750_video_vtenc_destroy(&t.sessionSlot);
   assert(t.sessionSlot == nullptr);
 }
 

@@ -8,7 +8,7 @@
 #include <stdint.h>
 #include <string.h>
 #include "Sm8750VideoCaps.h"
-namespace pianovideo { namespace hevc {
+namespace sm8750video { namespace hevc {
 constexpr uint32_t MaxAu = 8u << 20, MaxParameter = 1024, MaxDpb = 16;
 struct Bits {
   const uint8_t *p; uint32_t n, byte = 0, bit = 0, zeros = 0; bool good = true;

@@ -10,7 +10,7 @@
 #include <cstdio>
 #include <initializer_list>
 
-using namespace pianovideo;
+using namespace sm8750video;
 using hevcra::Decision;
 using hevcra::Phase;
 
@@ -330,5 +330,5 @@ int main() {
   cancellation();
   malformedAndLatePictures();
   bitstreamPocAndWrapIntegration();
-  std::puts("PianoVideo HEVC random access: IDR default, CRA/BLA, RASL/RADL, exactly-once VT credits pass");
+  std::puts("Sm8750Video HEVC random access: IDR default, CRA/BLA, RASL/RADL, exactly-once VT credits pass");
 }

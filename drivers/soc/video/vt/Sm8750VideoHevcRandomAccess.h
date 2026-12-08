@@ -4,7 +4,7 @@
 #pragma once
 #include <stdint.h>
 
-namespace pianovideo { namespace hevcra {
+namespace sm8750video { namespace hevcra {
 enum class Phase { WaitingFirstIrap, InitialIrapLeading, SteadyState };
 enum class Decision { Reject, DecodeNormal, DropNoOutput };
 

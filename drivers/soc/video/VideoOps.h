@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
-// PianoVideo levels 2-4 (the ladder's V1-V3): the one path every register access of the bring-up takes. Portable (host tests in
+// Sm8750Video levels 2-4 (the ladder's V1-V3): the one path every register access of the bring-up takes. Portable (host tests in
 // tests/bringup_host.cpp): the owner's Hw does the access itself; this layer
 //   - logs every register write once: the first time an (address, value) pair is written, one line "write <block>+<offset> = <value>
 //     (<what>)"; later writes of the same pair (the next power cycle, a retry loop) are only counted, so twenty power cycles log the
@@ -8,14 +8,14 @@
 //   - does the read-modify-writes the way Linux's regmap_update_bits does (no write when nothing changes);
 //   - bounds every wait: a poll reads at most timeout / step + 1 times, with the owner's delay between reads, and reports the last
 //     value it read; nothing here waits without a bound.
-// The Hw (a duck type; tests/bringup_host.cpp has the model, PianoVideo.cpp the kernel's):
+// The Hw (a duck type; tests/bringup_host.cpp has the model, Sm8750Video.cpp the kernel's):
 //   uint32_t rd(uint64_t pa); void wr(uint64_t pa, uint32_t v); void delayUs(uint32_t us); void sleepMs(uint32_t ms);
 //   uint64_t nowUs(); void note(const char *fmt, ...) (one log line, printf format); void stage(int step, const char *what).
 #pragma once
 #include <stdint.h>
 #include "VideoHw.h"
 
-namespace pianovideo {
+namespace sm8750video {
 
 // The blocks the bring-up writes, for the log.
 struct Block {
@@ -147,7 +147,7 @@ inline const char *errorName(int e)
 {
   switch (e) {
   case kOk: return "ok";
-  case kErrStopped: return "stopped here on request (piano-video-stop)";
+  case kErrStopped: return "stopped here on request (sm8750-video-stop)";
   case kErrArgument: return "bad arguments";
   case kErrRpmh: return "an RPMh vote was not sent or not completed";
   case kErrGcc: return "a GCC video branch did not start";
@@ -175,4 +175,4 @@ inline const char *errorName(int e)
   return "?";
 }
 
-}  // namespace pianovideo
+}  // namespace sm8750video

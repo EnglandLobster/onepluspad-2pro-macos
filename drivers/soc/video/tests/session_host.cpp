@@ -15,8 +15,8 @@
 #include "VideoArena.h"
 #include "VideoNativeState.h"
 #include "vt/Sm8750VideoVTContract.h"
-using namespace pianovideo;
-using namespace pianovideo::session;
+using namespace sm8750video;
+using namespace sm8750video::session;
 static unsigned failures = 0;
 #define CHECK(x)                                                                                                                           \
   do {                                                                                                                                     \
@@ -39,11 +39,11 @@ struct TestHw {
     va_start(ap, fmt);
     vsnprintf(b, sizeof b, fmt, ap);
     va_end(ap);
-    log += "PianoVideo: ";
+    log += "Sm8750Video: ";
     log += b;
     log += '\n';
     if (std::getenv("VIDEO_SESSION_ECHO"))
-      std::printf("PianoVideo: %s\n", b);
+      std::printf("Sm8750Video: %s\n", b);
   }
   void hashActive(const volatile uint8_t *base, char hash[65])
   {

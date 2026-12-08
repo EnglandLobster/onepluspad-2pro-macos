@@ -12,8 +12,8 @@
 #include "VideoEncGeometry.h"
 #include "VideoEncSession.h"
 
-using namespace pianovideo;
-using namespace pianovideo::session;
+using namespace sm8750video;
+using namespace sm8750video::session;
 
 namespace {
 
@@ -410,7 +410,7 @@ void testScriptedHevcSession()
   p.fps = 30;
   p.bitrate = 4000000;
   p.profile = 0; // HEVC Main (8-bit)
-  p.level = 4;   // HEVC Level 3.1 (PianoVideoHEVC.h level(93))
+  p.level = 4;   // HEVC Level 3.1 (Sm8750VideoHEVC.h level(93))
   p.tier = 0;    // Main tier
   p.rateControl = 0;
   p.gopFrames = 59;

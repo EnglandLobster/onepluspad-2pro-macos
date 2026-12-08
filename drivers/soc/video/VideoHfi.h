@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
-// PianoVideo V3 (piano-video=4), the host-firmware interface: the queue table and its three queues in the UC region, packets of
+// Sm8750Video V3 (sm8750-video=4), the host-firmware interface: the queue table and its three queues in the UC region, packets of
 // HFI gen2, the boot words and the system handshake. Portable (host tests in tests/bringup_host.cpp against a firmware model that
 // reads the command queue through our SMMU table and answers in the message and debug queues).
 //
@@ -18,7 +18,7 @@
 #include <stdint.h>
 #include "VideoHw.h"
 
-namespace pianovideo {
+namespace sm8750video {
 namespace hfi {
 
 // Session codec IDs, flags, and properties from Linux iris_hfi_gen2_defines.h.
@@ -344,4 +344,4 @@ int boot(O &ops, uint32_t iova, uint32_t *status)
 }
 
 }  // namespace hfi
-}  // namespace pianovideo
+}  // namespace sm8750video

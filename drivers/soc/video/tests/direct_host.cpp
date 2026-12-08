@@ -11,9 +11,9 @@
 #include "../VideoBringup.h"
 #include "../vt/Sm8750VideoVTContract.h"
 
-using namespace pianovideo;
-namespace zc = pianovideo::zerocopy;
-namespace vt = pianovideo::vtcontract;
+using namespace sm8750video;
+namespace zc = sm8750video::zerocopy;
+namespace vt = sm8750video::vtcontract;
 
 static int failures = 0;
 #define CHECK(c)                                                              \
@@ -259,7 +259,7 @@ struct MiniHw {
   void barrier() { ++barriers; }
   void note(const char *, ...) {}
   void stage(int, const char *) {}
-  uint32_t mmWordsArr[PIANO_MM_CLIENTS] = {};
+  uint32_t mmWordsArr[SM8750_MM_CLIENTS] = {};
   uint32_t mmLockWord = 0;
   bool drv2Take(uint32_t *w = nullptr) { (void)w; return true; }
   void drv2Give() {}
@@ -451,9 +451,9 @@ int main()
   planTests();
   smmuAndLifecycleTests();
   if (failures) {
-    std::printf("PianoVideo direct zero-copy host tests: %d failed\n", failures);
+    std::printf("Sm8750Video direct zero-copy host tests: %d failed\n", failures);
     return 1;
   }
-  std::puts("PianoVideo direct zero-copy host tests: all passed");
+  std::puts("Sm8750Video direct zero-copy host tests: all passed");
   return 0;
 }

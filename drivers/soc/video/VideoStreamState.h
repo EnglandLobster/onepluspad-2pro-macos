@@ -4,7 +4,7 @@
 // Single-writer ownership model shared by the firmware pump and host tests.
 #pragma once
 #include <stdint.h>
-namespace pianovideo { namespace stream {
+namespace sm8750video { namespace stream {
 constexpr unsigned Credits = 8, Inputs = 2, Raws = 64;
 // Reply to at most four dfrm requests ahead of their Demt acknowledgements.
 // The next request can reserve a credit but stays Admitting until its reply;

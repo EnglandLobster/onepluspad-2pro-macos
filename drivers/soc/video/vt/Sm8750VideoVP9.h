@@ -8,7 +8,7 @@
 #include <string.h>
 #include "Sm8750VideoCaps.h"
 
-namespace pianovideo { namespace vp9 {
+namespace sm8750video { namespace vp9 {
 
 constexpr uint32_t MaxAu = 8u << 20;
 constexpr uint32_t MaxConfigBytes = 64;

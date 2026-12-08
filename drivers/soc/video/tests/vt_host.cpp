@@ -23,6 +23,6 @@ int main()
     CHECK(paramS32(b, w.size(), cc(",cod"), codec));
     CHECK(uint32_t(codec) == cc("avc1"));
     if (failures) return 1;
-    std::puts("PianoVideo VT host tests: protocol6 wire pass");
+    std::puts("Sm8750Video VT host tests: protocol6 wire pass");
     return 0;
 }

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
-// PianoVideo level 1: what the survey reads, in which order, behind which gate, and what the readings say. Portable (host tests in
+// Sm8750Video level 1: what the survey reads, in which order, behind which gate, and what the readings say. Portable (host tests in
 // tests/video_host.cpp): every hardware access goes through Load, a function of a physical address that returns the 32-bit word
 // there. There is no store anywhere in this file, so the survey cannot write to the hardware.
 //
@@ -17,7 +17,7 @@
 #include <stdint.h>
 #include "VideoHw.h"
 
-namespace pianovideo {
+namespace sm8750video {
 
 // A hardware-gated branch keeps CLK_OFF asserted while idle even after CLK_ENABLE is set.  Its
 // halt bit is meaningful only for a software-controlled branch; HW_CTL plus ENABLE is the
@@ -50,13 +50,13 @@ void surveyGcc(Clocks &c, Load load, unsigned *loads)
   *loads += 4;
 }
 
-// (2) VIDEO_CC behind GCC's video AHB, and the gate for the core. ccLevel 0: VIDEO_CC is not read at all (piano-video-cc=0: the
+// (2) VIDEO_CC behind GCC's video AHB, and the gate for the core. ccLevel 0: VIDEO_CC is not read at all (sm8750-video-cc=0: the
 // fallback if a load there ever stalls).
 template <class Load>
 void surveyVideoCc(Clocks &c, Load load, unsigned ccLevel, unsigned *loads)
 {
   if (!ccLevel) {
-    c.why = "VIDEO_CC not read (piano-video-cc=0): the core's state is unknown";
+    c.why = "VIDEO_CC not read (sm8750-video-cc=0): the core's state is unknown";
     return;
   }
   if (!branchOn(c.gccAhb)) {
@@ -381,7 +381,7 @@ Carveout surveyCarveout(Load load, unsigned *loads)
 }
 inline const char *carveoutVerdict(const Carveout &c)
 {
-  if (!c.read) return "not read (piano-video-carveout=1 reads its first words)";
+  if (!c.read) return "not read (sm8750-video-carveout=1 reads its first words)";
   if (c.words[0] == 0x464c457fu) return "an ELF header: an image is left there from an earlier load";
   bool zero = true, ones = true;
   for (uint32_t w : c.words) {
@@ -391,4 +391,4 @@ inline const char *carveoutVerdict(const Carveout &c)
   return zero ? "zeros (readable from EL1; nothing loaded)" : ones ? "all ones (unbacked or blocked?)" : "other data (readable)";
 }
 
-}  // namespace pianovideo
+}  // namespace sm8750video

@@ -2,7 +2,7 @@
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
 // Copyright (c) 2026 Leo Zhang.
 // Unified codec-aware admission and normalization across SM8750 Iris codecs
-// (avc1, hvc1, vp09, av01) backed by PianoVideoCaps.h.
+// (avc1, hvc1, vp09, av01) backed by Sm8750VideoCaps.h.
 #pragma once
 #include "Sm8750VideoCaps.h"
 #include "Sm8750VideoAVC.h"
@@ -10,7 +10,7 @@
 #include "Sm8750VideoVP9.h"
 #include "Sm8750VideoAV1.h"
 
-namespace pianovideo { namespace codec {
+namespace sm8750video { namespace codec {
 
 using caps::CodecId;
 using caps::CodecCaps;

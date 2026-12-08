@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026 OnePlus Pad 2 Pro macOS Port Contributors.
-// Kernel host boundary between PianoVideoVTHost and the H.264 hardware encoder session.
+// Kernel host boundary between Sm8750VideoVTHost and the H.264 hardware encoder session.
 #pragma once
 #include <stdint.h>
 #include <kern/task.h>
 #include "Sm8750VideoVTWire.h"
 
-namespace pianovideo {
+namespace sm8750video {
 namespace vtenc {
 
 struct HostCallbacks {
@@ -34,15 +34,15 @@ inline bool isEncoderMessage(uint32_t type)
 }
 
 } // namespace vtenc
-} // namespace pianovideo
+} // namespace sm8750video
 
 extern "C" {
 // Returns the number of encoder inventory entries appended into entries[].
-unsigned piano_video_vtenc_inventory(vtwire::Plist *plist, int *entries, unsigned maxEntries);
+unsigned sm8750_video_vtenc_inventory(vtwire::Plist *plist, int *entries, unsigned maxEntries);
 // Handle one validated vtpv message whose type satisfies isEncoderMessage().
-int piano_video_vtenc_message(void **sessionSlot, const pianovideo::vtenc::HostCallbacks *cb,
+int sm8750_video_vtenc_message(void **sessionSlot, const sm8750video::vtenc::HostCallbacks *cb,
                               const uint8_t *message, uint32_t size,
                               const uint32_t *surfaces, unsigned surfaceCount);
 // Tear down and free an active encoder session on client close.
-void piano_video_vtenc_destroy(void **sessionSlot);
+void sm8750_video_vtenc_destroy(void **sessionSlot);
 }

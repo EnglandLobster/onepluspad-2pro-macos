@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
-// PianoVideo V2 (piano-video=3): the firmware. Portable (host tests in tests/bringup_host.cpp with a synthetic signed-image layout
-// and a secure-world model; tooling/k27/build-native-piano-video.sh also parses the owner's own file when it is on this Mac).
+// Sm8750Video V2 (sm8750-video=3): the firmware. Portable (host tests in tests/bringup_host.cpp with a synthetic signed-image layout
+// and a secure-world model).
 //
-// Where the file comes from: bundled in firmware/vendor/erhai/PianoVideo/vpu35_4v.mbn, carried in the boot bundle's
-// project image at /Library/Firmware/PianoVideo/vpu35_4v.mbn, and read by PianoVideo via kernel VFS against the size
+// Where the file comes from: bundled in firmware/vendor/erhai/Sm8750Video/vpu35_4v.mbn, carried in the boot bundle's
+// project image at /Library/Firmware/Sm8750Video/vpu35_4v.mbn, and read by Sm8750Video via kernel VFS against the size
 // and SHA-256 pinned in pins/vendor-firmware.lock.toml.
 //
 // The sequence (Linux iris_firmware.c iris_fw_load and drivers/soc/qcom/mdt_loader.c qcom_mdt_load as the specification):
@@ -31,7 +31,7 @@
 #include "QcomMdt.h"
 #include "VideoOps.h"
 
-namespace pianovideo {
+namespace sm8750video {
 
 struct FwState {
   bool initDone = false;   // init_image accepted: a failure from here on is followed by PAS shutdown
@@ -48,7 +48,7 @@ struct MemFile {
   const uint8_t *bytes;
   uint64_t size;
 };
-inline int pianoVideoMemRead(void *context, uint64_t offset, void *to, size_t length)
+inline int sm8750VideoMemRead(void *context, uint64_t offset, void *to, size_t length)
 {
   const MemFile *f = static_cast<const MemFile *>(context);
   if (offset > f->size || length > f->size - offset) return -1;
@@ -155,7 +155,7 @@ class Firmware {
     if (stopAt == kStepFwPin) return fail(kStepFwPin, kErrStopped);
     hw.stage(kStepFwParse, "the image's headers");
     MemFile f = {bytes, size};
-    const int parsed = qcom_mdt_parse(&st.mdt, size, pianoVideoMemRead, &f);
+    const int parsed = qcom_mdt_parse(&st.mdt, size, sm8750VideoMemRead, &f);
     const char *why = parsed ? "the ELF or program headers do not parse" : imageVerdict(st.mdt, &st.loadable);
     st.span = parsed ? 0 : qcom_mdt_span(&st.mdt);
     st.metaBytes = parsed ? 0 : qcom_mdt_metadata_size(&st.mdt);
@@ -175,7 +175,7 @@ class Firmware {
     uint8_t *meta = hw.fwMetadata(st.metaBytes, &phys);
     MemFile f = {bytes, size};
     if (!meta || !phys || (phys & 0xfff)) return fail(kStepFwMeta, kErrNoMemory);
-    if (qcom_mdt_metadata(&st.mdt, pianoVideoMemRead, &f, meta, st.metaBytes)) return fail(kStepFwMeta, kErrFwImage);
+    if (qcom_mdt_metadata(&st.mdt, sm8750VideoMemRead, &f, meta, st.metaBytes)) return fail(kStepFwMeta, kErrFwImage);
     hw.cleanToPoc(meta, st.metaBytes);
     if (stopAt == kStepFwMeta) return fail(kStepFwMeta, kErrStopped);
     hw.scmHold(true);
@@ -241,4 +241,4 @@ class Firmware {
   }
 };
 
-}  // namespace pianovideo
+}  // namespace sm8750video

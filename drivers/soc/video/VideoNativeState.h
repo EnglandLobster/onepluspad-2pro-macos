@@ -5,7 +5,7 @@
 // its lock; firmware waits and consumer callbacks are always outside that lock.
 #pragma once
 #include <stdint.h>
-namespace pianovideo { namespace native {
+namespace sm8750video { namespace native {
 enum class Phase { Idle, Reserved, Decoding, FrameHeld, Complete, Failed, Closing, Poisoned };
 struct State {
   Phase phase = Phase::Idle;

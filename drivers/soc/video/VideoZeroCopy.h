@@ -7,7 +7,7 @@
 #include <stdint.h>
 #include "VideoSmmu.h"
 
-namespace pianovideo {
+namespace sm8750video {
 namespace zerocopy {
 
 constexpr unsigned kMaxSlots = 64u;
@@ -240,4 +240,4 @@ struct DirectPlan {
 };
 
 } // namespace zerocopy
-} // namespace pianovideo
+} // namespace sm8750video

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026 OnePlus Pad 2 Pro macOS Port Contributors.
-// Host macOS CoreMedia + Foundation verification of PianoVideoVTEncoder.h:
+// Host macOS CoreMedia + Foundation verification of Sm8750VideoVTEncoder.h:
 // validates encs/esup/Epba/Efds bplist00 payloads against NSPropertyListSerialization
 // and validates generated avcC against CMVideoFormatDescriptionCreate.
 #import <Foundation/Foundation.h>
@@ -15,7 +15,7 @@
 #include "HEVCFixture.h"
 
 using namespace vtwire;
-using namespace pianovideo::vtenc;
+using namespace sm8750video::vtenc;
 
 int main()
 {
@@ -68,7 +68,7 @@ int main()
       uint8_t avcc[2048];
       uint32_t avccLen = 0;
       bool isSync = false, psUpd = false;
-      assert(convertAnnexBToAvcc(pianovideo::session::kAccessUnit, sizeof(pianovideo::session::kAccessUnit),
+      assert(convertAnnexBToAvcc(sm8750video::session::kAccessUnit, sizeof(sm8750video::session::kAccessUnit),
                                  avcc, sizeof avcc, avccLen, ps, isSync, psUpd));
       assert(isSync && ps.valid());
 

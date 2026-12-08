@@ -7,7 +7,7 @@
 #include <stdint.h>
 #include "VideoBuffers.h"
 
-namespace pianovideo {
+namespace sm8750video {
 namespace session {
 
 // HFI Gen2 persistent encoder buffer type (Linux iris_hfi_gen2_defines.h HFI_BUFFER_ARP).
@@ -194,4 +194,4 @@ inline bool populateEncLayout(Layout &layout, const EncGeometry &g)
 }
 
 } // namespace session
-} // namespace pianovideo
+} // namespace sm8750video

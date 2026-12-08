@@ -5,7 +5,7 @@
 #include "VideoOps.h"
 #include "VideoBuffers.h"
 #include "VideoSmmu.h"
-namespace pianovideo
+namespace sm8750video
 {
 namespace session
 {
@@ -38,4 +38,4 @@ inline void clearArena(vsmmu::Tables &t)
   vsmmu::unmap(t, kArenaBase, kArenaPages);
 }
 } // namespace session
-} // namespace pianovideo
+} // namespace sm8750video

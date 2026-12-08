@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
-// Host test of PianoVideo's level 1 survey (VideoSurvey.h) against register models:
-//   - the gate: with GCC's video AHB off nothing of VIDEO_CC or the core is loaded; with piano-video-cc=0 only GCC's four words;
+// Host test of Sm8750Video's level 1 survey (VideoSurvey.h) against register models:
+//   - the gate: with GCC's video AHB off nothing of VIDEO_CC or the core is loaded; with sm8750-video-cc=0 only GCC's four words;
 //     with the controller GDSC collapsed (the expected cold state) nothing of the core; with the controller on but a clock off
 //     nothing of the core; with the controller on and the codec off, the controller's words but no codec word;
 //   - every load lies in GCC's four words, VIDEO_CC, the core's listed registers, the SMMU window or (opt-in) the carveout's first
@@ -18,7 +18,7 @@
 #include <set>
 #include <vector>
 
-using namespace pianovideo;
+using namespace sm8750video;
 static int failures;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++failures; } } while (0)
 
@@ -277,7 +277,7 @@ static SmmuModel smmuModel()
 {
   SmmuModel m;
   m.regs[0x20] = 0x00004000u | 100;      // CTTW, 100 groups
-  m.regs[0x24] = 0x60000053u;            // 83 banks, 128 pages (as piano's apps SMMU reads in the other surveys)
+  m.regs[0x24] = 0x60000053u;            // 83 banks, 128 pages (as SM8750's apps SMMU reads in the other surveys)
   // Valid groups: 0 -> 0x800 translate bank 2; 1 -> 0x60 bypass; 2 -> 0x1940 translate bank 5; 3 -> 0x1400 mask 0x1 bank 2.
   m.regs[0x800] = 0x80000800u | 2u << 16;
   m.regs[0xc00] = 2;
@@ -358,9 +358,9 @@ int main()
   testSmmu();
   testCarveout();
   if (failures) {
-    std::printf("PianoVideo host tests: %d failed\n", failures);
+    std::printf("Sm8750Video host tests: %d failed\n", failures);
     return 1;
   }
-  std::printf("PianoVideo host tests: all passed\n");
+  std::printf("Sm8750Video host tests: all passed\n");
   return 0;
 }

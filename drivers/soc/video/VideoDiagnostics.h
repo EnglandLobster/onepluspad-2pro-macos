@@ -4,7 +4,7 @@
 // Bounded passive evidence. No MMIO stores, queue consumption, IRQ clear or waits.
 #pragma once
 #include "VideoHfi.h"
-namespace pianovideo { namespace diagnostic {
+namespace sm8750video { namespace diagnostic {
 struct Packet {
   uint64_t us = 0;
   uint32_t header[8] = {}, words[24] = {}, copied = 0;

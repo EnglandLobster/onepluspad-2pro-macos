@@ -5,7 +5,7 @@
 #include <stdint.h>
 #include "Sm8750VideoVTContract.h"
 
-namespace pianovideo { namespace vtsurface {
+namespace sm8750video { namespace vtsurface {
 // Copy active samples through arbitrary destination segments (e.g. physical
 // aperture runs from a prepared IOMemoryDescriptor) and clean+invalidate each
 // written span before advancing, ending with one completion barrier.
