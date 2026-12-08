@@ -245,6 +245,69 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
 
+    def test_linker_changes_invalidate_local_and_shared_graphics(self):
+        repo = cloned_repo(self.root, ['tools'])
+        build = runpy.run_path(str(repo / 'tools/build'))
+        out = self.root / 'out'
+        out.mkdir()
+        artifact = out / 'linked'
+        artifact.write_bytes(b'linked')
+        items = [('linked', artifact)]
+        cache = self.root / 'cache'
+        with patch.object(sys, 'platform', 'linux'):
+            linux = build['graphics_versions']()
+        with patch.object(sys, 'platform', 'darwin'):
+            initial = build['graphics_versions']()
+            with patch.dict(build['PIN']['cltools'], sha256='a' * 64):
+                upgraded = build['graphics_versions']()
+            bridge = repo / 'tools/build-support/darling_macos.py'
+            bridge.write_text(bridge.read_text() + '\n')
+            changed = build['graphics_versions']()
+            for name in ('turnip', 'graphics'):
+                self.assertEqual(len({keys[name] for keys in (linux, initial, upgraded, changed)}), 4)
+                stamp = out / f'{name}.inputs.sha256'
+                for stale in (linux[name], initial[name], upgraded[name]):
+                    stamp.write_text(stale)
+                    product_cache.store_tree(cache, name, stale, items)
+                    self.assertFalse(build['graphics_current'](out, name))
+                    self.assertIsNone(product_cache.restore_tree(cache, name, changed[name], items))
+
+    def test_desktop_linker_changes_invalidate_only_darwin(self):
+        repo = cloned_repo(self.root, ['tools'])
+        versions = {
+            name: runpy.run_path(str(repo / f'tools/build-support/{name}.py'))['version']
+            for name in ('utilities', 'rotate')
+        }
+
+        def keys(platform):
+            with patch.object(sys, 'platform', platform):
+                return {name: version() for name, version in versions.items()}
+
+        linux = keys('linux')
+        darwin = keys('darwin')
+        bridge = repo / 'tools/build-support/darling_macos.py'
+        bridge.write_bytes(bridge.read_bytes() + b'\n')
+        self.assertEqual(keys('linux'), linux)
+        changed = keys('darwin')
+        for name in versions:
+            with self.subTest(tool=name):
+                self.assertNotEqual(darwin[name], linux[name])
+                self.assertNotEqual(changed[name], darwin[name])
+        for name in versions:
+            recipe = repo / f'tools/build-support/{name}.py'
+            recipe.write_bytes(recipe.read_bytes() + b'\n')
+        changed_linux = keys('linux')
+        for name in versions:
+            self.assertNotEqual(changed_linux[name], linux[name])
+
+    def test_docker_vm_limits_requested_jobs(self):
+        build = runpy.run_path(str(REPO / 'tools/build'))
+        with patch.object(sys, 'platform', 'darwin'), patch.dict(os.environ, ERHAI_BUILD_JOBS='16'), \
+             patch.object(subprocess, 'check_output', return_value='8'):
+            self.assertEqual(build['build_jobs'](), '8')
+            self.assertEqual(build['build_jobs'](16), '8')
+            self.assertEqual(build['build_jobs'](4), '4')
+
     def test_board_toml_scoping_for_turnip_torch_dp_camera_touch(self):
         repo = cloned_repo(self.root, ['boards', 'image', 'tools'])
         board_path = repo / 'boards/erhai/board.toml'
@@ -344,6 +407,40 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         # root_identity stays untouched (upgrade compatibility), while root_cache_key changes!
         self.assertEqual(id0, id1)
         self.assertNotEqual(key0, key1)
+
+    def test_native_data_helper_does_not_change_root_inputs(self):
+        repo = cloned_repo(self.root, ['image', 'tools'])
+        desktop = runpy.run_path(str(repo / 'tools/build-support/desktop.py'))
+        profile = self.root / 'profile.toml'
+        profile.write_text('')
+        with patch.object(root_inputs, 'REPO', repo), patch.object(sys, 'platform', 'darwin'):
+            before = desktop['_recipe_volume_digests'](profile)
+            identity = root_inputs.identity(before['SystemOS'])
+            helper = repo / 'image/apfs_macos.py'
+            helper.write_text(helper.read_text().replace("localized = 'English.lproj'", "localized = 'French.lproj'"))
+            after = desktop['_recipe_volume_digests'](profile)
+            self.assertNotEqual(before['Data'], after['Data'])
+            self.assertEqual(identity, root_inputs.identity(after['SystemOS']))
+            # Documentation and the inactive Linux recipe have no effect on the native layout.
+            root_key = runpy.run_path(str(repo / 'tools/build-support/volumes.py'))['root_cache_key']
+            tools = tomllib.loads((repo / 'pins/image-tools.lock.toml').read_text())
+            cache_before = root_key(identity, tools)
+            original = helper.read_text()
+            self.assertIn('"""Copy file contents and metadata', original)
+            helper.write_text(original.replace('"""Copy file contents and metadata', '"""Copy archive members'))
+            self.assertEqual(identity, root_inputs.identity(after['SystemOS']))
+            self.assertNotEqual(cache_before, root_key(identity, tools))
+            script = repo / 'image/system-template.sh'
+            script.write_text(script.read_text() + '# another Linux recipe comment\n')
+            self.assertEqual(identity, root_inputs.identity(after['SystemOS']))
+            recipe = repo / 'image/system-macos.toml'
+            original = recipe.read_text()
+            for old, new in [('nobrowse,owners', 'nobrowse,noowners'), ('.Trashes', '.Changed'),
+                             ('"--xattrs"', '"--no-xattrs"'), ('"-p", ', ''),
+                             ('0x00188081', '0x00008000'), ('sbin/mount.real', 'sbin/mount.saved')]:
+                with self.subTest(old=old):
+                    recipe.write_text(original.replace(old, new))
+                    self.assertNotEqual(identity, root_inputs.identity(after['SystemOS']))
 
     def test_kernel_toolchain_change_disallows_incremental_build(self):
         repo = cloned_repo(self.root, ['tools', 'pins', 'kernel'])

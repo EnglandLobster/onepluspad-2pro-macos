@@ -3,6 +3,7 @@
 """Build native macOS components in an external output directory on x86_64 Linux."""
 import argparse
 import fcntl
+import functools
 import hashlib
 import json
 import os
@@ -144,8 +145,15 @@ def gpu_source(output, inputs):
     return source, pin['commit']
 
 
-def build_jobs():
-    return str(max(1, int(os.environ.get('ERHAI_BUILD_JOBS') or os.cpu_count() or 8)))
+@functools.cache
+def docker_ncpu():
+    return int(subprocess.check_output(['docker', 'info', '--format', '{{.NCPU}}'], text=True))
+
+
+def build_jobs(requested=None):
+    if requested is None:
+        requested = max(1, int(os.environ.get('ERHAI_BUILD_JOBS') or os.cpu_count() or 8))
+    return str(min(requested, docker_ncpu()) if sys.platform == 'darwin' else requested)
 
 
 def in_container(output, inputs, image, script, *args):
@@ -1140,7 +1148,7 @@ def build_firmware(output, inputs, src, esp, board_config, memory_map):
             staged.rename(build)
     image = container_image(inputs, src)
     jobs = build_jobs()
-    run('docker', 'run', '--rm', '--network', 'none', '--user', f'{os.getuid()}:{os.getgid()}',
+    run('docker', 'run', '--rm', '--platform', 'linux/amd64', '--network', 'none', '--user', f'{os.getuid()}:{os.getgid()}',
         '--memory', '14g', '--memory-swap', '20g', '--cpus', jobs, '-v', f'{build}:/build',
         '-v', f'{REPO}:/project:ro', '-w', '/build', '-e', 'HOME=/build', '-e', f'JOBS={jobs}', image,
         'bash', '/project/tools/fw-compile-diagnostic.sh')
@@ -1180,11 +1188,49 @@ def volatile_data_mib(memory_map):
     return min(sum(end - start for start, end in granted) // 4 // 2**20, 1536)
 
 
+def publish_boot(stage, output, filename, esp):
+    if not esp:
+        (stage / filename).replace(output / filename)
+        return output / filename
+    if sys.platform == 'darwin':
+        # Complete the immutable pair before changing the public reference.
+        # Consumers resolve this directory once before opening either file.
+        generation = Path(tempfile.mkdtemp(prefix='.esp-', dir=output / 'boot-inputs'))
+        (stage / filename).replace(generation / filename)
+        (stage / 'BOOT.BIN').replace(generation / 'BOOT.BIN')
+        pointer = stage / 'esp-generation'
+        pointer.symlink_to(generation.relative_to(output), target_is_directory=True)
+        current = output / Path(filename).stem
+        pointer.replace(current)
+        return current / filename
+    # Keep both public filenames for existing callers. Serialize writers and save the old
+    # payload inode so a failure replacing the second file can restore the first.
+    with (output / 'boot-inputs/.publish.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        payload = output / 'BOOT.BIN'
+        backup = stage / 'previous-payload'
+        try:
+            os.link(payload, backup, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        (stage / 'BOOT.BIN').replace(payload)
+        try:
+            (stage / filename).replace(output / filename)
+        except BaseException:
+            if os.path.lexists(backup):
+                backup.replace(payload)
+            else:
+                payload.unlink()
+            raise
+    return output / filename
+
+
 def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_after=300, memory_map=None, development=False, root_image=None,
               project=None):
     ensure_native_checkout(output, inputs)
     directory = output / 'boot-inputs'
     directory.mkdir(exist_ok=True)
+    deb_extract = runpy.run_path(str(REPO / 'tools/build-support/deb_extract.py'))['extract']
     dtc_stamp = directory / 'tools/.dtc-inputs.sha256'
     dtc_key = PIN['dtc']['sha256'] + PIN['libfdt']['sha256']
     if not (dtc_stamp.is_file() and dtc_stamp.read_text() == dtc_key and (directory / 'tools/usr/bin/dtc').is_file()):
@@ -1192,7 +1238,7 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
         for key in ('dtc', 'libfdt'):
             deb = directory / PIN[key]['filename']
             stage_file(PIN[key], inputs, deb)
-            run('dpkg-deb', '-x', deb, directory / 'tools')
+            deb_extract(deb, directory / 'tools')
         dtc_stamp.write_text(dtc_key)
     (directory / 'erhai-abl.dtb').write_bytes(linux_release(inputs, directory)['dtb'])
     firmware_lock = tomllib.loads((REPO / 'pins/firmware.lock.toml').read_text())
@@ -1202,9 +1248,9 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
     command = ['python3', '/project/tools/boot-build-kc.py', '--kc', f'/build/kernelcollection{suffix}.bin',
                '--fd', f'/build/erhai{variant}.fd', '--dtb', '/build/boot-inputs/erhai-abl.dtb',
                '--adt-tools', '/build/driver-inputs/native/tooling/adt',
-               '--abl-splash-region', '--output', f'/build/{filename}']
+               '--abl-splash-region', '--output', f'/boot-output/{filename}']
     if esp:
-        command += ['--esp-bundle', '/build/BOOT.BIN']
+        command += ['--esp-bundle', '/boot-output/BOOT.BIN']
     mounts = ['-v', f'{memory_map.resolve()}:/target-memory.json:ro']
     command += ['--memory-map', '/target-memory.json']
     if data:
@@ -1219,7 +1265,10 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
         inventory = json.loads(previous.read_text()) if previous.is_file() else None
         if project and not project.is_file():
             sys.exit(f'Missing local project image: {project}')
-        if (not inventory or inventory['root_stat'] != trust_gate.root_stat(root_image) or inventory['seed_sha256'] != digest(data)
+        if (not inventory or not trust_gate.root_matches(inventory, root_image)
+                or (sys.platform == 'darwin' and (inventory.get('root_platform') != 'darwin'
+                                                  or not inventory.get('root_sha256')))
+                or inventory['seed_sha256'] != digest(data)
                 or inventory.get('project_sha256') != (digest(project) if project else None)):
             inventory_dir = output / 'boot-trust-inventory'
             inventory_dir.mkdir(exist_ok=True)
@@ -1227,9 +1276,15 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
             if tools.is_dir() and not (inventory_dir / 'tools').exists():
                 (inventory_dir / 'tools').symlink_to(tools.resolve(), target_is_directory=True)
             scanner = trust_gate.prepare_scanner(inventory_dir)
-            trust_gate.scan(root_image, data, inventory_dir, scanner, project_image=project)
-        mounts += ['-v', f'{root_image.resolve()}:/trust-root.img:ro',
-                   '-v', f'{inventory_dir.resolve()}:/trust-inventory:ro']
+            root_inv = output / 'desktop/volumes/root-inventory.json'
+            same_root = root_inv.is_file() and trust_gate.root_matches(json.loads(root_inv.read_text()), root_image)
+            inventory = trust_gate.scan(
+                root_image, data, inventory_dir, scanner,
+                root_inventory=root_inv if same_root else None,
+                project_image=project)
+        mounts += ['-v', f'{root_image.resolve()}:/trust-root.img:ro']
+        if sys.platform != 'darwin':
+            mounts += ['-v', f'{inventory_dir.resolve()}:/trust-inventory:ro']
         command += ['--root-image', '/trust-root.img', '--trust-inventory', '/trust-inventory/inventory.json']
         for name, path in [('data-seed', data), ('trust-cache', trust), *([('project-image', project)] if project else [])]:
             mounts += ['-v', f'{path.resolve()}:/{name}:ro']
@@ -1295,13 +1350,27 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
     command += ['--boot-args', args]
     jobs = build_jobs()
     revision = runpy.run_path(str(REPO / 'tools/project_identity.py'))['revision']()
-    run('docker', 'run', '--rm', '--network', 'none', '--user', f'{os.getuid()}:{os.getgid()}',
-        '--memory', '14g', '--memory-swap', '20g', '--cpus', jobs, '-v', f'{output}:/build',
-        '-v', f'{REPO}:/project:ro', *mounts, '-w', '/build', '-e', 'HOME=/build',
-        '-e', 'PATH=/build/boot-inputs/tools/usr/bin:/usr/lib/llvm-21/bin:/usr/bin:/bin',
-        '-e', 'LD_LIBRARY_PATH=/build/boot-inputs/tools/usr/lib/x86_64-linux-gnu', '-e', f'PROJECT_REVISION={revision}',
-        '-e', 'PYTHONDONTWRITEBYTECODE=1', PIN['container']['image'], *command)
-    print(output / filename)
+    with tempfile.TemporaryDirectory(dir=output, prefix='.pack-boot-') as folder:
+        stage = Path(folder)
+        if data and sys.platform == 'darwin':
+            # Both checks consume the same selected inventory, even if a cache is refreshed.
+            trust_gate.write_inventory(stage / 'inventory.json', inventory)
+            mounts += ['-v', f'{stage / "inventory.json"}:/trust-inventory/inventory.json:ro']
+        run('docker', 'run', '--rm', '--platform', 'linux/amd64', '--network', 'none', '--user', f'{os.getuid()}:{os.getgid()}',
+            '--memory', '14g', '--memory-swap', '20g', '--cpus', jobs, '-v', f'{output}:/build:ro',
+            '-v', f'{stage}:/boot-output',
+            '-v', f'{REPO}:/project:ro', *mounts, '-w', '/build', '-e', 'HOME=/build',
+            '-e', 'PATH=/build/boot-inputs/tools/usr/bin:/usr/lib/llvm-21/bin:/usr/bin:/bin',
+            '-e', 'LD_LIBRARY_PATH=/build/boot-inputs/tools/usr/lib/x86_64-linux-gnu', '-e', f'PROJECT_REVISION={revision}',
+            '-e', 'PYTHONDONTWRITEBYTECODE=1', PIN['container']['image'], *command)
+        if data and sys.platform == 'darwin':
+            # Re-verify the gate natively on macOS so exact host (st_dev, st_ino, st_size, st_mtime_ns)
+            # is checked alongside the in-container VirtioFS check.
+            payload_path = stage / ('BOOT.BIN' if esp else filename)
+            if not trust_gate.gate(inventory, root_image, data, [payload_path], project):
+                sys.exit('Final Mach-O trust coverage failed on host')
+        published = publish_boot(stage, output, filename, esp)
+    print(published)
 
 
 def _metal_cache_items(output):
@@ -1409,14 +1478,27 @@ def graphics_compile(output, inputs, script):
     service = runpy.run_path(str(REPO / 'tools/build-support/darling.py'))
     image = container_image(inputs, output)
     jobs = build_jobs()
-    with service['linker'](output, inputs, stage_file) as link_service:
-        run('docker', 'run', '--rm', '--network', 'none', '--platform', 'linux/amd64',
-            '--memory', '14g', '--memory-swap', '20g', '--cpus', jobs, '--user', f'{os.getuid()}:{os.getgid()}',
-            '-v', f'{output}:/build', '-v', f'{REPO}:/project:ro', '-v', f'{link_service}:/link-service',
-            *compile_cache_args(inputs), '-w', '/build/turnip', '-e', 'HOME=/build', '-e', 'TMPDIR=/build/graphics-tmp',
-            '-e', 'MACOS_SDK=/build/' + str(sdk.relative_to(output)), '-e', 'PYTHONDONTWRITEBYTECODE=1',
-            '-e', 'PYTHONHASHSEED=1', '-e', 'ZERO_AR_DATE=1', '-e', f'JOBS={jobs}', image,
-            'python3', str(Path('/project/tools/build-support') / script))
+    docker = ['docker', 'run', '--rm', '--network', 'none', '--platform', 'linux/amd64',
+              '--memory', '14g', '--memory-swap', '20g', '--cpus', jobs, '--user', f'{os.getuid()}:{os.getgid()}',
+              '-v', f'{output}:/build', '-v', f'{REPO}:/project:ro',
+              *compile_cache_args(inputs), '-w', '/build/turnip', '-e', 'HOME=/build', '-e', 'TMPDIR=/build/graphics-tmp',
+              '-e', 'MACOS_SDK=/build/' + str(sdk.relative_to(output)), '-e', 'PYTHONDONTWRITEBYTECODE=1',
+              '-e', 'PYTHONHASHSEED=1', '-e', 'ZERO_AR_DATE=1', '-e', f'JOBS={jobs}']
+    command = ['python3', str(Path('/project/tools/build-support') / script)]
+    if sys.platform == 'darwin':
+        native = runpy.run_path(str(REPO / 'tools/build-support/darling_macos.py'))
+        pin = PIN['cltools']
+        work = output / 'graphics-tools'
+        package = inputs / pin['filename']
+        if not package.is_file():
+            work.mkdir(exist_ok=True)
+            package = work / pin['filename']
+            stage_file(pin, inputs, package)
+        ld = native['pinned_linker'](package, pin['sha256'], work)
+        native['compile'](docker, image, command, output, REPO, ld)
+    else:
+        with service['linker'](output, inputs, stage_file) as link_service:
+            run(*docker, '-v', f'{link_service}:/link-service', image, *command)
 
 
 def graphics_versions():
@@ -1429,6 +1511,9 @@ def graphics_versions():
     native = tomllib.loads((REPO / 'pins/image-tools.lock.toml').read_text())['native-desktop-recipe']
     common = json.dumps([PIN['builder'], native, PIN['mac_sdk'], PIN['container']['image']], sort_keys=True).encode()
     linker = json.dumps([PIN['cltools'], PIN['darling']], sort_keys=True).encode()
+    if sys.platform == 'darwin':
+        linker = (b'darwin\0' + PIN['cltools']['sha256'].encode()
+                  + (REPO / 'tools/build-support/darling_macos.py').read_bytes())
     metal = hashlib.sha256(common)
     update(metal, [REPO / 'tools/build-support/metal.py', REPO / 'userland/metal/NativeMetal',
                    REPO / 'userland/metal/macOS-DroidVM', REPO / 'userland/metal/patches'])
@@ -1531,6 +1616,7 @@ def bundle(output, inputs, layout, memory_map, serial=None, recipe=None, esp_fil
     work = output / 'bundle-work'
     installer = output / 'ram-installer'
     loader = output / 'boot-esp-persistent.img'
+    payload = output / 'BOOT.BIN'
     volumes = output / 'desktop/volumes'
     final = output / f'bundle-{layout}'
     python = sys.executable
@@ -1550,7 +1636,8 @@ def bundle(output, inputs, layout, memory_map, serial=None, recipe=None, esp_fil
         for problem in problems:
             print('  - ' + problem, file=sys.stderr)
         sys.exit(1)
-    print('==> Preflight: host tools, Docker, KVM, disk space and Apple inputs are in place', flush=True)
+    apfs_backend = 'native APFS' if sys.platform == 'darwin' else 'KVM'
+    print(f'==> Preflight: host tools, Docker, {apfs_backend}, disk space and Apple inputs are in place', flush=True)
     if not dry_run:
         shutil.rmtree(work, ignore_errors=True)
         work.mkdir(parents=True)
@@ -1594,8 +1681,13 @@ def bundle(output, inputs, layout, memory_map, serial=None, recipe=None, esp_fil
         efi_names = ('UniXNU.efi', 'Ext4Dxe.efi') if has_linux else ('UniXNU.efi',)
         for name in efi_names:
             shutil.copyfile(output / name, esp_stage / 'EFI/UniXNU' / name)
+    if sys.platform == 'darwin':
+        generation = output / loader.stem
+        if not dry_run:
+            generation = generation.resolve(strict=True)
+        loader, payload = generation / loader.name, generation / payload.name
     step('Install bundle', python, REPO / 'tools/installer-pack', '--inputs', inputs,
-         '--installer-image', installer / 'installer.img', '--root', root, '--payload', output / 'BOOT.BIN',
+         '--installer-image', installer / 'installer.img', '--root', root, '--payload', payload,
          '--stage0', output / 'stage0.bin', '--uefi-esp', loader, '--layout', layout, '--data-size-mib', size,
          *size_args,
          '--memory-map', memory_map,
