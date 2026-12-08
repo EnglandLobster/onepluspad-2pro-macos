@@ -570,10 +570,13 @@ run = "c++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fn
 
 [[test]]
 name = "usb-sleep"
-paths = ["drivers/soc/usb/PianoDwc3/", "drivers/soc/usb/PianoUsbHost/", "drivers/soc/usb/common/", "drivers/soc/usb/tests/"]
+paths = ["drivers/soc/usb/PianoDwc3/", "drivers/soc/usb/PianoUsbHost/", "drivers/soc/usb/common/", "drivers/soc/usb/tests/", "boards/erhai/board.toml"]
 run = '''
 c++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/usb/PianoDwc3 drivers/soc/usb/PianoDwc3/tests/usb_sleep_host.cpp -o "$OUT/t_sleep"
 "$OUT/t_sleep"
+python3 -c 'import tomllib; t=tomllib.load(open("boards/erhai/board.toml","rb")); print(*(f"{{{reg:#x},{val:#x}}}," for reg,val in t["usb"]["repeater"]["tuning"]), sep="\n")' > "$OUT/ErhaiUsbRepeater.inc"
+c++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" -Idrivers/soc/usb/PianoDwc3 drivers/soc/usb/PianoDwc3/tests/usb_cold_host.cpp -o "$OUT/t_cold"
+"$OUT/t_cold"
 c++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/usb/PianoDwc3 drivers/soc/usb/PianoDwc3/tests/usb_gadget_host.cpp -o "$OUT/t_gadget"
 "$OUT/t_gadget"
 c++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/usb/PianoDwc3 drivers/soc/usb/tests/sleep_clocks_gdsc.cpp -o "$OUT/t_clocks"

@@ -888,14 +888,22 @@ template <class H> void stepPhy(H &h, uint32_t steps, const RailRead &vdd, bool 
   if (!res.phyInit) res.soft |= 1u << 5;
 }
 
-// The whole cold start (c1..c5). The caller goes on with the takeover only when ok().
-template <class H> Result coldStart(H &h, uint32_t steps)
+// The shared identity domain needs the clocked core stopped before SMMU setup.
+inline bool prepareIdentityAtBoot(bool clocked, unsigned smmu, Mode mode)
 {
-  Result res;
+  return !clocked && smmu == 2 && mode != Mode::inherited;
+}
+
+template <class H> bool prepareColdStart(H &h, uint32_t steps, Result &res)
+{
   h.note("cold: start (steps %#x: rails %u, repeater %u, M31 PHY %u, block reset %u, RCGs %u, tuning always %u)", steps, steps & kStepRails ? 1 : 0,
          steps & kStepRepeater ? 1 : 0, steps & kStepPhy ? 1 : 0, steps & kStepBcr ? 1 : 0, steps & kStepRcg ? 1 : 0,
          steps & kStepTuneAlways ? 1 : 0);
-  if (!stepPower(h, steps, res) || !stepStop(h, steps, res)) return res;
+  return stepPower(h, steps, res) && stepStop(h, steps, res);
+}
+
+template <class H> void finishColdStart(H &h, uint32_t steps, Result &res)
+{
   RailRead after[kRails];
   stepRails(h, steps, res, after);
   stepRepeater(h, steps, res);
@@ -903,6 +911,13 @@ template <class H> Result coldStart(H &h, uint32_t steps)
   h.cold(6);
   h.note("cold: done: %u rail votes, repeater %s, M31 %s%s; soft failures %#x (bit n: step cn)", res.votes, res.rptInit ? "ready" : "NOT ready",
          res.phyInit ? "ready" : "NOT ready", res.reset ? ", block reset" : "", res.soft);
+}
+
+// The whole cold start (c1..c5). The caller goes on with takeover only when ok().
+template <class H> Result coldStart(H &h, uint32_t steps)
+{
+  Result res;
+  if (prepareColdStart(h, steps, res)) finishColdStart(h, steps, res);
   return res;
 }
 
