@@ -24,7 +24,6 @@ Git inputs are pinned by URL and commit; downloaded files by SHA-256. SDK settin
 - [stock-license-status.lock.toml](stock-license-status.lock.toml)
 - [usb-host.lock.toml](usb-host.lock.toml)
 - [vendor-firmware.lock.toml](vendor-firmware.lock.toml)
-- [video.lock.toml](video.lock.toml)
 - [wifi.lock.toml](wifi.lock.toml)
 
 The builder pinned in kernel-build.lock.toml supplies its own locks for NativeMetal, metal2vulkan, Rust and build dependencies. Follow that fixed builder and its lockfiles; do not maintain a second copy of those pins.

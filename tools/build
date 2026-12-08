@@ -437,8 +437,9 @@ def video_version():
     state = hashlib.sha256(json.dumps([board, fw_pin], sort_keys=True).encode())
     state.update(audio_tools()['compiler_inputs']('video'))
     video = REPO / 'drivers/soc/video'
-    for path in (REPO / 'pins/video.lock.toml', video / 'erhai-video.patch', video / 'PianoVideo.json',
-                 video / 'video-pin.py'):
+    files = sorted(p for p in video.rglob('*')
+                   if p.is_file() and 'tests' not in p.relative_to(video).parts and p.suffix != '.license')
+    for path in files:
         state.update(path.relative_to(REPO).as_posix().encode() + b'\0' + path.read_bytes() + b'\0')
     return state.hexdigest()
 
@@ -648,9 +649,6 @@ def ensure_driver_groups(output, inputs, groups, versions, persistent=False):
     if 'usb' in missing:
         pin = tomllib.loads((REPO / 'pins/usb-host.lock.toml').read_text())['source']
         checkout('usb-host', pin, inputs, output / 'usb-host-upstream', objects_only=True)
-    if 'video' in missing:
-        pin = tomllib.loads((REPO / 'pins/video.lock.toml').read_text())['source']
-        checkout('video', pin, inputs, output / 'video-source', objects_only=True)
     if 'gpu' in missing:
         gpu_source(output, inputs)
     if 'sensors' in missing:

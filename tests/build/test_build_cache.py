@@ -509,6 +509,26 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
             p.write_text(orig)
         self.assertEqual(build_mod['bluetooth_version'](), b0)
 
+    def test_video_key_tracks_sources_and_ignores_tests(self):
+        repo = cloned_repo(self.root, ['tools', 'drivers'])
+        build_mod = runpy.run_path(str(repo / 'tools/build'))
+        v0 = build_mod['video_version']()
+        for rel in (
+            'drivers/soc/video/Sm8750Video.cpp',
+            'drivers/soc/video/VideoSession.h',
+            'drivers/soc/video/vt/Sm8750VideoVTHost.cpp',
+        ):
+            p = repo / rel
+            orig = p.read_text()
+            p.write_text(orig + '\n')
+            self.assertNotEqual(build_mod['video_version'](), v0, f'{rel} did not invalidate video_version()')
+            p.write_text(orig)
+        test_file = repo / 'drivers/soc/video/tests/bringup_host.cpp'
+        orig_test = test_file.read_text()
+        test_file.write_text(orig_test + '\n')
+        self.assertEqual(build_mod['video_version'](), v0)
+        test_file.write_text(orig_test)
+
     def test_userland_keys_track_their_inputs(self):
         repo = cloned_repo(self.root, ['boards', 'tools', 'userland', 'drivers', 'VERSION'])
         self.assertFalse((repo / 'tools/build-support/bluetooth.py').exists())

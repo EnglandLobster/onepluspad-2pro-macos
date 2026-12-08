@@ -33,7 +33,8 @@ Source only; build outputs must not be distributed
   and qmp-sm8750-dp.tbl, drivers/soc/camera/SmartSens.h, SmartSensTables.h
   and CameraTables.h, drivers/soc/thermal/Thermistor.h,
   drivers/soc/power/ChargeCell.h and ChargeEnvelope.h,
-  drivers/soc/power/pump/PumpRegisters.h, PumpSession.h and UsbssSwitch.h and
+  drivers/soc/power/pump/PumpRegisters.h, PumpSession.h and UsbssSwitch.h,
+  drivers/soc/video/VideoGeometry.h and
   the backlight register table in drivers/board/erhai/backlight/vendor.
   The build outputs (BOOT.BIN, the kernel collection, the system volumes and
   the installer bundles) contain Apple files and combine code under these
@@ -594,13 +595,15 @@ USB host controller and Type-C observations
 
 SM8750 Iris video decoding
   Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro, 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
-  PianoVideo and shared headers are built from Leo Zhang's
-  UniXNU-xiaomipad8pro source pinned in pins/video.lock.toml, with board changes
-  in drivers/soc/video. BSD-2-Clause-Patent, except for the MIT Sm8750Scm
-  client from Adreno830 (1a1321056ffc5428ae925f4680093718b46ca7c2).
+  drivers/soc/video (including Sm8750MmVotes.h from package/include/PianoMmVotes.h)
+  is promoted from Leo Zhang's UniXNU-xiaomipad8pro source at that revision,
+  with board changes for OnePlus Pad 2 Pro. BSD-2-Clause-Patent, except for
+  the MIT Sm8750Scm client from Adreno830 (1a1321056ffc5428ae925f4680093718b46ca7c2)
+  and GPL-2.0-only drivers/soc/video/VideoGeometry.h (derived from Linux
+  drivers/media/platform/qcom/iris/{iris_vpu_buffer.c,iris_vpu_buffer.h,iris_buffer.c}).
   The VT frontend derives from UniXNU-droidvm-piano at
   706338e309b410a1f04d87eb3ae009612577aedf, BSD-2-Clause-Patent.
-  Original notices are in package/PianoVideo/{LICENSE,UPSTREAM} and vt/.
+  Original notices are in drivers/soc/video/{LICENSE,UPSTREAM} and vt/.
 
 Sensor driver, FastRPC file pack and orientation and light policies
   Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro, 3365412ecd7bfe63fd7a7c83e309a25c8bec6119

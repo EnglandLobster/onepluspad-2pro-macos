@@ -66,9 +66,6 @@ DRIVER_SPECS = {
     'bluetooth': {
         'patches': ('erhai-bluetooth.patch', 'se6-irq-fifo.patch'),
     },
-    'video': {
-        'patches': ('erhai-video.patch',),
-    },
     'sensors': {
         'patches': ('erhai-sensors.patch', 'service-lifecycle.patch'),
     },
@@ -490,24 +487,13 @@ def bluetooth_driver():
 
 def video_driver():
     video = DRIVERS / 'soc/video'
-    pin = tomllib.loads((PROJECT / 'pins/video.lock.toml').read_text())['source']
-    with stage_dir('video') as root:
-        archive = root / 'video.tar'
-        run('git', '-C', '/build/video-source', 'archive', '--output', archive, pin['commit'],
-            'package/PianoVideo', 'package/include')
-        with tarfile.open(archive) as files:
-            files.extractall(root, filter='data')
-        for patch in DRIVER_SPECS['video']['patches']:
-            run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', root,
-                '-i', video / patch)
-        run(sys.executable, video / 'video-pin.py', PROJECT / 'boards/erhai/board.toml',
-            PROJECT / 'pins/vendor-firmware.lock.toml', root / 'ErhaiVideoBoard.h')
-        package = root / 'package'
-        vpu = package / 'PianoVideo'
-        sources = [vpu / name for name in ('PianoVideo.cpp', 'QcomMdt.c', 'Sm8750Scm.c',
-                   'vt/PianoVideoVTParavirt.cpp', 'vt/PianoVideoVTHost.cpp')]
-        compile_driver('PianoVideo', sources, [root, vpu, package / 'include', INCLUDE],
-                       ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'], descriptor=video / 'PianoVideo.json')
+    stage_common_headers()
+    run(sys.executable, video / 'video-pin.py', PROJECT / 'boards/erhai/board.toml',
+        PROJECT / 'pins/vendor-firmware.lock.toml', INCLUDE / 'ErhaiVideoBoard.h')
+    sources = [video / name for name in ('Sm8750Video.cpp', 'QcomMdt.c', 'Sm8750Scm.c',
+               'vt/Sm8750VideoVTParavirt.cpp', 'vt/Sm8750VideoVTHost.cpp')]
+    compile_driver('PianoVideo', sources, [video, video / 'vt', INCLUDE],
+                   ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'], descriptor=video / 'PianoVideo.json')
 
 
 def sensors_driver():

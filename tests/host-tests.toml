@@ -970,15 +970,10 @@ python3 tests/tools/test_read_sleep_forensics.py
 name = "video-bringup"
 paths = [
   "drivers/soc/video/",
-  "pins/video.lock.toml",
   "boards/erhai/board.toml",
   "pins/vendor-firmware.lock.toml",
 ]
-needs = ["BUILD"]
 run = '''
-c=$(sed -n 's/^commit = "\(.*\)"$/\1/p' pins/video.lock.toml | head -n1)
-git -C "$BUILD/video-source" archive "$c" package/PianoVideo package/include | tar -x -C "$OUT"
-patch -s --batch --fuzz=0 -p1 -d "$OUT" -i "$PWD/drivers/soc/video/erhai-video.patch"
 python3 drivers/soc/video/video-pin.py boards/erhai/board.toml pins/vendor-firmware.lock.toml "$OUT/ErhaiVideoBoard.h"
 mkdir -p "$OUT/shim/CommonCrypto"
 cat > "$OUT/shim/CommonCrypto/CommonDigest.h" << 'EOF'
@@ -994,10 +989,10 @@ typedef uint32_t CC_LONG;
 static inline void CC_SHA256(const void *d, CC_LONG n, unsigned char *md) { SHA256((const unsigned char *)d, n, md); }
 EOF
 cc -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
-  -c "$OUT/package/PianoVideo/QcomMdt.c" -o "$OUT/QcomMdt.o"
+  -c drivers/soc/video/QcomMdt.c -o "$OUT/QcomMdt.o"
 c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
-  -I"$OUT/shim" -I"$OUT" -I"$OUT/package/PianoVideo" -I"$OUT/package/include" \
-  "$OUT/package/PianoVideo/tests/bringup_host.cpp" "$OUT/QcomMdt.o" -lcrypto -o "$OUT/t"
+  -I"$OUT/shim" -I"$OUT" -Idrivers/soc/video \
+  drivers/soc/video/tests/bringup_host.cpp "$OUT/QcomMdt.o" -lcrypto -o "$OUT/t"
 "$OUT/t"
 '''
 
@@ -1241,8 +1236,6 @@ c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-
 "$OUT/t"
 '''
 
-# Without -Werror: the upstream PianoVideo headers and tests it includes do not build warning-free with GCC.
-
 [[test]]
 name = "metal-sandbox-shader-cache"
 paths = [
@@ -1258,19 +1251,15 @@ c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-
 "$OUT/t"
 '''
 
+# Without -Werror: the upstream Video headers and tests it includes do not build warning-free with GCC.
 [[test]]
 name = "video-zerocopy"
 paths = [
   "drivers/soc/video/",
-  "pins/video.lock.toml",
   "boards/erhai/board.toml",
   "pins/vendor-firmware.lock.toml",
 ]
-needs = ["BUILD"]
 run = '''
-c=$(sed -n 's/^commit = "\(.*\)"$/\1/p' pins/video.lock.toml | head -n1)
-git -C "$BUILD/video-source" archive "$c" package/PianoVideo package/include | tar -x -C "$OUT"
-patch -s --batch --forward --fuzz=0 -p1 -d "$OUT" -i "$PWD/drivers/soc/video/erhai-video.patch"
 python3 drivers/soc/video/video-pin.py boards/erhai/board.toml pins/vendor-firmware.lock.toml "$OUT/ErhaiVideoBoard.h"
 mkdir -p "$OUT/host/CommonCrypto"
 cat > "$OUT/host/CommonCrypto/CommonDigest.h" << 'EOF'
@@ -1299,15 +1288,15 @@ static inline unsigned char *CC_SHA256(const void *data, CC_LONG len, unsigned c
   return md;
 }
 EOF
-for t in direct_host vt_contract_host vt_surface_host vt_sync_host geometry_host session_host hevc_host hevc_random_access_host stream_host; do
+for t in direct_host vt_contract_host vt_surface_host vt_sync_host geometry_host session_host hevc_host hevc_random_access_host stream_host video_host vt_host; do
   extra=""
   case "$t" in
     session_host|stream_host) extra="-lcrypto" ;;
   esac
   c++ -std=c++17 -O1 -Wall -Wextra \
     -fsanitize=address,undefined -fno-sanitize-recover=all \
-    -I"$OUT/host" -I"$OUT" -I"$OUT/package/include" -I"$OUT/package/PianoVideo" -I"$OUT/package/PianoVideo/vt" \
-    "$OUT/package/PianoVideo/tests/$t.cpp" $extra -o "$OUT/$t"
+    -I"$OUT/host" -I"$OUT" -Idrivers/soc/video -Idrivers/soc/video/vt \
+    "drivers/soc/video/tests/$t.cpp" $extra -o "$OUT/$t"
   "$OUT/$t"
 done
 '''

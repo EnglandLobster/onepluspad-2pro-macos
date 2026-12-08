@@ -24,7 +24,6 @@ Git 输入以 URL 和提交固定，下载文件以 SHA-256 固定。SDK setting
 - [stock-license-status.lock.toml](stock-license-status.lock.toml)
 - [usb-host.lock.toml](usb-host.lock.toml)
 - [vendor-firmware.lock.toml](vendor-firmware.lock.toml)
-- [video.lock.toml](video.lock.toml)
 - [wifi.lock.toml](wifi.lock.toml)
 
 kernel-build.lock.toml 固定的 builder 通过自身锁文件固定 NativeMetal、metal2vulkan、Rust 及构建依赖；沿用该提交的传递锁，不重复维护第二份。
