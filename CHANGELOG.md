@@ -3,6 +3,26 @@
 
 [English](CHANGELOG.en.md)
 
+## 0.7.0
+
+2026-12-09
+
+大版本：4K 硬件视频编码、蓝牙 BLE 稳定、轻载功耗治理、`volfs` 与双语图形化启动选单。从 `0.6.x` 升级只需更新 ESP 上的启动文件（`tools/install update`）。
+
+- **4K 硬件视频编码（`Sm8750Video`）**：将 Iris VPU 3.5 视频驱动转正为仓库内直管 C++ 实现，接入系统 `VideoToolbox` 硬件编码管线，支持最高 4K 分辨率的 `H.264 (avc1)`、`HEVC 8-bit (hvc1)` 与 `HEVC 10-bit Main10 (P010)` 零拷贝编码（PR #66–#68，修复 #64）。
+- **轻载功耗、CPU 调频与 GPU 温控包络**：
+  - 修复轻载桌面 `1.69 GHz` 交互地板常驻与 6 核周期性唤醒跨睡眠累加的问题（#141）：`coreInteractiveFloorKhz` 现严格检查核心运行态并在进入空闲 `>= 2 ms` 后清零历史突发分、缩短衰减半衰期，让两簇在空闲间隙直接回落至 `384 MHz` / `1.018 GHz` 最低频档。
+  - 引入四级 GPU 渐进温控包络 `GpuEnvelope`（80 / 88 / 95 / 105 °C，不再等到 105 °C 才悬崖式限频）并与双 CPU 簇共享 Critical 温控包络（PR #148，作者 bigshezhang）；补齐 `QUANTUM_EXPIRY` 升频重评估、完成态 MMIO 写后计量限频间隔与 `CallbackScope` 原子停用排空（PR #146，作者 bigshezhang）。
+  - 消除未开启帧追踪时每次命令缓冲区创建/提交的 `threadCpuUs()` Mach 系统调用与切片临时分配（PR #144，作者 bigshezhang）；XO ADC 采样与 60 s 日志周期对齐；未确认 BrickID 的 SUPERVOOC 探测收敛为单次。
+- **蓝牙 BLE 长包、被动外设与 H4 修复（`Sm8750Bluetooth`）**：将 WCN7860 蓝牙驱动转正为仓库内直管 C++ 实现；按控制器 `0x2003` 特性位自动屏蔽会导致控制器无声丢包的 BT 5.4 PAwR bit 40，归一化 LE ACL TX 分片标志并为 `0x3e/0x04` 后缺少 `0x3e/0x07`/`0x3e/0x0c` 的被动 BLE 5.0 外设（鼠标、键盘等）补全链路就绪事件，根治建链后 MTU 协商卡死与 30 秒 `reason=22` 断连（#74、#123、#151）；修复 `ErhaiBtHciShim` 多分块超大帧排空、粘包帧边界停顿与初次上电 `fRxDecoder` 重置（PR #150，作者 bigshezhang）。
+- **`volfs` 与数据卷 Spotlight 索引**：在内核 `VFS` 中启用 `CONFIG_VOLFS` 并支持联合挂载 `volfs` 父目录遍历（PR #131，作者 wuyi-levard），修复 `mds` `_oidParentForOid` 报错并恢复 `/System/Volumes/Data` 与用户目录的 Spotlight 索引。
+- **图形、Metal 与内核 / 启动改进**：
+  - 将 GPU 退休栅栏只读 `Memstore` 页暴露给 Turnip（PR #65，作者 bigshezhang），优化 Darwin 下异步 BO 缓存老化与无锁释放、惰性瞬态附件片上 `GMEM` 分配以及 A8XX GMEM 裁剪区外 tile 跳过（PR #127，作者 bigshezhang）。
+  - Metal 桥接支持沙盒内 `MTLCompilerService` 编译缓存、渲染编码器状态去重以及 `Arc` 持有可回收 placement（PR #120，作者 bigshezhang）。
+  - 内核暴露只读特权 `sysctl machdep.gic_spi_counts` 每核 SPI 分发计数（PR #145，作者 bigshezhang）；UFS 启动卷发布器按 `/chosen` 选择器与 BSD 设备就绪精准推进，消除冗余 500 ms 等待（PR #147，作者 bigshezhang）；安装器校验复用身份记录有效性（PR #137，作者 bigshezhang）与原子保护 NVRAM 快照（PR #138，作者 bigshezhang）。
+- **状态栏 `ErhaiStatus 2.1` 与双语图形化启动菜单**：`ErhaiStatus` 默认采用简洁 Retina 图标顶栏与隐藏署名，面板新增「展开全部参数」以展示 CPU 分簇频点、热状态、GPU/显示/UFS 与电源详参；`UniXNU` 新增暗色极简中英双语触控图形启动菜单（PR #139，作者 wuyi-levard，关闭 #107），保留全部安全提示与 `.PREV` 自动回退。
+- **架构正名**：已转正为仓库内直管 C++ 源码的模块统一命名规范（`Sm8750Thermal`、`ErhaiBacklight`、`Sm8750Camera`、`Sm8750Dp`、`Sm8750Torch`、`Sm8750Video`、`Sm8750Bluetooth`、`UfsGpt`/`UfsDmaLayout`、`erhai-thermald`/`erhai-bench`/`ErhaiStatus`）并由 `tools/pr-check` 命名分层规则持续守卫。
+
 ## 0.6.3
 
 2026-12-08
