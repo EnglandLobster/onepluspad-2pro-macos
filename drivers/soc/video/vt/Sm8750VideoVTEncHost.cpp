@@ -292,7 +292,7 @@ bool readSurfaceIntoRaw(EncHostSession *s, uint32_t id, uint8_t *rawDst, uint32_
       const uint32_t at = 0x88 + p * 0x98;
       v.plane[p] = {u64(at), u64(at + 8), u64(at + 0x18), u64(at + 0x20), b[at + 0x6c]};
     }
-    return v.id == id && enc::validEncodeSurface(v, s->geom.width, s->geom.height);
+    return v.id == id && enc::validEncodeSurface(v, s->geom.width, s->geom.height, s->geom.bitDepth);
   };
 
   if (s->surfaces) {
@@ -349,7 +349,7 @@ bool readSurfaceIntoRaw(EncHostSession *s, uint32_t id, uint8_t *rawDst, uint32_
   OSObject *surf = kernelSurfaceRead(id, k);
   if (surf) {
     lastSurf = k;
-    if (enc::validEncodeSurface(k, s->geom.width, s->geom.height)) {
+    if (enc::validEncodeSurface(k, s->geom.width, s->geom.height, s->geom.bitDepth)) {
       const uint8_t *b = reinterpret_cast<const uint8_t *>(surf);
       OSObject *rawMd = *reinterpret_cast<OSObject *const *>(b + 0x30);
       IOMemoryDescriptor *md = OSDynamicCast(IOMemoryDescriptor, rawMd);
@@ -377,13 +377,13 @@ bool readSurfaceIntoRaw(EncHostSession *s, uint32_t id, uint8_t *rawDst, uint32_
   if (s->surfaceDiagLogs < 4) {
     ++s->surfaceDiagLogs;
     IOLog("PianoVideoVTEnc: surface read failed id %u lookup %08x lock %08x kfound %u fmt %08x planes %u "
-          "p0 %llux%llu off %llu bpr %llu p1 %llux%llu off %llu bpr %llu sz %llu want %ux%u raw %u\n",
+          "p0 %llux%llu off %llu bpr %llu p1 %llux%llu off %llu bpr %llu sz %llu want %ux%u %ub raw %u\n",
           id, lookupRc, lockRc, unsigned(surf != nullptr), lastSurf.format, lastSurf.planes,
           (unsigned long long)lastSurf.plane[0].width, (unsigned long long)lastSurf.plane[0].height,
           (unsigned long long)lastSurf.plane[0].offset, (unsigned long long)lastSurf.plane[0].stride,
           (unsigned long long)lastSurf.plane[1].width, (unsigned long long)lastSurf.plane[1].height,
           (unsigned long long)lastSurf.plane[1].offset, (unsigned long long)lastSurf.plane[1].stride,
-          (unsigned long long)lastSurf.size, s->geom.width, s->geom.height, s->geom.raw);
+          (unsigned long long)lastSurf.size, s->geom.width, s->geom.height, s->geom.bitDepth, s->geom.raw);
   }
   return false;
 }
@@ -487,13 +487,15 @@ bool sendWithBackpressure(EncHostSession *s, const uint8_t *bytes, uint32_t len)
 int ensureNativePrepared(EncHostSession *s)
 {
   if (s->nativePrepared) return 0;
-  const int openRc = piano_video_native_open(&s->native);
-  if (openRc) return openRc == -16 ? kEncoderBusy : kEncodeMalfunction;
+  if (!s->native) {
+    const int openRc = piano_video_native_open(&s->native);
+    if (openRc) return openRc == -16 ? kEncoderBusy : kEncodeMalfunction;
+  }
   IOLockLock(s->lock);
   const auto params = s->settings.toHfiParams();
   IOLockUnlock(s->lock);
   if (!s->geom.configure(params.width, params.height, params.stage1,
-                         params.rateControl == 2 || params.rateControl == 3, params.hevc)) {
+                         params.rateControl == 2 || params.rateControl == 3, params.hevc, params.bitDepth)) {
     piano_video_native_enc_close(s->native);
     s->native = 0;
     return kParamErr;
@@ -516,8 +518,8 @@ int ensureNativePrepared(EncHostSession *s)
     return kNoMemory;
   }
   s->nativePrepared = true;
-  IOLog("PianoVideoVTEnc: HFI %s encoder started session %08x %ux%u fps %u br %u rc %u gop %u stage %u\n",
-        params.hevc ? "HEVC" : "H.264", s->native, params.width, params.height, params.fps, params.bitrate,
+  IOLog("PianoVideoVTEnc: HFI %s %u-bit encoder started session %08x %ux%u fps %u br %u rc %u gop %u stage %u\n",
+        params.hevc ? "HEVC" : "H.264", params.bitDepth, s->native, params.width, params.height, params.fps, params.bitrate,
         params.rateControl, params.gopFrames, params.stage1 ? 1u : 2u);
   return 0;
 }
@@ -869,15 +871,22 @@ int piano_video_vtenc_message(void **sessionSlot, const enc::HostCallbacks *cb,
     int32_t err = 0;
     paramS32(m, n, cc(",err"), err);
     if (h.type == cc("Epba")) {
+      uint32_t dropSid = 0;
       IOLockLock(s->lock);
       const bool match = s->estaPending && s->epbaRequest == h.request && !s->stopping;
       const uint64_t estaReq = s->estaRequest;
       if (match) {
         s->estaPending = false;
         s->epbaRequest = 0;
-        if (!err) s->startedSession = true;
+        if (!err) {
+          s->startedSession = true;
+        } else {
+          dropSid = s->native;
+          s->native = 0;
+        }
       }
       IOLockUnlock(s->lock);
+      if (dropSid) piano_video_native_enc_close(dropSid);
       if (!match) return -1;
       Header rep;
       rep.type = cc("esta");
@@ -1007,7 +1016,7 @@ int piano_video_vtenc_message(void **sessionSlot, const enc::HostCallbacks *cb,
       break;
     }
     IOLockLock(s->lock);
-    const bool profileLocked = s->estaPending || s->startedSession;
+    const bool profileLocked = s->nativePrepared;
     const int rc = s->settings.applyProperty(key, pv, pv.topObject, profileLocked);
     if (!rc && s->nativePrepared) {
       if (!strcmp(key, "AverageBitRate") || !strcmp(key, "ConstantBitRate"))
@@ -1029,7 +1038,7 @@ int piano_video_vtenc_message(void **sessionSlot, const enc::HostCallbacks *cb,
     }
     int firstRc = 0;
     IOLockLock(s->lock);
-    const bool profileLocked = s->estaPending || s->startedSession;
+    const bool profileLocked = s->nativePrepared;
     const bool walked = pv.forEachDict(pv.topObject, [&](const char *key, uint64_t valRef) {
       const int rc = s->settings.applyProperty(key, pv, valRef, profileLocked);
       // Ignore unsupported optional keys in bulk set unless a known key is malformed or locked.
@@ -1057,13 +1066,29 @@ int piano_video_vtenc_message(void **sessionSlot, const enc::HostCallbacks *cb,
       break;
     }
     IOLockLock(s->lock);
-    if (s->startedSession || s->estaPending || s->stopping) {
-      IOLockUnlock(s->lock);
+    const bool busyState = s->startedSession || s->estaPending || s->stopping || s->native != 0;
+    IOLockUnlock(s->lock);
+    if (busyState) {
       sendStatus(*cb, h, kBadState);
       break;
     }
+    uint32_t reservedSid = 0;
+    const int openRc = piano_video_native_open(&reservedSid);
+    if (openRc) {
+      sendStatus(*cb, h, openRc == -16 ? kEncoderBusy : kEncodeMalfunction);
+      break;
+    }
+    IOLockLock(s->lock);
+    if (s->startedSession || s->estaPending || s->stopping || s->native != 0) {
+      IOLockUnlock(s->lock);
+      piano_video_native_enc_close(reservedSid);
+      sendStatus(*cb, h, kBadState);
+      break;
+    }
+    s->native = reservedSid;
     s->settings.width = uint32_t(w);
     s->settings.height = uint32_t(ht);
+    const bool isHevc = s->settings.hevc;
     const uint64_t epbaReq = s->nextRequest++;
     s->estaPending = true;
     s->estaRequest = h.request;
@@ -1076,12 +1101,15 @@ int piano_video_vtenc_message(void **sessionSlot, const enc::HostCallbacks *cb,
       IOLockLock(s->lock);
       s->estaPending = false;
       s->epbaRequest = 0;
+      const uint32_t dropSid = s->native;
+      s->native = 0;
       IOLockUnlock(s->lock);
+      if (dropSid) piano_video_native_enc_close(dropSid);
       sendStatus(*cb, h, kNoMemory);
       break;
     }
     uint8_t b[640];
-    const int pba = enc::pixelBufferAttributes(*p, uint32_t(w), uint32_t(ht));
+    const int pba = enc::pixelBufferAttributes(*p, uint32_t(w), uint32_t(ht), isHevc);
     Writer wr(b, sizeof b);
     wr.header(cc("Epba"), FlagHostRequest, s->uuid, epbaReq);
     wr.plist(cc(",pba"), *p, pba);
@@ -1091,7 +1119,10 @@ int piano_video_vtenc_message(void **sessionSlot, const enc::HostCallbacks *cb,
       IOLockLock(s->lock);
       s->estaPending = false;
       s->epbaRequest = 0;
+      const uint32_t dropSid = s->native;
+      s->native = 0;
       IOLockUnlock(s->lock);
+      if (dropSid) piano_video_native_enc_close(dropSid);
       sendStatus(*cb, h, kEncodeMalfunction);
     }
     break;

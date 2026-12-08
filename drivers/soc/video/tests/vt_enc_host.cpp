@@ -420,11 +420,52 @@ void testHevcSettingsAnnexBHvcCAndSbuf()
       return st.applyProperty(k, pv, pv.topObject);
     };
     assert(setStr("H264EntropyMode", "CABAC") == -12900);
-    assert(setStr("ProfileLevel", "HEVC_Main10_AutoLevel") == -12902);
+    assert(setStr("ProfileLevel", "HEVC_Main12_AutoLevel") == -12902);
+    assert(setStr("ProfileLevel", "HEVC_Main10_5_1") == 0);
+    assert(st.bitDepth == 10 && st.toHfiParams().profile == 2 && st.toHfiParams().bitDepth == 10 &&
+           st.toHfiParams().level == pianovideo::hevc::level(153));
     assert(setStr("ProfileLevel", "HEVC_Main_4_1") == 0);
-    assert(st.toHfiParams().level == pianovideo::hevc::level(123));
+    assert(st.bitDepth == 8 && st.toHfiParams().profile == 0 && st.toHfiParams().level == pianovideo::hevc::level(123));
     Plist cp; int outNode = -1;
     assert(st.copyProperty("H264EntropyMode", true, cp, outNode) == -12900);
+
+    // Verify Epba pixel formats: H.264 exposes 420v/420f (128 B stride);
+    // HEVC exposes 420v/420f + x420/xf20 (256 B stride) so 8-bit and Main10 profiles set post-Create both work.
+    for (bool hevcMode : {false, true}) {
+      Plist ep; uint8_t eb[512];
+      const uint32_t en = ep.write(pixelBufferAttributes(ep, 1920, 1080, hevcMode), eb, sizeof eb);
+      PlistView epv; assert(epv.parse(eb, en));
+      bool sawX420 = false, sawXf20 = false, saw420v = false, saw420f = false;
+      int64_t alignVal = 0;
+      assert(epv.forEachDict(epv.topObject, [&](const char *k, uint64_t v) {
+        if (!strcmp(k, "PixelFormatType")) {
+          uint64_t refs[4] = {}; uint32_t cnt = 0;
+          assert(epv.arrayItems(v, refs, 4, cnt) && cnt == (hevcMode ? 4u : 2u));
+          for (uint32_t i = 0; i < cnt; ++i) {
+            int64_t f = 0; assert(epv.asInt(refs[i], f));
+            if (uint32_t(f) == cc("x420")) sawX420 = true;
+            if (uint32_t(f) == cc("xf20")) sawXf20 = true;
+            if (uint32_t(f) == cc("420v")) saw420v = true;
+            if (uint32_t(f) == cc("420f")) saw420f = true;
+          }
+        }
+        if (!strcmp(k, "BytesPerRowAlignment")) assert(epv.asInt(v, alignVal));
+        return true;
+      }));
+      assert(alignVal == (hevcMode ? 256 : 128));
+      assert(saw420v && saw420f);
+      if (hevcMode) assert(sawX420 && sawXf20);
+      else          assert(!sawX420 && !sawXf20);
+    }
+
+    // ProfileLevel mutation from HEVC_Main_4_1 -> HEVC_Main10_AutoLevel once locked returns -12901.
+    {
+      Plist p; uint8_t b[256];
+      const uint32_t n = p.write(p.string("HEVC_Main10_AutoLevel"), b, sizeof b);
+      PlistView pv; assert(pv.parse(b, n));
+      assert(st.applyProperty("ProfileLevel", pv, pv.topObject, true) == -12901);
+      assert(st.bitDepth == 8 && st.toHfiParams().bitDepth == 8);
+    }
   }
 
   // 3. Real HEVC Annex-B (AUD + VPS + SPS + PPS + Filler + IDR_W_RADL) -> HVCC + hvcC,
@@ -512,7 +553,33 @@ void testHevcSettingsAnnexBHvcCAndSbuf()
     int32_t cod = 0;
     assert(paramS32(efds, efdsLen, cc(",cod"), cod) && uint32_t(cod) == cc("hvc1"));
   }
-  std::printf("vt_enc_host: HEVC encs, settings, Annex-B -> HVCC/hvcC (PianoVideoHEVC.h) & sbuf PASS\n");
+
+  // 4. Real HEVC 10-bit Main10 Annex-B -> HVCC + 10-bit hvcC, reverse-verified by PianoVideoHEVC.h!
+  {
+    hevcfixture::Fixture fx10(10, true, 3840, 2160, 153);
+    const auto idr10 = fx10.slice(19, 2);
+    std::vector<uint8_t> annexb;
+    auto putSc = [&](const std::vector<uint8_t> &n) {
+      annexb.insert(annexb.end(), {0, 0, 0, 1});
+      annexb.insert(annexb.end(), n.begin(), n.end());
+    };
+    putSc(fx10.vps); putSc(fx10.sps); putSc(fx10.pps); putSc(idr10);
+
+    HevcParamSets ps; uint8_t hvcc[4096]; uint32_t hvccLen = 0; bool isSync = false, psUpd = false;
+    assert(convertHevcAnnexBToHvcc(annexb.data(), uint32_t(annexb.size()), hvcc, sizeof hvcc, hvccLen, ps, isSync, psUpd));
+    assert(isSync && psUpd && ps.valid());
+    uint8_t hvcC[kMaxHvcC];
+    const uint32_t hvcCLen = buildHvcC(ps, hvcC, sizeof hvcC);
+    assert(hvcCLen == fx10.hvcc.size() && memcmp(hvcC, fx10.hvcc.data(), hvcCLen) == 0);
+    assert((hvcC[1] & 31) == 2 && (hvcC[17] & 7) == 2 && (hvcC[18] & 7) == 2); // Main10 + 10-bit luma/chroma
+
+    pianovideo::hevc::Config cfg;
+    assert(pianovideo::hevc::config(hvcC, hvcCLen, cfg));
+    assert(cfg.s.depth == 10 && cfg.hfiProfile() == 2 && cfg.hfiLevel() == 8 && cfg.s.width == 3840 && cfg.s.height == 2160);
+    pianovideo::hevc::Picture pic;
+    assert(pianovideo::hevc::accessUnit(hvcc, hvccLen, cfg, &pic) && pic.idr);
+  }
+  std::printf("vt_enc_host: HEVC 8+10-bit encs, settings, Annex-B -> HVCC/hvcC (PianoVideoHEVC.h) & sbuf PASS\n");
 }
 
 void testEfdsAndEemtFragmentation()
@@ -633,8 +700,50 @@ void testSurfaceCopy()
     s.plane[0].nonlinear = 0;
     s.format = cc("BGRA");
     assert(!copySurfaceToRaw(s, src.data(), g, raw.data(), uint32_t(raw.size())));
+    s.format = cc("x420");
+    assert(!copySurfaceToRaw(s, src.data(), g, raw.data(), uint32_t(raw.size())));
   }
-  std::printf("vt_enc_host: NV12 420v/420f active-plane copy PASS\n");
+
+  // P010 10-bit (x420 / xf20) 16-bit/sample active-plane copy into 256-byte aligned HFI RAW buffer.
+  session::EncGeometry g10;
+  assert(g10.configure(320, 240, false, false, true, 10));
+  for (uint32_t fmt : {cc("x420"), cc("xf20")}) {
+    const uint32_t srcStride = 704; // padded > 640 (320 * 2)
+    vtcontract::Surface s;
+    s.base = 0x200000; s.id = 8; s.format = fmt; s.planes = 2;
+    s.plane[0] = {320, 240, 0, srcStride, 0};
+    s.plane[1] = {160, 120, uint64_t(srcStride) * 240, srcStride, 0};
+    s.size = uint64_t(srcStride) * 360;
+    std::vector<uint8_t> src(size_t(s.size), 0), raw(g10.raw, 0);
+    for (uint32_t y = 0; y < 240; ++y)
+      for (uint32_t x = 0; x < 640; ++x) src[y * srcStride + x] = uint8_t((x * 3 + y) & 0xff);
+    for (uint32_t y = 0; y < 120; ++y)
+      for (uint32_t x = 0; x < 640; ++x) src[s.plane[1].offset + y * srcStride + x] = uint8_t((0x40 + x - y) & 0xff);
+    assert(copySurfaceToRaw(s, src.data(), g10, raw.data(), uint32_t(raw.size())));
+    for (uint32_t y = 0; y < 240; ++y)
+      for (uint32_t x = 0; x < 640; ++x) assert(raw[y * g10.stride + x] == uint8_t((x * 3 + y) & 0xff));
+    for (uint32_t y = 0; y < 120; ++y)
+      for (uint32_t x = 0; x < 640; ++x) assert(raw[g10.uvOffset + y * g10.stride + x] == uint8_t((0x40 + x - y) & 0xff));
+    // Verify cross-depth surface conversion: 420v (NV12) -> P010 and x420 (P010) -> NV12.
+    s.format = cc("420v");
+    s.plane[0] = {320, 240, 0, 352, 0};
+    s.plane[1] = {160, 120, 352 * 240, 352, 0};
+    s.size = 352 * 360;
+    std::vector<uint8_t> nvSrc(s.size, 0x9a);
+    std::fill(raw.begin(), raw.end(), 0);
+    assert(copySurfaceToRaw(s, nvSrc.data(), g10, raw.data(), uint32_t(raw.size())));
+    assert(raw[0] == 0x00 && raw[1] == 0x9a && raw[g10.uvOffset] == 0x00 && raw[g10.uvOffset + 1] == 0x9a);
+
+    s.format = cc("x420");
+    s.plane[0] = {320, 240, 0, srcStride, 0};
+    s.plane[1] = {160, 120, srcStride * 240, srcStride, 0};
+    s.size = srcStride * 360;
+    std::fill(raw.begin(), raw.end(), 0);
+    assert(copySurfaceToRaw(s, src.data(), g, raw.data(), uint32_t(raw.size())));
+    for (uint32_t y = 0; y < 240; ++y)
+      for (uint32_t x = 0; x < 320; ++x) assert(raw[y * g.stride + x] == src[y * srcStride + x * 2 + 1]);
+  }
+  std::printf("vt_enc_host: NV12 420v/420f & P010 x420/xf20 active-plane copy PASS\n");
 }
 
 void testScalarBplistParity()

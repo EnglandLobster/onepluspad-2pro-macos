@@ -19,9 +19,11 @@ struct EncGeometry {
   static constexpr unsigned kPipes = 4, kInputSlots = 4, kOutputSlots = 4;
   static constexpr unsigned kNumRef = 1, kNumRecon = kNumRef + 1;
   static constexpr uint32_t kArpBytes = 204800; // Linux iris_vpu_buffer.h HFI_BUFFER_ARP_ENC
+  static constexpr uint32_t kHdr10LutBytes = 8192; // SM8750 Iris VPU 3.5 HDR10_LUT_TBL_SIZE (2*1024*4) for HEVC Main10
 
   uint32_t width = 0, height = 0, codedWidth = 0, codedHeight = 0;
-  uint32_t stride = 0, scanlines = 0, uvOffset = 0;
+  uint32_t bitDepth = 8, stride = 0, scanlines = 0, uvOffset = 0;
+  unsigned inputSlots = kInputSlots;
   uint32_t raw = 0, bitstream = 0, arp = 0;
   uint32_t bin = 0, comv = 0, nonComv = 0, line = 0, dpb = 0;
   bool stage1 = false, cq = false, hevc = false;
@@ -30,26 +32,28 @@ struct EncGeometry {
   static constexpr uint64_t ceil(uint64_t x, uint64_t n) { return (x + n - 1) / n; }
 
   bool configure(uint32_t w, uint32_t h, bool lowLatencyStage1 = false,
-                 bool constantQuality = false, bool isHevc = false)
+                 bool constantQuality = false, bool isHevc = false, uint32_t depth = 8)
   {
     *this = EncGeometry{};
-    if (w < kMinWidth || h < kMinHeight || w > kMaxWidth || h > kMaxHeight || ((w | h) & 1))
+    if (w < kMinWidth || h < kMinHeight || w > kMaxWidth || h > kMaxHeight || ((w | h) & 1) ||
+        (depth != 8 && !(depth == 10 && isHevc)))
       return false;
 
     const uint64_t lcu = isHevc ? 32 : 16;
     const uint64_t wc = align(w, lcu), hc = align(h, lcu);
-    const uint64_t yStride = align(w, 128);
+    const uint64_t yStride = align(uint64_t(w) * (depth == 10 ? 2 : 1), depth == 10 ? 256 : 128);
     const uint64_t yScan = align(h, 32);
     const uint64_t uvScan = align(ceil(h, 2), 16);
     const uint64_t yBytes = yStride * yScan;
     const uint64_t rawBytes = align(yBytes + yStride * uvScan, 4096);
 
-    // Output BITSTREAM buffer sizing (Linux iris_vpu_buffer.c iris_vpu_enc_bitstream_size).
+    // Output BITSTREAM buffer sizing (Qualcomm hfi_buffer_iris33.h HFI_BUFFER_BITSTREAM_ENC).
     const uint64_t aw = align(w, 32), ah = align(h, 32);
     uint64_t bs = aw * ah * 3;
     if (aw * ah > 4096ull * 2176ull) bs >>= 3;
     else if (aw * ah > 1280ull * 720ull) bs >>= 2;
     if (constantQuality && bs < (aw * ah * 3) / 2) bs <<= 1;
+    if (depth == 10) bs += (bs >> 2); // 10-bit +25% (hfi_buffer_iris33.h is_ten_bit)
     const uint64_t bsBytes = align(bs, 4096);
 
     // BIN scratch buffer (Linux iris_vpu_buffer.c hfi_buffer_bin_enc).
@@ -73,14 +77,16 @@ struct EncGeometry {
     const uint64_t rcComv = align(((mbw + 7) >> 3) * 32 * mbh, 256) * 6;
     const uint64_t comvBytes = mvBytes + rcComv;
 
-    // NON_COMV scratch buffer (Linux iris_vpu_buffer.c hfi_buffer_non_comv_enc).
+    // NON_COMV scratch buffer (Linux iris_vpu_buffer.c hfi_buffer_non_comv_enc + SM8750 Iris VPU 3.5 HDR10 LUT).
+    // On SM8750 Iris VPU 3.5, HEVC Main10 requires an additional 8,192 B HDR10 LUT table in NON_COMV:
+    // 1080p10 requires 353,792 B (vs 345,600 B 8-bit) and 4K10 requires 551,168 B (vs 542,976 B 8-bit).
     const uint64_t nmb = (hc / lcu) * ((wc + 8 * lcu) / lcu);
     const uint64_t rcUnit = 11 * (256 + 16 * (14 + (((hc >> (isHevc ? 5 : 4)) + 7) >> 3)));
     const uint64_t rcNon = align(align(rcUnit, 256) * kPipes, 512) * 6;
     const uint64_t nonComvBytes = align(256 + 16 * nl, 256) + 20480 + 6144 + rcNon +
       align(256 + 4 * nl, 256) + align(256 + (nl >> 3), 256) + 98304 + 2816 +
       2 * align(16 * ((nmb + 7) >> 3), 256) + align((((nl << 1) + 7) & ~7ull) * 3, 256) +
-      (isHevc ? 256 : 0);
+      (isHevc ? 256 : 0) + (isHevc && depth == 10 ? kHdr10LutBytes : 0);
 
     // LINE scratch buffer (Linux iris_vpu_buffer.c hfi_buffer_line_enc_vpu33).
     const uint64_t maxDim = wc > hc ? wc : hc;
@@ -98,11 +104,35 @@ struct EncGeometry {
         align((wc / 16) * 64, 256) * 2 + align((wc / 16) * 128, 256) * 3 +
         align((hc / 16) * 64, 256) * kPipes + align((hc / 16) * 16, 256) * kPipes +
         align((hc / 16) * 32, 256) * kPipes + align(wc * 4, 256) * 4;
-    const uint64_t lineBytes = baseLine + vpssLine;
+    // 10-bit LINE buffer (Linux iris_vpu_buffer.c hfi_buffer_line_enc_vpu33, is_ten_bit=true):
+    // 1080p10 requires 998,144 B (vs 980,224 B 8-bit) and 4K10 requires 1,448,448 B.
+    const uint64_t aPipe = 256ull << (kPipes - 1);
+    const uint64_t tenBitBaseLine =
+      align(10 * wc + 1024, 256) + align((10 * wc + 1024) >> 1, 256) * 2 +
+      align(align(((hc + 32) / 32) * 4 * 16 + 512, 512) * kPipes, 256) +
+      align(2 * 2 * hc + 256, aPipe) +
+      align(64 * (wc >> 5), 256) +
+      align(256 + 64 * (hc / 32), 256) * kPipes +
+      align(256 + 64 * (hc / 16), 256) * kPipes +
+      align(3 * wc, 256) +
+      align(wc, 256) * 2 +
+      align(256 + 64 * (hc >> 4), aPipe) * kPipes +
+      align(256 + 16 * (wc >> 4), 256) +
+      align(16 * (wc >> 5), 256);
+    const uint64_t lineBytes = (depth == 10 ? tenBitBaseLine : baseLine) + vpssLine;
 
-    // DPB / SCRATCH_2 reconstructed reference pool (Linux iris_vpu_buffer.c hfi_buffer_dpb_enc).
-    const uint64_t refPic = (align(h, 32) + align(h >> 1, 32)) * align(w, 128) +
-      2 * align(align(ceil(w, 32), 64) * align(ceil(h, 8), 16), 4096);
+    // DPB / SCRATCH_2 reconstructed reference pool (Linux iris_vpu_buffer.c hfi_buffer_scratch2_enc).
+    // 10-bit uses TP10 UBWC stride/32-aligned heights and matched Y/C metadata planes:
+    // 1080p10 requires 16,879,616 B and 4K10 requires 67,407,872 B.
+    const uint64_t ref10LumaStride = ceil(wc, 192) * 192;
+    const uint64_t ref10Stride = align(4 * (ref10LumaStride / 3), 128);
+    const uint64_t ref10Luma = align(align(hc, 32) * ref10Stride, 4096);
+    const uint64_t ref10Chroma = align(align((hc + 1) >> 1, 32) * ref10Stride, 4096);
+    const uint64_t ref10Meta = align(align(ceil(wc, 48), 64) * align(ceil(hc, 4), 16), 4096);
+    const uint64_t refPic = depth == 10
+      ? ref10Luma + ref10Chroma + 2 * ref10Meta
+      : (align(h, 32) + align(h >> 1, 32)) * align(w, 128) +
+        2 * align(align(ceil(w, 32), 64) * align(ceil(h, 8), 16), 4096);
     const uint64_t dpbBytes = refPic * (kNumRef + 3) + 4096;
 
     if (rawBytes > UINT32_MAX || bsBytes > UINT32_MAX || binBytes > UINT32_MAX ||
@@ -114,6 +144,8 @@ struct EncGeometry {
     height = h;
     codedWidth = uint32_t(wc);
     codedHeight = uint32_t(hc);
+    bitDepth = depth;
+    inputSlots = (depth == 10 && uint64_t(w) * uint64_t(h) > 1920ull * 1080ull) ? 2u : kInputSlots;
     stride = uint32_t(yStride);
     scanlines = uint32_t(yScan);
     uvOffset = uint32_t(yBytes);
@@ -152,12 +184,12 @@ inline bool populateEncLayout(Layout &layout, const EncGeometry &g)
   if (!layout.add(NonComv, 0, g.nonComv, 1)) return false;
   if (!layout.add(Line, 0, g.line, 1)) return false;
   if (!layout.add(Dpb, 0, g.dpb, 1)) return false;
-  for (unsigned i = 0; i < EncGeometry::kInputSlots; ++i)
+  for (unsigned i = 0; i < g.inputSlots; ++i)
     if (!layout.add(Raw, i, g.raw, 2)) return false;
   for (unsigned i = 0; i < EncGeometry::kOutputSlots; ++i)
     if (!layout.add(Bitstream, i, g.bitstream, 1)) return false;
   const uint32_t span = layout.arenaBytes();
-  return layout.used == 6 + EncGeometry::kInputSlots + EncGeometry::kOutputSlots &&
+  return layout.used == 6 + g.inputSlots + EncGeometry::kOutputSlots &&
          span != 0 && span <= kAvcArenaBytes;
 }
 

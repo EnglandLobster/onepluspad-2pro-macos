@@ -3,8 +3,10 @@
 // Host ASan+UBSan unit tests for SM8750 Iris VPU 3.5 H.264 encoder geometry,
 // 256 MiB SMMU arena layout, and scripted HFI Gen2 EncSession state machine.
 #include <cassert>
+#include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
 #include "VideoArena.h"
 #include "VideoEncGeometry.h"
@@ -118,7 +120,35 @@ void testGeometryAndArena()
   }
   assert(g.configure(3840, 2160, false, true, true));
   { Layout over; assert(!populateEncLayout(over, g)); }
-  std::printf("enc_host: geometry & 256 MiB SMMU arena PASS (%zu AVC+HEVC configs)\n", sizeof(cases) / sizeof(cases[0]));
+
+  // HEVC 10-bit Main10 (P010 + TP10/QC10C DPB): 4K uses RAW=2 slots to fit inside the 256 MiB arena.
+  assert(!g.configure(1920, 1080, false, false, false, 10)); // H.264 10-bit unsupported
+  const struct { uint32_t w, h; bool s1, cq; unsigned wantRaw; } cases10[] = {
+    {128, 128, false, false, 4},
+    {1280, 720, false, false, 4},
+    {1920, 1080, false, false, 4},
+    {3840, 2160, false, false, 2},
+    {3840, 2160, true, false, 2},
+    {3840, 2160, true, true, 2},
+  };
+  for (const auto &c : cases10) {
+    assert(g.configure(c.w, c.h, c.s1, c.cq, true, 10));
+    assert(g.hevc && g.bitDepth == 10 && g.inputSlots == c.wantRaw && g.stride == ((c.w * 2u + 255u) & ~255u));
+    Layout l10;
+    assert(populateEncLayout(l10, g));
+    assert(l10.used == 6 + c.wantRaw + 4 && l10.bytes <= kAvcArenaBytes &&
+           l10.arenaBytes() >= l10.bytes && l10.arenaBytes() <= kAvcArenaBytes &&
+           (l10.arenaBytes() & 0x1fffffu) == 0);
+    if (c.w == 3840 && c.h == 2160 && !c.s1 && !c.cq) {
+      vsmmu::Tables t;
+      t.cpu = tableMem.data(); t.pa = tablePa; t.pageCount = tablePages;
+      assert(vsmmu::build(t, ucPages.data(), vsmmu::kUcPages, scratchPa));
+      assert(buildArena(t, l10, backingPages.data(), kAvcArenaBytes));
+      std::printf("enc_host: HEVC10 4K10 S2 (RAW=%u) arena %.2f MiB (raw=%u bin=%u dpb=%u)\n",
+                  g.inputSlots, double(l10.bytes) / (1024.0 * 1024.0), g.raw, g.bin, g.dpb);
+    }
+  }
+  std::printf("enc_host: geometry & 256 MiB SMMU arena PASS (%zu AVC+HEVC + 6 HEVC10 configs)\n", sizeof(cases) / sizeof(cases[0]));
 }
 
 struct RecordedPkt {
@@ -130,11 +160,20 @@ template <bool WithInvalidate>
 struct MockHw {
   uint64_t now = 0;
   unsigned cleans = 0, invalidates = 0, barriers = 0;
+  std::vector<std::string> notes;
   uint64_t nowUs() const { return now; }
   void sleepMs(uint32_t ms) { now += uint64_t(ms) * 1000ull; }
   void barrier() { ++barriers; }
   void cleanToPoc(const void *, uint64_t) { ++cleans; }
-  void note(const char *, ...) {}
+  void note(const char *fmt, ...)
+  {
+    char buf[256];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    notes.emplace_back(buf);
+  }
 };
 
 struct MockHwCached : MockHw<true> {
@@ -406,6 +445,93 @@ void testScriptedHevcSession()
   std::printf("enc_host: scripted HEVC session (CODEC=4, TIER=0, no CABAC) PASS\n");
 }
 
+void testScriptedHevc10Session()
+{
+  MockOwner<MockHwCached> owner;
+  Layout layout;
+  EncSession<MockOwner<MockHwCached>> enc(owner, layout);
+
+  EncParams p;
+  p.hevc = true;
+  p.bitDepth = 10;
+  p.width = 320;
+  p.height = 240;
+  p.fps = 30;
+  p.bitrate = 6000000;
+  p.profile = 2; // HEVC Main10
+  p.level = 4;   // HEVC Level 3.1
+  p.tier = 0;
+  p.qpValid = true;
+  p.minQp = 18;
+  p.maxQp = 42;
+
+  assert(enc.start(0x56360011u, p) == 0);
+  assert(enc.stats.opened && enc.stats.started && enc.geom.bitDepth == 10);
+
+  bool sawDbgCfg = false, sawDbgLvl = false, sawOpen = false;
+  bool sawCodec4 = false, sawP010 = false, sawProfile2 = false, sawBitDepth = false, sawPxStride = false, sawCabac = false;
+  bool sawMinQp10 = false, sawMaxQp10 = false;
+  const uint32_t wantYPlane = ((enc.geom.stride / 2u) << 16) | enc.geom.scanlines;
+  const uint32_t wantMinQp = 30u | (30u << 8) | (30u << 16) | (0x7u << 24); // 18 + 12 (10-bit wire offset)
+  const uint32_t wantMaxQp = 54u | (54u << 8) | (54u << 16) | (0x7u << 24); // 42 + 12 (10-bit wire offset)
+  for (const auto &pkt : owner.seen) {
+    if (pkt.type == enc_hfi::kPropDebugConfig && pkt.session == 0 && pkt.port == enc_hfi::kPortNone &&
+        pkt.payloadInfo == enc_hfi::kPayloadU32Enum && pkt.words.size() == 1 &&
+        pkt.words[0] == enc_hfi::kDebugConfigDefault && !sawOpen)
+      sawDbgCfg = true;
+    if (pkt.type == enc_hfi::kPropDebugLogLevel && pkt.session == 0 && pkt.port == enc_hfi::kPortNone &&
+        pkt.payloadInfo == enc_hfi::kPayloadU32Enum && pkt.words.size() == 1 &&
+        pkt.words[0] == enc_hfi::kDebugLogErrFatalHigh && !sawOpen)
+      sawDbgLvl = true;
+    if (pkt.type == enc_hfi::kCmdOpen) sawOpen = true;
+    if (pkt.type == enc_hfi::kPropCodec && pkt.words.size() == 1 && pkt.words[0] == enc_hfi::kCodecEncodeHevc) sawCodec4 = true;
+    if (pkt.type == enc_hfi::kPropColorFormat && pkt.port == enc_hfi::kPortRaw &&
+        pkt.payloadInfo == enc_hfi::kPayloadU32Enum && pkt.words.size() == 1 &&
+        pkt.words[0] == enc_hfi::kColorFmtP010)
+      sawP010 = true;
+    if (pkt.type == enc_hfi::kPropProfile && pkt.port == enc_hfi::kPortBitstream &&
+        pkt.payloadInfo == enc_hfi::kPayloadU32Enum && pkt.words.size() == 1 && pkt.words[0] == 2)
+      sawProfile2 = true;
+    if (pkt.type == enc_hfi::kPropBitDepth) sawBitDepth = true;
+    if (pkt.type == enc_hfi::kPropLinearStrideScanline && pkt.port == enc_hfi::kPortRaw &&
+        pkt.payloadInfo == enc_hfi::kPayload64Packed && pkt.words.size() == 2 && pkt.words[0] == wantYPlane)
+      sawPxStride = true;
+    if (pkt.type == enc_hfi::kPropCabacSession) sawCabac = true;
+    if (pkt.type == enc_hfi::kPropMinQpPacked && pkt.port == enc_hfi::kPortBitstream &&
+        pkt.words.size() == 1 && pkt.words[0] == wantMinQp)
+      sawMinQp10 = true;
+    if (pkt.type == enc_hfi::kPropMaxQpPacked && pkt.port == enc_hfi::kPortBitstream &&
+        pkt.words.size() == 1 && pkt.words[0] == wantMaxQp)
+      sawMaxQp10 = true;
+  }
+  // HFI_PROP_LUMA_CHROMA_BIT_DEPTH (kPropBitDepth) is decoder-only and must NOT be sent by encoder.
+  assert(sawDbgCfg && sawDbgLvl && sawOpen);
+  assert(sawCodec4 && sawP010 && sawProfile2 && !sawBitDepth && sawPxStride && !sawCabac && sawMinQp10 && sawMaxQp10);
+
+  // Verify exact SM8750 Iris VPU 3.5 10-bit BITSTREAM, NON_COMV (+8192 B HDR10 LUT), LINE & DPB sizing.
+  EncGeometry g1080_8, g1080, g4k;
+  assert(g1080_8.configure(1920, 1080, false, false, true, 8));
+  assert(g1080_8.nonComv == 345600u);
+  assert(g1080.configure(1920, 1080, false, false, true, 10));
+  assert(g1080.bitstream == 1961984u && g1080.nonComv == 353792u && g1080.line == 998144u && g1080.dpb == 16879616u);
+  assert(g4k.configure(3840, 2160, false, false, true, 10));
+  assert(g4k.bitstream == 7835648u && g4k.nonComv == 551168u && g4k.line == 1448448u && g4k.dpb == 67407872u);
+  Layout l4k;
+  assert(populateEncLayout(l4k, g4k) && l4k.arenaBytes() <= kAvcArenaBytes);
+
+  uint32_t idx = 0, cap = 0; uint8_t *dst = nullptr;
+  assert(enc.acquireInput(idx, dst, cap) == 0);
+  memset(dst, 0x44, enc.geom.raw);
+  assert(enc.submitInput(idx, 2010, true) == 0);
+  assert(enc.pump() == 0);
+  EncOutput out;
+  assert(enc.popOutput(out) && out.bytes == 64 && out.token == 2010);
+  assert(enc.releaseOutput(out.index) == 0);
+  assert(enc.shutdown() == 0);
+  assert(enc.stats.stopRawAck && enc.stats.stopBsAck && enc.stats.closeAck);
+  std::printf("enc_host: scripted HEVC10 session (P010=3, Main10=2, HDR10 LUT +8K, Q2 dbg, +12 QP) PASS\n");
+}
+
 void testBackpressureAndErrorPaths()
 {
   // 1. Backpressure when all 4 RAW slots are occupied + abortInput releases slot.
@@ -425,19 +551,38 @@ void testBackpressureAndErrorPaths()
     assert(enc.shutdown() == 0);
   }
 
-  // 2. Firmware session error fails closed.
+  // 2. Firmware session error fails closed and drains Q2 (DBG) + SFR diagnostics.
   {
     MockOwner<MockHw<false>> owner;
     Layout layout;
     EncSession<MockOwner<MockHw<false>>> enc(owner, layout);
     EncParams p; p.width = 320; p.height = 240;
     assert(enc.start(0x56360003u, p) == 0);
+    // Seed a firmware debug queue message (16B hfi_debug_header + 1B tag + ASCII) and SFR string.
+    uint32_t dbgPkt[16] = {};
+    const char *dbgMsg = "unsupported prop 0x0300010f";
+    const uint32_t dbgSize = uint32_t((17u + std::strlen(dbgMsg) + 4u) & ~3u);
+    dbgPkt[0] = dbgSize;
+    dbgPkt[1] = 0x2u; // error debug level
+    std::memcpy(reinterpret_cast<uint8_t *>(dbgPkt) + 17, dbgMsg, std::strlen(dbgMsg));
+    assert(hfi::write(owner.mem, hfi::kDbgq, dbgPkt, dbgSize, [] {}) == 0);
+    const char *sfrMsg = "VENC_ERR_PROP";
+    owner.mem.st(kSfrOffset, uint32_t(std::strlen(sfrMsg)));
+    std::memcpy(const_cast<uint8_t *>(reinterpret_cast<const volatile uint8_t *>(owner.mem.uc)) + kSfrOffset + 4,
+                sfrMsg, std::strlen(sfrMsg) + 1);
+
     owner.injectSessionError = true;
     uint32_t idx = 0, cap = 0; uint8_t *cpu = nullptr;
     assert(enc.acquireInput(idx, cpu, cap) == 0);
     assert(enc.submitInput(idx, 42) == 0);
     assert(enc.pump() == kErrHfi);
     assert(enc.stats.error == kErrHfi);
+    bool sawDbgNote = false, sawSfrNote = false;
+    for (const auto &line : owner.hw.notes) {
+      if (line.find("V11 enc fw-dbg") != std::string::npos && line.find(dbgMsg) != std::string::npos) sawDbgNote = true;
+      if (line.find("V11 enc SFR") != std::string::npos && line.find(sfrMsg) != std::string::npos) sawSfrNote = true;
+    }
+    assert(sawDbgNote && sawSfrNote);
   }
 
   // 3. Out-of-bounds FBD offset rejected before memory access.
@@ -609,6 +754,7 @@ int main()
   testScriptedEncodeSession<MockHw<false>>(false);
   testScriptedEncodeSession<MockHwCached>(true);
   testScriptedHevcSession();
+  testScriptedHevc10Session();
   testBackpressureAndErrorPaths();
   testV11DecodeToEncodeDynamicArenaLifecycle();
   std::printf("enc_host: ALL PASS\n");

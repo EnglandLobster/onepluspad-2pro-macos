@@ -39,6 +39,7 @@ static bool gForceBusy = false;
 static bool gInjectNativeError = false;
 static bool gForceLargeBs = false;
 static bool gActiveHevc = false;
+static uint32_t gActiveDepth = 8;
 static uint32_t gNextSid = 0x56360100u;
 static uint32_t gActiveSid = 0;
 static pianovideo::session::EncGeometry gGeom;
@@ -62,7 +63,7 @@ inline uint64_t hostNowUs()
     std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
-void reset(bool forceBusy = false, bool largeBs = false, bool nativeErr = false)
+void reset(bool forceBusy = false, bool largeBs = false, bool nativeErr = false, bool main10 = false)
 {
   std::lock_guard<std::mutex> lk(gNativeMtx);
   gNativeReady = true;
@@ -75,6 +76,7 @@ void reset(bool forceBusy = false, bool largeBs = false, bool nativeErr = false)
   gAcquireBusyCalls = 0;
   gHeldRawQueue.clear();
   gActiveHevc = false;
+  gActiveDepth = main10 ? 10 : 8;
   gActiveSid = 0;
   for (int i = 0; i < 4; ++i) gRawBusy[i] = false;
   gReadyTokens.clear();
@@ -83,8 +85,8 @@ void reset(bool forceBusy = false, bool largeBs = false, bool nativeErr = false)
   gFakeSurface.id = 77;
   gFakeSurface.width = 320;
   gFakeSurface.height = 240;
-  gFakeSurface.format = vtwire::cc("420v");
-  gFakeSurface.data.assign(384 * 360, 0x55);
+  gFakeSurface.format = main10 ? vtwire::cc("x420") : vtwire::cc("420v");
+  gFakeSurface.data.assign((main10 ? 768 : 384) * 360, 0x55);
 }
 
 void completeNextHeldRaw()
@@ -120,8 +122,9 @@ IOReturn enc_host_stub_surface_call(uint32_t selector, const IOExternalMethodArg
     memcpy(b + 0x20, &sz, 8);
     memcpy(b + 0x48, &s.format, 4);
     memcpy(b + 0x58, &planes, 4);
-    const uint64_t p0w = s.width, p0h = s.height, p0off = 0, p0str = 384;
-    const uint64_t p1w = s.width / 2, p1h = s.height / 2, p1off = 384 * 240, p1str = 384;
+    const uint64_t rowStr = (s.format == vtwire::cc("x420") || s.format == vtwire::cc("xf20")) ? 768 : 384;
+    const uint64_t p0w = s.width, p0h = s.height, p0off = 0, p0str = rowStr;
+    const uint64_t p1w = s.width / 2, p1h = s.height / 2, p1off = rowStr * 240, p1str = rowStr;
     memcpy(b + 0x88 + 0x00, &p0w, 8); memcpy(b + 0x88 + 0x08, &p0h, 8);
     memcpy(b + 0x88 + 0x18, &p0off, 8); memcpy(b + 0x88 + 0x20, &p0str, 8);
     memcpy(b + 0x88 + 0x98 + 0x00, &p1w, 8); memcpy(b + 0x88 + 0x98 + 0x08, &p1h, 8);
@@ -199,9 +202,10 @@ int piano_video_native_enc_prepare(uint32_t session, const pianovideo::session::
   std::lock_guard<std::mutex> lk(host_stub::gNativeMtx);
   if (!params || session != host_stub::gActiveSid) return -22;
   if (!host_stub::gGeom.configure(params->width, params->height, params->stage1,
-                                  params->rateControl == 2 || params->rateControl == 3, params->hevc))
+                                  params->rateControl == 2 || params->rateControl == 3, params->hevc, params->bitDepth))
     return -22;
   host_stub::gActiveHevc = params->hevc;
+  host_stub::gActiveDepth = params->bitDepth;
   for (int i = 0; i < 4; ++i) {
     host_stub::gRawArena[i].assign(host_stub::gGeom.raw, 0);
     host_stub::gBsArena[i].assign(host_stub::gGeom.bitstream, 0);
@@ -266,7 +270,7 @@ int piano_video_native_enc_poll(uint32_t session, pianovideo::native::EncOutput 
   auto &bs = host_stub::gBsArena[0];
   if (host_stub::gActiveHevc) {
     (void)&hevcfixture::append;
-    hevcfixture::Fixture fx(8, true, 320, 240, 120);
+    hevcfixture::Fixture fx(host_stub::gActiveDepth, true, 320, 240, 120);
     size_t total = 0;
     auto putNal = [&](const std::vector<uint8_t> &n) {
       static const uint8_t sc[4] = {0, 0, 0, 1};
@@ -406,9 +410,9 @@ struct Transport {
   }
 };
 
-void runFullSession(bool largeFragmented, bool hevc = false)
+void runFullSession(bool largeFragmented, bool hevc = false, bool main10 = false)
 {
-  host_stub::reset(false, largeFragmented, false);
+  host_stub::reset(false, largeFragmented, false, main10);
   Transport t;
   t.cb = HostCallbacks{&t, Transport::sendCb, nullptr, 1234};
   const uint8_t uuid[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
@@ -499,6 +503,13 @@ void runFullSession(bool largeFragmented, bool hevc = false)
       assert(pv.asNumberScaled(pv.topObject, 1000, scaled) && scaled == 750);
     }
   }
+  if (main10) {
+    uint8_t buf[256]; Writer w(buf, sizeof buf); Plist pk, pv;
+    w.header(cc("eset"), FlagRequest, uuid, req++);
+    w.plist(cc(",key"), pk, pk.string("ProfileLevel"));
+    w.plist(cc(",val"), pv, pv.string("HEVC_Main10_AutoLevel"));
+    assert(piano_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
+  }
 
   // 4. Reject unsupported tile/multipass messages cleanly with -12910.
   {
@@ -510,7 +521,7 @@ void runFullSession(bool largeFragmented, bool hevc = false)
     int32_t err = 0; assert(paramS32(last.data(), uint32_t(last.size()), cc(",err"), err) && err == -12910);
   }
 
-  // 5. esta (320x240) -> Host sends Epba (420v, 420f) -> Guest ACKs Epba -> Host sends esta reply(0)!
+  // 5. esta (320x240) -> Host sends Epba (420v/420f for AVC; 420v/420f/x420/xf20 for HEVC) -> Guest ACKs Epba -> esta reply(0)!
   {
     uint8_t buf[128]; Writer w(buf, sizeof buf);
     w.header(cc("esta"), FlagRequest, uuid, req++);
@@ -531,10 +542,15 @@ void runFullSession(bool largeFragmented, bool hevc = false)
           assert(pv.forEachDict(pv.topObject, [&](const char *k, uint64_t vr) {
             if (!strcmp(k, "PixelFormatType")) {
               uint64_t refs[4] = {}; uint32_t cnt = 0;
-              assert(pv.arrayItems(vr, refs, 4, cnt) && cnt == 2);
+              assert(pv.arrayItems(vr, refs, 4, cnt) && cnt == (hevc ? 4u : 2u));
               int64_t f0 = 0, f1 = 0;
               assert(pv.asInt(refs[0], f0) && pv.asInt(refs[1], f1));
               assert(uint32_t(f0) == cc("420v") && uint32_t(f1) == cc("420f"));
+              if (hevc) {
+                int64_t f2 = 0, f3 = 0;
+                assert(pv.asInt(refs[2], f2) && pv.asInt(refs[3], f3));
+                assert(uint32_t(f2) == cc("x420") && uint32_t(f3) == cc("xf20"));
+              }
               sawFmts = true;
             }
             return true;
@@ -549,12 +565,33 @@ void runFullSession(bool largeFragmented, bool hevc = false)
     assert(t.epbaReplies == 1 && t.gotEstaOk);
   }
 
-  // 5b. ProfileLevel must be rejected (-12901 kVTPropertyReadOnlyErr) once session is prepared.
-  {
+  // 5b. For HEVC Main10, setting ProfileLevel AFTER esta (matching Apple VTCompressionSessionCreate -> VTSessionSetProperty) must succeed!
+  if (main10) {
     uint8_t buf[256]; Writer w(buf, sizeof buf); Plist pk, pv;
     w.header(cc("eset"), FlagRequest, uuid, req++);
     w.plist(cc(",key"), pk, pk.string("ProfileLevel"));
-    w.plist(cc(",val"), pv, pv.string(hevc ? "HEVC_Main_4_1" : "H264_Main_AutoLevel"));
+    w.plist(cc(",val"), pv, pv.string("HEVC_Main10_AutoLevel"));
+    assert(piano_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
+    std::lock_guard<std::mutex> lk(t.mtx);
+    const auto &last = t.msgs.back().bytes;
+    int32_t err = -1;
+    assert(paramS32(last.data(), uint32_t(last.size()), cc(",err"), err) && err == 0);
+  }
+
+  // 6. epfr (PrepareToEncodeFrames) — locks ProfileLevel once HFI session is prepared.
+  {
+    uint8_t buf[128]; Writer w(buf, sizeof buf);
+    w.header(cc("epfr"), FlagRequest, uuid, req++);
+    assert(piano_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
+  }
+
+  // 6b. ProfileLevel must be rejected (-12901 kVTPropertyReadOnlyErr) after epfr (nativePrepared).
+  {
+    const char *newPl = hevc ? (main10 ? "HEVC_Main_4_1" : "HEVC_Main10_AutoLevel") : "H264_Main_AutoLevel";
+    uint8_t buf[256]; Writer w(buf, sizeof buf); Plist pk, pv;
+    w.header(cc("eset"), FlagRequest, uuid, req++);
+    w.plist(cc(",key"), pk, pk.string("ProfileLevel"));
+    w.plist(cc(",val"), pv, pv.string(newPl));
     assert(piano_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
     std::lock_guard<std::mutex> lk(t.mtx);
     const auto &last = t.msgs.back().bytes;
@@ -562,9 +599,10 @@ void runFullSession(bool largeFragmented, bool hevc = false)
     assert(paramS32(last.data(), uint32_t(last.size()), cc(",err"), err) && err == -12901);
   }
   {
+    const char *newPl = hevc ? (main10 ? "HEVC_Main_4_1" : "HEVC_Main10_AutoLevel") : "H264_Main_AutoLevel";
     uint8_t buf[256]; Writer w(buf, sizeof buf); Plist pm;
     const int k = pm.string("ProfileLevel");
-    const int v = pm.string(hevc ? "HEVC_Main_4_1" : "H264_Main_AutoLevel");
+    const int v = pm.string(newPl);
     w.header(cc("emul"), FlagRequest, uuid, req++);
     w.plist(cc(",pro"), pm, pm.dict(&k, &v, 1));
     assert(piano_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
@@ -574,18 +612,11 @@ void runFullSession(bool largeFragmented, bool hevc = false)
     assert(paramS32(last.data(), uint32_t(last.size()), cc(",err"), err) && err == -12901);
   }
 
-  // 6. epfr (PrepareToEncodeFrames)
-  {
-    uint8_t buf[128]; Writer w(buf, sizeof buf);
-    w.header(cc("epfr"), FlagRequest, uuid, req++);
-    assert(piano_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
-  }
-
-  // 7. Submit 2 frames (IDR token 1000 as 420v + P token 1001 as 420f full-range) + ecfr
+  // 7. Submit 2 frames (IDR token 1000 as limited-range + P token 1001 as 420f/xf20 full-range) + ecfr
   for (int f = 0; f < 2; ++f) {
     if (f == 1 && !largeFragmented) {
       std::lock_guard<std::mutex> lk(host_stub::gNativeMtx);
-      host_stub::gFakeSurface.format = cc("420f");
+      host_stub::gFakeSurface.format = main10 ? cc("xf20") : cc("420f");
     }
     uint8_t buf[512]; Writer w(buf, sizeof buf);
     w.header(cc("efrm"), FlagRequest, uuid, req++);
@@ -663,7 +694,8 @@ void testHardwareBusyFallback()
   uint64_t req = 1;
   size_t cursor = 0;
 
-  // +enc -> esta -> Epba ACK -> epfr must return kVTVideoEncoderNotAvailableNowErr (-12915).
+  // +enc -> esta must reserve VPU early and return kVTVideoEncoderNotAvailableNowErr (-12915) when busy,
+  // allowing VideoToolbox to fall back to software during VTCompressionSessionCreate.
   {
     uint8_t buf[256]; Writer w(buf, sizeof buf); Plist p;
     w.header(cc("+enc"), FlagRequest, uuid, req++);
@@ -676,13 +708,6 @@ void testHardwareBusyFallback()
     uint8_t dim[8]; put32(dim, 320); put32(dim + 4, 240);
     w.raw(cc(",vdi"), cc("=wxh"), dim, 8);
     assert(piano_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
-    t.pumpGuestReplies(cursor);
-    assert(t.gotEstaOk);
-  }
-  {
-    uint8_t buf[128]; Writer w(buf, sizeof buf);
-    w.header(cc("epfr"), FlagRequest, uuid, req++);
-    assert(piano_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
     std::lock_guard<std::mutex> lk(t.mtx);
     const auto &last = t.msgs.back().bytes;
     int32_t err = 0; assert(paramS32(last.data(), uint32_t(last.size()), cc(",err"), err) && err == -12915);
@@ -693,9 +718,9 @@ void testHardwareBusyFallback()
 
 } // namespace
 
-void testPipelinedTwoSlotWaitAndMixedRange()
+void testPipelinedTwoSlotWaitAndMixedRange(bool main10 = false)
 {
-  host_stub::reset(false, false, false);
+  host_stub::reset(false, false, false, main10);
   {
     std::lock_guard<std::mutex> lk(host_stub::gNativeMtx);
     host_stub::gRawSlotLimit = 2;
@@ -710,7 +735,14 @@ void testPipelinedTwoSlotWaitAndMixedRange()
   {
     uint8_t buf[256]; Writer w(buf, sizeof buf); Plist p;
     w.header(cc("+enc"), FlagRequest, uuid, req++);
-    w.plist(cc(",cid"), p, p.string(kAvcEncoderId));
+    w.plist(cc(",cid"), p, p.string(main10 ? kHevcEncoderId : kAvcEncoderId));
+    assert(piano_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
+  }
+  if (main10) {
+    uint8_t buf[256]; Writer w(buf, sizeof buf); Plist pk, pv;
+    w.header(cc("eset"), FlagRequest, uuid, req++);
+    w.plist(cc(",key"), pk, pk.string("ProfileLevel"));
+    w.plist(cc(",val"), pv, pv.string("HEVC_Main10_AutoLevel"));
     assert(piano_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
   }
   {
@@ -756,7 +788,7 @@ void testPipelinedTwoSlotWaitAndMixedRange()
   {
     std::lock_guard<std::mutex> lk(host_stub::gNativeMtx);
     assert(host_stub::gHeldRawQueue.size() == 1);
-    host_stub::gFakeSurface.format = cc("420f");
+    host_stub::gFakeSurface.format = main10 ? cc("xf20") : cc("420f");
   }
 
   // Frame 1 (420f full-range) fills slot 1; Frame 2 stays Queued while 2 RAW slots are busy.
@@ -791,8 +823,8 @@ void testPipelinedTwoSlotWaitAndMixedRange()
   {
     std::lock_guard<std::mutex> lk(host_stub::gNativeMtx);
     assert(host_stub::gAcquireBusyCalls == busy0 && host_stub::gWaitCalls == wait0);
-    // Switch frame 2 to limited range 420v before releasing frame 0's slot.
-    host_stub::gFakeSurface.format = cc("420v");
+    // Switch frame 2 to limited range 420v/x420 before releasing frame 0's slot.
+    host_stub::gFakeSurface.format = main10 ? cc("x420") : cc("420v");
   }
 
   // Release frame 0 (limited) AFTER frame 1 (full-range) was already submitted; frame 2 takes slot 0.
@@ -840,10 +872,13 @@ int main()
 {
   runFullSession(false, false);
   runFullSession(true, false);
-  runFullSession(false, true);
-  runFullSession(true, true);
-  testPipelinedTwoSlotWaitAndMixedRange();
+  runFullSession(false, true, false);
+  runFullSession(true, true, false);
+  runFullSession(false, true, true);
+  runFullSession(true, true, true);
+  testPipelinedTwoSlotWaitAndMixedRange(false);
+  testPipelinedTwoSlotWaitAndMixedRange(true);
   testHardwareBusyFallback();
-  std::printf("vt_enc_host_session: ALL PASS (AVC+HEVC unfragmented + >16KiB fragmented + busy-fallback)\n");
+  std::printf("vt_enc_host_session: ALL PASS (AVC+HEVC8+HEVC10 unfragmented + >16KiB fragmented + busy-fallback)\n");
   return 0;
 }

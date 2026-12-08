@@ -21,6 +21,12 @@ constexpr uint32_t kCmdStart = 0x01000005u;
 constexpr uint32_t kCmdStop = 0x01000006u;
 constexpr uint32_t kCmdBuffer = 0x01000009u;
 
+// HFI Gen2 system debug property IDs & masks (Qualcomm iris35 hfi_property.h).
+constexpr uint32_t kPropDebugConfig = 0x0300000au;
+constexpr uint32_t kPropDebugLogLevel = 0x0300000bu;
+constexpr uint32_t kDebugConfigDefault = 0u;
+constexpr uint32_t kDebugLogErrFatalHigh = 0x0000000bu; // ERROR | FATAL | HIGH
+
 // HFI Gen2 property IDs (Linux iris_hfi_gen2_defines.h).
 constexpr uint32_t kPropCodec = 0x03000100u;
 constexpr uint32_t kPropColorFormat = 0x03000101u;
@@ -33,6 +39,7 @@ constexpr uint32_t kPropTier = 0x03000109u;
 constexpr uint32_t kPropStage = 0x0300010au;
 constexpr uint32_t kPropPipe = 0x0300010bu;
 constexpr uint32_t kPropFrameRate = 0x0300010cu;
+constexpr uint32_t kPropBitDepth = 0x0300010fu;
 constexpr uint32_t kPropCabacSession = 0x03000121u;
 constexpr uint32_t kPropBufHostMaxCount = 0x03000123u;
 constexpr uint32_t kPropRateControl = 0x0300012au;
@@ -62,6 +69,7 @@ constexpr uint32_t kPayloadBuffer = 5; // HFI_PAYLOAD_STRUCTURE (VideoSession.h:
 constexpr uint32_t kCodecEncodeAvc = 2;
 constexpr uint32_t kCodecEncodeHevc = 4;
 constexpr uint32_t kColorFmtNv12 = 1;
+constexpr uint32_t kColorFmtP010 = 3;
 constexpr uint32_t kSeqHeaderPrefixWithSyncFrame = 4;
 constexpr uint32_t kSyncFrameWithPrefixSeqHdr = 2;
 constexpr uint32_t kBufFlagHostHold = 0x200u;
@@ -85,9 +93,10 @@ struct EncParams {
   uint32_t fps = 30;
   uint32_t bitrate = 8000000;
   uint32_t peakBitrate = 0;
-  uint32_t profile = 4;        // HFI_H264_PROFILE_HIGH or HEVC Main (0)
+  uint32_t profile = 4;        // HFI_H264_PROFILE_HIGH or HEVC Main(0)/Main10(2)
   uint32_t level = 11;         // HFI_H264_LEVEL_4_0 or HEVC level index
   uint32_t tier = 0;           // 0=Main tier (HEVC)
+  uint32_t bitDepth = 8;       // 8 (NV12) or 10 (HEVC Main10 P010)
   uint32_t rateControl = 0;    // 0=VBR_CFR, 1=CBR_CFR, 2=CQ, 3=OFF
   uint32_t gopFrames = 59;     // P-frames between I-frames
   uint32_t cabac = 1;          // 0=CAVLC, 1=CABAC (H.264 only)
@@ -141,6 +150,53 @@ public:
 
   EncSession(Owner &owner, Layout &l) : o(owner), layout(l) {}
 
+  void dumpFwDiag()
+  {
+    if (!o.mem.uc) return;
+    // Drain firmware debug queue (Q2, hfi::kDbgq) using idle o.tx scratch buffer (zero stack bloat).
+    uint32_t bytes = 0;
+    char line[160];
+    unsigned drained = 0;
+    auto drainQ2 = [&] {
+      for (unsigned n = 0; n < 16; ++n) {
+        const int rc = hfi::read(o.mem, hfi::kDbgq, o.tx, sizeof o.tx, &bytes, [&] { o.hw.barrier(); });
+        if (rc == 1) break;
+        if (!rc && hfi::debugText(o.tx, bytes, line, sizeof line) && line[0]) {
+          o.hw.note("V11 enc fw-dbg level %08x [%s]", bytes >= 8 ? o.tx[1] : 0u, line);
+          ++drained;
+        }
+      }
+    };
+    drainQ2();
+    if (!drained) {
+      // Allow trailing Q2 log commit right after an error packet lands on MSGQ.
+      o.hw.sleepMs(2);
+      drainQ2();
+    }
+    if (!drained) {
+      const uint32_t qh = hfi::qhdr(hfi::kDbgq);
+      o.hw.note("V11 enc fw-dbg empty q2 r=%u w=%u", o.mem.ld(qh + hfi::kQRead), o.mem.ld(qh + hfi::kQWrite));
+    }
+    o.hw.barrier();
+    hfi::sfrText(o.mem, line, sizeof line);
+    if (line[0]) o.hw.note("V11 enc SFR size %u [%s]", o.mem.ld(kSfrOffset), line);
+  }
+
+  int txDebugConfig()
+  {
+    if (o.ids.header == 0xffffffffu || o.ids.packet >= 0xfffffffeu) return fail(kErrHfi);
+    // Match SM8750 Iris VPU 3.5 session-open debug enable (ERROR | FATAL | HIGH on Q2).
+    const uint32_t cfg = enc_hfi::kDebugConfigDefault;
+    const uint32_t lvl = enc_hfi::kDebugLogErrFatalHigh;
+    hfi::begin(o.tx, 0, o.ids);
+    hfi::add(o.tx, enc_hfi::kPropDebugConfig, 0, enc_hfi::kPayloadU32Enum, &cfg, 1, o.ids, enc_hfi::kPortNone);
+    hfi::add(o.tx, enc_hfi::kPropDebugLogLevel, 0, enc_hfi::kPayloadU32Enum, &lvl, 1, o.ids, enc_hfi::kPortNone);
+    if (hfi::write(o.mem, hfi::kCmdq, o.tx, o.tx[0], [&] { o.hw.barrier(); }))
+      return fail(kErrHfi);
+    o.ring();
+    return kOk;
+  }
+
   int fail(int code, uint32_t type = 0, uint32_t flags = 0, uint32_t port = 0)
   {
     if (!stats.error) {
@@ -150,6 +206,7 @@ public:
       stats.errorPort = port;
       o.hw.note("V11 enc first-error %d session %08x type %08x flags %08x port %u",
                 code, sessionId, type, flags, port);
+      dumpFwDiag();
     }
     return code;
   }
@@ -213,13 +270,15 @@ public:
   int start(uint32_t sid, const EncParams &p)
   {
     if (!sid || !geom.configure(p.width, p.height, p.stage1,
-                                p.rateControl == 2 || p.rateControl == 3, p.hevc))
+                                p.rateControl == 2 || p.rateControl == 3, p.hevc, p.bitDepth))
       return fail(kErrHfi);
     if (!populateEncLayout(layout, geom)) return fail(kErrNoMemory);
     sessionId = sid;
     params = p;
 
-    // Stage A: OPEN + CODEC (2=AVC, 4=HEVC). No DEC_DEFAULT_HEADER, no SUBSCRIBE_MODE.
+    // Stage A: Enable Q2 firmware error/fatal/high diagnostics, then OPEN + CODEC (2=AVC, 4=HEVC).
+    // No DEC_DEFAULT_HEADER, no SUBSCRIBE_MODE.
+    if (int rc = txDebugConfig()) return rc;
     if (int rc = txPkt(enc_hfi::kCmdOpen, kHfiHostIntr | kHfiHostResponse, enc_hfi::kPortNone,
                        enc_hfi::kPayloadU32, &sessionId, 1, true))
       return rc;
@@ -233,10 +292,12 @@ public:
     const uint32_t rawRes = (geom.width << 16) | geom.height;
     const uint32_t bsRes = (geom.codedWidth << 16) | geom.codedHeight;
     const uint32_t bsCropRightBottom = ((geom.codedWidth - geom.width) << 16) | (geom.codedHeight - geom.height);
-    const uint32_t yPlane = (geom.stride << 16) | geom.scanlines;
-    const uint32_t uvPlane = (geom.stride << 16) | (geom.scanlines / 2);
+    const uint32_t pxStride = geom.stride / (geom.bitDepth == 10 ? 2u : 1u);
+    const uint32_t yPlane = (pxStride << 16) | geom.scanlines;
+    const uint32_t uvPlane = (pxStride << 16) | ((geom.scanlines / 2 + 15) & ~15u);
+    const uint32_t colorFmt = geom.bitDepth == 10 ? enc_hfi::kColorFmtP010 : enc_hfi::kColorFmtNv12;
 
-    if (int rc = prop1(enc_hfi::kPropColorFormat, enc_hfi::kPortRaw, enc_hfi::kPayloadU32Enum, enc_hfi::kColorFmtNv12)) return rc;
+    if (int rc = prop1(enc_hfi::kPropColorFormat, enc_hfi::kPortRaw, enc_hfi::kPayloadU32Enum, colorFmt)) return rc;
     if (int rc = prop1(enc_hfi::kPropRawResolution, enc_hfi::kPortRaw, enc_hfi::kPayload32Packed, rawRes)) return rc;
     if (int rc = prop2(enc_hfi::kPropCropOffsets, enc_hfi::kPortRaw, enc_hfi::kPayload64Packed, 0, 0)) return rc;
     if (int rc = prop2(enc_hfi::kPropLinearStrideScanline, enc_hfi::kPortRaw, enc_hfi::kPayload64Packed, yPlane, uvPlane)) return rc;
@@ -251,6 +312,9 @@ public:
     if (int rc = prop1(enc_hfi::kPropLevel, enc_hfi::kPortBitstream, enc_hfi::kPayloadU32Enum, p.level)) return rc;
     if (p.hevc) {
       if (int rc = prop1(enc_hfi::kPropTier, enc_hfi::kPortBitstream, enc_hfi::kPayloadU32Enum, p.tier)) return rc;
+      // Note: HFI_PROP_LUMA_CHROMA_BIT_DEPTH (kPropBitDepth) is decoder-only on SM8750 Iris VPU 3.5
+      // (Qualcomm msm_vidc_pineapple.c BIT_DEPTH has DEC only). 10-bit HEVC encoding is selected
+      // solely via Port 2 HFI_COLOR_FMT_P010 (3) + Port 1 HFI_H265_PROFILE_MAIN_10 (2).
     }
     if (int rc = prop1(enc_hfi::kPropStage, enc_hfi::kPortNone, enc_hfi::kPayloadU32, p.stage1 ? 1u : 2u)) return rc;
     if (int rc = prop1(enc_hfi::kPropPipe, enc_hfi::kPortNone, enc_hfi::kPayloadU32, EncGeometry::kPipes)) return rc;
@@ -270,8 +334,12 @@ public:
     }
     if (int rc = prop1(enc_hfi::kPropBufHostMaxCount, enc_hfi::kPortBitstream, enc_hfi::kPayloadU32, 64)) return rc;
     if (p.qpValid) {
-      const uint32_t minPack = uint32_t(p.minQp) | (uint32_t(p.minQp) << 8) | (uint32_t(p.minQp) << 16) | (0x7u << 24);
-      const uint32_t maxPack = uint32_t(p.maxQp) | (uint32_t(p.maxQp) << 8) | (uint32_t(p.maxQp) << 16) | (0x7u << 24);
+      // SM8750 Iris VPU 3.5 shifts 10-bit HEVC QP wire values by +12 (representing [-12..51] as [0..63]).
+      const uint32_t qpOff = geom.bitDepth == 10 ? 12u : 0u;
+      const uint32_t minQ = (uint32_t(p.minQp) + qpOff) > 63u ? 63u : (uint32_t(p.minQp) + qpOff);
+      const uint32_t maxQ = (uint32_t(p.maxQp) + qpOff) > 63u ? 63u : (uint32_t(p.maxQp) + qpOff);
+      const uint32_t minPack = minQ | (minQ << 8) | (minQ << 16) | (0x7u << 24);
+      const uint32_t maxPack = maxQ | (maxQ << 8) | (maxQ << 16) | (0x7u << 24);
       if (int rc = prop1(enc_hfi::kPropMinQpPacked, enc_hfi::kPortBitstream, enc_hfi::kPayload32Packed, minPack)) return rc;
       if (int rc = prop1(enc_hfi::kPropMaxQpPacked, enc_hfi::kPortBitstream, enc_hfi::kPayload32Packed, maxPack)) return rc;
     }
@@ -313,7 +381,7 @@ public:
   {
     if (stats.error) return stats.error;
     if (!stats.started) return kErrHfi;
-    for (unsigned i = 0; i < EncGeometry::kInputSlots; ++i) {
+    for (unsigned i = 0; i < geom.inputSlots; ++i) {
       if (inputBusy[i]) continue;
       const Buffer *b = layout.find(Raw, i);
       if (!b) return fail(kErrHfi);
@@ -328,12 +396,12 @@ public:
 
   void abortInput(uint32_t index)
   {
-    if (index < EncGeometry::kInputSlots) inputBusy[index] = false;
+    if (index < geom.inputSlots) inputBusy[index] = false;
   }
 
   bool anyInputBusy() const
   {
-    for (unsigned i = 0; i < EncGeometry::kInputSlots; ++i)
+    for (unsigned i = 0; i < geom.inputSlots; ++i)
       if (inputBusy[i]) return true;
     return false;
   }
@@ -344,7 +412,7 @@ public:
                   uint32_t dynamicBitrate = 0, int32_t dynamicGop = -1, uint32_t dynamicColorInfo = 0)
   {
     if (stats.error) return stats.error;
-    if (!stats.started || index >= EncGeometry::kInputSlots || !inputBusy[index]) return fail(kErrHfi);
+    if (!stats.started || index >= geom.inputSlots || !inputBusy[index]) return fail(kErrHfi);
     const Buffer *b = layout.find(Raw, index);
     if (!b || geom.raw > b->capacity) return fail(kErrHfi);
 
@@ -427,7 +495,7 @@ public:
           const uint32_t btype = w[0], idx = w[1], off = w[6], dlen = w[7], bflags = w[10];
           const uint64_t ts = uint64_t(w[8]) | (uint64_t(w[9]) << 32);
           if (btype == Raw && port == enc_hfi::kPortRaw) {
-            if (idx >= EncGeometry::kInputSlots || !inputBusy[idx]) return fail(kErrHfi, type, flags, port);
+            if (idx >= geom.inputSlots || !inputBusy[idx]) return fail(kErrHfi, type, flags, port);
             inputBusy[idx] = false;
             ++stats.rawDone;
             deadline = (pendingOutputs || anyInputBusy()) ? (o.hw.nowUs() + enc_hfi::kProgressTimeoutMs * 1000ull) : UINT64_MAX;

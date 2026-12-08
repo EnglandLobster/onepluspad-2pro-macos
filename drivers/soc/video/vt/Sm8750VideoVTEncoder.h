@@ -284,8 +284,9 @@ struct EncSettings {
   int32_t qualityMilli = -1; // 0..1000 when explicitly set
   // VideoToolbox max frame delay count (-1 = unset / default).
   int32_t maxFrameDelayCount = -1;
-  uint32_t hfiProfile = 4;   // AVC: 0=BL, 1=CBL, 2=Main, 4=High, 5=CHigh; HEVC: 0=Main
+  uint32_t hfiProfile = 4;   // AVC: 0=BL, 1=CBL, 2=Main, 4=High, 5=CHigh; HEVC: 0=Main, 2=Main10
   uint32_t hfiLevel = 0;     // 0 => auto from geometry & fps
+  uint32_t bitDepth = 8;     // 8 (NV12) or 10 (HEVC Main10 P010)
   int32_t cabacOverride = -1;
   bool realTime = false;
   bool allowTemporal = true;
@@ -301,6 +302,7 @@ struct EncSettings {
   {
     hevc = isHevc;
     hfiLevel = 0;
+    bitDepth = 8;
     if (isHevc) {
       hfiProfile = 0; // HEVC Main (8-bit), matching PianoVideoHEVC.h hfiProfile()
       strncpy(profileLevelName, "HEVC_Main_AutoLevel", sizeof(profileLevelName) - 1);
@@ -340,9 +342,11 @@ struct EncSettings {
 
   static bool parseHevcProfileLevel(const char *s, uint32_t &profile, uint32_t &level)
   {
-    if (!s || strncmp(s, "HEVC_Main_", 10) != 0) return false;
-    profile = 0; // HEVC Main (8-bit)
-    const char *p = s + 10;
+    if (!s || strncmp(s, "HEVC_", 5) != 0) return false;
+    const char *p = s + 5;
+    if (strncmp(p, "Main_", 5) == 0) { profile = 0; p += 5; }
+    else if (strncmp(p, "Main10_", 7) == 0) { profile = 2; p += 7; }
+    else return false;
     if (!strcmp(p, "AutoLevel")) { level = 0; return true; }
     if (!strcmp(p, "3_1")) { level = 4; return true; }
     if (!strcmp(p, "4_0")) { level = 5; return true; }
@@ -460,6 +464,7 @@ struct EncSettings {
     p.profile = hfiProfile;
     p.level = hfiLevel ? hfiLevel : (hevc ? autoHevcLevel(width, height, p.fps) : autoLevel(width, height, p.fps));
     p.tier = 0;
+    p.bitDepth = hevc ? bitDepth : 8u;
     p.cabac = hevc ? 0u : ((hfiProfile <= 1) ? 0u : (cabacOverride >= 0 ? uint32_t(cabacOverride) : 1u));
     p.bitrate = effectiveBitrate();
     p.gopFrames = effectiveGopFrames();
@@ -500,6 +505,7 @@ struct EncSettings {
       if (!ok) return -12902;
       hfiProfile = pr;
       hfiLevel = lv;
+      if (hevc) bitDepth = (pr == 2) ? 10u : 8u;
       strncpy(profileLevelName, s, sizeof(profileLevelName) - 1);
       profileLevelName[sizeof(profileLevelName) - 1] = 0;
       return 0;
@@ -765,13 +771,17 @@ inline int supportedProperties(vtwire::Plist &p, bool hevc = false)
   return p.dict(keys, vals, hevc ? 17 : 18);
 }
 
-// Build Epba source CVPixelBuffer attributes dictionary (420v + 420f NV12, 128 B stride).
-inline int pixelBufferAttributes(vtwire::Plist &p, uint32_t w, uint32_t h)
+// Build Epba source CVPixelBuffer attributes (8-bit NV12 420v/420f + HEVC 10-bit P010 x420/xf20).
+inline int pixelBufferAttributes(vtwire::Plist &p, uint32_t w, uint32_t h, bool hevc = false)
 {
-  const int fmts[2] = {
-    p.integer(int64_t(vtwire::cc("420v"))),
-    p.integer(int64_t(vtwire::cc("420f"))),
-  };
+  int fmts[4] = {};
+  unsigned nFmt = 0;
+  fmts[nFmt++] = p.integer(int64_t(vtwire::cc("420v")));
+  fmts[nFmt++] = p.integer(int64_t(vtwire::cc("420f")));
+  if (hevc) {
+    fmts[nFmt++] = p.integer(int64_t(vtwire::cc("x420")));
+    fmts[nFmt++] = p.integer(int64_t(vtwire::cc("xf20")));
+  }
   const int keys[] = {
     p.string("Width"),
     p.string("Height"),
@@ -783,8 +793,8 @@ inline int pixelBufferAttributes(vtwire::Plist &p, uint32_t w, uint32_t h)
   const int vals[] = {
     p.integer(int64_t(w)),
     p.integer(int64_t(h)),
-    p.array(fmts, 2),
-    p.integer(128),
+    p.array(fmts, nFmt),
+    p.integer(hevc ? 256 : 128),
     p.integer(4096),
     p.dict(nullptr, nullptr, 0),
   };
@@ -1354,33 +1364,54 @@ bool emitEemt(const uint8_t sessionUuid[16], uint64_t reqId, int64_t frameToken,
   return true;
 }
 
-// Validate an incoming NV12 (420v or 420f) IOSurface for encoding.
-inline bool validEncodeSurface(const vtcontract::Surface &s, uint32_t width, uint32_t height)
+// Validate an incoming NV12 (420v/420f) or 10-bit P010 (x420/xf20) IOSurface for encoding.
+inline bool validEncodeSurface(const vtcontract::Surface &s, uint32_t width, uint32_t height, uint32_t bitDepth = 8)
 {
-  const bool nv12 = (s.format == vtwire::cc("420v") || s.format == vtwire::cc("420f"));
-  return nv12 && width >= session::EncGeometry::kMinWidth && height >= session::EncGeometry::kMinHeight &&
+  (void)bitDepth;
+  const bool surf10 = (s.format == vtwire::cc("x420") || s.format == vtwire::cc("xf20"));
+  const bool fmtOk = surf10 || (s.format == vtwire::cc("420v") || s.format == vtwire::cc("420f"));
+  const uint64_t srcRowBytes = uint64_t(width) * (surf10 ? 2u : 1u);
+  return fmtOk && width >= session::EncGeometry::kMinWidth && height >= session::EncGeometry::kMinHeight &&
          width <= session::EncGeometry::kMaxWidth && height <= session::EncGeometry::kMaxHeight &&
          !((width | height) & 1) && s.base && s.size && s.size <= vtcontract::kMaxSurfaceBytes &&
          s.base <= UINT64_MAX - s.size && s.planes == 2 &&
          s.plane[0].width == width && s.plane[0].height == height &&
          s.plane[1].width == width / 2 && s.plane[1].height == height / 2 &&
          !s.plane[0].nonlinear && !s.plane[1].nonlinear &&
-         vtcontract::extent(s.plane[0].offset, s.plane[0].stride, height, width, s.size) &&
-         vtcontract::extent(s.plane[1].offset, s.plane[1].stride, height / 2, width, s.size);
+         vtcontract::extent(s.plane[0].offset, s.plane[0].stride, height, srcRowBytes, s.size) &&
+         vtcontract::extent(s.plane[1].offset, s.plane[1].stride, height / 2, srcRowBytes, s.size);
 }
 
-// Copy active NV12 Y and UV rows from a validated caller IOSurface into an HFI RAW buffer.
+inline void copyPlaneRows(uint8_t *dst, uint32_t dstStride, const uint8_t *src, uint64_t srcStride,
+                          uint32_t width, uint32_t rows, bool src10, bool dst10)
+{
+  for (uint32_t y = 0; y < rows; ++y) {
+    uint8_t *d = dst + uint64_t(y) * dstStride;
+    const uint8_t *s = src + uint64_t(y) * srcStride;
+    if (src10 == dst10) {
+      memcpy(d, s, size_t(width) * (dst10 ? 2u : 1u));
+    } else if (src10) {
+      for (uint32_t x = 0; x < width; ++x) d[x] = s[size_t(x) * 2u + 1u]; // P010 top 8 MSBs -> NV12
+    } else {
+      for (uint32_t x = 0; x < width; ++x) { d[size_t(x) * 2u] = 0; d[size_t(x) * 2u + 1u] = s[x]; }
+    }
+  }
+}
+
+// Copy active NV12 or P010 Y and UV rows from a validated caller IOSurface into an HFI RAW buffer.
 inline bool copySurfaceToRaw(const vtcontract::Surface &s, const uint8_t *src,
                              const session::EncGeometry &g, uint8_t *dst, uint32_t dstCap)
 {
-  if (!src || !dst || !validEncodeSurface(s, g.width, g.height) || g.raw > dstCap) return false;
-  if (!vtcontract::extent(0, g.stride, g.height, g.width, g.raw) ||
-      !vtcontract::extent(g.uvOffset, g.stride, g.height / 2, g.width, g.raw))
+  const bool src10 = (s.format == vtwire::cc("x420") || s.format == vtwire::cc("xf20"));
+  const bool dst10 = (g.bitDepth == 10);
+  const uint64_t dstRowBytes = uint64_t(g.width) * (dst10 ? 2u : 1u);
+  if (!src || !dst || !validEncodeSurface(s, g.width, g.height, g.bitDepth) || g.raw > dstCap) return false;
+  if (!vtcontract::extent(0, g.stride, g.height, dstRowBytes, g.raw) ||
+      !vtcontract::extent(g.uvOffset, g.stride, g.height / 2, dstRowBytes, g.raw))
     return false;
-  for (uint32_t y = 0; y < g.height; ++y)
-    memcpy(dst + uint64_t(y) * g.stride, src + s.plane[0].offset + uint64_t(y) * s.plane[0].stride, g.width);
-  for (uint32_t y = 0; y < g.height / 2; ++y)
-    memcpy(dst + g.uvOffset + uint64_t(y) * g.stride, src + s.plane[1].offset + uint64_t(y) * s.plane[1].stride, g.width);
+  copyPlaneRows(dst, g.stride, src + s.plane[0].offset, s.plane[0].stride, g.width, g.height, src10, dst10);
+  copyPlaneRows(dst + g.uvOffset, g.stride, src + s.plane[1].offset, s.plane[1].stride,
+                g.width, g.height / 2, src10, dst10);
   return true;
 }
 
