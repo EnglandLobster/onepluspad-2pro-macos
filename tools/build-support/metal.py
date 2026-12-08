@@ -82,7 +82,8 @@ def _apply_patches():
                        (METAL, 'metal-device-query-abi'),
                        (METAL, 'metal-function-attribute-classes'),
                        (METAL, 'metal-texture-hazard-mode'),
-                       (METAL, 'metal-texture-layout-protocol')):
+                       (METAL, 'metal-texture-layout-protocol'),
+                       (METAL, 'metal-resource-group-membership')):
         run('patch', '--batch', '--fuzz=0', '-p1', '-d', base, '-i', PROJECT / f'userland/metal/patches/{name}.patch')
 
 
