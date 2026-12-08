@@ -3,6 +3,15 @@
 
 [中文](CHANGELOG.md)
 
+## 0.6.3
+
+2026-12-08
+
+An emergency hotfix and status-bar release: fixes the `0.6.2` regression that polled physical low level on NT36536's falling-edge `GPIO162` interrupt line, causing dead touch after boot and a 100% CPU core spin (#119, #122); redesigns `ErhaiStatus` with a Control Center Bento popover and live network throughput; and fixes interface packet/RX-byte counters under macOS 27 `Skywalk`. Upgrading from `0.6.0`, `0.6.1` or `0.6.2` only updates the boot files on the ESP.
+
+- **Emergency fix — Touch and idle CPU**: `0.6.2` polled `GPIO162`'s physical pin level in `ErhaiTouch`'s wake state machine and worker wait loop, whereas the OnePlus Pad 2 Pro routes NT36536 as `IRQ_TYPE_EDGE_FALLING` with `bias-disable` whose idle pin state rests low. This trapped the worker in an unarmed bit-banged SPI4 polling storm, breaking touch input after boot while saturating a CPU core at idle. `ErhaiTouch` now removes level polling completely, relies solely on TLMM `INTR_RAW_STATUS_EN` falling-edge hardware latching, restores untimed interrupt blocking when idle while preserving post-wake cascade SRAM reload and `GPIO48..51` unblocking (#106), gates synthetic `erhai_touch_inject` on an armed hardware IRQ, and exposes IRQ arm/latch/edge telemetry in `sysctl machdep.erhai_touch_native`. Thanks to `minjeg` (#119 bisection) and `Gydio` (#122).
+- **Menu bar and network statistics**: redesigned `ErhaiStatus` with a compact Retina two-line menu bar (`yzddmr6` pill, live `↑/↓` network speed, CPU, memory, and power/battery), a Control Center Bento popover with 30-second sparklines and inline item/interval customization, and fixed `PianoWifiEthernet` / `PianoUsbNet` interface packet and RX-byte accounting under macOS 27 `IFCAP_SKYWALK`.
+
 ## 0.6.2
 
 2026-12-08
