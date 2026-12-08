@@ -924,6 +924,37 @@ static void testArguments()
   CHECK(kRptTuneCount == 4 && kRptTune[0].reg == 0x51 && kRptTune[0].value == 0x0b && kRptTune[2].reg == 0x54 && kRptTune[2].value == 4);
 }
 
+static void testSharedIdentityBoot()
+{
+  Model warm;
+  CHECK(glueClocked(warm) && !prepareIdentityAtBoot(true, 2, Mode::automatic));
+  CHECK(!prepareIdentityAtBoot(false, 1, Mode::automatic) &&
+        !prepareIdentityAtBoot(false, 2, Mode::inherited));
+
+  Model cold;
+  simulate(cold, kSimClocks | kSimRepeater | kSimPhy);
+  CHECK(!glueClocked(cold) && prepareIdentityAtBoot(false, 2, Mode::automatic));
+  const unsigned rptWrites = cold.repeaterWrites;
+  Result prepared;
+  CHECK(prepareColdStart(cold, kStepsDefault, prepared));
+  CHECK(glueClocked(cold) && cold.role() == dwc3::ROLE_DEVICE);
+  CHECK(!(cold.core(dwc3::DCTL) & dwc3::DCTL_RUN_STOP));
+  CHECK(cold.core(dwc3::DSTS) & dwc3::DSTS_DEVCTRLHLT);
+  CHECK(cold.repeaterWrites == rptWrites && !prepared.rptInit && !prepared.phyInit);
+  // The identity transaction is allowed only at this stopped-device boundary.
+  const unsigned resets = cold.blockResets, stops = cold.runStops;
+  finishColdStart(cold, kStepsDefault, prepared);
+  CHECK(prepared.ok() && prepared.rptInit && prepared.phyInit);
+  CHECK(cold.blockResets == resets && cold.runStops == stops && cold.violations.empty());
+
+  Model stuck;
+  simulate(stuck, kSimClocks);
+  stuck.gdscStuck = true;
+  Result refused;
+  CHECK(!prepareColdStart(stuck, kStepsDefault, refused));
+  CHECK(refused.failed == 1 && !glueClocked(stuck) && stuck.violations.empty());
+}
+
 static void testWatch()
 {
   Watch w;
@@ -980,6 +1011,7 @@ int main(int argc, char **argv)
   testSoftFailures();
   testStopAndReset();
   testArguments();
+  testSharedIdentityBoot();
   testWatch();
   testWhyText();
   if (failures) {

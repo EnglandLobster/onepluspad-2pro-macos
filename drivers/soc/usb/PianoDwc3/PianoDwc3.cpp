@@ -1707,7 +1707,7 @@ bool gWedgeGaveUp;
 uint64_t gWedgeSimAtMs;
 
 // coldStart: UsbCold.h's c1..c5 first (power, stop, rails, repeater, M31 PHY), instead of trusting what the firmware left.
-bool takeover(bool coldStart, bool restored = false)
+bool takeover(bool coldStart, bool restored = false, bool prepared = false)
 {
   using namespace dwc3;
   using namespace pianohw;
@@ -1717,7 +1717,8 @@ bool takeover(bool coldStart, bool restored = false)
     ColdHal h;
     gColdRan = true;
     ++gWatch.colds;
-    gColdLast = coldMap() ? cold::coldStart(h, gArgs.coldSteps) : cold::Result{};
+    if (prepared) cold::finishColdStart(h, gArgs.coldSteps, gColdLast);
+    else gColdLast = coldMap() ? cold::coldStart(h, gArgs.coldSteps) : cold::Result{};
     if (!gColdLast.ok() || !coldMap()) { stage(-11, "takeover: the cold start (its 'cold cN FAILED' line names the step)"); return false; }
     gCoreClocked = true;
     gSnpsId = 0;   // read again below
@@ -2211,9 +2212,9 @@ void handoffPark()
 
 // A takeover that failed: more cold starts (piano-usb-cold=1|auto), kRetryMs apart, while the boot's budget (kColdTries) lasts. True
 // once one went through.
-bool takeoverRetry(bool coldStart)
+bool takeoverRetry(bool coldStart, bool prepared = false)
 {
-  bool ok = takeover(coldStart);
+  bool ok = takeover(coldStart, false, prepared);
   while (!ok && gArgs.cold != cold::Mode::inherited && gWatch.colds < cold::kColdTries) {
     note("takeover failed: a cold start in %u ms (cold start %u of at most %u this boot)", cold::kRetryMs, gWatch.colds + 1, cold::kColdTries);
     IOSleep(cold::kRetryMs);
@@ -2284,7 +2285,7 @@ bool coldAskDue(uint64_t nowMs, uint32_t *sim)
   return true;
 }
 
-void usbThread(void *, wait_result_t)
+void usbThread(void *prepared, wait_result_t)
 {
   if (gArgs.handoff) handoffSet(kHoStarting);
   if (gArgs.delay) {
@@ -2296,7 +2297,8 @@ void usbThread(void *, wait_result_t)
   }
   waitAwake();
   // The inherited state read (after the test hook, piano-usb-cold-sim) and the decision (piano-usb-cold), then the takeover.
-  if (!takeoverRetry(coldDecide(gArgs.coldSim))) {
+  const bool finishPrepared = prepared && !gArgs.coldSim;
+  if (!takeoverRetry(finishPrepared || coldDecide(gArgs.coldSim), finishPrepared)) {
     if (!gArgs.handoff) {
       note("takeover failed; the controller is left as it is. Rebuild the RAM image without piano-usb to drop this driver.");
       return;
@@ -2825,6 +2827,15 @@ bool PianoDwc3::start(IOService *provider)
   }
   // The SMMU write happens here, on the matching thread right after NativeUfs's (piano's other SMMU user), not later from
   // another thread (ShengUfs's note: the stream-match registers were not safe to touch later).
+  const bool prepare = cold::prepareIdentityAtBoot(gCoreClocked, gArgs.smmu, gArgs.cold);
+  if (prepare) {
+    ColdHal h;
+    if (!coldMap() || !cold::prepareColdStart(h, gArgs.coldSteps, gColdLast) || !glueClocked()) {
+      stage(-6, "shared domain: could not prepare a clocked and stopped USB device");
+      return true;
+    }
+    gCoreClocked = true;
+  }
   if (gArgs.smmu) {
     IOSleep(20);
     stage(6, gArgs.smmu == 2 ? "SMMU: shared SID 0x40 identity domain" : "SMMU: stream 0x40 bypass");
@@ -2881,7 +2892,7 @@ bool PianoDwc3::start(IOService *provider)
     note("hand-off: piano-usb-handoff=1: PianoUsbHost may borrow the controller for host mode (released and reclaimed on its ask)");
     if (!gArgs.hid && !gArgs.net) registerService();   // the HID and network paths registered it already
   }
-  if (kernel_thread_start(usbThread, nullptr, &thread) != KERN_SUCCESS) { stage(-8, "USB thread"); return true; }
+  if (kernel_thread_start(usbThread, prepare ? &gColdLast : nullptr, &thread) != KERN_SUCCESS) { stage(-8, "USB thread"); return true; }
   thread_deallocate(thread);
   note("system sleep: in the power tree (%#x): disconnect before freeze; full hardware restore and new enumeration on wake",
        pianopower::join(this));
