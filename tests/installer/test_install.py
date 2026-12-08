@@ -1330,6 +1330,34 @@ class Acceptance(unittest.TestCase):
         self.assertEqual(len(set(s for _, _, s, _ in kept)), 3)
         self.assertEqual(len(set(b for _, _, _, b in kept)), 3)
 
+    def test_install_reuses_valid_work_identity(self):
+        app = self.app(apply=True, table=stock_table())
+        path = app.work / 'identity/IDENTITY.BIN'
+        path.parent.mkdir(parents=True)
+        data = identity.ensure(None)
+        path.write_bytes(data)
+        self.run_app(app)
+        self.assertEqual(path.read_bytes(), data)
+        self.assertEqual(app.channel.files['/run/esp/' + identity.FILE], data)
+
+    def test_install_rejects_invalid_work_identity(self):
+        data = identity.ensure(None)
+        for case, record, error in (
+            ('checksum', data[:-1] + bytes([data[-1] ^ 1]), 'Identity file checksum differs'),
+            ('truncated', data[:-1], 'Not a version 2 identity file'),
+            ('magic', b'BAD!' + data[4:], 'Not a version 2 identity file'),
+        ):
+            with self.subTest(case=case):
+                app = self.app(apply=True, table=stock_table())
+                app.args.work = app.work = self.root / case
+                path = app.work / 'identity/IDENTITY.BIN'
+                path.parent.mkdir(parents=True)
+                path.write_bytes(record)
+                with self.assertRaisesRegex(ValueError, error):
+                    self.run_app(app)
+                self.assertFalse(self.writes(app))
+                self.assertEqual(path.read_bytes(), record)
+
     def test_update_keeps_the_identity_and_adds_a_missing_one(self):
         v1_ecid, v1_mac = bytes.fromhex('1122334455667788'), bytes.fromhex('020000000001')
         v1_identity = pack_identity_v1(v1_ecid, v1_mac)

@@ -515,7 +515,9 @@ class Installer:
         """The v2 identity this installation writes to the ESP (tools/installer/identity.py), prepared through
         identity.ensure() and kept in --work/identity."""
         path = self.work / 'identity/IDENTITY.BIN'
-        if not path.is_file():
+        if path.is_file():
+            identity.unpack(path.read_bytes())
+        else:
             data = identity.ensure(None)
             path.parent.mkdir(parents=True, exist_ok=True)
             with path.open('xb') as stream:
