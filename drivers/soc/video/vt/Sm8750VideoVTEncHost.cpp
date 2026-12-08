@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026 OnePlus Pad 2 Pro macOS Port Contributors.
-// Kernel VideoToolbox paravirtualized H.264 encoder host.
+// Kernel VideoToolbox paravirtualized H.264/HEVC encoder host.
 // Uniformly serves all macOS clients (OBS, FFmpeg, QuickTime, WebRTC/Safari)
 // without process whitelists or blacklists.
 #include <IOKit/IOLib.h>
@@ -74,7 +74,8 @@ struct EncHostSession {
   enc::EncSettings settings;
   pianovideo::session::EncGeometry geom;
   enc::AvcParamSets paramSets;
-  uint8_t avcC[enc::kMaxAvcC] = {};
+  enc::HevcParamSets hevcParamSets;
+  uint8_t avcC[enc::kMaxHvcC] = {};
   uint32_t avcCLen = 0;
 
   uint32_t native = 0;
@@ -492,7 +493,7 @@ int ensureNativePrepared(EncHostSession *s)
   const auto params = s->settings.toHfiParams();
   IOLockUnlock(s->lock);
   if (!s->geom.configure(params.width, params.height, params.stage1,
-                         params.rateControl == 2 || params.rateControl == 3)) {
+                         params.rateControl == 2 || params.rateControl == 3, params.hevc)) {
     piano_video_native_enc_close(s->native);
     s->native = 0;
     return kParamErr;
@@ -515,8 +516,8 @@ int ensureNativePrepared(EncHostSession *s)
     return kNoMemory;
   }
   s->nativePrepared = true;
-  IOLog("PianoVideoVTEnc: HFI H.264 encoder started session %08x %ux%u fps %u br %u rc %u gop %u stage %u\n",
-        s->native, params.width, params.height, params.fps, params.bitrate,
+  IOLog("PianoVideoVTEnc: HFI %s encoder started session %08x %ux%u fps %u br %u rc %u gop %u stage %u\n",
+        params.hevc ? "HEVC" : "H.264", s->native, params.width, params.height, params.fps, params.bitrate,
         params.rateControl, params.gopFrames, params.stage1 ? 1u : 2u);
   return 0;
 }
@@ -555,12 +556,20 @@ void encWorker(void *arg, wait_result_t)
       if (prc < 0) { noteFailure(s, 41, prc); break; }
       if (prc == 0) {
         didWork = true;
+        IOLockLock(s->lock);
+        const bool isHevc = s->settings.hevc;
+        IOLockUnlock(s->lock);
         uint32_t avccLen = 0;
         bool isSync = false, psUpdated = false;
-        const bool okConv = enc::convertAnnexBToAvcc(
-          const_cast<const uint8_t *>(out.cpu), out.bytes,
-          s->avccScratch, s->avccScratchCap, avccLen,
-          s->paramSets, isSync, psUpdated);
+        const bool okConv = isHevc
+          ? enc::convertHevcAnnexBToHvcc(
+              const_cast<const uint8_t *>(out.cpu), out.bytes,
+              s->avccScratch, s->avccScratchCap, avccLen,
+              s->hevcParamSets, isSync, psUpdated)
+          : enc::convertAnnexBToAvcc(
+              const_cast<const uint8_t *>(out.cpu), out.bytes,
+              s->avccScratch, s->avccScratchCap, avccLen,
+              s->paramSets, isSync, psUpdated);
         const int relRc = piano_video_native_enc_release_output(s->native, out.index);
         if (relRc) { noteFailure(s, 42, relRc); break; }
 
@@ -572,19 +581,21 @@ void encWorker(void *arg, wait_result_t)
         IOLockUnlock(s->lock);
         if (!slot || copy.state != FrameSlot::Submitted) { noteFailure(s, 43, kBadData); break; }
 
-        if (!okConv || !s->paramSets.valid()) { noteFailure(s, 44, kEncodeMalfunction); break; }
+        const bool psReady = isHevc ? s->hevcParamSets.valid() : s->paramSets.valid();
+        if (!okConv || !psReady) { noteFailure(s, 44, kEncodeMalfunction); break; }
 
         // Request Guest CMVideoFormatDescription via Efds on first IDR or parameter-set update.
         bool sendFdsc = false;
         if (!s->efdsDone || psUpdated) {
-          s->avcCLen = enc::buildAvcC(s->paramSets, s->avcC, sizeof s->avcC);
+          s->avcCLen = isHevc ? enc::buildHvcC(s->hevcParamSets, s->avcC, sizeof s->avcC)
+                              : enc::buildAvcC(s->paramSets, s->avcC, sizeof s->avcC);
           if (!s->avcCLen) { noteFailure(s, 45, kEncodeMalfunction); break; }
           Plist *efdsPlist = new Plist();
           if (!efdsPlist) { noteFailure(s, 46, kNoMemory); break; }
           const uint64_t reqId = nextHostRequest(s);
           const uint32_t efdsLen = enc::buildEfdsMessage(
             *efdsPlist, s->uuid, reqId, s->geom.width, s->geom.height,
-            s->avcC, s->avcCLen, settingsSnap, s->chunkBuf, sizeof s->chunkBuf);
+            s->avcC, s->avcCLen, settingsSnap, s->chunkBuf, sizeof s->chunkBuf, isHevc);
           delete efdsPlist;
           if (!efdsLen) { noteFailure(s, 46, kEncodeMalfunction); break; }
 
@@ -606,7 +617,7 @@ void encWorker(void *arg, wait_result_t)
         const uint32_t sbufLen = enc::serializeSampleBuffer(
           s->avccScratch, avccLen, s->avcC, s->avcCLen,
           s->geom.width, s->geom.height, copy.pts, copy.dur,
-          isSync, sendFdsc, &settingsSnap, s->sbufScratch, s->sbufScratchCap);
+          isSync, sendFdsc, &settingsSnap, s->sbufScratch, s->sbufScratchCap, isHevc);
         if (!sbufLen) { noteFailure(s, 49, kEncodeMalfunction); break; }
 
         const uint64_t eemtReq = nextHostRequest(s);
@@ -828,8 +839,10 @@ extern "C" {
 unsigned piano_video_vtenc_inventory(vtwire::Plist *plist, int *entries, unsigned maxEntries)
 {
   if (!plist || !entries || !maxEntries || !piano_video_native_ready()) return 0;
-  entries[0] = enc::inventoryEntry(*plist);
-  return 1;
+  unsigned n = 0;
+  entries[n++] = enc::inventoryEntry(*plist, false);
+  if (maxEntries >= 2) entries[n++] = enc::inventoryEntry(*plist, true);
+  return n;
 }
 
 void piano_video_vtenc_destroy(void **sessionSlot)
@@ -890,12 +903,14 @@ int piano_video_vtenc_message(void **sessionSlot, const enc::HostCallbacks *cb,
     int32_t codec = 0;
     Param cidParam;
     char cid[96] = {};
-    const bool cidOk = param(m, n, cc(",cid"), cidParam) && cidParam.type == cc("=pls") &&
-                       plistString(cidParam.value, cidParam.size, cid, sizeof cid) &&
-                       !strcmp(cid, enc::kAvcEncoderId);
+    const bool gotCid = param(m, n, cc(",cid"), cidParam) && cidParam.type == cc("=pls") &&
+                        plistString(cidParam.value, cidParam.size, cid, sizeof cid);
+    const bool isAvc = gotCid && !strcmp(cid, enc::kAvcEncoderId);
+    const bool isHevc = gotCid && !strcmp(cid, enc::kHevcEncoderId);
+    const uint32_t wantCodec = isHevc ? cc("hvc1") : cc("avc1");
     const bool codOk = !param(m, n, cc(",cod"), cidParam) ||
-                       (paramS32(m, n, cc(",cod"), codec) && uint32_t(codec) == cc("avc1"));
-    if (s || !cidOk || !codOk || !piano_video_native_ready()) {
+                       (paramS32(m, n, cc(",cod"), codec) && uint32_t(codec) == wantCodec);
+    if (s || (!isAvc && !isHevc) || !codOk || !piano_video_native_ready()) {
       sendStatus(*cb, h, kUnsupported);
       return 0;
     }
@@ -908,6 +923,7 @@ int piano_video_vtenc_message(void **sessionSlot, const enc::HostCallbacks *cb,
     }
     s->cb = *cb;
     memcpy(s->uuid, h.uuid, 16);
+    s->settings.configureCodec(isHevc);
     *sessionSlot = s;
 
     Plist *p = new Plist();
@@ -917,7 +933,7 @@ int piano_video_vtenc_message(void **sessionSlot, const enc::HostCallbacks *cb,
     }
     uint8_t b[320];
     const int k = p->string("VTHostBuildVersion");
-    const int v = p->string("PianoVideo native H.264 encoder");
+    const int v = p->string(isHevc ? "PianoVideo native HEVC encoder" : "PianoVideo native H.264 encoder");
     const int info = p->dict(&k, &v, 1);
     Writer w(b, sizeof b);
     w.header(h.type, FlagReply, h.uuid, h.request);
@@ -926,7 +942,7 @@ int piano_video_vtenc_message(void **sessionSlot, const enc::HostCallbacks *cb,
     w.plist(cc(",hin"), *p, info);
     sendWriter(*cb, w, b);
     delete p;
-    IOLog("PianoVideoVTEnc: +enc opened %s pid %d\n", enc::kAvcEncoderId, cb->pid);
+    IOLog("PianoVideoVTEnc: +enc opened %s pid %d\n", isHevc ? enc::kHevcEncoderId : enc::kAvcEncoderId, cb->pid);
     return 0;
   }
 
@@ -941,7 +957,7 @@ int piano_video_vtenc_message(void **sessionSlot, const enc::HostCallbacks *cb,
     Plist *p = new Plist();
     if (!p) { sendStatus(*cb, h, kNoMemory); break; }
     uint8_t b[2048];
-    const int root = enc::supportedProperties(*p);
+    const int root = enc::supportedProperties(*p, s->settings.hevc);
     Writer w(b, sizeof b);
     w.header(h.type, FlagReply, h.uuid, h.request);
     w.s32(cc(",err"), 0);

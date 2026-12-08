@@ -98,8 +98,27 @@ void testGeometryAndArena()
       const uint32_t arpGuard = arp->off + ((arp->capacity + 16383u) & ~16383u);
       assert(vsmmu::walk(t, kArenaBase + arpGuard) == 0);
     }
+
+    // Verify HEVC 8-bit Main (LCU=32) fits inside the same 256 MiB SMMU arena.
+    assert(g.configure(c.w, c.h, c.stage1, c.cq, true));
+    assert(g.hevc && g.codedWidth == ((c.w + 31u) & ~31u) && g.codedHeight == ((c.h + 31u) & ~31u));
+    Layout hLayout;
+    assert(populateEncLayout(hLayout, g));
+    assert(hLayout.used == 14 && hLayout.bytes <= kAvcArenaBytes &&
+           hLayout.arenaBytes() >= hLayout.bytes && hLayout.arenaBytes() <= kAvcArenaBytes &&
+           (hLayout.arenaBytes() & 0x1fffffu) == 0);
+    if (c.w == 3840 && c.h == 2160 && !c.stage1 && !c.cq) {
+      vsmmu::Tables t;
+      t.cpu = tableMem.data(); t.pa = tablePa; t.pageCount = tablePages;
+      assert(vsmmu::build(t, ucPages.data(), vsmmu::kUcPages, scratchPa));
+      assert(buildArena(t, hLayout, backingPages.data(), kAvcArenaBytes));
+      std::printf("enc_host: HEVC 4K8 S2 arena %.2f MiB (bin=%u comv=%u nonComv=%u line=%u dpb=%u)\n",
+                  double(hLayout.bytes) / (1024.0 * 1024.0), g.bin, g.comv, g.nonComv, g.line, g.dpb);
+    }
   }
-  std::printf("enc_host: geometry & 256 MiB SMMU arena PASS (%zu configs)\n", sizeof(cases) / sizeof(cases[0]));
+  assert(g.configure(3840, 2160, false, true, true));
+  { Layout over; assert(!populateEncLayout(over, g)); }
+  std::printf("enc_host: geometry & 256 MiB SMMU arena PASS (%zu AVC+HEVC configs)\n", sizeof(cases) / sizeof(cases[0]));
 }
 
 struct RecordedPkt {
@@ -339,6 +358,54 @@ void testScriptedEncodeSession(bool expectInvalidate)
   assert(owner.seen[beforeStop + 2].type == enc_hfi::kCmdClose && owner.seen[beforeStop + 2].port == enc_hfi::kPortNone);
 }
 
+void testScriptedHevcSession()
+{
+  MockOwner<MockHwCached> owner;
+  Layout layout;
+  EncSession<MockOwner<MockHwCached>> enc(owner, layout);
+
+  EncParams p;
+  p.hevc = true;
+  p.width = 320;
+  p.height = 240;
+  p.fps = 30;
+  p.bitrate = 4000000;
+  p.profile = 0; // HEVC Main (8-bit)
+  p.level = 4;   // HEVC Level 3.1 (PianoVideoHEVC.h level(93))
+  p.tier = 0;    // Main tier
+  p.rateControl = 0;
+  p.gopFrames = 59;
+  p.stage1 = false;
+
+  assert(enc.start(0x56360010u, p) == 0);
+  assert(enc.stats.opened && enc.stats.started && enc.geom.hevc);
+
+  // HEVC invariants: CODEC=4, PROFILE=0, LEVEL=5, TIER=0, and NO CABAC_SESSION.
+  bool sawCodec4 = false, sawTier0 = false, sawCabac = false;
+  for (const auto &pkt : owner.seen) {
+    assert(pkt.type != 0x03000168u && pkt.type != 0x0100000bu);
+    if (pkt.type == enc_hfi::kPropCodec && pkt.words.size() == 1 && pkt.words[0] == enc_hfi::kCodecEncodeHevc)
+      sawCodec4 = true;
+    if (pkt.type == enc_hfi::kPropTier && pkt.port == enc_hfi::kPortBitstream &&
+        pkt.words.size() == 1 && pkt.words[0] == 0)
+      sawTier0 = true;
+    if (pkt.type == enc_hfi::kPropCabacSession) sawCabac = true;
+  }
+  assert(sawCodec4 && sawTier0 && !sawCabac);
+
+  uint32_t idx = 0, cap = 0; uint8_t *dst = nullptr;
+  assert(enc.acquireInput(idx, dst, cap) == 0);
+  memset(dst, 0x33, enc.geom.raw);
+  assert(enc.submitInput(idx, 2000, true) == 0);
+  assert(enc.pump() == 0);
+  EncOutput out;
+  assert(enc.popOutput(out) && out.bytes == 64 && out.token == 2000);
+  assert(enc.releaseOutput(out.index) == 0);
+  assert(enc.shutdown() == 0);
+  assert(enc.stats.stopRawAck && enc.stats.stopBsAck && enc.stats.closeAck);
+  std::printf("enc_host: scripted HEVC session (CODEC=4, TIER=0, no CABAC) PASS\n");
+}
+
 void testBackpressureAndErrorPaths()
 {
   // 1. Backpressure when all 4 RAW slots are occupied + abortInput releases slot.
@@ -541,6 +608,7 @@ int main()
   testGeometryAndArena();
   testScriptedEncodeSession<MockHw<false>>(false);
   testScriptedEncodeSession<MockHwCached>(true);
+  testScriptedHevcSession();
   testBackpressureAndErrorPaths();
   testV11DecodeToEncodeDynamicArenaLifecycle();
   std::printf("enc_host: ALL PASS\n");

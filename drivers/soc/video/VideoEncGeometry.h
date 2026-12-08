@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026 OnePlus Pad 2 Pro macOS Port Contributors.
-// Clean-room SM8750 Iris VPU 3.5 (4-pipe) H.264 8-bit NV12 encoder buffer geometry.
+// Clean-room SM8750 Iris VPU 3.5 (4-pipe) H.264/HEVC 8-bit NV12 encoder buffer geometry.
 // Hardware sizing facts follow Linux drivers/media/platform/qcom/iris/iris_vpu_buffer.c
 // and iris_vpu_buffer.h (VPU 3.3/3.5 iris_vpu33_buf_size, 4 pipes, B-frames disabled).
 #pragma once
@@ -24,18 +24,20 @@ struct EncGeometry {
   uint32_t stride = 0, scanlines = 0, uvOffset = 0;
   uint32_t raw = 0, bitstream = 0, arp = 0;
   uint32_t bin = 0, comv = 0, nonComv = 0, line = 0, dpb = 0;
-  bool stage1 = false, cq = false;
+  bool stage1 = false, cq = false, hevc = false;
 
   static constexpr uint64_t align(uint64_t x, uint64_t n) { return (x + n - 1) / n * n; }
   static constexpr uint64_t ceil(uint64_t x, uint64_t n) { return (x + n - 1) / n; }
 
-  bool configure(uint32_t w, uint32_t h, bool lowLatencyStage1 = false, bool constantQuality = false)
+  bool configure(uint32_t w, uint32_t h, bool lowLatencyStage1 = false,
+                 bool constantQuality = false, bool isHevc = false)
   {
     *this = EncGeometry{};
     if (w < kMinWidth || h < kMinHeight || w > kMaxWidth || h > kMaxHeight || ((w | h) & 1))
       return false;
 
-    const uint64_t wc = align(w, 16), hc = align(h, 16);
+    const uint64_t lcu = isHevc ? 32 : 16;
+    const uint64_t wc = align(w, lcu), hc = align(h, lcu);
     const uint64_t yStride = align(w, 128);
     const uint64_t yScan = align(h, 32);
     const uint64_t uvScan = align(ceil(h, 2), 16);
@@ -64,19 +66,21 @@ struct EncGeometry {
     const uint64_t binBytes = align(align(perPipe, 256) * kPipes, 256) * totalStages + 512;
 
     // COMV scratch buffer (Linux iris_vpu_buffer.c hfi_buffer_comv_enc, B-frames = 0).
-    const uint64_t nl = ceil(w, 16) * ceil(h, 16);
+    const uint64_t nl = ceil(w, lcu) * ceil(h, lcu);
     const uint64_t mbw = ceil(w, 16), mbh = ceil(h, 16);
-    const uint64_t mvBytes = align(48 * (nl + 32), 256) * kNumRecon;
+    const uint64_t mvBytes = isHevc ? align(16 * (nl * 4 + 32), 256) * kNumRecon
+                                    : align(48 * (nl + 32), 256) * kNumRecon;
     const uint64_t rcComv = align(((mbw + 7) >> 3) * 32 * mbh, 256) * 6;
     const uint64_t comvBytes = mvBytes + rcComv;
 
     // NON_COMV scratch buffer (Linux iris_vpu_buffer.c hfi_buffer_non_comv_enc).
-    const uint64_t nmb = (hc / 16) * ((wc + 8 * 16) / 16);
-    const uint64_t rcUnit = 11 * (256 + 16 * (14 + (((hc >> 4) + 7) >> 3)));
+    const uint64_t nmb = (hc / lcu) * ((wc + 8 * lcu) / lcu);
+    const uint64_t rcUnit = 11 * (256 + 16 * (14 + (((hc >> (isHevc ? 5 : 4)) + 7) >> 3)));
     const uint64_t rcNon = align(align(rcUnit, 256) * kPipes, 512) * 6;
     const uint64_t nonComvBytes = align(256 + 16 * nl, 256) + 20480 + 6144 + rcNon +
       align(256 + 4 * nl, 256) + align(256 + (nl >> 3), 256) + 98304 + 2816 +
-      2 * align(16 * ((nmb + 7) >> 3), 256) + align((((nl << 1) + 7) & ~7ull) * 3, 256);
+      2 * align(16 * ((nmb + 7) >> 3), 256) + align((((nl << 1) + 7) & ~7ull) * 3, 256) +
+      (isHevc ? 256 : 0);
 
     // LINE scratch buffer (Linux iris_vpu_buffer.c hfi_buffer_line_enc_vpu33).
     const uint64_t maxDim = wc > hc ? wc : hc;
@@ -85,10 +89,15 @@ struct EncGeometry {
     const uint64_t v2t = (((maxDim + 3) >> 2) << 4) + 256;
     const uint64_t v2l = (((2 * maxDim + 3) >> 2) << 5) + 64;
     const uint64_t vpssLine = align((v4l + v2l) * 8 + (v4t + v2t) * 2 + ((wc + 1) << 3) + (hc << 3) * 4, 256);
-    const uint64_t baseLine = align((wc / 16) * 32, 256) + align((wc / 16) * 16, 256) +
-      align((wc / 16) * 64, 256) * 2 + align((wc / 16) * 128, 256) * 3 +
-      align((hc / 16) * 64, 256) * kPipes + align((hc / 16) * 16, 256) * kPipes +
-      align((hc / 16) * 32, 256) * kPipes + align(wc * 4, 256) * 4;
+    const uint64_t baseLine = isHevc
+      ? align((wc / 32) * 32, 256) + align((wc / 32) * 16, 256) +
+        align((wc / 32) * 128, 256) * 2 + align((wc / 32) * 256, 256) * 2 +
+        align((hc / 32) * 128, 256) * kPipes + align((hc / 32) * 32, 256) * kPipes +
+        align((hc / 32) * 64, 256) * kPipes + align(wc * 4, 256) * 4
+      : align((wc / 16) * 32, 256) + align((wc / 16) * 16, 256) +
+        align((wc / 16) * 64, 256) * 2 + align((wc / 16) * 128, 256) * 3 +
+        align((hc / 16) * 64, 256) * kPipes + align((hc / 16) * 16, 256) * kPipes +
+        align((hc / 16) * 32, 256) * kPipes + align(wc * 4, 256) * 4;
     const uint64_t lineBytes = baseLine + vpssLine;
 
     // DPB / SCRATCH_2 reconstructed reference pool (Linux iris_vpu_buffer.c hfi_buffer_dpb_enc).
@@ -118,6 +127,7 @@ struct EncGeometry {
     dpb = uint32_t(dpbBytes);
     stage1 = lowLatencyStage1;
     cq = constantQuality;
+    hevc = isHevc;
     return true;
   }
 };

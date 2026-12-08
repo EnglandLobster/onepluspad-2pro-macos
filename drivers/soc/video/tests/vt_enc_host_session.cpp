@@ -19,6 +19,7 @@
 #include "vt/Sm8750VideoVTEncoder.h"
 #include "vt/Sm8750VideoVTSurface.h"
 #include "VideoFixture.h"
+#include "HEVCFixture.h"
 
 // Minimal host runtime backing for IOKit/XNU shims (provided via -I test_stubs).
 namespace host_stub {
@@ -37,6 +38,7 @@ static bool gNativeReady = true;
 static bool gForceBusy = false;
 static bool gInjectNativeError = false;
 static bool gForceLargeBs = false;
+static bool gActiveHevc = false;
 static uint32_t gNextSid = 0x56360100u;
 static uint32_t gActiveSid = 0;
 static pianovideo::session::EncGeometry gGeom;
@@ -72,6 +74,7 @@ void reset(bool forceBusy = false, bool largeBs = false, bool nativeErr = false)
   gWaitCalls = 0;
   gAcquireBusyCalls = 0;
   gHeldRawQueue.clear();
+  gActiveHevc = false;
   gActiveSid = 0;
   for (int i = 0; i < 4; ++i) gRawBusy[i] = false;
   gReadyTokens.clear();
@@ -196,8 +199,9 @@ int piano_video_native_enc_prepare(uint32_t session, const pianovideo::session::
   std::lock_guard<std::mutex> lk(host_stub::gNativeMtx);
   if (!params || session != host_stub::gActiveSid) return -22;
   if (!host_stub::gGeom.configure(params->width, params->height, params->stage1,
-                                  params->rateControl == 2 || params->rateControl == 3))
+                                  params->rateControl == 2 || params->rateControl == 3, params->hevc))
     return -22;
+  host_stub::gActiveHevc = params->hevc;
   for (int i = 0; i < 4; ++i) {
     host_stub::gRawArena[i].assign(host_stub::gGeom.raw, 0);
     host_stub::gBsArena[i].assign(host_stub::gGeom.bitstream, 0);
@@ -260,7 +264,28 @@ int piano_video_native_enc_poll(uint32_t session, pianovideo::native::EncOutput 
   const uint64_t tok = host_stub::gReadyTokens.front();
   host_stub::gReadyTokens.erase(host_stub::gReadyTokens.begin());
   auto &bs = host_stub::gBsArena[0];
-  if (tok == 1000) {
+  if (host_stub::gActiveHevc) {
+    (void)&hevcfixture::append;
+    hevcfixture::Fixture fx(8, true, 320, 240, 120);
+    size_t total = 0;
+    auto putNal = [&](const std::vector<uint8_t> &n) {
+      static const uint8_t sc[4] = {0, 0, 0, 1};
+      memcpy(bs.data() + total, sc, 4); total += 4;
+      memcpy(bs.data() + total, n.data(), n.size()); total += n.size();
+    };
+    if (tok == 1000) {
+      putNal(fx.vps); putNal(fx.sps); putNal(fx.pps); putNal(fx.slice(19, 2));
+      if (host_stub::gForceLargeBs) {
+        // Append 24 KiB PREFIX_SEI (type 39 -> header 0x4e, 0x01) to trigger >16 KiB Eemt fragmentation.
+        const uint8_t sc[6] = {0, 0, 0, 1, 0x4e, 0x01};
+        memcpy(bs.data() + total, sc, 6); total += 6;
+        memset(bs.data() + total, 0xaa, 24 * 1024); total += 24 * 1024;
+      }
+    } else {
+      putNal(fx.slice(1, 1));
+    }
+    out->bytes = uint32_t(total);
+  } else if (tok == 1000) {
     // First frame: real Annex-B SPS+PPS+IDR from VideoFixture.h (+ optional SEI padding to force >16 KiB fragmentation).
     const size_t baseLen = sizeof(pianovideo::session::kAccessUnit);
     memcpy(bs.data(), pianovideo::session::kAccessUnit, baseLen);
@@ -381,7 +406,7 @@ struct Transport {
   }
 };
 
-void runFullSession(bool largeFragmented)
+void runFullSession(bool largeFragmented, bool hevc = false)
 {
   host_stub::reset(false, largeFragmented, false);
   Transport t;
@@ -390,19 +415,19 @@ void runFullSession(bool largeFragmented)
   uint64_t req = 1;
   size_t cursor = 0;
 
-  // 1. Inventory check (uniformly exposes H.264 encoder).
+  // 1. Inventory check (uniformly exposes both H.264 and HEVC encoders).
   {
     Plist p;
     int entries[2] = {};
-    assert(piano_video_vtenc_inventory(&p, entries, 2) == 1);
+    assert(piano_video_vtenc_inventory(&p, entries, 2) == 2);
   }
 
   // 2. +enc
   {
     uint8_t buf[256]; Writer w(buf, sizeof buf); Plist p;
-    const int cid = p.string(kAvcEncoderId);
+    const int cid = p.string(hevc ? kHevcEncoderId : kAvcEncoderId);
     w.header(cc("+enc"), FlagRequest, uuid, req++);
-    w.s32(cc(",cod"), int32_t(cc("avc1")));
+    w.s32(cc(",cod"), int32_t(cc(hevc ? "hvc1" : "avc1")));
     w.u32(cc(",ver"), 6);
     w.plist(cc(",cid"), p, cid);
     assert(piano_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
@@ -529,7 +554,7 @@ void runFullSession(bool largeFragmented)
     uint8_t buf[256]; Writer w(buf, sizeof buf); Plist pk, pv;
     w.header(cc("eset"), FlagRequest, uuid, req++);
     w.plist(cc(",key"), pk, pk.string("ProfileLevel"));
-    w.plist(cc(",val"), pv, pv.string("H264_Main_AutoLevel"));
+    w.plist(cc(",val"), pv, pv.string(hevc ? "HEVC_Main_4_1" : "H264_Main_AutoLevel"));
     assert(piano_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
     std::lock_guard<std::mutex> lk(t.mtx);
     const auto &last = t.msgs.back().bytes;
@@ -539,7 +564,7 @@ void runFullSession(bool largeFragmented)
   {
     uint8_t buf[256]; Writer w(buf, sizeof buf); Plist pm;
     const int k = pm.string("ProfileLevel");
-    const int v = pm.string("H264_Main_AutoLevel");
+    const int v = pm.string(hevc ? "HEVC_Main_4_1" : "H264_Main_AutoLevel");
     w.header(cc("emul"), FlagRequest, uuid, req++);
     w.plist(cc(",pro"), pm, pm.dict(&k, &v, 1));
     assert(piano_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), nullptr, 0) == 0);
@@ -813,10 +838,12 @@ void testPipelinedTwoSlotWaitAndMixedRange()
 
 int main()
 {
-  runFullSession(false);
-  runFullSession(true);
+  runFullSession(false, false);
+  runFullSession(true, false);
+  runFullSession(false, true);
+  runFullSession(true, true);
   testPipelinedTwoSlotWaitAndMixedRange();
   testHardwareBusyFallback();
-  std::printf("vt_enc_host_session: ALL PASS (unfragmented + >16KiB fragmented + busy-fallback)\n");
+  std::printf("vt_enc_host_session: ALL PASS (AVC+HEVC unfragmented + >16KiB fragmented + busy-fallback)\n");
   return 0;
 }

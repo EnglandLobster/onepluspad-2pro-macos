@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026 OnePlus Pad 2 Pro macOS Port Contributors.
-// Clean-room SM8750 Iris VPU 3.5 HFI Gen2 H.264 encoder session state machine.
+// Clean-room SM8750 Iris VPU 3.5 HFI Gen2 H.264/HEVC encoder session state machine.
 // Protocol sequence follows Linux drivers/media/platform/qcom/iris/iris_venc.c,
 // iris_hfi_gen2_command.c, iris_hfi_gen2_defines.h, and iris_hfi_gen2_response.c.
 #pragma once
@@ -29,6 +29,7 @@ constexpr uint32_t kPropLinearStrideScanline = 0x03000104u;
 constexpr uint32_t kPropCropOffsets = 0x03000105u;
 constexpr uint32_t kPropProfile = 0x03000107u;
 constexpr uint32_t kPropLevel = 0x03000108u;
+constexpr uint32_t kPropTier = 0x03000109u;
 constexpr uint32_t kPropStage = 0x0300010au;
 constexpr uint32_t kPropPipe = 0x0300010bu;
 constexpr uint32_t kPropFrameRate = 0x0300010cu;
@@ -59,6 +60,7 @@ constexpr uint32_t kPayloadBuffer = 5; // HFI_PAYLOAD_STRUCTURE (VideoSession.h:
 
 // HFI Gen2 encoder enums (Linux iris_hfi_gen2_defines.h / VideoSession.h).
 constexpr uint32_t kCodecEncodeAvc = 2;
+constexpr uint32_t kCodecEncodeHevc = 4;
 constexpr uint32_t kColorFmtNv12 = 1;
 constexpr uint32_t kSeqHeaderPrefixWithSyncFrame = 4;
 constexpr uint32_t kSyncFrameWithPrefixSeqHdr = 2;
@@ -83,13 +85,15 @@ struct EncParams {
   uint32_t fps = 30;
   uint32_t bitrate = 8000000;
   uint32_t peakBitrate = 0;
-  uint32_t profile = 4;        // HFI_H264_PROFILE_HIGH
-  uint32_t level = 11;         // HFI_H264_LEVEL_4_0
+  uint32_t profile = 4;        // HFI_H264_PROFILE_HIGH or HEVC Main (0)
+  uint32_t level = 11;         // HFI_H264_LEVEL_4_0 or HEVC level index
+  uint32_t tier = 0;           // 0=Main tier (HEVC)
   uint32_t rateControl = 0;    // 0=VBR_CFR, 1=CBR_CFR, 2=CQ, 3=OFF
   uint32_t gopFrames = 59;     // P-frames between I-frames
-  uint32_t cabac = 1;          // 0=CAVLC, 1=CABAC
+  uint32_t cabac = 1;          // 0=CAVLC, 1=CABAC (H.264 only)
   uint32_t colorInfo = 0x14000003u; // BT.709 / unspecified limited-range default
   uint8_t minQp = 0, maxQp = 0;
+  bool hevc = false;
   bool stage1 = false;
   bool qpValid = false;
 };
@@ -208,19 +212,21 @@ public:
 
   int start(uint32_t sid, const EncParams &p)
   {
-    if (!sid || !geom.configure(p.width, p.height, p.stage1, p.rateControl == 2 || p.rateControl == 3))
+    if (!sid || !geom.configure(p.width, p.height, p.stage1,
+                                p.rateControl == 2 || p.rateControl == 3, p.hevc))
       return fail(kErrHfi);
     if (!populateEncLayout(layout, geom)) return fail(kErrNoMemory);
     sessionId = sid;
     params = p;
 
-    // Stage A: OPEN + CODEC=2 (HFI_CODEC_ENCODE_AVC). No DEC_DEFAULT_HEADER, no SUBSCRIBE_MODE.
+    // Stage A: OPEN + CODEC (2=AVC, 4=HEVC). No DEC_DEFAULT_HEADER, no SUBSCRIBE_MODE.
     if (int rc = txPkt(enc_hfi::kCmdOpen, kHfiHostIntr | kHfiHostResponse, enc_hfi::kPortNone,
                        enc_hfi::kPayloadU32, &sessionId, 1, true))
       return rc;
     stats.opened = true;
     if (!waitCmdqDrained(enc_hfi::kCmdWaitMs)) return fail(kErrHfiTimeout);
-    if (int rc = prop1(enc_hfi::kPropCodec, enc_hfi::kPortNone, enc_hfi::kPayloadU32Enum, enc_hfi::kCodecEncodeAvc))
+    const uint32_t codecId = p.hevc ? enc_hfi::kCodecEncodeHevc : enc_hfi::kCodecEncodeAvc;
+    if (int rc = prop1(enc_hfi::kPropCodec, enc_hfi::kPortNone, enc_hfi::kPayloadU32Enum, codecId))
       return rc;
 
     // Stage B: Input port (Port 2, RAW) properties (Linux iris_venc.c iris_venc_set_properties).
@@ -243,6 +249,9 @@ public:
     if (int rc = prop1(enc_hfi::kPropFrameRate, enc_hfi::kPortBitstream, enc_hfi::kPayloadQ16, p.fps << 16)) return rc;
     if (int rc = prop1(enc_hfi::kPropProfile, enc_hfi::kPortBitstream, enc_hfi::kPayloadU32Enum, p.profile)) return rc;
     if (int rc = prop1(enc_hfi::kPropLevel, enc_hfi::kPortBitstream, enc_hfi::kPayloadU32Enum, p.level)) return rc;
+    if (p.hevc) {
+      if (int rc = prop1(enc_hfi::kPropTier, enc_hfi::kPortBitstream, enc_hfi::kPayloadU32Enum, p.tier)) return rc;
+    }
     if (int rc = prop1(enc_hfi::kPropStage, enc_hfi::kPortNone, enc_hfi::kPayloadU32, p.stage1 ? 1u : 2u)) return rc;
     if (int rc = prop1(enc_hfi::kPropPipe, enc_hfi::kPortNone, enc_hfi::kPayloadU32, EncGeometry::kPipes)) return rc;
     if (int rc = prop1(enc_hfi::kPropSeqHeaderMode, enc_hfi::kPortBitstream, enc_hfi::kPayloadU32Enum,
@@ -256,7 +265,9 @@ public:
     }
     if (int rc = prop1(enc_hfi::kPropMaxGopFrames, enc_hfi::kPortBitstream, enc_hfi::kPayloadU32, p.gopFrames)) return rc;
     if (int rc = prop1(enc_hfi::kPropMaxBFrames, enc_hfi::kPortBitstream, enc_hfi::kPayloadU32, 0)) return rc;
-    if (int rc = prop1(enc_hfi::kPropCabacSession, enc_hfi::kPortBitstream, enc_hfi::kPayloadU32, p.cabac)) return rc;
+    if (!p.hevc) {
+      if (int rc = prop1(enc_hfi::kPropCabacSession, enc_hfi::kPortBitstream, enc_hfi::kPayloadU32, p.cabac)) return rc;
+    }
     if (int rc = prop1(enc_hfi::kPropBufHostMaxCount, enc_hfi::kPortBitstream, enc_hfi::kPayloadU32, 64)) return rc;
     if (p.qpValid) {
       const uint32_t minPack = uint32_t(p.minQp) | (uint32_t(p.minQp) << 8) | (uint32_t(p.minQp) << 16) | (0x7u << 24);

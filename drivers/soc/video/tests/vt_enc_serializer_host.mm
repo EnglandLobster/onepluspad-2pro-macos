@@ -12,6 +12,7 @@
 #import <vector>
 #include "../vt/Sm8750VideoVTEncoder.h"
 #include "../VideoFixture.h"
+#include "HEVCFixture.h"
 
 using namespace vtwire;
 using namespace pianovideo::vtenc;
@@ -19,11 +20,11 @@ using namespace pianovideo::vtenc;
 int main()
 {
   @autoreleasepool {
-    // 1. Validate encs inventory plist with Apple Foundation NSPropertyListSerialization.
+    // 1. Validate encs inventory plist (H.264 + HEVC) with Apple Foundation NSPropertyListSerialization.
     {
       Plist p;
-      const int entry = inventoryEntry(p);
-      const int list = p.array(&entry, 1);
+      const int entries[2] = {inventoryEntry(p, false), inventoryEntry(p, true)};
+      const int list = p.array(entries, 2);
       uint8_t buf[1024];
       const uint32_t len = p.write(list, buf, sizeof buf);
       assert(len > 0);
@@ -32,12 +33,16 @@ int main()
                                                          options:0 format:nil error:&err];
       assert(err == nil && [obj isKindOfClass:[NSArray class]]);
       NSArray *arr = obj;
-      assert(arr.count == 1);
-      NSDictionary *d = arr[0];
-      assert([d[@"CMClassImplementationID"] isEqualToString:@(kAvcEncoderId)]);
-      assert([d[@"VTCodecName"] isEqualToString:@"H.264"]);
-      assert([d[@"VTCodecType"] unsignedIntValue] == cc("avc1"));
-      assert([d[@"VTRating"] intValue] == 400);
+      assert(arr.count == 2);
+      NSDictionary *d0 = arr[0], *d1 = arr[1];
+      assert([d0[@"CMClassImplementationID"] isEqualToString:@(kAvcEncoderId)]);
+      assert([d0[@"VTCodecName"] isEqualToString:@"H.264"]);
+      assert([d0[@"VTCodecType"] unsignedIntValue] == cc("avc1"));
+      assert([d0[@"VTRating"] intValue] == 400);
+      assert([d1[@"CMClassImplementationID"] isEqualToString:@(kHevcEncoderId)]);
+      assert([d1[@"VTCodecName"] isEqualToString:@"HEVC"]);
+      assert([d1[@"VTCodecType"] unsignedIntValue] == cc("hvc1"));
+      assert([d1[@"VTRating"] intValue] == 400);
     }
 
     // 2. Validate esup supported-properties plist with Apple Foundation.
@@ -104,7 +109,61 @@ int main()
       CFRelease(fdesc);
     }
 
-    std::printf("vt_enc_serializer_host: CoreMedia + Foundation roundtrip PASS\n");
+    // 4. Convert real HEVC Annex-B fixture -> hvcC -> Efds ,ext -> real CMVideoFormatDescriptionCreate(HEVC)!
+    {
+      (void)&hevcfixture::append;
+      hevcfixture::Fixture fx(8, true, 1920, 1080, 120);
+      std::vector<uint8_t> annexb;
+      auto putSc = [&](const std::vector<uint8_t> &n) {
+        annexb.insert(annexb.end(), {0, 0, 0, 1});
+        annexb.insert(annexb.end(), n.begin(), n.end());
+      };
+      putSc(fx.vps); putSc(fx.sps); putSc(fx.pps); putSc(fx.slice(19, 2));
+
+      HevcParamSets ps;
+      uint8_t hvcc[4096];
+      uint32_t hvccLen = 0;
+      bool isSync = false, psUpd = false;
+      assert(convertHevcAnnexBToHvcc(annexb.data(), uint32_t(annexb.size()),
+                                     hvcc, sizeof hvcc, hvccLen, ps, isSync, psUpd));
+      assert(isSync && ps.valid());
+
+      uint8_t hvcC[kMaxHvcC];
+      const uint32_t hvcCLen = buildHvcC(ps, hvcC, sizeof hvcC);
+      assert(hvcCLen > 23);
+
+      EncSettings st;
+      st.configureCodec(true);
+      st.hasColorPrimaries = true; strcpy(st.colorPrimaries, "ITU_R_709_2");
+      uint8_t sessUuid[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
+      uint8_t efdsMsg[1536];
+      auto efdsP = std::make_unique<Plist>();
+      const uint32_t efdsLen = buildEfdsMessage(*efdsP, sessUuid, 201, 1920, 1080, hvcC, hvcCLen, st, efdsMsg, sizeof efdsMsg, true);
+      assert(efdsLen > HeaderBytes);
+
+      Param ext;
+      assert(param(efdsMsg, efdsLen, cc(",ext"), ext) && ext.type == cc("=pls"));
+      NSError *err = nil;
+      NSDictionary *extDict = [NSPropertyListSerialization propertyListWithData:[NSData dataWithBytes:ext.value length:ext.size]
+                                                                        options:0 format:nil error:&err];
+      assert(err == nil && [extDict isKindOfClass:[NSDictionary class]]);
+
+      CMVideoFormatDescriptionRef fdesc = nullptr;
+      const OSStatus cst = CMVideoFormatDescriptionCreate(
+        kCFAllocatorDefault, kCMVideoCodecType_HEVC, 1920, 1080, (__bridge CFDictionaryRef)extDict, &fdesc);
+      assert(cst == noErr && fdesc != nullptr);
+      const CMVideoDimensions dim = CMVideoFormatDescriptionGetDimensions(fdesc);
+      assert(dim.width == 1920 && dim.height == 1080);
+
+      CMBlockBufferRef imgDesc = nullptr;
+      assert(CMVideoFormatDescriptionCopyAsBigEndianImageDescriptionBlockBuffer(
+               kCFAllocatorDefault, fdesc, kCFStringEncodingUTF8, nullptr, &imgDesc) == noErr && imgDesc != nullptr);
+      assert(CMBlockBufferGetDataLength(imgDesc) >= 86);
+      CFRelease(imgDesc);
+      CFRelease(fdesc);
+    }
+
+    std::printf("vt_enc_serializer_host: CoreMedia + Foundation H.264+HEVC roundtrip PASS\n");
   }
   return 0;
 }

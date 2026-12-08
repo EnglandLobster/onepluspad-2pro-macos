@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026 OnePlus Pad 2 Pro macOS Port Contributors.
-// Clean-room VideoToolbox paravirtualized H.264 encoder protocol helpers:
+// Clean-room VideoToolbox paravirtualized H.264/HEVC encoder protocol helpers:
 //   - Binary plist reader (eset/emul/efrm ,fpr) and inventory/property builders
-//   - Annex-B to ISO BMFF AVCC converter and avcC builder (ISO/IEC 14496-15)
+//   - Annex-B to ISO BMFF AVCC/HVCC converters and avcC/hvcC builders (ISO/IEC 14496-15)
 //   - macOS 27.3 paravirtualized =sbf (sbuf) serializer and 16 KiB Eemt fragmenter
 //   - NV12 IOSurface active-plane copier to HFI linear RAW arena slots
 // Wire facts verified via macOS 27.3 (26C5047e) VTParavirtualizationHostSession loopback.
@@ -19,9 +19,12 @@ namespace vtenc {
 
 constexpr const char *kAvcEncoderId = "com.unixnu.pianovideo.encoder.avc";
 constexpr const char *kAvcEncoderName = "PianoVideo native H.264 (HW)";
+constexpr const char *kHevcEncoderId = "com.unixnu.pianovideo.encoder.hevc";
+constexpr const char *kHevcEncoderName = "PianoVideo native HEVC (HW)";
 constexpr uint32_t kEemtChunkLimit = 0x4000u; // 16 KiB paravirtualized fragment ceiling (macOS 27.3)
 constexpr uint32_t kMaxSpsPps = 256;
 constexpr uint32_t kMaxAvcC = 640;
+constexpr uint32_t kMaxHvcC = 1024;
 
 // -----------------------------------------------------------------------------
 // Bounded binary property list (bplist00) reader for eset/emul/efrm ,fpr.
@@ -239,7 +242,7 @@ public:
 };
 
 // -----------------------------------------------------------------------------
-// VideoToolbox H.264 compression settings & property contract.
+// VideoToolbox H.264/HEVC compression settings & property contract.
 // -----------------------------------------------------------------------------
 // Encode non-negative rational (num / den) to IEEE-754 binary64 bits using integer math only (no kernel FPU).
 inline uint64_t ieee754FromRatio(uint64_t num, uint64_t den)
@@ -268,6 +271,7 @@ inline uint64_t ieee754FromRatio(uint64_t num, uint64_t den)
 }
 
 struct EncSettings {
+  bool hevc = false;
   uint32_t width = 0, height = 0;
   uint32_t fps = 30;
   uint32_t averageBitRate = 0;
@@ -278,8 +282,9 @@ struct EncSettings {
   uint32_t maxKeyFrameInterval = 0;
   uint32_t maxKeyFrameDurationMs = 0;
   int32_t qualityMilli = -1; // 0..1000 when explicitly set
+  // VideoToolbox max frame delay count (-1 = unset / default).
   int32_t maxFrameDelayCount = -1;
-  uint32_t hfiProfile = 4;   // 0=Baseline, 1=ConstrainedBaseline, 2=Main, 4=High, 5=ConstrainedHigh
+  uint32_t hfiProfile = 4;   // AVC: 0=BL, 1=CBL, 2=Main, 4=High, 5=CHigh; HEVC: 0=Main
   uint32_t hfiLevel = 0;     // 0 => auto from geometry & fps
   int32_t cabacOverride = -1;
   bool realTime = false;
@@ -292,6 +297,20 @@ struct EncSettings {
   char ycbcrMatrix[48] = {};
   char profileLevelName[64] = "H264_High_AutoLevel";
 
+  void configureCodec(bool isHevc)
+  {
+    hevc = isHevc;
+    hfiLevel = 0;
+    if (isHevc) {
+      hfiProfile = 0; // HEVC Main (8-bit), matching PianoVideoHEVC.h hfiProfile()
+      strncpy(profileLevelName, "HEVC_Main_AutoLevel", sizeof(profileLevelName) - 1);
+    } else {
+      hfiProfile = 4; // H.264 High
+      strncpy(profileLevelName, "H264_High_AutoLevel", sizeof(profileLevelName) - 1);
+    }
+    profileLevelName[sizeof(profileLevelName) - 1] = 0;
+  }
+
   static uint32_t autoLevel(uint32_t w, uint32_t h, uint32_t fps)
   {
     // HFI_H264_LEVEL_* enums (Linux iris_hfi_gen2_defines.h):
@@ -303,6 +322,35 @@ struct EncSettings {
     if (mbs <= 8704 && mbps <= 522240) return 13;   // Level 4.2 (1080p60)
     if (mbs <= 36864 && mbps <= 983040) return 15;  // Level 5.1 (4K30)
     return 16;                                      // Level 5.2 (4K60)
+  }
+
+  static uint32_t autoHevcLevel(uint32_t w, uint32_t h, uint32_t fps)
+  {
+    // HFI HEVC level indices matching PianoVideoHEVC.h level():
+    // L3.1=4, L4.0=5, L4.1=6, L5.0=7, L5.1=8, L5.2=9.
+    const uint64_t px = uint64_t(w) * uint64_t(h);
+    const uint64_t pps = px * (fps ? fps : 30);
+    if (px <= 983040ull && pps <= 33423360ull) return 4;   // Level 3.1 (720p30)
+    if (px <= 2228224ull && pps <= 66846720ull) return 5;  // Level 4.0 (1080p30)
+    if (px <= 2228224ull && pps <= 133693440ull) return 6; // Level 4.1 (1080p60)
+    if (px <= 8912896ull && pps <= 267386880ull) return 7; // Level 5.0 (4K30)
+    if (px <= 8912896ull && pps <= 534773760ull) return 8; // Level 5.1 (4K60)
+    return 9;                                              // Level 5.2
+  }
+
+  static bool parseHevcProfileLevel(const char *s, uint32_t &profile, uint32_t &level)
+  {
+    if (!s || strncmp(s, "HEVC_Main_", 10) != 0) return false;
+    profile = 0; // HEVC Main (8-bit)
+    const char *p = s + 10;
+    if (!strcmp(p, "AutoLevel")) { level = 0; return true; }
+    if (!strcmp(p, "3_1")) { level = 4; return true; }
+    if (!strcmp(p, "4_0")) { level = 5; return true; }
+    if (!strcmp(p, "4_1")) { level = 6; return true; }
+    if (!strcmp(p, "5_0")) { level = 7; return true; }
+    if (!strcmp(p, "5_1")) { level = 8; return true; }
+    if (!strcmp(p, "5_2")) { level = 9; return true; }
+    return false;
   }
 
   static uint32_t defaultBitrate(uint32_t w, uint32_t h)
@@ -383,7 +431,7 @@ struct EncSettings {
   uint32_t effectiveBitrate() const
   {
     uint32_t br = constantBitRate ? constantBitRate : averageBitRate ? averageBitRate : defaultBitrate(width, height);
-    const uint32_t maxBr = (hfiProfile <= 1) ? 160000000u : 245000000u;
+    const uint32_t maxBr = (!hevc && hfiProfile <= 1) ? 160000000u : 245000000u;
     if (br < 64000u) br = 64000u;
     if (br > maxBr) br = maxBr;
     return br;
@@ -405,12 +453,14 @@ struct EncSettings {
   session::EncParams toHfiParams() const
   {
     session::EncParams p;
+    p.hevc = hevc;
     p.width = width;
     p.height = height;
     p.fps = fps ? fps : 30;
     p.profile = hfiProfile;
-    p.level = hfiLevel ? hfiLevel : autoLevel(width, height, p.fps);
-    p.cabac = (hfiProfile <= 1) ? 0u : (cabacOverride >= 0 ? uint32_t(cabacOverride) : 1u);
+    p.level = hfiLevel ? hfiLevel : (hevc ? autoHevcLevel(width, height, p.fps) : autoLevel(width, height, p.fps));
+    p.tier = 0;
+    p.cabac = hevc ? 0u : ((hfiProfile <= 1) ? 0u : (cabacOverride >= 0 ? uint32_t(cabacOverride) : 1u));
     p.bitrate = effectiveBitrate();
     p.gopFrames = effectiveGopFrames();
     p.colorInfo = packedColorInfo(fullRange);
@@ -445,7 +495,9 @@ struct EncSettings {
       if (profileLocked) return -12901;
       char s[64];
       uint32_t pr = 0, lv = 0;
-      if (!pv.asString(valRef, s, sizeof s) || !parseProfileLevel(s, pr, lv)) return -12902;
+      const bool ok = pv.asString(valRef, s, sizeof s) &&
+                      (hevc ? parseHevcProfileLevel(s, pr, lv) : parseProfileLevel(s, pr, lv));
+      if (!ok) return -12902;
       hfiProfile = pr;
       hfiLevel = lv;
       strncpy(profileLevelName, s, sizeof(profileLevelName) - 1);
@@ -532,6 +584,7 @@ struct EncSettings {
       return 0;
     }
     if (!strcmp(key, "H264EntropyMode")) {
+      if (hevc) return -12900;
       char s[32];
       if (!pv.asString(valRef, s, sizeof s)) return -12902;
       if (!strcmp(s, "CAVLC")) { cabacOverride = 0; return 0; }
@@ -637,6 +690,7 @@ struct EncSettings {
       return 0;
     }
     if (!strcmp(key, "H264EntropyMode")) {
+      if (hevc) return -12900;
       const bool cabac = (hfiProfile > 1) && (cabacOverride != 0);
       outVal = p.string(cabac ? "CABAC" : "CAVLC");
       return 0;
@@ -646,8 +700,8 @@ struct EncSettings {
 };
 
 // Build encs inventory entry matching macOS 27.3 VTParavirtualizationHostCopyEncoderListReply:
-// VTCodecType is the 32-bit FourCC integer ('avc1'), not a string array.
-inline int inventoryEntry(vtwire::Plist &p)
+// VTCodecType is the 32-bit FourCC integer ('avc1' or 'hvc1'), not a string array.
+inline int inventoryEntry(vtwire::Plist &p, bool hevc = false)
 {
   const int keys[] = {
     p.string("CMClassImplementationID"),
@@ -657,17 +711,17 @@ inline int inventoryEntry(vtwire::Plist &p)
     p.string("VTRating"),
   };
   const int vals[] = {
-    p.string(kAvcEncoderId),
-    p.string(kAvcEncoderName),
-    p.string("H.264"),
-    p.integer(int64_t(vtwire::cc("avc1"))),
+    p.string(hevc ? kHevcEncoderId : kAvcEncoderId),
+    p.string(hevc ? kHevcEncoderName : kAvcEncoderName),
+    p.string(hevc ? "HEVC" : "H.264"),
+    p.integer(int64_t(vtwire::cc(hevc ? "hvc1" : "avc1"))),
     p.integer(400),
   };
   return p.dict(keys, vals, 5);
 }
 
 // Build esup supported-property dictionary (reuses shared metadata dicts to stay compact).
-inline int supportedProperties(vtwire::Plist &p)
+inline int supportedProperties(vtwire::Plist &p, bool hevc = false)
 {
   const int kPT = p.string("PropertyType"), kRW = p.string("ReadWriteStatus");
   const int vRO = p.string("ReadOnly"), vRW = p.string("ReadWrite");
@@ -696,19 +750,19 @@ inline int supportedProperties(vtwire::Plist &p)
     p.string("RealTime"),
     p.string("AllowFrameReordering"),
     p.string("AllowTemporalCompression"),
-    p.string("H264EntropyMode"),
     p.string("ColorPrimaries"),
     p.string("TransferFunction"),
     p.string("YCbCrMatrix"),
     p.string("MaxFrameDelayCount"),
     p.string("PrioritizeEncodingSpeedOverQuality"),
+    p.string("H264EntropyMode"),
   };
   const int vals[] = {
     dBoolRO, dStrRW, dNumRW, dNumRW, dAnyRW, dNumRW,
     dNumRW, dNumRW, dNumRW, dBoolRW, dBoolRW, dBoolRW,
-    dStrRW, dStrRW, dStrRW, dStrRW, dNumRW, dBoolRW,
+    dStrRW, dStrRW, dStrRW, dNumRW, dBoolRW, dStrRW,
   };
-  return p.dict(keys, vals, 18);
+  return p.dict(keys, vals, hevc ? 17 : 18);
 }
 
 // Build Epba source CVPixelBuffer attributes dictionary (420v + 420f NV12, 128 B stride).
@@ -852,6 +906,159 @@ inline bool convertAnnexBToAvcc(const uint8_t *in, uint32_t inLen,
 }
 
 // -----------------------------------------------------------------------------
+// Annex-B to HVCC converter and ISO/IEC 14496-15 hvcC builder.
+// -----------------------------------------------------------------------------
+struct HevcParamSets {
+  uint8_t vps[kMaxSpsPps] = {};
+  uint8_t sps[kMaxSpsPps] = {};
+  uint8_t pps[kMaxSpsPps] = {};
+  uint32_t vpsLen = 0, spsLen = 0, ppsLen = 0;
+  bool valid() const { return vpsLen >= 4 && spsLen >= 16 && ppsLen >= 2; }
+};
+
+inline uint32_t buildHvcC(const HevcParamSets &ps, uint8_t *out, uint32_t cap)
+{
+  if (!ps.valid() || !out) return 0;
+  const uint32_t need = 23u + 15u + ps.vpsLen + ps.spsLen + ps.ppsLen;
+  if (need > cap) return 0;
+
+  // Minimal EBSP bitstream reader for HEVC SPS header (ISO/IEC 23008-2 §7.3.2.2.1).
+  struct EbspBits {
+    const uint8_t *p; uint32_t n, byte = 0, bit = 0, zeros = 0; bool good = true;
+    uint32_t read(unsigned count)
+    {
+      if (!good || count > 32) { good = false; return 0; }
+      uint32_t v = 0;
+      for (unsigned i = 0; i < count; ++i) {
+        if (!bit && byte < n && zeros >= 2 && p[byte] == 3) { ++byte; zeros = 0; }
+        if (byte >= n) { good = false; return 0; }
+        v = (v << 1) | ((p[byte] >> (7 - bit)) & 1u);
+        if (++bit == 8) { zeros = p[byte] ? 0 : zeros + 1; ++byte; bit = 0; }
+      }
+      return v;
+    }
+    uint32_t ue()
+    {
+      unsigned z = 0;
+      while (good && !read(1)) if (++z > 31) { good = false; return 0; }
+      return good ? ((1u << z) - 1u) + read(z) : 0;
+    }
+  } b{ps.sps + 2, ps.spsLen - 2};
+
+  (void)b.read(4); // sps_video_parameter_set_id
+  const uint32_t maxSubMinus1 = b.read(3);
+  const uint32_t numTemporalLayers = maxSubMinus1 + 1;
+  const uint32_t temporalNested = b.read(1);
+  if (maxSubMinus1 > 6) return 0;
+
+  const uint32_t profileSpace = b.read(2), tierFlag = b.read(1), profileIdc = b.read(5);
+  const uint32_t compat = b.read(32);
+  const uint32_t cHi = b.read(16), cLo = b.read(32);
+  const uint32_t levelIdc = b.read(8);
+  bool subProf[7] = {}, subLvl[7] = {};
+  for (uint32_t i = 0; i < maxSubMinus1; ++i) { subProf[i] = b.read(1); subLvl[i] = b.read(1); }
+  if (maxSubMinus1 > 0) for (uint32_t i = maxSubMinus1; i < 8; ++i) (void)b.read(2);
+  for (uint32_t i = 0; i < maxSubMinus1; ++i) {
+    if (subProf[i]) { (void)b.read(32); (void)b.read(32); (void)b.read(24); }
+    if (subLvl[i]) (void)b.read(8);
+  }
+  (void)b.ue(); // sps_seq_parameter_set_id
+  const uint32_t chromaFmt = b.ue();
+  if (chromaFmt > 3) return 0;
+  if (chromaFmt == 3) (void)b.read(1);
+  (void)b.ue(); (void)b.ue(); // pic_width / pic_height
+  if (b.read(1)) { (void)b.ue(); (void)b.ue(); (void)b.ue(); (void)b.ue(); }
+  const uint32_t bdLuma = b.ue(), bdChroma = b.ue();
+  if (!b.good || bdLuma > 6 || bdChroma > 6) return 0;
+
+  uint32_t at = 0;
+  out[at++] = 1; // configurationVersion
+  out[at++] = uint8_t((profileSpace << 6) | (tierFlag << 5) | (profileIdc & 0x1fu));
+  vtwire::put32(out + at, compat); at += 4;
+  out[at++] = uint8_t(cHi >> 8); out[at++] = uint8_t(cHi & 0xffu);
+  vtwire::put32(out + at, cLo); at += 4;
+  out[at++] = uint8_t(levelIdc);
+  out[at++] = 0xf0; out[at++] = 0x00; // min_spatial_segmentation_idc = 0
+  out[at++] = 0xfc;                   // parallelismType = 0
+  out[at++] = uint8_t(0xfcu | (chromaFmt & 3u));
+  out[at++] = uint8_t(0xf8u | (bdLuma & 7u));
+  out[at++] = uint8_t(0xf8u | (bdChroma & 7u));
+  out[at++] = 0; out[at++] = 0;       // avgFrameRate = 0
+  out[at++] = uint8_t(((numTemporalLayers & 7u) << 3) | (temporalNested ? 4u : 0u) | 3u);
+  out[at++] = 3;                      // numOfArrays (VPS, SPS, PPS)
+
+  const struct { uint8_t type; const uint8_t *data; uint32_t len; } arrays[3] = {
+    {32, ps.vps, ps.vpsLen}, {33, ps.sps, ps.spsLen}, {34, ps.pps, ps.ppsLen},
+  };
+  for (const auto &a : arrays) {
+    out[at++] = uint8_t(0x80u | a.type);
+    out[at++] = 0; out[at++] = 1;
+    out[at++] = uint8_t(a.len >> 8); out[at++] = uint8_t(a.len & 0xffu);
+    memcpy(out + at, a.data, a.len);
+    at += a.len;
+  }
+  return at;
+}
+
+// Single-pass HEVC Annex-B scanner: extracts VPS(32)/SPS(33)/PPS(34), drops AUD(35)/Filler(38),
+// rewrites VCL(0..31) and SEI(39,40) into 4-byte big-endian HVCC length-prefixed NALUs.
+inline bool convertHevcAnnexBToHvcc(const uint8_t *in, uint32_t inLen,
+                                    uint8_t *hvccOut, uint32_t hvccCap, uint32_t &hvccLen,
+                                    HevcParamSets &ps, bool &isSync, bool &psUpdated)
+{
+  hvccLen = 0; isSync = false; psUpdated = false;
+  if (!in || inLen < 5 || !hvccOut) return false;
+
+  auto findStart = [&](uint32_t from, uint32_t &scLen) -> uint32_t {
+    for (uint32_t i = from; i + 2 < inLen; ++i) {
+      if (in[i] == 0 && in[i + 1] == 0) {
+        if (in[i + 2] == 1) { scLen = 3; return i; }
+        if (i + 3 < inLen && in[i + 2] == 0 && in[i + 3] == 1) { scLen = 4; return i; }
+      }
+    }
+    scLen = 0; return inLen;
+  };
+
+  uint32_t scLen = 0, pos = findStart(0, scLen);
+  if (pos >= inLen) return false;
+
+  bool hasVcl = false;
+  auto storePs = [&](uint8_t *dst, uint32_t &dstLen, const uint8_t *src, uint32_t len, uint32_t minLen) -> bool {
+    if (len < minLen || len > kMaxSpsPps) return false;
+    if (dstLen != len || memcmp(dst, src, len) != 0) { memcpy(dst, src, len); dstLen = len; psUpdated = true; }
+    return true;
+  };
+  while (pos < inLen) {
+    const uint32_t nalStart = pos + scLen;
+    uint32_t nextScLen = 0;
+    const uint32_t nextPos = findStart(nalStart, nextScLen);
+    uint32_t nalEnd = nextPos;
+    while (nalEnd > nalStart && in[nalEnd - 1] == 0) --nalEnd;
+
+    if (nalEnd > nalStart) {
+      const uint32_t len = nalEnd - nalStart;
+      if (len < 2 || (in[nalStart] & 0x81u)) return false; // forbidden_zero_bit / layer MSB
+      const uint8_t nalType = (in[nalStart] >> 1) & 0x3fu;
+      if (nalType == 32) { if (!storePs(ps.vps, ps.vpsLen, in + nalStart, len, 4)) return false; }
+      else if (nalType == 33) { if (!storePs(ps.sps, ps.spsLen, in + nalStart, len, 16)) return false; }
+      else if (nalType == 34) { if (!storePs(ps.pps, ps.ppsLen, in + nalStart, len, 2)) return false; }
+      else if (nalType == 35 || nalType == 38) {
+        // Drop AUD and Filler Data NALUs per ISO BMFF hvc1 convention.
+      } else if (nalType <= 31 || nalType == 39 || nalType == 40) {
+        if (nalType <= 31) hasVcl = true;
+        if (nalType == 19 || nalType == 20 || nalType == 21) isSync = true; // IDR_W_RADL / IDR_N_LP / CRA
+        if (len + 4 > hvccCap - hvccLen) return false;
+        vtwire::put32(hvccOut + hvccLen, len);
+        memcpy(hvccOut + hvccLen + 4, in + nalStart, len);
+        hvccLen += len + 4;
+      }
+    }
+    pos = nextPos; scLen = nextScLen;
+  }
+  return hasVcl && hvccLen > 0;
+}
+
+// -----------------------------------------------------------------------------
 // macOS 27.3 paravirtualized =sbf (sbuf) serializer and 16 KiB Eemt emitter.
 // -----------------------------------------------------------------------------
 struct AtomBuf {
@@ -955,16 +1162,17 @@ struct AtomBuf {
   }
 };
 
-// Serialize a single encoded H.264 sample into macOS 27.3 paravirtualized sbuf wire bytes.
+// Serialize a single encoded H.264/HEVC sample into macOS 27.3 paravirtualized sbuf wire bytes.
 // Indexed keys match macOS 27.3 VTParavirtualization: 0=NotSync, 4=DependsOnOthers,
-// 49=SampleDescriptionExtensionAtoms, 52=FormatName, 105=avcC.
+// 49=SampleDescriptionExtensionAtoms, 52=FormatName, 105=avcC, 112=hvcC.
 inline uint32_t serializeSampleBuffer(const uint8_t *avcc, uint32_t avccLen,
                                       const uint8_t *avcC, uint32_t avcCLen,
                                       uint32_t width, uint32_t height,
                                       const vtwire::Time &pts, const vtwire::Time &dur,
                                       bool isSync, bool includeFormatDesc,
                                       const EncSettings *colorSettings,
-                                      uint8_t *out, uint32_t outCap)
+                                      uint8_t *out, uint32_t outCap,
+                                      bool hevc = false)
 {
   if (!avcc || !avccLen || !out) return 0;
   AtomBuf ab{out, outCap, 0, true};
@@ -985,7 +1193,7 @@ inline uint32_t serializeSampleBuffer(const uint8_t *avcc, uint32_t avccLen,
 
   if (includeFormatDesc && avcC && avcCLen) {
     const uint32_t fdsc = ab.beginAtom(vtwire::cc("fdsc"));
-    const uint32_t mdia = vtwire::cc("vide"), codc = vtwire::cc("avc1");
+    const uint32_t mdia = vtwire::cc("vide"), codc = vtwire::cc(hevc ? "hvc1" : "avc1");
     const uint32_t vdim[2] = {width, height};
     ab.atom(vtwire::cc("mdia"), &mdia, 4);
     ab.atom(vtwire::cc("vdim"), vdim, 8);
@@ -994,22 +1202,22 @@ inline uint32_t serializeSampleBuffer(const uint8_t *avcc, uint32_t avccLen,
     const uint32_t extn = ab.beginAtom(vtwire::cc("extn"));
     const uint32_t dict = ab.beginAtom(vtwire::cc("dict"));
     {
-      // idxk(49) = SampleDescriptionExtensionAtoms -> { idxk(105) = avcC : datv(avcC) }
+      // idxk(49) = SampleDescriptionExtensionAtoms -> { idxk(105=avcC / 112=hvcC) : datv }
       const uint32_t kv = ab.beginAtom(vtwire::cc("keyv"));
       ab.idxKey(49);
       const uint32_t innerDict = ab.beginAtom(vtwire::cc("dict"));
       const uint32_t innerKv = ab.beginAtom(vtwire::cc("keyv"));
-      ab.idxKey(105);
+      ab.idxKey(hevc ? 112 : 105);
       ab.dataPlistAtom(vtwire::cc("datv"), avcC, avcCLen);
       ab.endAtom(innerKv);
       ab.endAtom(innerDict);
       ab.endAtom(kv);
     }
     {
-      // idxk(52) = FormatName -> "H.264"
+      // idxk(52) = FormatName -> "H.264" / "HEVC"
       const uint32_t kv = ab.beginAtom(vtwire::cc("keyv"));
       ab.idxKey(52);
-      ab.stringPlistAtom(vtwire::cc("strk"), "H.264");
+      ab.stringPlistAtom(vtwire::cc("strk"), hevc ? "HEVC" : "H.264");
       ab.endAtom(kv);
     }
     if (colorSettings) {
@@ -1054,22 +1262,23 @@ inline uint32_t serializeSampleBuffer(const uint8_t *avcc, uint32_t avccLen,
   return ab.good ? ab.len : 0;
 }
 
-// Build Efds host->guest message requesting a Guest CMVideoFormatDescription for avcC.
+// Build Efds host->guest message requesting a Guest CMVideoFormatDescription for avcC/hvcC.
 // Caller supplies a heap-allocated vtwire::Plist so kernel workers stay well under 16 KiB stack.
 inline uint32_t buildEfdsMessage(vtwire::Plist &p,
                                  const uint8_t sessionUuid[16], uint64_t reqId,
                                  uint32_t width, uint32_t height,
                                  const uint8_t *avcC, uint32_t avcCLen,
                                  const EncSettings &settings,
-                                 uint8_t *out, uint32_t outCap)
+                                 uint8_t *out, uint32_t outCap,
+                                 bool hevc = false)
 {
-  const int avcKey = p.string("avcC"), avcVal = p.data(avcC, avcCLen);
+  const int avcKey = p.string(hevc ? "hvcC" : "avcC"), avcVal = p.data(avcC, avcCLen);
   const int extAtoms = p.dict(&avcKey, &avcVal, 1);
 
   int keys[5] = {}, vals[5] = {};
   unsigned count = 0;
   keys[count] = p.string("FormatName");
-  vals[count++] = p.string("H.264");
+  vals[count++] = p.string(hevc ? "HEVC" : "H.264");
   keys[count] = p.string("SampleDescriptionExtensionAtoms");
   vals[count++] = extAtoms;
   if (settings.hasColorPrimaries) {
@@ -1088,7 +1297,7 @@ inline uint32_t buildEfdsMessage(vtwire::Plist &p,
 
   vtwire::Writer w(out, outCap);
   w.header(vtwire::cc("Efds"), vtwire::FlagHostRequest, sessionUuid, reqId);
-  w.s32(vtwire::cc(",cod"), int32_t(vtwire::cc("avc1")));
+  w.s32(vtwire::cc(",cod"), int32_t(vtwire::cc(hevc ? "hvc1" : "avc1")));
   w.s32(vtwire::cc(",wdt"), int32_t(width));
   w.s32(vtwire::cc(",hgt"), int32_t(height));
   w.plist(vtwire::cc(",ext"), p, extDict);

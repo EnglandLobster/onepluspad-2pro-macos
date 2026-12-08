@@ -14,8 +14,10 @@
 #include <vector>
 #include "vt/Sm8750VideoVTEncoder.h"
 #include "vt/Sm8750VideoAVC.h"
+#include "vt/Sm8750VideoHEVC.h"
 #include "vt/Sm8750VideoCodec.h"
 #include "vt/Sm8750VideoVTContract.h"
+#include "HEVCFixture.h"
 
 using namespace vtwire;
 using namespace pianovideo;
@@ -376,6 +378,143 @@ void testAnnexBAndAvccAndSbuf()
   std::printf("vt_enc_host: Annex-B -> AVCC, avcC & sbuf PASS\n");
 }
 
+void testHevcSettingsAnnexBHvcCAndSbuf()
+{
+  // 1. HEVC encs inventory entry ('hvc1', "HEVC", VTRating=400).
+  {
+    Plist p;
+    const int entry = inventoryEntry(p, true);
+    uint8_t buf[512];
+    const uint32_t n = p.write(entry, buf, sizeof buf);
+    assert(n > 0);
+    PlistView pv;
+    assert(pv.parse(buf, n));
+    bool sawId = false, sawCodec = false, sawName = false, sawRating = false;
+    assert(pv.forEachDict(pv.topObject, [&](const char *k, uint64_t v) {
+      char s[96] = {};
+      int64_t iv = 0;
+      if (!strcmp(k, "CMClassImplementationID") && pv.asString(v, s, sizeof s) && !strcmp(s, kHevcEncoderId)) sawId = true;
+      if (!strcmp(k, "VTCodecName") && pv.asString(v, s, sizeof s) && !strcmp(s, "HEVC")) sawName = true;
+      if (!strcmp(k, "VTCodecType") && pv.asInt(v, iv) && uint32_t(iv) == cc("hvc1")) sawCodec = true;
+      if (!strcmp(k, "VTRating") && pv.asInt(v, iv) && iv == 400) sawRating = true;
+      return true;
+    }));
+    assert(sawId && sawCodec && sawName && sawRating);
+  }
+
+  // 2. HEVC settings & auto-level matching PianoVideoHEVC.h level().
+  {
+    EncSettings st;
+    st.configureCodec(true);
+    st.width = 3840; st.height = 2160; st.fps = 60;
+    auto hp = st.toHfiParams();
+    assert(hp.hevc && hp.profile == 0 && hp.tier == 0 && hp.level == pianovideo::hevc::level(153));
+    assert(EncSettings::autoHevcLevel(1280, 720, 30) == pianovideo::hevc::level(93));
+    assert(EncSettings::autoHevcLevel(1920, 1080, 30) == pianovideo::hevc::level(120));
+    assert(EncSettings::autoHevcLevel(1920, 1080, 60) == pianovideo::hevc::level(123));
+    assert(EncSettings::autoHevcLevel(3840, 2160, 30) == pianovideo::hevc::level(150));
+
+    auto setStr = [&](const char *k, const char *val) {
+      Plist p; uint8_t b[256]; const uint32_t n = p.write(p.string(val), b, sizeof b);
+      PlistView pv; assert(pv.parse(b, n));
+      return st.applyProperty(k, pv, pv.topObject);
+    };
+    assert(setStr("H264EntropyMode", "CABAC") == -12900);
+    assert(setStr("ProfileLevel", "HEVC_Main10_AutoLevel") == -12902);
+    assert(setStr("ProfileLevel", "HEVC_Main_4_1") == 0);
+    assert(st.toHfiParams().level == pianovideo::hevc::level(123));
+    Plist cp; int outNode = -1;
+    assert(st.copyProperty("H264EntropyMode", true, cp, outNode) == -12900);
+  }
+
+  // 3. Real HEVC Annex-B (AUD + VPS + SPS + PPS + Filler + IDR_W_RADL) -> HVCC + hvcC,
+  //    reverse-verified through PianoVideoHEVC.h::config() & accessUnit() AND vtcontract::sampleFormat()!
+  {
+    hevcfixture::Fixture fx(8, true, 1920, 1080, 120);
+    const auto idrSlice = fx.slice(19, 2); // IDR_W_RADL
+    const auto pSlice = fx.slice(1, 1);    // TRAIL_R
+    const auto craSlice = fx.slice(21, 2); // CRA_NUT
+
+    std::vector<uint8_t> annexb;
+    auto putSc = [&](const uint8_t *nal, size_t len) {
+      annexb.insert(annexb.end(), {0, 0, 0, 1});
+      annexb.insert(annexb.end(), nal, nal + len);
+    };
+    const uint8_t aud[] = {0x46, 0x01, 0x10};    // AUD (type 35) -> must be dropped
+    const uint8_t filler[] = {0x4c, 0x01, 0xff}; // FD (type 38) -> must be dropped
+    putSc(aud, sizeof aud);
+    putSc(fx.vps.data(), fx.vps.size());
+    putSc(fx.sps.data(), fx.sps.size());
+    putSc(fx.pps.data(), fx.pps.size());
+    putSc(filler, sizeof filler);
+    putSc(idrSlice.data(), idrSlice.size());
+
+    HevcParamSets ps;
+    uint8_t hvcc[4096];
+    uint32_t hvccLen = 0;
+    bool isSync = false, psUpd = false;
+    assert(convertHevcAnnexBToHvcc(annexb.data(), uint32_t(annexb.size()),
+                                   hvcc, sizeof hvcc, hvccLen, ps, isSync, psUpd));
+    assert(isSync && psUpd && ps.valid());
+    hevcfixture::Bytes expectedHvcc;
+    hevcfixture::append(expectedHvcc, idrSlice);
+    assert(hvccLen == expectedHvcc.size() && memcmp(hvcc, expectedHvcc.data(), hvccLen) == 0);
+
+    uint8_t hvcC[kMaxHvcC];
+    const uint32_t hvcCLen = buildHvcC(ps, hvcC, sizeof hvcC);
+    assert(hvcCLen == fx.hvcc.size());
+    assert(memcmp(hvcC, fx.hvcc.data(), hvcCLen) == 0);
+
+    // Reverse-validate through existing PianoVideoHEVC.h admission parser!
+    pianovideo::hevc::Config cfg;
+    assert(pianovideo::hevc::config(hvcC, hvcCLen, cfg));
+    assert(cfg.s.width == 1920 && cfg.s.height == 1080 && cfg.s.depth == 8);
+    assert(cfg.hfiProfile() == 0 && cfg.hfiTier() == 0 && cfg.hfiLevel() == 5);
+    pianovideo::hevc::Picture pic;
+    assert(pianovideo::hevc::accessUnit(hvcc, hvccLen, cfg, &pic) && pic.idr);
+
+    // Serialize HEVC IDR sbuf and reverse-validate through vtcontract::sampleFormat()!
+    codec::Config decodedCfg;
+    assert(codec::parseHevc(hvcC, hvcCLen, decodedCfg));
+    Time pts{0, 90000, 1, 0}, dur{3000, 90000, 1, 0};
+    uint8_t sbuf[4096];
+    const uint32_t sbufLen = serializeSampleBuffer(
+      hvcc, hvccLen, hvcC, hvcCLen, 1920, 1080, pts, dur, true, true, nullptr, sbuf, sizeof sbuf, true);
+    assert(sbufLen > 0);
+    Atom sbufAtom, fdscAtom;
+    assert(vtcontract::unique(sbuf, sbufLen, cc("sbuf"), sbufAtom));
+    assert(vtcontract::unique(sbufAtom.body, sbufAtom.size, cc("fdsc"), fdscAtom));
+    assert(vtcontract::sampleFormat(fdscAtom, decodedCfg));
+
+    // Verify TRAIL_R P-frame is non-sync and CRA_NUT is sync.
+    std::vector<uint8_t> pAnnex{0, 0, 0, 1};
+    pAnnex.insert(pAnnex.end(), pSlice.begin(), pSlice.end());
+    uint32_t pLen = 0; bool pSync = true, pUpd = true;
+    assert(convertHevcAnnexBToHvcc(pAnnex.data(), uint32_t(pAnnex.size()),
+                                   hvcc, sizeof hvcc, pLen, ps, pSync, pUpd));
+    assert(!pSync && !pUpd);
+    assert(pianovideo::hevc::accessUnit(hvcc, pLen, cfg, &pic) && !pic.idr);
+
+    std::vector<uint8_t> craAnnex{0, 0, 0, 1};
+    craAnnex.insert(craAnnex.end(), craSlice.begin(), craSlice.end());
+    bool craSync = false, craUpd = false;
+    assert(convertHevcAnnexBToHvcc(craAnnex.data(), uint32_t(craAnnex.size()),
+                                   hvcc, sizeof hvcc, pLen, ps, craSync, craUpd));
+    assert(craSync);
+
+    // Verify HEVC Efds message carries ,cod='hvc1' and valid ,ext plist.
+    const uint8_t sessUuid[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
+    EncSettings st; st.configureCodec(true);
+    uint8_t efds[1536];
+    auto efdsP = std::make_unique<Plist>();
+    const uint32_t efdsLen = buildEfdsMessage(*efdsP, sessUuid, 202, 1920, 1080, hvcC, hvcCLen, st, efds, sizeof efds, true);
+    assert(efdsLen > HeaderBytes && vtcontract::message(efds, efdsLen));
+    int32_t cod = 0;
+    assert(paramS32(efds, efdsLen, cc(",cod"), cod) && uint32_t(cod) == cc("hvc1"));
+  }
+  std::printf("vt_enc_host: HEVC encs, settings, Annex-B -> HVCC/hvcC (PianoVideoHEVC.h) & sbuf PASS\n");
+}
+
 void testEfdsAndEemtFragmentation()
 {
   const uint8_t sessUuid[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
@@ -541,6 +680,7 @@ int main()
 {
   testInventoryAndProperties();
   testAnnexBAndAvccAndSbuf();
+  testHevcSettingsAnnexBHvcCAndSbuf();
   testEfdsAndEemtFragmentation();
   testSurfaceCopy();
   testScalarBplistParity();
