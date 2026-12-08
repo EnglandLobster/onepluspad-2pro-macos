@@ -80,7 +80,8 @@ def _apply_patches():
                        (METAL, 'metal-sandbox-shader-cache'),
                        (METAL, 'metal-submit-overhead'),
                        (METAL, 'metal-device-query-abi'),
-                       (METAL, 'metal-function-attribute-classes')):
+                       (METAL, 'metal-function-attribute-classes'),
+                       (METAL, 'metal-texture-hazard-mode')):
         run('patch', '--batch', '--fuzz=0', '-p1', '-d', base, '-i', PROJECT / f'userland/metal/patches/{name}.patch')
 
 
