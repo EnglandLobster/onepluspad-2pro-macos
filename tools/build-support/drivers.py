@@ -63,9 +63,6 @@ DRIVER_SPECS = {
     'policy': {
         'patches': ('policy-hardening.patch',),
     },
-    'bluetooth': {
-        'patches': ('erhai-bluetooth.patch', 'se6-irq-fifo.patch'),
-    },
     'sensors': {
         'patches': ('erhai-sensors.patch', 'service-lifecycle.patch'),
     },
@@ -456,33 +453,29 @@ def policy_driver():
 
 
 def bluetooth_driver():
-    pin = tomllib.loads((PROJECT / 'pins/bluetooth.lock.toml').read_text())['source']
+    bt = DRIVERS / 'soc/bluetooth'
     stage = Path('/build/bluetooth/kernel-source')
     shutil.rmtree(stage, ignore_errors=True)
     stage.mkdir(parents=True, exist_ok=True)
     archive = stage / 'bt.tar'
-    run('git', '-C', '/build/bluetooth-upstream', 'archive', '--output', archive, pin['commit'],
-        'package/PianoBluetooth', 'package/PianoPower/FatVolume.c', 'package/PianoPower/FatVolume.h',
+    run('git', '-C', str(NATIVE), 'archive', '--output', archive, 'HEAD',
+        'package/PianoPower/FatVolume.c', 'package/PianoPower/FatVolume.h',
         'package/PianoPower/SpmiObserver.h', 'package/PianoKeyboard/CmdDb.h',
         'package/include/PianoPowerContract.h')
     with tarfile.open(archive) as files:
         files.extractall(stage, filter='data')
     archive.unlink()
-    for bt_patch in DRIVER_SPECS['bluetooth']['patches']:
-        run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', stage,
-            '-i', DRIVERS / 'soc/bluetooth' / bt_patch)
     board_header = Path('/build/bluetooth/ErhaiWifiBoard.h')
     run(sys.executable, DRIVERS / 'soc/wifi/board-header.py', PROJECT / 'boards/erhai/board.toml', board_header)
-    bt = stage / 'package/PianoBluetooth'
     wcn_inc = Path('/build/wifi/kernel-source/package/include')
     if not (wcn_inc / 'PianoWcnRails.h').is_file():
         raise FileNotFoundError(f'Missing staged PianoWcnRails.h at {wcn_inc}')
-    includes = ['/build/bluetooth', bt, DRIVERS / 'soc/bluetooth', wcn_inc, stage / 'package/PianoPower',
+    includes = ['/build/bluetooth', bt, wcn_inc, stage / 'package/PianoPower',
                 stage / 'package/PianoKeyboard', stage / 'package/include', INCLUDE]
-    sources = [bt / 'PianoBluetooth.cpp', bt / 'BtFirmware.c', bt / 'QbtTty.c',
+    sources = [bt / 'Sm8750Bluetooth.cpp', bt / 'BtFirmware.c', bt / 'QbtTty.c',
                stage / 'package/PianoPower/FatVolume.c']
     compile_driver('PianoBluetooth', sources, includes, ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'],
-                   descriptor=DRIVERS / 'soc/bluetooth/PianoBluetooth.json')
+                   descriptor=bt / 'PianoBluetooth.json')
 
 
 def video_driver():

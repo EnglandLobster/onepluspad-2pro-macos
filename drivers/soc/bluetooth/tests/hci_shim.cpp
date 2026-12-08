@@ -7,7 +7,7 @@
 
 namespace {
 
-using pianobt::ErhaiBtHciShim;
+using sm8750bt::ErhaiBtHciShim;
 
 struct Fifo {
   std::vector<uint8_t> bytes;

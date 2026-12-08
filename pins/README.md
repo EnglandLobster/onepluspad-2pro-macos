@@ -7,7 +7,6 @@ Git 输入以 URL 和提交固定，下载文件以 SHA-256 固定。SDK setting
 
 - [apple.lock.toml](apple.lock.toml)
 - [audio.lock.toml](audio.lock.toml)
-- [bluetooth.lock.toml](bluetooth.lock.toml)
 - [camera.lock.toml](camera.lock.toml)
 - [firmware.lock.toml](firmware.lock.toml)
 - [gpu.lock.toml](gpu.lock.toml)

@@ -25,7 +25,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-namespace pianobt {
+namespace sm8750bt {
 
 struct ErhaiBtHciShim {
   static constexpr size_t kTxBufBytes = 2064;
@@ -50,9 +50,15 @@ struct ErhaiBtHciShim {
     bool watchBufSize = false;
   } rxFramer;
 
+  bool enableLeReadyEvents = true;
+  bool sawLeMaskThisFrame = false;
   bool hasRandomAddress = false;
   uint8_t scoMtu = 0;
   uint64_t advSetRandomMask = 0;
+  uint64_t leMaskCount = 0;
+  uint64_t leMaskPatched = 0;
+  uint64_t lastLeMaskFrom = 0;
+  uint64_t lastLeMaskTo = 0;
   uint64_t vscCount = 0;
 
   // Discards client-scoped TX partial state and queued synthetic replies on /dev/cu.BLTH close
@@ -139,6 +145,20 @@ struct ErhaiBtHciShim {
       if (params[0] < 64u) advSetRandomMask &= ~(uint64_t(1) << params[0]);
     } else if (opcode == 0x203du && plen == 0u) {
       advSetRandomMask = 0;
+    } else if (opcode == 0x2001u && plen == 8u) {
+      uint64_t from = 0;
+      for (size_t i = 0; i < 8u; ++i) from |= uint64_t(params[i]) << (8u * i);
+      if (enableLeReadyEvents && (params[0] & 0x01u)) {
+        params[0] = uint8_t(params[0] | 0x40u);
+        params[1] = uint8_t(params[1] | 0x08u);
+      }
+      uint64_t to = 0;
+      for (size_t i = 0; i < 8u; ++i) to |= uint64_t(params[i]) << (8u * i);
+      ++leMaskCount;
+      if (to != from) ++leMaskPatched;
+      lastLeMaskFrom = from;
+      lastLeMaskTo = to;
+      sawLeMaskThisFrame = true;
     } else if (opcode == 0x2006u && plen == 15u) {
       stripRandomOwnAddr(params[5], hasRandomAddress);
     } else if (opcode == 0x200bu && plen == 7u) {
@@ -371,6 +391,7 @@ struct ErhaiBtHciShim {
         txHave += got;
         if (txHave < txNeed) return 0;
       }
+      sawLeMaskThisFrame = false;
       if (txBuf[0] == 0x01u && txNeed >= 4u) {
         const uint16_t opcode = uint16_t(txBuf[1]) | (uint16_t(txBuf[2]) << 8);
         if ((opcode >> 10) == 0x3fu || opcode == 0x0c5au || opcode == 0x0c5bu) {
@@ -400,4 +421,4 @@ struct ErhaiBtHciShim {
   }
 };
 
-}  // namespace pianobt
+}  // namespace sm8750bt

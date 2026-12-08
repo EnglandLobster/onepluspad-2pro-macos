@@ -461,8 +461,9 @@ def bluetooth_version():
     state = hashlib.sha256(json.dumps(board, sort_keys=True).encode())
     state.update(audio_tools()['compiler_inputs']('bluetooth'))
     bt_dir = REPO / 'drivers/soc/bluetooth'
-    files = sorted(p for p in bt_dir.rglob('*') if p.is_file() and p.suffix != '.license')
-    for path in [REPO / 'pins/bluetooth.lock.toml', REPO / 'pins/wifi.lock.toml',
+    files = sorted(p for p in bt_dir.rglob('*')
+                   if p.is_file() and 'tests' not in p.relative_to(bt_dir).parts and p.suffix != '.license')
+    for path in [REPO / 'pins/kernel.lock.toml', REPO / 'pins/wifi.lock.toml',
                  REPO / 'drivers/soc/wifi/erhai-wifi.patch',
                  REPO / 'drivers/soc/wifi/board-header.py', *files]:
         state.update(path.relative_to(REPO).as_posix().encode() + b'\0' + path.read_bytes() + b'\0')
@@ -636,13 +637,6 @@ def ensure_driver_groups(output, inputs, groups, versions, persistent=False):
         for member in ('include/PianoGpuQualificationDisplay.h', 'PianoTouch/PianoTouchClient.h'):
             (headers / Path(member).name).write_bytes(subprocess.check_output(
                 ['git', '-C', source, 'show', pin['commit'] + ':package/' + member]))
-    if 'bluetooth' in missing:
-        pin = tomllib.loads((REPO / 'pins/bluetooth.lock.toml').read_text())['source']
-        destination = output / 'bluetooth-upstream'
-        cached = output / 'wifi-upstream'
-        if not destination.exists() and cached.is_dir():
-            run('git', 'clone', '-q', '--shared', '--no-checkout', cached, destination)
-        checkout('bluetooth', pin, inputs, destination, objects_only=True)
     if 'bluetooth' in missing or 'wifi' in missing:
         wifi['stage'](output, wifi['source'](output, inputs, checkout), True)
         wifi_staged = True

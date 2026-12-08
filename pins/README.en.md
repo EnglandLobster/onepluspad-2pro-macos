@@ -7,7 +7,6 @@ Git inputs are pinned by URL and commit; downloaded files by SHA-256. SDK settin
 
 - [apple.lock.toml](apple.lock.toml)
 - [audio.lock.toml](audio.lock.toml)
-- [bluetooth.lock.toml](bluetooth.lock.toml)
 - [camera.lock.toml](camera.lock.toml)
 - [firmware.lock.toml](firmware.lock.toml)
 - [gpu.lock.toml](gpu.lock.toml)

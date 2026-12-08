@@ -651,13 +651,16 @@ Native peripheral and display integration:
   7f8d6bedde479a01f4a05d6d0581b43c7fd20a01, GPL-2.0-only,
   drivers/media/platform/qcom/camss/camss-csiphy-3ph-1-0.c;
   copyright 2011-2015 The Linux Foundation and 2016-2018 Linaro Ltd.
-- The Bluetooth kernel source base is UniXNU-xiaomipad8pro
+- The Bluetooth kernel source base (promoted into direct in-tree C/C++
+  sources under drivers/soc/bluetooth/, with Sm8750Bluetooth.cpp and
+  ErhaiBtUartIrq.h) is UniXNU-xiaomipad8pro
   3365412ecd7bfe63fd7a7c83e309a25c8bec6119 (BSD-2-Clause-Patent).
   drivers/soc/bluetooth/ErhaiBtHciShim.h and the /dev/cu.BLTH serial handoff
-  and drain changes in erhai-bluetooth.patch adapt package/PadBluetoothHciShim.inc
-  and patches/bluetooth/qbt_tty.patch from https://github.com/breezeczz/UniXNU-caihong
+  and drain changes in QbtTty.c / Sm8750Bluetooth.cpp adapt
+  package/PadBluetoothHciShim.inc and patches/bluetooth/qbt_tty.patch from
+  https://github.com/breezeczz/UniXNU-caihong
   53670d214535f8a69907c4aef3f140197b7024f6 (breezeczz, BSD-2-Clause-Patent,
-  pins/bluetooth.lock.toml).
+  pins/kernel.lock.toml).
   Display qualification and panel power contract headers are from
   751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb of the same repository.
 - NativeKeyStoreEvents contributors, https://github.com/UniXNU/AppleKeyStoreState,
