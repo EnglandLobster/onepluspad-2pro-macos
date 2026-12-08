@@ -1546,3 +1546,18 @@ c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanit
   -isystem "$OUT" -isystem "$OUT/mesa/include" tests/turnip/test_tile_cull_render_area.cpp -o "$OUT/t"
 "$OUT/t"
 '''
+
+[[test]]
+name = "kernel-armcpu-spi-counts"
+paths = [
+  "kernel/patches/xnu-12377.121.6/platform/armcpu-spi-counts.patch",
+  "tests/kernel/test_armcpu_spi_counts.cpp",
+]
+run = '''
+# Exercise the controller's actual added handler with a bounded host sysctl copyout.
+sed -n '/^+static int armcpu_spi_counts_sysctl /,/^+}/s/^+//p' \
+  kernel/patches/xnu-12377.121.6/platform/armcpu-spi-counts.patch > "$OUT/armcpu-spi-counts.inc"
+c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$OUT" tests/kernel/test_armcpu_spi_counts.cpp -o "$OUT/t"
+"$OUT/t"
+'''
