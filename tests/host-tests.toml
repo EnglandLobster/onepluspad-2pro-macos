@@ -1098,6 +1098,20 @@ c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanit
 '''
 
 [[test]]
+name = "metal-submit-batch-bookkeeping"
+paths = [
+  "userland/metal/patches/metal-submit-batch-bookkeeping.patch",
+  "tests/metal/submit_expressions.py",
+  "tests/metal/test_submit_bookkeeping.rs",
+  "tools/build-support/metal.py",
+]
+run = '''
+python3 tests/metal/submit_expressions.py userland/metal/patches/metal-submit-batch-bookkeeping.patch > "$OUT/expressions.rs"
+SUBMIT_EXPRESSIONS="$OUT/expressions.rs" rustc --edition 2021 --test tests/metal/test_submit_bookkeeping.rs -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "metal-purgeable-placement-arc"
 paths = [
   "userland/metal/patches/metal-purgeable-placement-arc.patch",
@@ -1565,4 +1579,18 @@ sed -n '/^+static int armcpu_spi_counts_sysctl /,/^+}/s/^+//p' \
 c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
   -I"$OUT" tests/kernel/test_armcpu_spi_counts.cpp -o "$OUT/t"
 "$OUT/t"
+'''
+
+[[test]]
+name = "metal-submit-frontend"
+paths = ["userland/metal/patches/", "tools/build-support/metal.py", "tests/metal/submit_frontend.py", "tests/metal/test_submit_frontend.cpp"]
+needs = ["BUILD"]
+run = '''
+PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/submit_frontend.py "$BUILD" "$OUT"
+c++ -std=c++17 -O1 -pthread -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$OUT" tests/metal/test_submit_frontend.cpp -o "$OUT/t"
+unset SHENG_DIAG TEST_RENDER_SERVER TEST_DUMP_ARMED NATIVE_METAL_DUMP_CB
+"$OUT/t"
+SHENG_DIAG=1 NATIVE_METAL_DUMP_CB=5:2 "$OUT/t"
+SHENG_DIAG=1 TEST_RENDER_SERVER=1 TEST_DUMP_ARMED=1 "$OUT/t"
 '''
