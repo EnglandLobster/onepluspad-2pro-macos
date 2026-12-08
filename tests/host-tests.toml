@@ -590,8 +590,8 @@ c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-
 
 [[test]]
 name = "usb-host-lpm-ucsi"
-paths = ["drivers/soc/usb/host/", "drivers/soc/power/UsbcWake.h", "drivers/soc/power/ErhaiPower.cpp"]
-run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/power drivers/soc/usb/host/tests/lpm_ucsi.cpp -o $OUT/t && $OUT/t"
+paths = ["drivers/soc/usb/host/", "drivers/soc/power/UsbcWake.h", "drivers/soc/power/ErhaiPower.cpp", "drivers/soc/power/PianoPower/ChargeContract.h", "drivers/soc/power/PianoPower/Servreg.h", "drivers/soc/power/PianoPower/QcomQrtr.h", "drivers/soc/adsp/ChargerDomain.h"]
+run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/power/PianoPower -Idrivers/soc/adsp -Idrivers/soc/power drivers/soc/usb/host/tests/lpm_ucsi.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
 name = "smmu-dram-stage1"

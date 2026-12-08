@@ -7,6 +7,9 @@
 // notifications, NTBs both ways (decoded by this file's own reading of NCM 1.0), the zero-length packet rule and the TX FIFO plan.
 //   c++ -std=c++20 -Wall -Wextra -Werror -I.. usb_gadget_host.cpp -o /tmp/usb_gadget_host && /tmp/usb_gadget_host
 #include "Dwc3Gadget.h"
+#include "PianoUsbHw.h"
+#include "UsbHandoff.h"
+#include "UsbSleep.h"
 #include <cassert>
 #include <cstdarg>
 #include <cstdio>
@@ -24,6 +27,43 @@ static int failures;
 
 struct FakeHal {
   std::map<uint32_t, uint32_t> regs;
+  std::map<uint32_t, uint32_t> qs;
+  unsigned sessionWrites = 0;
+  bool haltStuck = false, runStuck = false, softResetStuck = false;
+  unsigned writesDuringReset = 0;
+  unsigned dctlReads = 0;
+  bool pmOffDuringPrepare = false, pmOffDuringWatchdog = false, pmOffQueued = false;
+  bool loanQueued = false;
+  enum class DuringSetup { none, detach, loan, pm } duringSetup = DuringSetup::none;
+  UsbSessionStatus latest;
+  UsbSleep sleep;
+  bool clearSessionOverride() { return sessionOverride(false); }
+  UsbSessionStart startDeviceSession(Gadget<FakeHal> &gadget, uint32_t detach)
+  {
+    if (!sleep.deviceSessionMayRun(pmOffQueued) || (latest.known && !latest.permitsStart(detach)))
+      return UsbSessionStart::deferred;
+    const bool prepared = gadget.prepareRun();
+    if (!sleep.deviceSessionMayRun(pmOffQueued) || !handoffDeviceMayStart(kHoDevice, loanQueued ? kAskRelease : kAskState, false) ||
+        (latest.known && !latest.permitsStart(detach)))
+      return UsbSessionStart::deferred;
+    if (prepared && sessionOverride(true)) {
+      gadget.assertRun();
+      if (gadget.waitRunning(50)) return UsbSessionStart::running;
+    }
+    if (gadget.halt(250)) clearSessionOverride();
+    return UsbSessionStart::failed;
+  }
+  bool sessionOverride(bool enabled)
+  {
+    using namespace pianohw;
+    if (!enabled) CHECK(!(regs[DCTL] & DCTL_RUN_STOP) && (regs[DSTS] & DSTS_DEVCTRLHLT));
+    for (const uint32_t offset : {kQsSsPhyCtrl, kQsHsPhyCtrl}) {
+      const uint32_t mask = qsSessionMask(offset);
+      qs[offset] = enabled ? qs[offset] | mask : qs[offset] & ~mask;
+    }
+    ++sessionWrites;
+    return true;
+  }
   std::vector<uint8_t> mem = std::vector<uint8_t>(Layout::kBytes);
   const uint64_t base = 0x8c1230000ull;
   struct Cmd { unsigned phys; uint32_t command, p0, p1, p2; };
@@ -38,9 +78,15 @@ struct FakeHal {
   bool quiet = true;
 
   FakeHal() { regs[GCTL] = 0x00102004; }   // the core's reset value on piano (C7, after USB30_PRIM_BCR): the device role
-  uint32_t rd(uint32_t off) { return regs[off]; }
+  uint32_t rd(uint32_t off)
+  {
+    if (off == DCTL) ++dctlReads;
+    return regs[off];
+  }
   void wr(uint32_t off, uint32_t v)
   {
+    if (regs[DCTL] & DCTL_CSFTRST) ++writesDuringReset;
+    if (off == DEVTEN && v && pmOffDuringPrepare) pmOffQueued = true;
     if (off >= 0xc800 && off < 0xca00 && (off & 0xf) == 0xc) { command((off - 0xc800) / 16, v); return; }
     if (off == GEVNTCOUNT) { assert(v <= regs[off]); regs[off] -= v; return; }
     if (off == DCTL) {
@@ -52,8 +98,9 @@ struct FakeHal {
         regs[GEVNTCOUNT] = 0;
         evWrite = 0;
       }
-      v &= ~DCTL_CSFTRST;
-      if (v & DCTL_RUN_STOP) regs[DSTS] &= ~DSTS_DEVCTRLHLT; else regs[DSTS] |= DSTS_DEVCTRLHLT;
+      if (!softResetStuck) v &= ~DCTL_CSFTRST;
+      if (v & DCTL_RUN_STOP) { if (!runStuck) regs[DSTS] &= ~DSTS_DEVCTRLHLT; }
+      else if (!haltStuck) regs[DSTS] |= DSTS_DEVCTRLHLT;
     }
     regs[off] = v;
   }
@@ -76,6 +123,12 @@ struct FakeHal {
       eps[phys].trb = uint64_t(c.p0) << 32 | c.p1;
       eps[phys].outPos = 0;
       result = (result & 0xff80ffffu) | (phys + 1) << 16;
+      if (phys == 0) {
+        if (duringSetup == DuringSetup::detach) latest = {latest.detach + 1, true, false};
+        if (duringSetup == DuringSetup::loan) loanQueued = true;
+        if (duringSetup == DuringSetup::pm) pmOffQueued = true;
+        duringSetup = DuringSetup::none;
+      }
       break;
     case CMD_ENDTRANSFER: eps[phys].active = false; eps[phys].outPos = 0; break;
     case CMD_SETSTALL:
@@ -118,7 +171,11 @@ struct FakeHal {
   }
   uint64_t now = 0;
   void barrier() {}
-  void udelay(unsigned us) { now += us; }
+  void udelay(unsigned us)
+  {
+    now += us;
+    if (us == 300000 && pmOffDuringWatchdog) pmOffQueued = true;
+  }
   uint64_t nowUs() { return now; }
   uint8_t *dma() { return mem.data(); }
   uint64_t dmaPhys() { return base; }
@@ -987,7 +1044,7 @@ static void sleepCycle(bool quiet)
   g.pump();   // nothing queued while disconnected
   for (unsigned phys = 0; phys < kPhys; ++phys) CHECK(!h.eps[phys].active);
   const unsigned startcfg = h.count(CMD_DEPSTARTCFG, 0);
-  CHECK(g.sleepConnect());
+  CHECK(g.prepareConnect() && g.run(50));
   CHECK((h.regs[DCTL] & DCTL_RUN_STOP) && !(h.regs[DSTS] & DSTS_DEVCTRLHLT));
   CHECK(h.count(CMD_DEPSTARTCFG, 0) == startcfg + 1 && h.eps[0].active && h.trbType(0) == TRBCTL_CONTROL_SETUP);
   CHECK(g.stats.resets == resets && g.stats.setups == setups);   // the counters kept across the sleep
@@ -1000,6 +1057,221 @@ static void sleepCycle(bool quiet)
 // EP0 left the controller's way and the controller recovery (USB-WEDGE.md), against the FakeHal's model of the core's control state
 // machine (fsm): energy-e4's stale requests after a kept sleep, chg-fix1's lost SET_ADDRESS at a bus reset, a SETUP_PENDING data stage,
 // a bus reset in the middle of a transfer, a command that never completes (the recovery), a silent wedge.
+static void typecSession()
+{
+  using namespace pianohw;
+  FakeHal h;
+  G g{};
+  const UsbSessionStatus attached{0, true, true};
+  h.regs[DSTS] = DSTS_DEVCTRLHLT;
+  h.qs[kQsHsPhyCtrl] = 0x40; // unrelated glue bit must survive
+  g.bind(&h, 2, kProduct, 0, false);
+  CHECK(g.init() && h.sessionOverride(true) && g.run(50));
+  g.sessionPrepared(attached, true);
+  h.devEvent(DEVT_CONNECT_DONE);
+  step(g);
+  controlNoData(h, g, setupBytes(0x00, 5, 2, 0, 0));
+  for (unsigned i = 0; i < 3; ++i) {
+    h.udelay(11000000);
+    g.tick();
+  }
+  CHECK(g.stats.reconnects == 3);
+  h.regs[DSTS] = (h.regs[DSTS] & ~7u) | SPEED_FS_30_60;
+  h.devEvent(DEVT_CONNECT_DONE);
+  h.devEvent(DEVT_RESET);
+  step(g);
+  CHECK(g.stats.speed == SPEED_FS_30_60 && h.eps[0].active);
+  const unsigned commands = h.cmds.size();
+  const unsigned writes = h.sessionWrites;
+  CHECK(g.syncSession(true, {}) && h.cmds.size() == commands && h.sessionWrites == writes);
+  CHECK(!g.syncSession(false, {1, true, false})); // host loan or PM off
+  CHECK(h.cmds.size() == commands && h.sessionWrites == writes);
+  CHECK(h.regs[DCTL] & DCTL_RUN_STOP);
+  CHECK(!g.syncSession(true, {1, true, false}));
+  CHECK(!(h.regs[DCTL] & DCTL_RUN_STOP) && !h.eps[0].active && g.stats.reconnects == 0);
+  CHECK(h.qs[kQsHsPhyCtrl] == 0x40 && !(h.qs[kQsSsPhyCtrl] & kQsLane0PwrPresent));
+  const unsigned ring = h.count(CMD_DEPSTARTCFG, 0);
+  CHECK(!g.syncSession(false, {1, true, true}));
+  CHECK(!g.syncSession(true, {1, true, false}) && h.count(CMD_DEPSTARTCFG, 0) == ring);
+  h.pmOffDuringPrepare = true;
+  CHECK(!g.syncSession(true, {1, true, true}) && h.pmOffQueued && h.sleep.state() == SleepState::awake);
+  CHECK(!(h.regs[DCTL] & DCTL_RUN_STOP) && h.qs[kQsHsPhyCtrl] == 0x40 && !h.eps[0].active);
+  CHECK(h.sleep.off(true, false, false).halt);
+  CHECK(!g.syncSession(false, {1, true, true}));
+  CHECK(h.sleep.on(true).reconnect);
+  h.pmOffQueued = h.pmOffDuringPrepare = false;
+  CHECK(g.syncSession(true, {1, true, true}));
+  CHECK(h.regs[DCTL] & DCTL_RUN_STOP);
+  CHECK(h.qs[kQsHsPhyCtrl] == (0x40 | kQsUtmiOtgVbusValid | kQsSwSessvldSel));
+  CHECK(h.qs[kQsSsPhyCtrl] & kQsLane0PwrPresent);
+  CHECK(h.count(CMD_DEPSTARTCFG, 0) == ring + 1 && h.eps[0].active && h.trbType(0) == TRBCTL_CONTROL_SETUP);
+  CHECK(g.syncSession(true, {2, true, true}) && h.sessionWrites == writes + 4); // empty and attach coalesced
+  CHECK(qsReplayValue(kQsHsPhyCtrl, h.qs[kQsHsPhyCtrl], false) == 0x40);
+  CHECK(qsReplayValue(kQsSsPhyCtrl, h.qs[kQsSsPhyCtrl], false) == 0);
+  CHECK(qsReplayValue(kQsGeneralCfg, 0x0d, false) == 0x0d);
+  h.regs[DSTS] &= ~7u;
+  h.devEvent(DEVT_RESET);
+  h.devEvent(DEVT_CONNECT_DONE);
+  step(g);
+  controlNoData(h, g, setupBytes(0x00, 5, 3, 0, 0));
+  controlNoData(h, g, setupBytes(0x00, 9, 1, 0, 0));
+  CHECK(g.configured() && g.stats.address == 3);
+
+  g.markWedged("test endpoint timeout", 0);
+  CHECK(!g.syncSession(true, {3, true, false}));
+  CHECK(!g.syncSession(true, {3, true, true}) && g.sessionNeedsRecovery());
+  uint32_t waited = 0;
+  h.pmOffDuringPrepare = true;
+  CHECK(g.recover(true, &waited) == UsbSessionStart::deferred && !h.eps[0].active && h.pmOffQueued);
+  CHECK(!(h.regs[DCTL] & DCTL_RUN_STOP) && h.qs[kQsHsPhyCtrl] == 0x40);
+  h.pmOffQueued = h.pmOffDuringPrepare = false;
+  CHECK(g.syncSession(true, {3, true, true}) && !g.sessionNeedsRecovery() && h.eps[0].active);
+
+  h.haltStuck = true;
+  const unsigned beforeFailure = h.sessionWrites;
+  const unsigned ringBeforeFailure = h.count(CMD_DEPSTARTCFG, 0);
+  CHECK(!g.syncSession(true, {4, true, false}));
+  CHECK(!g.syncSession(true, {4, true, true}));
+  CHECK(h.sessionWrites == beforeFailure && h.count(CMD_DEPSTARTCFG, 0) == ringBeforeFailure);
+}
+
+static void typecStartInterleavings()
+{
+  using namespace pianohw;
+  FakeHal h;
+  G g{};
+  h.regs[DSTS] = DSTS_DEVCTRLHLT;
+  g.bind(&h, 2, kProduct, 0, false);
+  CHECK(g.init() && g.run(50));
+  g.sessionPrepared({0, true, true}, true);
+  h.pmOffDuringWatchdog = true;
+  g.reconnect();
+  CHECK(h.pmOffQueued && !(h.regs[DCTL] & DCTL_RUN_STOP));
+  h.pmOffQueued = false;
+  h.latest = {1, true, true};
+  CHECK(!g.syncSession(true, {0, true, true}) && !(h.regs[DCTL] & DCTL_RUN_STOP));
+  CHECK(g.syncSession(true, h.latest));
+  const unsigned writes = h.sessionWrites;
+  h.runStuck = true;
+  h.latest.detach = 2;
+  CHECK(!g.syncSession(true, h.latest));
+  CHECK(h.sessionWrites == writes + 3 && !(h.regs[DCTL] & DCTL_RUN_STOP));
+  CHECK(!(h.qs[kQsHsPhyCtrl] & qsSessionMask(kQsHsPhyCtrl)) && !(h.qs[kQsSsPhyCtrl] & qsSessionMask(kQsSsPhyCtrl)));
+  CHECK(!g.syncSession(true, h.latest) && h.sessionWrites == writes + 3);
+}
+
+static void finalRunInterleavings()
+{
+  using Race = FakeHal::DuringSetup;
+  CHECK(handoffDeviceMayStart(kHoStarting, kAskState, true));
+  CHECK(handoffDeviceMayStart(kHoReclaiming, kAskState, true));
+  CHECK(!handoffDeviceMayStart(kHoReleased, kAskState, true));
+  for (const auto race : {Race::detach, Race::loan, Race::pm}) {
+    FakeHal h;
+    G g{};
+    h.regs[DSTS] = DSTS_DEVCTRLHLT;
+    h.latest = {0, true, true};
+    g.bind(&h, 2, kProduct, 0, false);
+    CHECK(g.init());
+    g.sessionPrepared(h.latest, false);
+    h.duringSetup = race;
+    CHECK(!g.syncSession(true, h.latest) && h.eps[0].active);
+    CHECK(!(h.regs[DCTL] & DCTL_RUN_STOP) && h.sessionWrites == 0);
+    const unsigned armed = h.count(CMD_STARTTRANSFER, 0);
+    if (race == Race::detach) {
+      CHECK(!g.syncSession(true, h.latest) && !h.eps[0].active);
+      h.latest.connected = true;
+      CHECK(g.syncSession(true, h.latest) && h.count(CMD_STARTTRANSFER, 0) == armed + 1);
+    } else {
+      CHECK(h.loanQueued || h.pmOffQueued);
+      CHECK(!g.syncSession(false, h.latest) && h.count(CMD_STARTTRANSFER, 0) == armed);
+      h.loanQueued = h.pmOffQueued = false;
+      CHECK(g.syncSession(true, h.latest) && h.count(CMD_STARTTRANSFER, 0) == armed);
+    }
+    CHECK(h.regs[DCTL] & DCTL_RUN_STOP);
+
+    // A completed reset can clear the wedge flag before RUN_STOP fails.
+    g.markWedged("post-reset start will time out", 0);
+    h.runStuck = true;
+    uint32_t waited = 0;
+    CHECK(g.recover(true, &waited) == UsbSessionStart::failed && !g.wedged());
+    CHECK(!(h.regs[DCTL] & DCTL_RUN_STOP) && !g.syncSession(true, h.latest));
+  }
+}
+
+static void stuckCoreReset()
+{
+  FakeHal h;
+  G g{};
+  h.regs[DSTS] = DSTS_DEVCTRLHLT;
+  g.bind(&h, 2, kProduct, 0, false);
+  CHECK(g.init() && g.run(50));
+  const UsbSessionStatus attached{0, true, true}, empty{1, true, false};
+  g.sessionPrepared(attached, true);
+  g.markWedged("test core reset timeout", 0);
+  h.softResetStuck = true;
+  for (unsigned attempt = 0; attempt < G::kRecoveryTries; ++attempt) {
+    uint32_t waited = 0;
+    CHECK(g.recover(true, &waited) == UsbSessionStart::failed && waited == 200000);
+    CHECK(g.resetPending() && g.sessionNeedsRecovery());
+    if (!attempt) h.devEvent(DEVT_RESET);
+    // These are the conditionals the USB thread uses before handling
+    // events or a detach. Neither may consume the queued reset event.
+    if (g.syncSession(true, attached)) step(g);
+    if (g.syncSession(true, empty)) step(g);
+    CHECK(h.regs[GEVNTCOUNT] == 4 && g.stats.resets == 0);
+    CHECK(h.softResets == 1 && h.writesDuringReset == 0 && h.sessionWrites == 0);
+    CHECK((h.regs[DCTL] & DCTL_CSFTRST) && !(h.regs[DCTL] & DCTL_RUN_STOP));
+  }
+  CHECK(g.resetPending() && !g.syncSession(true, attached));
+}
+
+static void takeoverResetTimeout()
+{
+  FakeHal h;
+  G g{};
+  h.regs[DSTS] = DSTS_DEVCTRLHLT;
+  g.bind(&h, 2, kProduct, 0, false);
+  h.softResetStuck = true;
+  uint32_t waited = 0;
+  CHECK(!g.softReset(true, &waited) && g.resetPending());
+  h.devEvent(DEVT_RESET);
+  // Cold retry and PM restore both use this gate before touching the
+  // cold setup or event registers.
+  for (unsigned attempt = 0; attempt < 2; ++attempt) {
+    const bool safe = g.finishPendingReset(true, &waited);
+    if (safe) h.wr(GEVNTSIZ, GEVNTSIZ_INTMASK);
+    CHECK(!safe && g.resetPending() && waited == 200000);
+    CHECK(h.softResets == 1 && h.writesDuringReset == 0 && h.regs[GEVNTCOUNT] == 4);
+  }
+  h.regs[DCTL] &= ~DCTL_CSFTRST;
+  CHECK(g.finishPendingReset(true, &waited) && !g.resetPending() && h.softResets == 1);
+}
+
+static void reclaimedResetTimeout()
+{
+  FakeHal h;
+  G g{};
+  g.bind(&h, 2, kProduct, 0, false);
+  // The host's switch timed out before the gadget was called. A host
+  // role is refused, and restoring PRTCAPDIR alone cannot clear reset.
+  h.regs[GCTL] = ROLE_HOST << 12;
+  h.regs[GSTS] = GSTS_CURMOD_HOST;
+  h.regs[DCTL] = DCTL_CSFTRST;
+  uint32_t waited = 0;
+  CHECK(!g.resetPending() && !g.finishReclaimedReset(true, &waited) && waited == 0);
+  h.regs[GCTL] = ROLE_DEVICE << 12;
+  const uint64_t before = h.now;
+  CHECK(!g.finishReclaimedReset(true, &waited) && !g.resetPending());
+  CHECK(h.now - before == 10000 && h.dctlReads == 0);
+  h.regs[GSTS] = GSTS_CURMOD_DEVICE;
+  CHECK(!g.finishReclaimedReset(true, &waited) && waited == 200000 && g.resetPending());
+  CHECK(h.softResets == 0 && h.writesDuringReset == 0);
+  h.regs[DCTL] = 0;
+  CHECK(g.finishReclaimedReset(true, &waited) && waited == 0 && !g.resetPending());
+  CHECK(h.softResets == 0 && h.writesDuringReset == 0);
+}
+
 static unsigned countAfter(const FakeHal &h, size_t from, uint32_t command, unsigned phys)
 {
   unsigned n = 0;
@@ -1192,7 +1464,7 @@ static void wedgeScenarios(bool quiet)
     CHECK(h.cmds.size() == wedgedAt && g.stats.cmdSkipped >= 1);   // nothing on top of the stuck command
     const unsigned resets = g.stats.resets, setups = g.stats.setups, links = h.linkEvents;
     uint32_t waited = 0;
-    CHECK(g.recover(true, &waited));
+    CHECK(g.recover(true, &waited) == UsbSessionStart::running);
     CHECK(h.softResets == 2 && !h.stuck && !g.wedged() && g.stats.recoveries == 1 && g.stats.wedges == 1);
     CHECK(g.stats.resets == resets && g.stats.setups == setups && !g.configured() && h.lines[0] == 0);
     CHECK(!h.linkUp && h.linkEvents == links + 1);   // the link went down with the recovery
@@ -1215,7 +1487,7 @@ static void wedgeScenarios(bool quiet)
     }
     CHECK(g.wedged() && g.stats.ep0Timeouts == 4 && g.stats.cmdTimeouts == 0);
     uint32_t waited = 0;
-    CHECK(g.recover(true, &waited) && !g.wedged());
+    CHECK(g.recover(true, &waited) == UsbSessionStart::running && !g.wedged());
     enumerate(h, g, 9);
   }
   // traceMore: a fresh budget after a wake, within the configured limit; SETUP notes again.
@@ -1366,6 +1638,12 @@ int main(int argc, char **argv)
   (void)argv;
   hostRoleRefused();
   sleepCycle(argc < 2);
+  typecSession();
+  typecStartInterleavings();
+  finalRunInterleavings();
+  stuckCoreReset();
+  takeoverResetTimeout();
+  reclaimedResetTimeout();
   wedgeScenarios(argc < 2);
   acmRxScenarios(argc < 2);
   goldenDescriptors();

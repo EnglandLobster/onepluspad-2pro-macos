@@ -14,6 +14,7 @@
 #include "PianoAdsp.h"
 #include "QrtrPorts.h"
 #include "Servreg.h"
+#include "ChargerDomain.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 
@@ -31,9 +32,8 @@ static PianoAdspChannel *gChannel;
 static uint32_t gStage, gRequests, gAnswers;
 
 /* The charger domain's state from the DSP's service registry notifier (Servreg.h): registered once the notifier (0x42, instance 74)
- * is announced, then every indication is acknowledged. gPdState: 0 unknown, else a SERVREG_STATE_* value; gPdUps counts the times it
- * went up (a new generation each: the charger is back on its defaults). Read by PianoPower from another thread. */
-static volatile uint32_t gPdState, gPdUps;
+ * is announced, then every indication is acknowledged. The charger restarts on its defaults on each UP edge. */
+static PianoChargerDomain gPd;
 static uint8_t gChargerChanged;
 extern void erhai_adsp_charger_domain(uint32_t state, uint32_t generation);
 static uint32_t gNotifierNode, gNotifierPort;
@@ -42,10 +42,7 @@ static uint16_t gTxn = 1;
 
 static void pdState(uint32_t state, const char *how)
 {
-    const uint32_t was = gPdState;
-    __atomic_store_n(&gPdState, state, __ATOMIC_RELEASE);
-    if (state == SERVREG_STATE_UP && was != SERVREG_STATE_UP) __atomic_fetch_add(&gPdUps, 1, __ATOMIC_RELEASE);
-    if (state != was) gChargerChanged = 1;
+    if (piano_charger_domain_update(&gPd, state)) gChargerChanged = 1;
     IOLog("PianoPower: servreg: %s is %s (%#x, %s)\n", SERVREG_CHARGER_PD, servreg_state_name(state), state, how);
 }
 
@@ -177,7 +174,8 @@ static void deliverAndUnlock(IOLock *lock)
     gRx.pending = 0;
     gMatchDue = 0;
     const uint8_t domain_changed = gChargerChanged;
-    const uint32_t domain_state = gPdState, domain_generation = gPdUps;
+    uint32_t domain_generation;
+    const uint32_t domain_state = piano_qrtr_charger_pd(&domain_generation);
     gChargerChanged = 0;
     IOLockUnlock(lock);
     if (domain_changed) erhai_adsp_charger_domain(domain_state, domain_generation);
@@ -256,7 +254,7 @@ static void linkState(void *context, int up)
     if (!lock) return;
     IOLockLock(lock);
     if (!up) {
-        if (gPdState) pdState(0, "link down");
+        if (piano_qrtr_charger_pd(NULL)) pdState(0, "link down");
         forget();
         gStage = 1;
     } else {
@@ -291,7 +289,7 @@ static void linkReceive(void *context, const uint8_t *data, uint32_t length)
     const int has = notifier() >= 0;
     if (had && !has) {   /* the notifier is gone (its domain restarts): register again when it is back */
         gRegistered = 0;
-        if (gPdState) pdState(0, "notifier gone");
+        if (piano_qrtr_charger_pd(NULL)) pdState(0, "notifier gone");
     }
     servregRegister();
     deliverAndUnlock(lock);
@@ -429,6 +427,14 @@ void piano_qrtr_counters(uint32_t *stage, uint32_t *requests, uint32_t *answers,
 
 uint32_t piano_qrtr_charger_pd(uint32_t *ups)
 {
-    if (ups) *ups = __atomic_load_n(&gPdUps, __ATOMIC_ACQUIRE);
-    return __atomic_load_n(&gPdState, __ATOMIC_ACQUIRE);
+    return piano_charger_domain_read(&gPd, ups);
+}
+
+void erhai_qrtr_while_charger_up(uint32_t generation, void (*commit)(void *), void *ctx)
+{
+    IOLock *lock = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE);
+    if (!lock) return;
+    IOLockLock(lock);
+    piano_charger_domain_commit(&gPd, generation, commit, ctx);
+    IOLockUnlock(lock);
 }

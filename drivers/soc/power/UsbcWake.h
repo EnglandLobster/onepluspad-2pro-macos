@@ -1,9 +1,33 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Event-driven UCSI observation wake slot and change tracker shared between ErhaiPower and PianoUsbHost.
 #pragma once
+#include "ChargeContract.h"
 #include <stdint.h>
 
 namespace erhaipower {
+
+// Pack the last genuine UCSI presence and a sticky empty-edge count in one
+// word, so a reader can see a detach even when a fresh attach followed it.
+struct UsbcPresence {
+    static bool committed(const PianoChargeContract &c, uint32_t seq, uint64_t now)
+    {
+        return c.seq != seq && piano_contract_status_fresh(&c, now) &&
+               c.connector == 1 && c.status_bytes >= 9;
+    }
+
+    static uint32_t update(uint32_t previous, bool connected)
+    {
+        const uint32_t state = connected ? 3u : 1u;
+        return ((previous & ~3u) + (!connected && (previous & 3u) != state ? 4u : 0u)) | state;
+    }
+
+    static bool read(uint32_t word, uint32_t *detach, bool *connected)
+    {
+        *detach = word >> 2;
+        *connected = (word & 2u) != 0;
+        return (word & 1u) != 0;
+    }
+};
 
 struct UsbcWakeKey {
     bool ready = false;

@@ -19,6 +19,17 @@ constexpr uint32_t kQsGeneralCfg = 0x08, kQsHsPhyCtrl = 0x10, kQsSsPhyCtrl = 0x3
 constexpr uint32_t kQsPipeUtmiClkSel = 1u << 0, kQsPipe3PhystatusSw = 1u << 3, kQsPipeUtmiClkDis = 1u << 8;   // GENERAL_CFG
 constexpr uint32_t kQsUtmiOtgVbusValid = 1u << 20, kQsSwSessvldSel = 1u << 28;                              // HS_PHY_CTRL
 constexpr uint32_t kQsLane0PwrPresent = 1u << 24;                                                           // SS_PHY_CTRL
+
+inline uint32_t qsSessionMask(uint32_t offset)
+{
+  if (offset == kQsHsPhyCtrl) return kQsUtmiOtgVbusValid | kQsSwSessvldSel;
+  return offset == kQsSsPhyCtrl ? kQsLane0PwrPresent : 0;
+}
+
+inline uint32_t qsReplayValue(uint32_t offset, uint32_t value, bool connected)
+{
+  return connected ? value : value & ~qsSessionMask(offset);
+}
 // Interrupts (DT): dwc_usb3 GIC SPI 133 level-high; not used (PianoDwc3 polls; GEVNTSIZ.INTMASK keeps the line quiet)
 constexpr uint32_t kDwc3Spi = 133;
 // SMMU (DT iommus = <&apps_smmu 0x40 0x0>; apps SMMU 0x15000000 + 1 MiB, qcom,sm8750-smmu-500)

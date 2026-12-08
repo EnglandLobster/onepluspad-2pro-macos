@@ -121,6 +121,7 @@ class UsbSleep {
   bool coreUsable() const { return state_ == SleepState::awake || state_ == SleepState::kept; }
   // The takeover may start (not asleep).
   bool takeoverMayRun() const { return state_ == SleepState::awake; }
+  bool deviceSessionMayRun(bool pmPending) const { return takeoverMayRun() && !pmPending; }
   bool keep() const { return keep_; }
   uint32_t sleeps() const { return sleeps_; }
   uint32_t wakes() const { return wakes_; }

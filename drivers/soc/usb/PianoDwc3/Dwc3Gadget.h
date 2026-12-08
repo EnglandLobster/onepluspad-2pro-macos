@@ -71,6 +71,14 @@ struct GadgetStats {
   uint32_t ep0Resyncs, cmdSkipped, wedges, recoveries;
 };
 
+struct UsbSessionStatus {
+  uint32_t detach = 0;
+  bool known = false, connected = false;
+  bool permitsRun() const { return !known || connected; }
+  bool permitsStart(uint32_t expected) const { return detach == expected && permitsRun(); }
+};
+enum class UsbSessionStart { deferred, failed, running };
+
 template <class Hal>
 class Gadget {
 public:
@@ -124,13 +132,22 @@ public:
   {
     using namespace dwc3;
     *waitedUs = 0;
+    if (resetPending()) return finishPendingReset(dwc31, waitedUs);
     if (!deviceRole()) {
       h->note("soft reset refused: GCTL %08x is not the device role (no device register is touched)", h->rd(GCTL));
       return false;
     }
     wakePhy();
     h->udelay(1000);
+    session = Session::resetting;
     h->wr(DCTL, (h->rd(DCTL) & ~(DCTL_RUN_STOP | DCTL_ULSTCHNGREQ_MASK)) | DCTL_CSFTRST);
+    return finishPendingReset(dwc31, waitedUs);
+  }
+
+  bool finishPendingReset(bool dwc31, uint32_t *waitedUs)
+  {
+    using namespace dwc3;
+    if (!resetPending()) return true;
     const uint32_t step = dwc31 ? 20000 : 10, limit = dwc31 ? 200000 : 100000;
     uint32_t waited = 0;
     while (h->rd(DCTL) & DCTL_CSFTRST) {
@@ -140,8 +157,25 @@ public:
     }
     if (dwc31) h->udelay(50000);
     wakePhy();
+    session = Session::recovering;
     *waitedUs = waited;
     return true;
+  }
+
+  // The borrower may have switched PRTCAPDIR back even when its own reset
+  // timed out. Confirm the active mode before touching the device registers.
+  bool finishReclaimedReset(bool dwc31, uint32_t *waitedUs)
+  {
+    using namespace dwc3;
+    if (!deviceRole()) return false;
+    // UsbCold.h softSwitch gives GSTS.CURMOD 10 ms to follow PRTCAPDIR.
+    for (unsigned us = 0; (h->rd(GSTS) & GSTS_CURMOD_MASK) != GSTS_CURMOD_DEVICE; us += 100) {
+      if (us >= 10000) return false;
+      h->udelay(100);
+    }
+    if (!deviceRole()) return false;
+    if (h->rd(DCTL) & DCTL_CSFTRST) session = Session::resetting;
+    return finishPendingReset(dwc31, waitedUs);
   }
 
   // Device mode, high (or full) speed only: event buffer, EP0 and the transfer resources. The core must be halted.
@@ -207,21 +241,40 @@ public:
     return true;
   }
 
-  // Arm the first SETUP, then RUN_STOP (only in the device role). waitMs bounds the wait for DSTS.DEVCTRLHLT to clear.
-  bool run(unsigned waitMs)
+  // Arm SETUP while halted. A veto at the final ownership check can leave
+  // this TRB armed for the same attachment on the next pass.
+  bool prepareRun()
   {
     using namespace dwc3;
     if (!deviceRole()) {
       h->note("run refused: GCTL %08x is not the device role (no device register is touched)", h->rd(GCTL));
       return false;
     }
-    if (!armSetup()) return false;
+    return (phase == kSetup && ep[0].busy) || armSetup();
+  }
+
+  // Only the device owner may assert RUN_STOP after prepareRun().
+  void assertRun()
+  {
+    using namespace dwc3;
     h->wr(DCTL, (h->rd(DCTL) & ~(DCTL_U1U2_MASK | DCTL_ULSTCHNGREQ_MASK | DCTL_TSTCTRL_MASK)) | DCTL_RUN_STOP);
+  }
+
+  bool waitRunning(unsigned waitMs)
+  {
+    using namespace dwc3;
     for (unsigned i = 0; i < waitMs * 10; ++i) {
       if (!(h->rd(DSTS) & DSTS_DEVCTRLHLT)) return true;
       h->udelay(100);
     }
     return !(h->rd(DSTS) & DSTS_DEVCTRLHLT);
+  }
+
+  bool run(unsigned waitMs)
+  {
+    if (!prepareRun()) return false;
+    assertRun();
+    return waitRunning(waitMs);
   }
 
   // RUN_STOP off, then wait for the halt (true when halted). Outside the device role nothing is touched (false).
@@ -312,7 +365,7 @@ public:
   // core's own control state machine is back in its SETUP phase and the host's next request lands. Arming SETUP alone left the
   // core owing that stage: no SETUP completed any more (energy-e4 after wake 2, USB-WEDGE.md). While a host is attached but has
   // not configured the device: a snapshot every 2 s (at most 30 per bus reset). Nothing while wedged (the USB thread recovers).
-  void tick()
+  void tick(bool allowReconnect = true)
   {
     const uint64_t now = h->nowUs();
     if (!stats.connects || wedged_) return;
@@ -334,7 +387,7 @@ public:
     }
     // A host that asked for something, then nothing for 10 s, and never configured us: disconnect and connect again (at
     // most 3 times), so it enumerates once more and the trace shows whether it stops at the same request.
-    if (stats.setups && !configured() && phase == kSetup && ep[0].busy && now - lastSetupUs > 10000000 && reconnects < 3) {
+    if (allowReconnect && stats.setups && !configured() && phase == kSetup && ep[0].busy && now - lastSetupUs > 10000000 && reconnects < 3) {
       ++reconnects;
       snapshot("no request for 10 s and not configured: soft disconnect, connect again");
       reconnect();
@@ -344,7 +397,7 @@ public:
   // RUN_STOP off, the endpoints and the event buffer set up again, RUN_STOP on (the counters are kept).
   void reconnect()
   {
-    halt(100);
+    if (!halt(100)) { sessionFailed("watchdog halt"); return; }
     busReset(false);
     const GadgetStats kept = stats;   // after busReset: address and configuration are 0 again
     h->udelay(300000);   // long enough for the host to see the detach
@@ -352,11 +405,12 @@ public:
     const bool ok = initDevice();
     stats = kept;
     stats.reconnects = reconnects;
-    if (!ok || !run(50)) h->note("reconnect: the core did not restart (DSTS %08x)", h->rd(dwc3::DSTS));
+    if (ok) startSession();
+    else sessionFailed("watchdog prepare");
   }
 
   // A system sleep without a host kept (UsbSleep.h): RUN_STOP off (the host sees a detach), the endpoints and the address
-  // forgotten, the counters kept. sleepConnect() after the wake: what the halt produced drained, the device side set up again,
+  // forgotten, the counters kept. prepareConnect(): what the halt produced drained, the device side set up again,
   // RUN_STOP on (the host enumerates afresh). Together what reconnect() does, without its 300 ms wait (the sleep is the gap).
   // Soft disconnect before suspend per Linux drivers/usb/dwc3/gadget.c
   // (dwc3_gadget_soft_disconnect / dwc3_stop_active_transfers / dwc3_gadget_run_stop):
@@ -385,15 +439,44 @@ public:
     else drainEvents();
     return halted;
   }
-  bool sleepConnect()
+  bool prepareConnect()
   {
     const GadgetStats kept = stats;
     poll();
     const bool ok = initDevice();
     stats = kept;
-    return ok && run(50);
+    return ok;
   }
 
+  void sessionPrepared(const UsbSessionStatus &status, bool running)
+  {
+    if (status.known && status.detach != detachSeen) reconnects = stats.reconnects = 0;
+    detachSeen = status.detach;
+    session = running ? Session::running : status.permitsRun() ? Session::prepared : Session::stopped;
+  }
+
+  // Called only by the USB owner. A sticky empty edge also closes the old
+  // session if the next attach was published before this poll.
+  bool syncSession(bool deviceOwner, const UsbSessionStatus &status)
+  {
+    if (!deviceOwner || session == Session::failed || resetPending()) return false;
+    if (session != Session::stopped && status.known && (status.detach != detachSeen || !status.connected)) {
+      if (!sleepDisconnect() || !h->clearSessionOverride()) return sessionFailed("detach");
+      reconnects = stats.reconnects = 0;
+      session = Session::stopped;
+    }
+    detachSeen = status.detach;
+    if (session == Session::stopped && status.permitsRun()) {
+      if (!wedged_ && prepareConnect()) session = Session::prepared;
+      else if (wedged_) session = Session::recovering;
+      else return sessionFailed("attach");
+    }
+    if (session == Session::prepared) startSession();
+    return session == Session::running;
+  }
+
+  bool resetPending() const { return session == Session::resetting; }
+  bool sessionNeedsRecovery() const { return session == Session::recovering || resetPending(); }
   // ------------------------------------------------------------------------------------------- wedged: the controller recovery
   // Wedged: an endpoint command whose CMDACT did not clear (the core still owns it; more commands on top of it are undefined, and
   // with a SETUP waiting for a TRB the core takes no END TRANSFER of any endpoint, so they pile up: energy-e4 after the replug), or
@@ -401,6 +484,7 @@ public:
   // the USB thread runs recover(). The reference's error recovery (Linux dwc3_err_recovery_work: soft disconnect, then soft connect
   // with DCTL.CSFTRST) is the only way out; a replug alone is a disconnect and a bus reset to the core and does not end it.
   static constexpr unsigned kNoProgressMax = 4;
+  static constexpr unsigned kRecoveryTries = 3;   // Linux gadget.c: DWC3_ERR_RECOVERY_MAX
   static constexpr uint32_t kSetupNotes = 48;   // SETUP packets logged one by one after a bus reset
   bool wedged() const { return wedged_; }
   const char *wedgeReason() const { return wedgeWhy; }
@@ -417,26 +501,37 @@ public:
   // The recovery (the reference's soft disconnect + soft connect): the software state forgotten as after a disconnect (lines dropped,
   // the link down, the console's unconfirmed bytes counted) without one endpoint command (the soft reset ends every transfer), RUN_STOP
   // off with the events taken while it halts, DCTL.CSFTRST, the event buffer and the device side again, RUN_STOP on: the host sees a
-  // detach and enumerates afresh. The counters are kept. False: the soft reset or the restart did not go through (still wedged).
-  bool recover(bool dwc31, uint32_t *waitedUs)
+  // detach and enumerates afresh. The counters are kept. PM can take ownership between preparation and the restart.
+  UsbSessionStart recover(bool dwc31, uint32_t *waitedUs)
   {
     using namespace dwc3;
     *waitedUs = 0;
-    if (!deviceRole()) return false;
-    wedged_ = true;   // abandon() and the halt issue no command
-    abandon();
-    h->wr(DCTL, h->rd(DCTL) & ~DCTL_RUN_STOP);
-    for (unsigned i = 0; i < 1000 && !(h->rd(DSTS) & DSTS_DEVCTRLHLT); ++i) {   // the reference: events acknowledged while it halts
-      const uint32_t count = h->rd(GEVNTCOUNT) & 0xffffu;
-      if (count) h->wr(GEVNTCOUNT, count);
-      h->udelay(100);
+    // If a reset is already in progress, finish only that reset. Do not
+    // issue a new one or touch the event and endpoint registers.
+    if (!resetPending()) {
+      if (!deviceRole()) {
+        sessionFailed("recovery role");
+        return UsbSessionStart::failed;
+      }
+      wedged_ = true;   // abandon() and the halt issue no command
+      abandon();
+      h->wr(DCTL, h->rd(DCTL) & ~DCTL_RUN_STOP);
+      for (unsigned i = 0; i < 1000 && !(h->rd(DSTS) & DSTS_DEVCTRLHLT); ++i) {   // the reference: events acknowledged while it halts
+        const uint32_t count = h->rd(GEVNTCOUNT) & 0xffffu;
+        if (count) h->wr(GEVNTCOUNT, count);
+        h->udelay(100);
+      }
     }
+    if (!softReset(dwc31, waitedUs)) return UsbSessionStart::failed;
     const GadgetStats kept = stats;
-    if (!softReset(dwc31, waitedUs)) return false;   // still wedged
     const bool ok = init();   // clears wedged_; DEPSTARTCFG, EP0, the transfer resources, the TX FIFO plan
     stats = kept;
     ++stats.recoveries;
-    return ok && run(50);
+    if (!ok) {
+      sessionFailed("post-reset prepare");
+      return UsbSessionStart::failed;
+    }
+    return startSession();
   }
   // After a wake (the gadget kept across the freeze): a fresh budget for the event trace and the SETUP notes, so the requests the host
   // sent while the system was frozen (answered late) and their recovery show in the log.
@@ -461,6 +556,26 @@ public:
   }
 
 private:
+  enum class Session { stopped, prepared, running, recovering, resetting, failed };
+  Session session = Session::stopped;
+  uint32_t detachSeen = 0;
+
+  UsbSessionStart startSession()
+  {
+    const UsbSessionStart result = h->startDeviceSession(*this, detachSeen);
+    if (result == UsbSessionStart::running) session = Session::running;
+    else if (result == UsbSessionStart::deferred) session = Session::prepared;
+    else sessionFailed("restart");
+    return result;
+  }
+
+  bool sessionFailed(const char *step)
+  {
+    h->note("USB session: %s could not complete; stopped processing until takeover", step);
+    session = Session::failed;
+    return false;
+  }
+
   enum Phase : uint8_t { kIdle, kSetup, kData, kWaitStatus, kStatus };
   enum Kind : uint8_t { kStall, kNoData, kIn, kOut };
   struct Reply { Kind kind; uint16_t len; };

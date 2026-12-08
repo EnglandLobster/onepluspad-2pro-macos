@@ -22,7 +22,7 @@ if 'ErhaiAdsp' in targets:
     sources = ['PianoAdsp.cpp', 'PianoAdspFirmware.c', 'FatVolume.c', 'QcomGlink.c', 'QcomMdt.c', 'QcomQmp.c',
                'QcomRpmh.c', 'QcomSmem.c', 'QcomSmp2p.c', 'Sm8750Scm.c', 'PianoQrtr.c', 'QcomQrtr.c', 'QrtrPorts.c']
     drivers['compile_driver']('ErhaiAdsp', [local/'adsp/ErhaiAdsp.cpp', *(adsp/n for n in sources)],
-                              [adsp, *deps], descriptor=local/'adsp/ErhaiAdsp.json')
+                              [adsp, local/'adsp', *deps], descriptor=local/'adsp/ErhaiAdsp.json')
 if 'ErhaiAudio' in targets:
     subprocess.run([sys.executable, local/'audio/aw-profile.py', work/'AwProfile.h'], check=True)
     drivers['compile_driver']('ErhaiAudio', [*sorted((local/'audio').glob('*.cpp')), *sorted((local/'audio-input').glob('*.cpp')),

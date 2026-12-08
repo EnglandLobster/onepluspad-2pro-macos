@@ -42,8 +42,10 @@ static void testOffOn()
     UsbSleep s;
     const SleepOff off = s.off(false, false, false);
     CHECK(!off.halt && !off.maskIrq && s.state() == SleepState::early && !s.takeoverMayRun());
+    CHECK(!s.deviceSessionMayRun(false));  // PM off acknowledged before ownership
     const SleepOn on = s.on(false);   // the takeover checks the clocks itself
     CHECK(on.touch && !on.reconnect && s.takeoverMayRun());
+    CHECK(!s.deviceSessionMayRun(true) && s.deviceSessionMayRun(false));  // newly queued off wins
   }
   {   // the glue unclocked at the wake: never touched again, whatever comes later
     UsbSleep s;

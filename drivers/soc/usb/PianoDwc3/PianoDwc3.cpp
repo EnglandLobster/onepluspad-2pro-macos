@@ -285,6 +285,8 @@ IOLock *gSleepLock;
 UsbSleep gSleep;
 enum : uint32_t { kAskNone = 0, kAskOff = 1, kAskOn = 2 };
 uint32_t gSleepAsk = kAskNone, gSleepSeq, gSleepDone;
+volatile uint32_t gHandoffState = kHoOff, gHandoffAsk = kAskState;
+IOLock *gHandoffLock;   // the host request and the device thread's final ownership check
 bool qsWrite(uint32_t offset, uint32_t value);
 // The monitor's `usb cold [sim MASK]` for the USB thread (UsbCold.h): bit 31 pending, bits 4:0 the test hook's mask; due at gColdAskAtMs.
 volatile uint32_t gColdAsk;
@@ -905,6 +907,16 @@ void shellThread(void *, wait_result_t)
        kq == 0 ? ", poll and kqueue" : " only (cdevsw_setkqueueok refused)");
 }
 
+extern "C" bool erhai_usbc_device_session(uint32_t *detach, bool *connected);
+extern "C" IOLock *erhai_usbc_device_session_lock();
+
+UsbSessionStatus usbSession()
+{
+  UsbSessionStatus status;
+  status.known = erhai_usbc_device_session(&status.detach, &status.connected);
+  return status;
+}
+
 // ------------------------------------------------------------------------------------------------------- the gadget's Hal
 struct KernelHal {
   uint32_t rd(uint32_t off) { return coreRd(off); }
@@ -918,6 +930,8 @@ struct KernelHal {
   uint64_t nowUs() { return nowNs() / 1000; }
   uint8_t *dma() { return gDmaVa; }
   uint64_t dmaPhys() { return gDmaPa; }
+  bool clearSessionOverride();
+  UsbSessionStart startDeviceSession(Gadget<KernelHal> &gadget, uint32_t detach, bool takeover = false);
   unsigned txFill(unsigned port, uint8_t *dst, unsigned cap)
   {
     uint8_t tmp[512];
@@ -1388,15 +1402,78 @@ void selectUtmi()
 }
 
 // The Qualcomm glue's VBUS/session override: without it the core sees no attach (Project-SunUEFI test 65 on piano).
-bool sessionValid()
+// QSCRATCH session writes are serialized with PM's awake/ownership decision.
+bool writeSessionOverride(bool enabled)
 {
   using namespace pianohw;
-  const uintptr_t hs = gQs.va + kQsHsPhyCtrl, ss = gQs.va + kQsSsPhyCtrl;
-  const uint32_t hsWant = rd32(hs) | kQsUtmiOtgVbusValid | kQsSwSessvldSel, ssWant = rd32(ss) | kQsLane0PwrPresent;
-  qsWrite(kQsSsPhyCtrl, ssWant);
-  qsWrite(kQsHsPhyCtrl, hsWant);
-  note("QSCRATCH session: hs_phy %08x ss_phy %08x", rd32(hs), rd32(ss));
-  return rd32(hs) == hsWant && rd32(ss) == ssWant;
+  bool applied = true;
+  const uint32_t offsets[] = {kQsSsPhyCtrl, kQsHsPhyCtrl};
+  for (const uint32_t offset : offsets) {
+    const uintptr_t addr = gQs.va + offset;
+    const uint32_t old = rd32(addr), mask = qsSessionMask(offset);
+    const uint32_t want = enabled ? old | mask : old & ~mask;
+    wr32(addr, want);
+    dsb();
+    if ((rd32(addr) ^ want) & mask) applied = false;
+  }
+  return applied;
+}
+
+bool KernelHal::clearSessionOverride()
+{
+  IOLockLock(gSleepLock);
+  const bool applied = gSleep.state() == SleepState::awake && glueClocked() && writeSessionOverride(false);
+  IOLockUnlock(gSleepLock);
+  return applied;
+}
+
+bool deviceSessionOwner(bool takeover)
+{
+  return !gArgs.handoff || handoffDeviceMayStart(__atomic_load_n(&gHandoffState, __ATOMIC_ACQUIRE),
+                                                 __atomic_load_n(&gHandoffAsk, __ATOMIC_ACQUIRE), takeover);
+}
+
+UsbSessionStart KernelHal::startDeviceSession(Gadget<KernelHal> &gadget, uint32_t detach, bool takeover)
+{
+  IOLock *presence = erhai_usbc_device_session_lock();
+  if (!presence) return UsbSessionStart::failed;
+  // Keep early PM-off from acknowledging while SETUP is armed at takeover.
+  IOLockLock(gSleepLock);
+  const bool prepare = gSleep.deviceSessionMayRun(gSleepAsk != kAskNone) && usbSession().permitsStart(detach);
+  const bool prepared = prepare && glueClocked() && gadget.prepareRun();
+  IOLockUnlock(gSleepLock);
+
+  // PM -> handoff -> presence. Power publishes with runtime -> QRTR ->
+  // presence. The leaf presence lock covers only the final register writes.
+  IOLockLock(gSleepLock);
+  IOLockLock(gHandoffLock);
+  IOLockLock(presence);
+  UsbSessionStart result = UsbSessionStart::deferred;
+  bool requested = false, started = false;
+  const UsbSessionStatus status = usbSession();
+  if (gSleep.deviceSessionMayRun(gSleepAsk != kAskNone) && deviceSessionOwner(takeover)) {
+    if (takeover && !status.permitsRun()) {
+      if (!glueClocked() || !gadget.deviceRole() || !writeSessionOverride(false)) result = UsbSessionStart::failed;
+    } else if (prepare && status.permitsStart(detach)) {
+      result = UsbSessionStart::failed;
+      if (prepared && glueClocked() && gadget.deviceRole()) {
+        requested = true;
+        if (writeSessionOverride(true)) {
+          if (takeover) piano_dwc3_stage = 19;
+          gadget.assertRun();
+          started = true;
+        }
+      }
+    }
+  }
+  IOLockUnlock(presence);
+  IOLockUnlock(gHandoffLock);
+  if (started && gadget.waitRunning(50)) result = UsbSessionStart::running;
+  // Linux gadget.c stops and waits for halt before retiring the session.
+  if (requested && result == UsbSessionStart::failed && gadget.halt(250)) writeSessionOverride(false);
+  if (takeover && result != UsbSessionStart::failed) gRunning = true;
+  IOLockUnlock(gSleepLock);
+  return result;
 }
 
 bool dmaAlloc()
@@ -1701,16 +1778,35 @@ uint32_t gLastDsts = ~0u;
 // The controller recovery (Dwc3Gadget.h recover(), USB-WEDGE.md): at most kWedgeTries in a row (the reference's DWC3_ERR_RECOVERY_MAX),
 // the count reset once a host has configured the device again; then the core is left alone, as before. gWedgeSimAtMs: the test hook's
 // moment (piano-usb-wedge-sim).
-constexpr unsigned kWedgeTries = 3;
+constexpr unsigned kWedgeTries = Gadget<KernelHal>::kRecoveryTries;
 unsigned gWedgeRow, gWedgeTotal;
 bool gWedgeGaveUp;
 uint64_t gWedgeSimAtMs;
+
+enum class ResetContinuation { cold, wake, reclaim };
+
+// Cold retry, reclaim and PM restore must finish an earlier CSFTRST before
+// any cold or role setup writes. Reclaim also detects a reset by the borrower.
+bool finishDeviceReset(ResetContinuation reason)
+{
+  if (reason != ResetContinuation::reclaim && !gGadget.resetPending()) return true;
+  uint32_t waited = 0;
+  IOLockLock(gSleepLock);
+  const bool dwc31 = (gSnpsId >> 16) != 0x5533;
+  const bool safe = (reason == ResetContinuation::wake || gSleep.takeoverMayRun()) && gSleepAsk == kAskNone && glueClocked() &&
+                    (reason == ResetContinuation::reclaim ? gGadget.finishReclaimedReset(dwc31, &waited)
+                                                          : gGadget.finishPendingReset(dwc31, &waited));
+  IOLockUnlock(gSleepLock);
+  if (!safe) note("takeover deferred: device reset not confirmed (%u us)", waited);
+  return safe;
+}
 
 // coldStart: UsbCold.h's c1..c5 first (power, stop, rails, repeater, M31 PHY), instead of trusting what the firmware left.
 bool takeover(bool coldStart, bool restored = false)
 {
   using namespace dwc3;
   using namespace pianohw;
+  if (gGadget.resetPending()) return false;
   stage(10, "takeover: power and clocks");
   if (coldStart) {
     stage(11, "takeover: cold start (piano-usb-cold: power, stop, rails, repeater, M31 PHY)");
@@ -1812,13 +1908,14 @@ bool takeover(bool coldStart, bool restored = false)
          gHal.rd(GTXFIFOSIZ0 + 12), gHal.rd(GTXFIFOSIZ0 + 16), gHal.rd(GTXFIFOSIZ0 + 20), gHal.rd(GTXFIFOSIZ0 + 24), gHal.rd(GTXFIFOSIZ0 + 28),
          gHal.rd(GTXFIFOSIZ0 + 32));
   stage(18, "takeover: VBUS/session override");
-  if (!sessionValid()) note("QSCRATCH readback differs (continuing)");
-  stage(19, "takeover: run");
-  // From here on the host may be enumerating: notes only through the note thread.
-  if (!gGadget.run(50)) {
-    gHal.note("DSTS %08x: the core did not leave halt within 50 ms", gHal.rd(DSTS));
+  const UsbSessionStatus status = usbSession();
+  const UsbSessionStart result = gHal.startDeviceSession(gGadget, status.detach, true);
+  if (result == UsbSessionStart::failed) {
+    note("takeover: device session start failed");
     return false;
   }
+  gGadget.sessionPrepared(status, result == UsbSessionStart::running);
+  if (result == UsbSessionStart::deferred) return true;
   piano_dwc3_stage = 20;
   gHal.note("stage 20 running: DCFG %08x DCTL %08x DSTS %08x GEVNTCOUNT %08x; waiting for the Mac (VID:PID %04x:%04x)", gHal.rd(DCFG),
             gHal.rd(DCTL), gHal.rd(DSTS), gHal.rd(GEVNTCOUNT), kVendor, gArgs.pid);
@@ -1944,18 +2041,28 @@ void replayQscratch()
   // QSCRATCH writes recorded while asleep or unclocked (a takeover cut by a sleep): written once awake with the glue clocked.
   uint32_t offset[UsbSleep::kRecorded], value[UsbSleep::kRecorded];
   unsigned replay = 0;
-  if (gSleep.state() == SleepState::awake && gSleep.recorded() && glueClocked()) {
-    replay = gSleep.recorded();
-    for (unsigned i = 0; i < replay; ++i) {
-      offset[i] = gSleep.recordedOffset(i);
-      value[i] = gSleep.recordedValue(i);
+  if (gSleep.deviceSessionMayRun(gSleepAsk != kAskNone) && gSleep.recorded() && glueClocked()) {
+    IOLock *presence = erhai_usbc_device_session_lock();
+    if (presence) {
+      IOLockLock(gHandoffLock);
+      IOLockLock(presence);
+      if (deviceSessionOwner(true)) {
+        const bool connected = usbSession().permitsRun();
+        replay = gSleep.recorded();
+        for (unsigned i = 0; i < replay; ++i) {
+          offset[i] = gSleep.recordedOffset(i);
+          value[i] = pianohw::qsReplayValue(offset[i], gSleep.recordedValue(i), connected);
+          wr32(gQs.va + offset[i], value[i]);
+          dsb();
+        }
+        gSleep.replayed();
+      }
+      IOLockUnlock(presence);
+      IOLockUnlock(gHandoffLock);
     }
-    gSleep.replayed();
   }
   IOLockUnlock(gSleepLock);
   for (unsigned i = 0; i < replay; ++i) {
-    wr32(gQs.va + offset[i], value[i]);
-    dsb();
     gHal.note("QSCRATCH %#x = %08x replayed before reconnect", offset[i], value[i]);
   }
 }
@@ -1975,11 +2082,14 @@ struct SleepPowerHal {
 bool sleepStep()
 {
   using namespace dwc3;
+  const bool resetPending = gGadget.resetPending();
   IOLockLock(gSleepLock);
   const uint32_t ask = gSleepAsk, seq = gSleepSeq;
   gSleepAsk = kAskNone;
   if (ask == kAskOff) {
-    const SleepOff o = gSleep.off(true, gGadget.configured(), gIrqMode);
+    // A pending core reset has already dropped RUN_STOP. Keep clocks on
+    // and resume waiting for CSFTRST without touching device registers.
+    const SleepOff o = gSleep.off(!resetPending, gGadget.configured(), gIrqMode);
     const uint32_t n = gSleep.sleeps();
     IOLockUnlock(gSleepLock);
     if (o.maskIrq && gResumeReady) {
@@ -2005,21 +2115,24 @@ bool sleepStep()
     IOLockLock(gSleepLock);
     gSleepDone = seq;
     IOLockWakeup(gSleepLock, &gSleepDone, false);
+  } else if (ask == kAskOn && resetPending && gResumeReady) {
+    gSleep.on(true);
   } else if (ask == kAskOn) {
     // Restore the device-owned hardware once per PM wake, before any device MMIO.
     // The host-loan path has gRunning=false and is handled by setPowerState itself.
     IOLockUnlock(gSleepLock);
+    const bool safe = finishDeviceReset(ResetContinuation::wake);
     SleepPowerHal ph;
-    const SleepWakeResult wake = sleepPowerUp(ph);
+    const SleepWakeResult wake = safe ? sleepPowerUp(ph) : SleepWakeResult{};
     ColdHal h;
     const uint32_t steps = cold::kStepsDefault | (wake.usb30WasCollapsed ? cold::kStepBcr : 0u);
     const cold::Result restored = (wake.ok() && coldMap()) ? cold::coldStart(h, steps) : cold::Result{};
-    const bool powered = glueClocked();
+    const bool powered = safe && glueClocked();
     IOLockLock(gSleepLock);
     const SleepOn o = gSleep.on(powered);
     const uint32_t n = gSleep.wakes();
     IOLockUnlock(gSleepLock);
-    gSnpsId = 0;
+    if (safe) gSnpsId = 0;
     // Reuse the existing DMA allocation and SMMU domain; never allocate another
     // identity table on resume or overwrite another client's stream mapping.
     const bool domain = restored.ok() && restored.rptInit && restored.phyInit && powered &&
@@ -2046,7 +2159,7 @@ bool sleepStep()
   }
   const bool usable = gResumeReady && gSleep.coreUsable();
   IOLockUnlock(gSleepLock);
-  if (usable) replayQscratch();
+  if (usable && !resetPending) replayQscratch();
   return usable;
 }
 
@@ -2064,8 +2177,6 @@ void waitAwake()
 // controller (RUN_STOP 0, the halt awaited), masks its event interrupt and parks the thread until a reclaim; a reclaim re-reads the
 // core's power domain and clocks and, only when they read on, runs the whole takeover again (PianoUsbHost has put the core back in
 // device mode first). Without piano-usb-handoff nothing of this runs and the platform function answers unsupported.
-volatile uint32_t gHandoffState = kHoOff, gHandoffAsk = kAskState;
-IOLock *gHandoffLock;   // an ask and the USB thread's taking of a release: a cancel finds the release either pending or releasing
 uint32_t gHandoffReleases, gHandoffReclaims;
 
 void handoffSet(uint32_t state)
@@ -2140,7 +2251,6 @@ bool repeaterMode(bool host)
 bool handoffRelease()
 {
   using namespace dwc3;
-  gRunning = false;
   const bool halted = gGadget.halt(100);
   if (!halted) {
     note("usb-a2b release REFUSED: device did not halt; host cannot borrow");
@@ -2161,8 +2271,22 @@ bool handoffRelease()
             gHal.rd(DCTL), gHal.rd(DSTS), halted ? "halted" : "NOT halted within 100 ms");
   __atomic_store_n(&gRoleSeen, 0xffu, __ATOMIC_RELAXED);   // PianoUsbHost changes the role: not known until GCTL is read again
   repeaterMode(true);
-  handoffSet(kHoReleased);
   return true;
+}
+
+// Once the device thread parks, a queued PM-off becomes the existing early
+// sleep, with its acknowledgment and no further device MMIO.
+void parkDeviceOwner()
+{
+  IOLockLock(gSleepLock);
+  gRunning = false;
+  if (gSleepAsk == kAskOff) {
+    gSleepAsk = kAskNone;
+    gSleep.off(false, false, false);
+    gSleepDone = gSleepSeq;
+    IOLockWakeup(gSleepLock, &gSleepDone, false);
+  }
+  IOLockUnlock(gSleepLock);
 }
 
 // Parked (released, or a takeover that failed): waits for a reclaim; returns once a takeover after one went through. gRunning is
@@ -2175,8 +2299,8 @@ void handoffPark()
     if (handoffDecide(__atomic_load_n(&gHandoffState, __ATOMIC_ACQUIRE), ask) == HandoffDo::reclaim) {
       gHandoffReclaims++;
       waitAwake();   // a system sleep while the controller was lent: the takeover waits for the wake
-      if (!glueClocked()) {
-        note("hand-off: reclaim %u: the core's power domain or clocks read off: no takeover (idle until asked again)", gHandoffReclaims);
+      if (!finishDeviceReset(ResetContinuation::reclaim)) {
+        note("hand-off: reclaim %u: core clock or reset still pending (idle until asked again)", gHandoffReclaims);
         handoffSet(kHoFailed);
         continue;
       }
@@ -2197,7 +2321,6 @@ void handoffPark()
         }
       }
       if ((gArgs.smmu != 2 || identityVerify()) && takeover(false)) {
-        gRunning = true;
         handoffSet(kHoDevice);
         return;
       }
@@ -2218,6 +2341,7 @@ bool takeoverRetry(bool coldStart)
     note("takeover failed: a cold start in %u ms (cold start %u of at most %u this boot)", cold::kRetryMs, gWatch.colds + 1, cold::kColdTries);
     IOSleep(cold::kRetryMs);
     waitAwake();
+    if (!finishDeviceReset(ResetContinuation::cold)) break;
     ok = takeover(true);
   }
   return ok;
@@ -2254,23 +2378,30 @@ bool wedgeRecover()
   if (gWedgeRow >= kWedgeTries) {
     if (!gWedgeGaveUp) {
       gWedgeGaveUp = true;
-      gHal.note("wedge: %u recoveries in a row without a host configuring the device: given up; the controller is left as it is (DSTS %08x "
-                "DCTL %08x)", gWedgeRow, gHal.rd(DSTS), gHal.rd(DCTL));
+      gHal.note("wedge: %u recoveries in a row without a host configuring the device: given up; controller left alone (DCTL %08x)",
+                gWedgeRow, gHal.rd(DCTL));
     }
     return false;
   }
   ++gWedgeRow;
   ++gWedgeTotal;
+  const uint32_t seen = gWake.now();
   if (gIrqMode) irqOff("a controller recovery: polled from now on");
   const bool dwc31 = (gSnpsId >> 16) != 0x5533;
   gHal.note("wedge recovery %u (%u in a row, at most %u): %s: RUN_STOP off, DCTL.CSFTRST, the device side again, RUN_STOP on; the Mac sees a "
             "detach and enumerates afresh", gWedgeTotal, gWedgeRow, kWedgeTries, gGadget.wedgeReason());
   uint32_t waited = 0;
-  const bool ok = gGadget.recover(dwc31, &waited);
+  const UsbSessionStart result = gGadget.recover(dwc31, &waited);
+  if (gGadget.resetPending()) {
+    gHal.note("wedge recovery %u: core reset incomplete after %u us (DCTL %08x); normal device processing remains stopped",
+              gWedgeTotal, waited, gHal.rd(DCTL));
+    if (gWedgeRow < kWedgeTries) gWake.wait(seen, 1000);   // retain the retry interval from 48e16cb
+    return true;
+  }
   gHal.note("wedge recovery %u: %s (soft reset %u us; DCTL %08x DSTS %08x GEVNTCOUNT %08x; recoveries %u, wedges %u)", gWedgeTotal,
-            ok ? "soft reset done, running: waiting for the Mac" : "the soft reset or the restart did not go through; tried again in 1 s",
+            result == UsbSessionStart::running ? "soft reset done, running: waiting for the Mac" :
+            result == UsbSessionStart::deferred ? "soft reset done, restart deferred" : "recovery failed; device processing stopped",
             waited, gHal.rd(DCTL), gHal.rd(DSTS), gHal.rd(GEVNTCOUNT), gGadget.stats.recoveries, gGadget.stats.wedges);
-  if (!ok) IOSleep(1000);
   return true;
 }
 
@@ -2306,7 +2437,6 @@ void usbThread(void *, wait_result_t)
     handoffPark();
   }
   if (gArgs.handoff) handoffSet(kHoDevice);
-  gRunning = true;
   if (gArgs.cold == cold::Mode::inherited || !gArgs.coldWait) {
     gHal.note("cold: no link watch (%s)", gArgs.cold == cold::Mode::inherited ? "piano-usb-cold=0" : "piano-usb-cold-wait=0");
   } else {
@@ -2331,15 +2461,65 @@ void usbThread(void *, wait_result_t)
       gWake.wait(seen, 1000);
       continue;
     }
+    if (gGadget.resetPending()) {
+      __atomic_store_n(&gDomainConfigured, 0u, __ATOMIC_RELEASE);
+      __atomic_store_n(&gDomainNet, 0u, __ATOMIC_RELEASE);
+      IOLockLock(gSleepLock);
+      const bool awake = gSleep.deviceSessionMayRun(gSleepAsk != kAskNone);
+      IOLockUnlock(gSleepLock);
+      // The USB thread still owns the controller. Leave port edges and
+      // any loan request queued until the existing reset has completed.
+      if (!awake || !glueClocked() || !wedgeRecover()) gWake.wait(seen, kPolledPeriods.idle);
+      continue;
+    }
+    // The hand-off (piano-usb-handoff=1): a release only while awake (not in a sleep's kept state); an ask it cannot act on is dropped.
+    if (gArgs.handoff && __atomic_load_n(&gHandoffAsk, __ATOMIC_ACQUIRE) != kAskState) {
+      IOLockLock(gSleepLock);
+      if (gSleepAsk != kAskNone) { IOLockUnlock(gSleepLock); continue; }
+      IOLockLock(gHandoffLock);
+      const uint32_t ask = handoffTake();
+      const bool release = gSleep.state() == SleepState::awake &&
+                           handoffDecide(__atomic_load_n(&gHandoffState, __ATOMIC_ACQUIRE), ask) == HandoffDo::release;
+      if (release) handoffSet(kHoReleasing);
+      IOLockUnlock(gHandoffLock);
+      IOLockUnlock(gSleepLock);
+      if (release) {
+        const bool released = handoffRelease();
+        parkDeviceOwner();
+        if (released) handoffSet(kHoReleased);
+        handoffPark();
+        if (!released) continue;
+        gIrqMode = false;   // after a hand-off the thread polls (the line may be Apple's xHCI's by then)
+        lastReport = nowNs();
+        lastActivity = lastEvent = lastReport / 1000000;
+        continue;
+      }
+    }
+    IOLockLock(gSleepLock);
+    const bool awake = gSleep.state() == SleepState::awake;
+    const bool deviceReady = gRunning && gSleep.deviceSessionMayRun(gSleepAsk != kAskNone);
+    IOLockUnlock(gSleepLock);
+    // The owner takes PM and loan requests before applying port edges.
+    const bool owner = deviceReady && deviceSessionOwner(false) && glueClocked();
+    bool active = !awake;
+    if (owner) {
+      const UsbSessionStatus status = usbSession();
+      active = gGadget.syncSession(owner, status);
+      if (!active) {
+        __atomic_store_n(&gDomainConfigured, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gDomainNet, 0u, __ATOMIC_RELEASE);
+        if (status.permitsRun() && gGadget.sessionNeedsRecovery() && wedgeRecover()) continue;
+      }
+    }
     // The monitor's `usb cold` and the link watch (piano-usb-cold=1|auto): a cold start, only while awake. A host seen once ends the
     // watch for the boot; a cold start that does not go through leaves the core alone from then on (parked, as a failed takeover).
-    if (gSleep.state() == SleepState::awake) {
+    if (owner) {
       const uint64_t ms = nowNs() / 1000000;
       uint32_t sim = 0;
       const char *why = nullptr;
       if (coldAskDue(ms, &sim)) {
         why = "asked on the console";
-      } else if (gWatch.armed) {
+      } else if (active && gWatch.armed) {
         const cold::WatchDo d = gWatch.step(ms, gGadget.stats.resets != 0 || gGadget.stats.connects != 0);
         if (d == cold::WatchDo::coldStart) why = "no bus reset from a host since the last run (the link watch)";
         if (d == cold::WatchDo::giveUp)
@@ -2352,7 +2532,7 @@ void usbThread(void *, wait_result_t)
         lastReport = nowNs();
         lastActivity = lastEvent = lastReport / 1000000;
         if (!ok) {
-          gRunning = false;
+          parkDeviceOwner();
           if (!gArgs.handoff) {
             note("cold restart: no takeover went through; the controller is left as it is for the rest of the boot");
             return;
@@ -2364,28 +2544,15 @@ void usbThread(void *, wait_result_t)
         continue;
       }
     }
-    // The hand-off (piano-usb-handoff=1): a release only while awake (not in a sleep's kept state); an ask it cannot act on is dropped.
-    if (gArgs.handoff && __atomic_load_n(&gHandoffAsk, __ATOMIC_ACQUIRE) != kAskState) {
-      IOLockLock(gHandoffLock);
-      const uint32_t ask = handoffTake();
-      const bool release = gSleep.state() == SleepState::awake &&
-                           handoffDecide(__atomic_load_n(&gHandoffState, __ATOMIC_ACQUIRE), ask) == HandoffDo::release;
-      if (release) handoffSet(kHoReleasing);
-      IOLockUnlock(gHandoffLock);
-      if (release) {
-        if (!handoffRelease()) { handoffPark(); continue; }
-        handoffPark();
-        gIrqMode = false;   // after a hand-off the thread polls (the line may be Apple's xHCI's by then)
-        lastReport = nowNs();
-        lastActivity = lastEvent = lastReport / 1000000;
-        continue;
-      }
+    if (!active) {
+      gWake.wait(seen, kPolledPeriods.idle);
+      continue;
     }
     const bool kept = gSleep.state() == SleepState::kept;   // until the freeze: polled, the interrupt left masked
     const unsigned events = gGadget.poll();
     const bool moved = logPump();
     gGadget.pump();
-    gGadget.tick();
+    gGadget.tick(!kept);
     if (gSleep.state() == SleepState::awake) {   // the controller recovery (USB-WEDGE.md) and its test hook
       if (gWedgeSimAtMs && nowNs() / 1000000 >= gWedgeSimAtMs) {
         gWedgeSimAtMs = 0;
@@ -2735,6 +2902,7 @@ IOReturn PianoDwc3::callPlatformFunction(const OSSymbol *functionName, bool wait
   // Only an ask the thread can act on now is left for it: a release asked while the takeover still runs, or during a system sleep,
   // is not kept for later (the caller may have changed its mind by then, and nobody would reclaim). "state" and "cancel" withdraw a
   // pending ask; a release the thread already took is waited out on a cancel, so the caller sees released or unsafe and acts on it.
+  IOLockLock(gSleepLock);
   IOLockLock(gHandoffLock);
   if (ask == kAskState || ask == kAskCancel) __atomic_store_n(&gHandoffAsk, uint32_t(kAskState), __ATOMIC_RELEASE);
   const bool awake = gSleep.state() == SleepState::awake;
@@ -2747,6 +2915,7 @@ IOReturn PianoDwc3::callPlatformFunction(const OSSymbol *functionName, bool wait
     wait = true;
   }
   IOLockUnlock(gHandoffLock);
+  IOLockUnlock(gSleepLock);
   if (!wait) {
     if (state) *state = __atomic_load_n(&gHandoffState, __ATOMIC_ACQUIRE);
     return kIOReturnSuccess;
@@ -2916,6 +3085,11 @@ IOReturn PianoDwc3::setPowerState(unsigned long state, IOService *)
     return pianopower::kAckNow;
   }
   if (gSleep.state() == SleepState::awake) {   // the power tree's first on
+    if (gSleepAsk == kAskOff) {
+      gSleepAsk = kAskNone;
+      gSleepDone = gSleepSeq;
+      IOLockWakeup(gSleepLock, &gSleepDone, false);
+    }
     IOLockUnlock(gSleepLock);
     return pianopower::kAckNow;
   }

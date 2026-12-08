@@ -48,6 +48,8 @@ static IOLock *snapshotLock;
 static PianoUsbcObservation observation;
 static uint32_t observationGeneration;
 static uint32_t observationPD;
+static uint32_t usbPresence;
+static IOLock *usbPresenceLock;
 // The charge pump driver's side (PumpLink.h). The wake-up is set without a lock, so the pump can attach before this
 // driver starts; the rest is under runtime.lock.
 struct PumpLinkState {
@@ -77,6 +79,24 @@ extern "C" void piano_usbc_observation(PianoUsbcObservation *out) {
     if (runtime.up && pd == observationPD) *out = observation;
     IOLockUnlock(lock);
 }
+
+extern "C" bool erhai_usbc_device_session(uint32_t *detach, bool *connected) {
+    return erhaipower::UsbcPresence::read(__atomic_load_n(&usbPresence, __ATOMIC_ACQUIRE), detach, connected);
+}
+
+// The gadget can match before Power. Both services use this lifetime lock
+// for the presence store or the final RUN_STOP write only.
+extern "C" IOLock *erhai_usbc_device_session_lock() {
+    IOLock *lock = __atomic_load_n(&usbPresenceLock, __ATOMIC_ACQUIRE);
+    if (lock) return lock;
+    IOLock *fresh = IOLockAlloc();
+    if (!fresh) return nullptr;
+    if (__atomic_compare_exchange_n(&usbPresenceLock, &lock, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return fresh;
+    IOLockFree(fresh);
+    return lock;
+}
+
+extern "C" void erhai_qrtr_while_charger_up(uint32_t generation, void (*commit)(void *), void *ctx);
 
 // Every field, so a change of any reaches the other side: a field added to ChargePump.h is added here too.
 static void wakePump() {
@@ -341,7 +361,24 @@ static void dispatch(const Frame &f, uint64_t now) {
         return;
     }
     if (pbat_le32(f.bytes) == PIANO_CONTRACT_OWNER) {
+        const uint32_t seq = c.seq;
         int change = piano_contract_receive(&c, now, f.bytes, f.size);
+        // A refresh or a lost ADSP channel can invalidate a sample without a
+        // detach. Only a newly committed connector-status result is an edge.
+        if (portEvents && erhaipower::UsbcPresence::committed(c, seq, now)) {
+            IOLockLock(runtime.lock);
+            if (runtime.up && runtime.epoch == f.epoch)
+                erhai_qrtr_while_charger_up(f.pd, [](void *ctx) {
+                    const auto &contract = *static_cast<const PianoChargeContract *>(ctx);
+                    // Lock order: runtime, QRTR, then the leaf presence lock.
+                    IOLock *lock = __atomic_load_n(&usbPresenceLock, __ATOMIC_ACQUIRE);
+                    IOLockLock(lock);
+                    const uint32_t previous = __atomic_load_n(&usbPresence, __ATOMIC_RELAXED);
+                    __atomic_store_n(&usbPresence, erhaipower::UsbcPresence::update(previous, contract.connected), __ATOMIC_RELEASE);
+                    IOLockUnlock(lock);
+                }, &c);
+            IOLockUnlock(runtime.lock);
+        }
         if (change == 2 && c.valid && !(c.features & 16u) && c.pdos)
             c.pdo_origin = PIANO_CONTRACT_PDO_FIRMWARE;
         if (change == 2 || change < 0) connector(now);
@@ -747,7 +784,7 @@ static void worker(void *, wait_result_t) {
     }
 }
 static bool start(IOService *service) {
-    if (runtime.service) return false;
+    if (runtime.service || !erhai_usbc_device_session_lock()) return false;
     runtime.lock = IOLockAlloc();
     if (!runtime.lock) return false;
     uint32_t events = 1;

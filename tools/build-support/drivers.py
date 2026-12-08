@@ -129,6 +129,8 @@ def compile_driver(name, sources, includes=(), defines=(), descriptor=None, dest
     spec = json.loads((descriptor or K27 / 'kext' / (name + '.json')).read_text())
     if name in ('NativeUfs', 'PianoDwc3'):
         spec.setdefault('libraries', {})['com.unixnu.driver.ARMPlatformStandIn'] = '1.0.0'
+    if name == 'PianoDwc3':
+        spec['libraries']['org.erhai.driver.ErhaiPower'] = '1.0.0'
     spec['objects'] = str(objects)
     (destination / (name + '.json')).write_text(json.dumps(spec, indent=2) + '\n')
 

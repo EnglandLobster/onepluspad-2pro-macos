@@ -65,4 +65,9 @@ inline bool handoffSettled(uint32_t ask, uint32_t state)
 // The caller's view: may the core be switched to host now? (PianoDwc3 absent: yes; present: confirmed released only.)
 inline bool handoffCoreFree(bool present, uint32_t state) { return !present || state == kHoReleased; }
 
+inline bool handoffDeviceMayStart(uint32_t state, uint32_t ask, bool takeover)
+{
+  return ask == kAskState && (state == kHoDevice || (takeover && (state == kHoStarting || state == kHoReclaiming)));
+}
+
 }  // namespace pianousb

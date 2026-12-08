@@ -208,7 +208,7 @@ static void testStrictDwc3SleepDisconnect()
     CHECK(g.takeInUnconfirmed(0) == 200u && g.takeInUnconfirmed(0) == 0u);
 
     // Wake reconnect re-enables DEVTEN and allows fresh enumeration.
-    CHECK(g.sleepConnect());
+    CHECK(g.prepareConnect() && g.run(50));
     CHECK((h.regs[DEVTEN] & DEVTEN_CONNECTDONE) != 0 && (h.regs[DCTL] & DCTL_RUN_STOP) != 0);
   }
   {   // Strict revision requiring even EP0 SETUP TRB ended before DEVCTRLHLT asserts.
