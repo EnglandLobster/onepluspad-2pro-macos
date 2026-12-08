@@ -518,6 +518,63 @@ void testDelayedSecondDomainWrite()
     CHECK(policy[1].commitFast({}, dom, 0, clock) < 0 && policy[1].lastUpdate == 1411);
 }
 
+void testIdleReleaseAndPeriodicDaemonWakeDropsToMinOpp()
+{
+    const scmi::Domain perf = makeDomain(kPerfOpps);
+    const uint32_t maxKhz = perf.levels[15].khz;
+    const uint32_t minKhz = perf.levels[0].khz;
+    constexpr uint64_t kUs = 192ULL;
+
+    governor::Tracker tr;
+    tr.halfLife = 32000ULL * kUs;
+    tr.base = 0;
+
+    // 1. Trigger 1.69 GHz interactive floor with continuous UI handoff, then enter idle immediately:
+    //    coreInteractiveFloorKhz must drop to 0 on the thread->idle switch without waiting 16-300 ms.
+    governor::ThreadLoad uiA{}, uiB{};
+    uiA.stamp = 100ULL * kUs;
+    uiA.util = governor::kUtilOne / 32;
+    uiA.fiUtil = governor::kUtilOne / 32;
+    uiB.stamp = 100ULL * kUs;
+    uiB.util = governor::kUtilOne / 32;
+    uiB.fiUtil = governor::kUtilOne / 32;
+
+    uint64_t now = 100000ULL * kUs;
+    tr.contextSwitch(0, now, nullptr, &uiA, minKhz, maxKhz);
+    now += 200ULL * kUs;
+    tr.contextSwitch(0, now, &uiA, &uiB, minKhz, maxKhz);
+    now += 200ULL * kUs;
+    tr.contextSwitch(0, now, &uiB, &uiA, minKhz, maxKhz);
+    CHECK(tr.coreInteractiveFloorKhz(0, now) == governor::kInteractiveFloorKhz);
+
+    now += 50ULL * kUs;
+    tr.contextSwitch(0, now, &uiA, nullptr, governor::kInteractiveFloorKhz, maxKhz);
+    CHECK(tr.coreInteractiveFloorKhz(0, now) == 0u);
+    CHECK(scmi::slowestAtLeast(perf, tr.domainDemandKhz(0x3FULL, now, governor::kInteractiveFloorKhz, maxKhz)) == 0u);
+
+    // 2. Periodic background daemon wakeups (2.5 ms idle, brief 150 us double-thread work, idle) across 6 cores
+    //    must not latch the cluster at 1.69 GHz across sleep gaps.
+    governor::ThreadLoad bgA{}, bgB{};
+    bgA.stamp = now;
+    bgA.util = governor::kUtilOne / 64;
+    bgA.fiUtil = governor::kUtilOne / 64;
+    bgB.stamp = now;
+    bgB.util = governor::kUtilOne / 64;
+    bgB.fiUtil = governor::kUtilOne / 64;
+
+    uint64_t t = now + 5000ULL * kUs;
+    for (unsigned round = 0; round < 12; ++round) {
+        const unsigned cpu = round % 6u;
+        tr.contextSwitch(cpu, t, nullptr, &bgA, minKhz, maxKhz);
+        t += 150ULL * kUs;
+        tr.contextSwitch(cpu, t, &bgA, &bgB, minKhz, maxKhz);
+        t += 150ULL * kUs;
+        tr.contextSwitch(cpu, t, &bgB, nullptr, minKhz, maxKhz);
+        CHECK(tr.domainInteractiveFloorKhz(0x3FULL, t) == 0u);
+        t += 3000ULL * kUs;
+    }
+}
+
 #include "registered_callbacks.inc"
 
 }  // namespace
@@ -539,5 +596,6 @@ int main()
     registered_callbacks::testUnregister(true, true);   // Secondary CPU with IPIs disabled
     registered_callbacks::testOldDispatchAfterRestart();
     testDelayedSecondDomainWrite();
+    testIdleReleaseAndPeriodicDaemonWakeDropsToMinOpp();
     return 0;
 }

@@ -187,8 +187,13 @@ class Tracker {
     const uint64_t prevBurstSlot = __atomic_load_n(&core.burstSlot, __ATOMIC_RELAXED);
     const uint64_t bStamp = base + (prevBurstSlot >> 12);
     uint32_t burst = uint32_t(prevBurstSlot & 2047u);
-    if (halfLife && now > bStamp) {
-      burst = fade(burst, remains(now - bStamp, halfLife >> 1));
+    if (!off && on && halfLife && core.lastIdleStamp && now >= core.lastIdleStamp &&
+        (now - core.lastIdleStamp) >= (halfLife >> 4)) {
+      // Clear stale burst history when waking from >= 2 ms idle so periodic background timers
+      // across the 6-core cluster cannot accumulate into a permanent 1.69 GHz cluster floor.
+      burst = 0;
+    } else if (halfLife && now > bStamp) {
+      burst = fade(burst, remains(now - bStamp, halfLife >> 2));
     }
     if (off && on) {
       burst += kHandoffBoost;
@@ -287,11 +292,15 @@ class Tracker {
   uint32_t coreInteractiveFloorKhz(unsigned cpu, uint64_t now) const
   {
     if (cpu >= kCores || !halfLife) return 0;
+    // Only actively running cores may request the interactive floor; entering idle releases the
+    // domain immediately to 384 MHz / 1.018 GHz instead of holding 1.69 GHz across quiet gaps.
+    const uint64_t slot = __atomic_load_n(&cores[cpu].slot, __ATOMIC_RELAXED);
+    if (!(slot >> 11 & 1)) return 0u;
     const uint64_t bSlot = __atomic_load_n(&cores[cpu].burstSlot, __ATOMIC_RELAXED);
     uint32_t burst = uint32_t(bSlot & 2047u);
     if (!burst) return 0;
     const uint64_t bStamp = base + (bSlot >> 12);
-    if (now > bStamp) burst = fade(burst, remains(now - bStamp, halfLife >> 1));
+    if (now > bStamp) burst = fade(burst, remains(now - bStamp, halfLife >> 2));
     return burst >= kInteractiveThreshold ? kInteractiveFloorKhz : 0u;
   }
 
