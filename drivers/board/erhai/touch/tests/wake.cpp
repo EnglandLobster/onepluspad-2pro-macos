@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host unit tests for the NT36536 display sleep/wake, cascade firmware reload,
-// and active-low GPIO162 drain state machine.
+// and edge-latched GPIO162 state machine (including regression coverage for
+// resting-low GPIO162 with bias-disable per sm8750-erhai.dts).
 #include "ErhaiTouchWake.h"
 #include <assert.h>
 #include <stdint.h>
@@ -10,9 +11,9 @@ namespace {
 struct FakeTouchHw {
     bool firmwareAlive = true;
     bool reloadOk = true;
-    bool latched = false;
-    unsigned lowFrames = 0;       // frames holding GPIO162 physical level at 0
-    bool raceFrameOnArm = false;  // frame arriving right as armIrq() runs
+    bool gpioRestingLow = true;   // Physical GPIO162 rests LOW between falling-edge pulses!
+    unsigned pendingEdges = 0;    // Latched falling edges visible via TLMM kCfgRawStatus INTR_STATUS
+    bool raceEdgeAfterDrain = false;  // Latched right after drain clears, before/at armIrq
     bool nextFrameRecovery = false;
     bool irqArmed = false;
     unsigned sleepCalls = 0;
@@ -45,13 +46,12 @@ struct FakeTouchHw {
         return true;
     }
 
-    bool irqLatched() const { return latched; }
-    bool irqPinLow() const { return lowFrames > 0; }
+    bool irqLatched() const { return pendingEdges > 0; }
 
     void maskAndClearIrq()
     {
         irqArmed = false;
-        latched = false;
+        if (pendingEdges > 0) --pendingEdges;
         ++maskClearCalls;
     }
 
@@ -59,16 +59,15 @@ struct FakeTouchHw {
     {
         irqArmed = true;
         ++armCalls;
-        if (raceFrameOnArm) {
-            raceFrameOnArm = false;
-            lowFrames += 1;
+        if (raceEdgeAfterDrain) {
+            raceEdgeAfterDrain = false;
+            ++pendingEdges;
         }
     }
 
     bool readFrame()
     {
         ++frameReads;
-        if (lowFrames > 0) --lowFrames;
         if (nextFrameRecovery) {
             nextFrameRecovery = false;
             firmwareAlive = false;
@@ -101,9 +100,9 @@ int main()
         assert(!bootSignatureOk(0xa3, 0x12, 0xed, recHead, 0x12));
     }
 
-    // 2. Display sleep -> wake after panel reset (SRAM lost) + GPIO162 stuck active-low:
-    //    pauses cleanly on sleep, reloads cascade firmware on wake, drains active-low frames,
-    //    closes post-arm edge race, and re-arms IRQ in Active.
+    // 2. Display sleep -> wake after panel reset (SRAM lost) + latched falling edges:
+    //    pauses cleanly on sleep, reloads cascade firmware on wake, drains latched edges,
+    //    arms IRQ in Active, and returns bounded kActiveIdleWaitMs when idle.
     {
         FakeTouchHw hw;
         TouchWakeMachine m;
@@ -115,41 +114,44 @@ int main()
         assert(m.step(hw, true, true, false) == kAsleepWaitMs);
         assert(m.sleeps == 1 && hw.sleepCalls == 2 && hw.checkCalls == 0 && hw.frameReads == 0);
 
-        // Panel resets TDDI SRAM across sleep, and 3 frames hold GPIO162 active-low (0) on wake,
-        // plus 1 race frame asserting GPIO162 right as armIrq() runs.
+        // Panel resets TDDI SRAM across sleep, 1 stale edge cleared on Wake, then 3 edges arrive.
         hw.firmwareAlive = false;
-        hw.lowFrames = 3;
-        hw.raceFrameOnArm = true;
+        hw.pendingEdges = 4;  // Wake maskAndClearIrq consumes 1, leaving 3 real edges
+        hw.raceEdgeAfterDrain = true;
 
         const uint32_t waitMs = m.step(hw, false, true, false);
-        assert(waitMs == kAwakeCheckMs);
+        assert(waitMs == kActiveIdleWaitMs);
         assert(m.phase == WakePhase::Active);
         assert(m.wakes == 1 && m.aliveChecks == 0 && m.aliveSkips == 0 && m.reloads == 1);
-        assert(m.drainedFrames == 4 && hw.frameReads == 4 && hw.lowFrames == 0 && hw.irqArmed);
+        assert(m.drainedFrames == 3 && hw.frameReads == 3 && hw.irqArmed);
+        // The edge arriving at armIrq() stays latched for the next pass and interrupts immediately.
+        assert(hw.irqLatched());
+        assert(m.step(hw, false, true, false) == kActiveIdleWaitMs);
+        assert(hw.frameReads == 4 && !hw.irqLatched() && hw.irqArmed);
     }
 
     // 3. Display sleep -> wake even when passive SRAM still holds stale 0xa0 (L12B stays powered across
     //    DCS 0x10/0x11): unconditionally reloads cascade firmware (500 ms TDDI settle) rather than trusting
-    //    T=0 ms SRAM, then drains GPIO162 active-low level and re-arms cleanly.
+    //    T=0 ms SRAM, then drains latched edges and re-arms cleanly.
     {
         FakeTouchHw hw;
         TouchWakeMachine m;
         assert(m.step(hw, true, true, false) == kAsleepWaitMs);
         hw.firmwareAlive = true;
-        hw.lowFrames = 2;
+        hw.pendingEdges = 3;  // 1 cleared on Wake + 2 frames in Active
 
-        assert(m.step(hw, false, true, false) == kAwakeCheckMs);
+        assert(m.step(hw, false, true, false) == kActiveIdleWaitMs);
         assert(m.phase == WakePhase::Active);
         assert(m.wakes == 1 && m.aliveChecks == 0 && m.aliveSkips == 0 && m.reloads == 1);
         assert(m.drainedFrames == 2 && hw.frameReads == 2 && hw.irqArmed);
 
         // Non-sleep FwCheckOrReload probe (forceReload == false) uses checkFirmwareAlive().
         m.phase = WakePhase::FwCheckOrReload;
-        assert(m.step(hw, false, true, false) == kAwakeCheckMs);
+        assert(m.step(hw, false, true, false) == kActiveIdleWaitMs);
         assert(m.aliveChecks == 1 && m.aliveSkips == 1 && m.reloads == 1);
     }
 
-    // 4. Reload failure retries after 1500 ms (NVT_TOUCH_ESD_CHECK_PERIOD) without dropping to dead Active;
+    // 4. Reload failure retries after 1500 ms (NVT_TOUCH_ESD_CHECK_PERIOD) without dropping to Active;
     //    succeeds on retry.
     {
         FakeTouchHw hw;
@@ -163,7 +165,7 @@ int main()
         assert(!hw.irqArmed);
 
         hw.reloadOk = true;
-        assert(m.step(hw, false, true, false) == kAwakeCheckMs);
+        assert(m.step(hw, false, true, false) == kActiveIdleWaitMs);
         assert(m.phase == WakePhase::Active && m.reloads == 1 && !m.forceReload && hw.irqArmed);
     }
 
@@ -171,28 +173,43 @@ int main()
     {
         FakeTouchHw hw;
         TouchWakeMachine m;
-        hw.latched = true;
+        hw.pendingEdges = 1;
         hw.nextFrameRecovery = true;
 
         assert(m.step(hw, false, true, false) == kDrainYieldMs);
         assert(m.phase == WakePhase::FwCheckOrReload && m.forceReload);
 
-        assert(m.step(hw, false, true, false) == kAwakeCheckMs);
+        assert(m.step(hw, false, true, false) == kActiveIdleWaitMs);
         assert(m.phase == WakePhase::Active && m.reloads == 1 && !m.forceReload && hw.irqArmed);
     }
 
-    // 6. Continuous active-low burst (> kMaxDrainFrames) is bounded per pass and finishes next pass.
+    // 6. Continuous latched burst (> kMaxDrainFrames) is bounded per pass and finishes next pass.
     {
         FakeTouchHw hw;
         TouchWakeMachine m;
-        m.step(hw, true, true, false);
-        hw.lowFrames = kMaxDrainFrames + 3;
+        hw.pendingEdges = kMaxDrainFrames + 3;
 
         assert(m.step(hw, false, true, false) == kDrainYieldMs);
-        assert(m.phase == WakePhase::LevelDrain && hw.frameReads == kMaxDrainFrames);
+        assert(m.phase == WakePhase::Active && hw.frameReads == kMaxDrainFrames && !hw.irqArmed);
 
-        assert(m.step(hw, false, true, false) == kAwakeCheckMs);
+        assert(m.step(hw, false, true, false) == kActiveIdleWaitMs);
         assert(m.phase == WakePhase::Active && hw.frameReads == kMaxDrainFrames + 3 && hw.irqArmed);
+    }
+
+    // 7. Regression for Issues #119/#122: GPIO162 rests physically LOW between falling-edge pulses
+    //    (gpioRestingLow == true, pendingEdges == 0). Untouched boot & wake must immediately stay in
+    //    Active with IRQ armed, perform ZERO SPI reads, and wait 60 s bounded when IRQ is live.
+    {
+        FakeTouchHw hw;
+        hw.gpioRestingLow = true;
+        hw.pendingEdges = 0;
+        TouchWakeMachine m;
+
+        assert(m.step(hw, false, true, false) == kActiveIdleWaitMs);
+        assert(m.phase == WakePhase::Active && hw.irqArmed && hw.frameReads == 0);
+        // Deferred UUID and IRQ-down fallback intervals remain distinct from live Active.
+        assert(m.step(hw, false, true, true) == kDeferredUuidMs && hw.frameReads == 0);
+        assert(m.step(hw, false, false, false) == kFallbackPollMs && hw.frameReads == 0);
     }
 
     return 0;

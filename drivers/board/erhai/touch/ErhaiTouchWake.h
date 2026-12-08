@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Pure display/system sleep-wake and active-low IRQ drain state machine for the
-// RAM-only Novatek NT36536 dual-chip cascade TDDI touch controller (master +
-// slave over SPI4, GPIO162 active-low interrupt).
-// Hardware reference: drivers/input/touchscreen/nt36536/nt36536.c and nt36536.h
+// Pure display/system sleep-wake and TLMM falling-edge latched state machine for the
+// RAM-only Novatek NT36536 dual-chip cascade TDDI touch controller (master + slave over
+// SPI4, GPIO162 IRQ_TYPE_EDGE_FALLING with bias-disable).
+// Hardware reference: arch/arm64/boot/dts/qcom/sm8750-erhai.dts and
+// drivers/input/touchscreen/nt36536/nt36536.c
 // (linux-sm8750 658c139dd9f3f51acd019545febb65f7a7956be2).
+// Note: GPIO162 rests LOW between falling-edge pulses when idle (bias-disable). Never
+// poll GPIO_IN_OUT level; rely exclusively on TLMM INTR_RAW_STATUS_EN (kCfgRawStatus)
+// edge latching into INTR_STATUS (ops.irqLatched()).
 #pragma once
 #include <stdint.h>
 
@@ -14,7 +18,6 @@ enum class WakePhase : uint8_t {
     Asleep,
     Wake,
     FwCheckOrReload,
-    LevelDrain,
 };
 
 // Linux drivers/input/touchscreen/nt36536/nt36536.h RST_COMPLETE_STATE (0xA0..0xAF).
@@ -27,13 +30,15 @@ static constexpr unsigned kMaxDrainFrames = 8;
 
 // Linux drivers/input/touchscreen/nt36536/nt36536.h NVT_TOUCH_ESD_CHECK_PERIOD (1500 ms).
 static constexpr uint32_t kAwakeCheckMs = 1500;
+// Bounded idle wait in healthy Active state when GPIO162 IRQ is live and UUID is bound (PianoIrq.h wakeLogMs 60 s).
+static constexpr uint32_t kActiveIdleWaitMs = 60000;
 // PianoIrq.h wakeLogMs 60 s idle window; zero SPI or GPIO polling while display is asleep.
 static constexpr uint32_t kAsleepWaitMs = 60000;
 // PianoIrq.h waitFor 20 ms fallback poll when the TLMM summary SPI is unavailable.
 static constexpr uint32_t kFallbackPollMs = 20;
 // Nt36536.cpp nativeDeferred 500 ms displayUUID lookup cadence before NativeGopDisplay publishes.
 static constexpr uint32_t kDeferredUuidMs = 500;
-// Linux drivers/input/touchscreen/nt36536/nt36536.c 2 ms frame yield when GPIO162 stays asserted past 8 frames.
+// Linux drivers/input/touchscreen/nt36536/nt36536.c 2 ms frame yield when latched burst exceeds 8 frames.
 static constexpr uint32_t kDrainYieldMs = 2;
 
 constexpr bool isRecoveryFrame(const uint8_t *bytes, unsigned len)
@@ -78,7 +83,7 @@ struct TouchWakeMachine {
     void requestRecovery()
     {
         forceReload = true;
-        if (phase == WakePhase::Active || phase == WakePhase::LevelDrain)
+        if (phase == WakePhase::Active)
             phase = WakePhase::FwCheckOrReload;
     }
 
@@ -130,53 +135,24 @@ struct TouchWakeMachine {
                     return kAwakeCheckMs;
                 }
             }
-            phase = WakePhase::LevelDrain;
-        }
-
-        if (phase == WakePhase::LevelDrain) {
-            unsigned drained = 0;
-            while (drained < kMaxDrainFrames && (ops.irqPinLow() || ops.irqLatched())) {
-                ops.maskAndClearIrq();
-                ++drained;
-                ++drainedFrames;
-                if (!ops.readFrame()) {
-                    forceReload = true;
-                    phase = WakePhase::FwCheckOrReload;
-                    return kDrainYieldMs;
-                }
-            }
-            if (ops.irqPinLow() || ops.irqLatched()) return kDrainYieldMs;
-            ops.armIrq();
-            // Re-check physical active-low level once after arming to close the falling-edge race.
-            if (ops.irqPinLow() || ops.irqLatched()) {
-                ops.maskAndClearIrq();
-                ++drainedFrames;
-                if (!ops.readFrame()) {
-                    forceReload = true;
-                    phase = WakePhase::FwCheckOrReload;
-                    return kDrainYieldMs;
-                }
-                if (ops.irqPinLow() || ops.irqLatched()) return kDrainYieldMs;
-                ops.armIrq();
-            }
             phase = WakePhase::Active;
         }
 
         ops.syncPenAndUuid();
         unsigned serviced = 0;
-        while (serviced < kMaxDrainFrames && (ops.irqLatched() || ops.irqPinLow())) {
+        while (serviced < kMaxDrainFrames && ops.irqLatched()) {
             ops.maskAndClearIrq();
             ++serviced;
+            ++drainedFrames;
             if (!ops.readFrame()) {
                 forceReload = true;
                 phase = WakePhase::FwCheckOrReload;
                 return kDrainYieldMs;
             }
         }
-        if (ops.irqLatched() || ops.irqPinLow()) return kDrainYieldMs;
+        if (ops.irqLatched()) return kDrainYieldMs;
         ops.armIrq();
-        if (ops.irqPinLow()) return kDrainYieldMs;
-        return !irqLive ? kFallbackPollMs : (deferredUuid ? kDeferredUuidMs : kAwakeCheckMs);
+        return !irqLive ? kFallbackPollMs : (deferredUuid ? kDeferredUuidMs : kActiveIdleWaitMs);
     }
 };
 
