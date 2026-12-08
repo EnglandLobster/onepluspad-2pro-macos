@@ -35,7 +35,7 @@ int reboot_kernel(int howto, char *message);
 }
 
 namespace {
-// Configuration is atomic; mode 2 switches in IRQ-disabled csw via SCMI fast channels,
+// Configuration is atomic; mode 2 switches on scheduler events via SCMI fast channels,
 // while the 100 ms poll loop computes per-domain thermal/cap ceilings and publishes stats.
 // 0 restores the boot level, 1 fixes the requested kHz, 2 follows schedutil event-driven demand (Governor.h).
 constexpr unsigned kThermalPeriodMs = 100;
@@ -120,24 +120,7 @@ void halt(thread_call_param_t, thread_call_param_t) {
     static char reason[] = "Critical TSENS temperature";
     reboot_kernel(RB_HALT, reason);
 }
-// Each thread's utilisation follows it across cores (Governor.h). The scheduler calls this on
-// every context switch, interrupts disabled, from the core doing the switch.
-governor::Tracker tracker;
-// Per-domain state shared between the IRQ-disabled csw fast-switch path and the 100 ms poll loop.
-struct SchedState {
-    scmi::Domain domains[2]{};
-    scmi::FastChannel fcSet[2]{};
-    int8_t coreDomain[governor::Tracker::kCores]{};
-    uint64_t domainMask[2]{};
-    uint32_t maxKhz[2]{};
-    uint32_t curKhz[2]{};
-    governor::SchedutilDomain sched[2]{};
-    IOSimpleLock *fcLock[2]{};
-    uint64_t levelChanges[2]{};
-    uint64_t cswUpdates[2]{};
-    uint32_t active = 0;
-    uint32_t fastSwitchReady = 0;
-} schedState;
+#include "SchedulerCallbacks.inc"
 int config SYSCTL_HANDLER_ARGS {
     int value = __atomic_load_n(static_cast<int *>(arg1), __ATOMIC_RELAXED);
     int error = sysctl_handle_int(oidp, &value, 0, req);
@@ -148,64 +131,6 @@ int config SYSCTL_HANDLER_ARGS {
     __atomic_store_n(static_cast<int *>(arg1), value, __ATOMIC_RELAXED);
     return 0;
 }
-// Serialises a domain's fast-channel writers (Linux sugov_update_shared's update_lock): the csw
-// callback on any of its cores and the thermal poll. Allocated once and never freed.
-struct FcGuard {
-    IOSimpleLock *lock;
-    IOInterruptState state;
-    explicit FcGuard(IOSimpleLock *l) : lock(l), state(IOSimpleLockLockDisableInterrupt(l)) {}
-    ~FcGuard() { IOSimpleLockUnlockEnableInterrupt(lock, state); }
-    FcGuard(const FcGuard &) = delete;
-    FcGuard &operator=(const FcGuard &) = delete;
-};
-// The scheduler keeps 64 bytes per thread for the controller (osfmk/arm/thread.h perfcontrol_state).
-static_assert(sizeof(governor::ThreadLoad) <= 64, "perfcontrol state");
-governor::ThreadLoad *threadLoad(struct perfcontrol_thread_data *thread) {
-    return thread && thread->perfctl_class != PERFCONTROL_CLASS_IDLE ?
-        static_cast<governor::ThreadLoad *>(thread->perfctl_state) : nullptr;
-}
-void contextSwitch(perfcontrol_event, uint32_t cpu, uint64_t timestamp, uint32_t,
-                   struct perfcontrol_thread_data *offcore, struct perfcontrol_thread_data *oncore,
-                   struct perfcontrol_cpu_counters *, uint64_t *) {
-    const int8_t d = cpu < governor::Tracker::kCores ? schedState.coreDomain[cpu] : -1;
-    const uint32_t curKhz = d >= 0 ? __atomic_load_n(&schedState.curKhz[d], __ATOMIC_RELAXED) : 0;
-    const uint32_t maxKhz = d >= 0 ? schedState.maxKhz[d] : 0;
-    tracker.contextSwitch(cpu, timestamp, threadLoad(offcore), threadLoad(oncore), curKhz, maxKhz);
-    if (d < 0 || !schedState.domains[d].count ||
-        !__atomic_load_n(&schedState.active, __ATOMIC_ACQUIRE) ||
-        !__atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE) ||
-        !schedState.fcSet[d].ready() ||
-        __atomic_load_n(&cpuMode, __ATOMIC_RELAXED) != 2) return;
-    auto &ds = schedState.sched[d];
-    if (!ds.shouldUpdate(timestamp)) return;
-    const uint32_t capIdx = __atomic_load_n(&ds.maxLevel, __ATOMIC_ACQUIRE);
-    const uint32_t thermalCapKhz =
-        capIdx < schedState.domains[d].count ? schedState.domains[d].levels[capIdx].khz : maxKhz;
-    const uint32_t reqKhz = tracker.domainDemandKhz(schedState.domainMask[d], timestamp, curKhz, maxKhz, thermalCapKhz);
-    unsigned target = scmi::slowestAtLeast(schedState.domains[d], reqKhz);
-    const uint32_t curTarget = __atomic_load_n(&ds.nextLevel, __ATOMIC_RELAXED);
-    const uint32_t idleNow = tracker.idleCount(cpu);
-    if (target < curTarget) {
-        if (ds.holdFreq(cpu, idleNow)) target = curTarget;
-    } else {
-        __atomic_store_n(&ds.savedIdle[cpu], idleNow, __ATOMIC_RELAXED);
-    }
-    target = ds.clampLevel(target);
-    if (target == curTarget) return;
-    FcGuard guard(schedState.fcLock[d]);
-    if (!__atomic_load_n(&schedState.active, __ATOMIC_ACQUIRE) ||
-        !__atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE) ||
-        __atomic_load_n(&cpuMode, __ATOMIC_RELAXED) != 2 ||
-        !schedState.fcSet[d].ready()) return;
-    unsigned appliedTarget = 0;
-    if (ds.commitFast(timestamp, target, false, &appliedTarget)) {
-        scmi::fastLevelSet(schedState.fcSet[d], schedState.domains[d], appliedTarget);
-        __atomic_store_n(&schedState.curKhz[d], schedState.domains[d].levels[appliedTarget].khz, __ATOMIC_RELEASE);
-        __atomic_fetch_add(&schedState.levelChanges[d], 1u, __ATOMIC_RELAXED);
-        __atomic_fetch_add(&schedState.cswUpdates[d], 1u, __ATOMIC_RELAXED);
-    }
-}
-struct sched_perfcontrol_callbacks callbacks;
 void setArray(IOService *service, const char *name, const uint64_t *values, unsigned count) {
     auto *array = OSArray::withCapacity(count);
     for (unsigned i = 0; array && i < count; ++i) {
@@ -278,6 +203,8 @@ class Sm8750Thermal : public IOService {
     IOWorkLoop *loop = nullptr;
     IOTimerEventSource *timer = nullptr;
     thread_call_t shutdownCall = nullptr;
+    bool prepareHardware();
+    void startPolling();
     void initScmi();
     void initAdc();
     void readConnectors();
@@ -521,35 +448,24 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned 
         FcGuard guard(schedState.fcLock[d]);
         __atomic_store_n(&ds.maxLevel, ceiling, __ATOMIC_RELEASE);
         if (dom.canSet) {
-            if (critical) {
-                scmi::fastLevelSet(schedState.fcSet[d], dom, 0);
-                __atomic_store_n(&ds.lastUpdate, now, __ATOMIC_RELEASE);
-                __atomic_store_n(&ds.nextLevel, 0u, __ATOMIC_RELEASE);
-                __atomic_store_n(&schedState.curKhz[d], dom.levels[0].khz, __ATOMIC_RELEASE);
-                if (applied[d] != 0) __atomic_fetch_add(&schedState.levelChanges[d], 1u, __ATOMIC_RELAXED);
-                applied[d] = 0;
-            } else if (effectiveMode != 2) {
-                if (applied[d] < 0 || ceiling != __atomic_load_n(&ds.nextLevel, __ATOMIC_RELAXED)) {
-                    scmi::fastLevelSet(schedState.fcSet[d], dom, ceiling);
-                    __atomic_store_n(&ds.lastUpdate, now, __ATOMIC_RELEASE);
-                    __atomic_store_n(&ds.nextLevel, ceiling, __ATOMIC_RELEASE);
-                    __atomic_store_n(&schedState.curKhz[d], dom.levels[ceiling].khz, __ATOMIC_RELEASE);
-                    applied[d] = int(ceiling);
+            const unsigned current = __atomic_load_n(&ds.nextLevel, __ATOMIC_RELAXED);
+            const unsigned desired = (critical || effectiveMode != 2 || current > ceiling) ? ceiling
+                : scmi::slowestAtLeast(dom, reqKhz);
+            auto request = governor::FastRequest::Demand;
+            if (critical || (current > ceiling && (current > thermalCeilingLevel ||
+                                                   (cap && dom.levels[current].khz > cap)))) {
+                request = governor::FastRequest::Clamp;
+            } else if (effectiveMode != 2 && applied[d] < 0) {
+                request = governor::FastRequest::SetUnknown;
+            }
+            const int committed = ds.commitFast(schedState.fcSet[d], dom, desired, mach_absolute_time, request);
+            if (committed >= 0) {
+                __atomic_store_n(&schedState.curKhz[d], dom.levels[committed].khz, __ATOMIC_RELEASE);
+                if (!critical || applied[d] != committed)
                     __atomic_fetch_add(&schedState.levelChanges[d], 1u, __ATOMIC_RELAXED);
-                }
-            } else {
-                const unsigned curNext = __atomic_load_n(&ds.nextLevel, __ATOMIC_RELAXED);
-                const bool overCap = curNext > ceiling;
-                const unsigned desired = overCap ? ceiling : scmi::slowestAtLeast(dom, reqKhz);
-                unsigned committed = 0;
-                if (ds.commitFast(now, desired, overCap, &committed)) {
-                    scmi::fastLevelSet(schedState.fcSet[d], dom, committed);
-                    __atomic_store_n(&schedState.curKhz[d], dom.levels[committed].khz, __ATOMIC_RELEASE);
-                    applied[d] = int(committed);
-                    __atomic_fetch_add(&schedState.levelChanges[d], 1u, __ATOMIC_RELAXED);
-                } else {
-                    applied[d] = int(curNext);
-                }
+                applied[d] = committed;
+            } else if (effectiveMode == 2) {
+                applied[d] = int(current);
             }
         }
     } else {
@@ -582,7 +498,7 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned 
     if (!status) status = readStatus;
     residencyLevel[d] = (!status && current >= 0) ? current : -1;
 
-    const unsigned publishedTarget = (effectiveMode == 2)
+    const unsigned publishedTarget = (schedState.fcSet[d].ready() && dom.canSet)
         ? __atomic_load_n(&ds.nextLevel, __ATOMIC_RELAXED)
         : ceiling;
     if (!status && current == int(dom.count - 1) && publishedTarget == dom.count - 1) ++boostSamples[d];
@@ -725,7 +641,10 @@ void Sm8750Thermal::poll() {
 void Sm8750Thermal::cleanup() {
     __atomic_store_n(&schedState.fastSwitchReady, 0u, __ATOMIC_RELEASE);
     for (unsigned d = 0; d < 2; ++d) {
-        schedState.fcSet[d] = {};
+        if (schedState.fcLock[d]) {
+            FcGuard guard(schedState.fcLock[d]);
+            schedState.fcSet[d] = {};
+        }
         fcGet[d] = {};
     }
     if (__atomic_exchange_n(&attached, false, __ATOMIC_ACQ_REL)) {
@@ -751,8 +670,7 @@ void Sm8750Thermal::cleanup() {
     shm.close(); mbox.close();
 }
 
-bool Sm8750Thermal::start(IOService *provider) {
-    if (!IOService::start(provider)) return false;
+bool Sm8750Thermal::prepareHardware() {
     if (!connectorLock) __atomic_store_n(&connectorLock, IOSimpleLockAlloc(), __ATOMIC_RELEASE);
     for (unsigned c = 0; c < 4; ++c) {
         if (!tm[c].open(erhai::tsens[c].tm, 4096))
@@ -800,36 +718,40 @@ bool Sm8750Thermal::start(IOService *provider) {
                 schedState.domainMask[d] |= uint64_t(1) << cid;
             }
         }
+        tracker = {};  // Packed per-core stamps are relative to this registration.
         nanoseconds_to_absolutetime(32 * NSEC_PER_MSEC, &tracker.halfLife);   // PELT's half-life
         tracker.base = mach_absolute_time();
-        callbacks = {};
-        callbacks.version = SCHED_PERFCONTROL_CALLBACKS_VERSION_5;
-        callbacks.csw = contextSwitch;
-        __atomic_store_n(&schedState.active, 1u, __ATOMIC_RELEASE);
-        sched_perfcontrol_register_callbacks(&callbacks, sizeof(governor::ThreadLoad));
-        taskDemand = true;
     }
+    return true;
+}
+
+void Sm8750Thermal::startPolling() {
     setProperty("task-demand", taskDemand);
     applyClassPolicy();
     initAdc();
     IOLog("Sm8750Thermal: XO conversion %s\n", adcReady ? "available" : "unavailable");
     timer->setTimeoutMS(1);
     registerService();
-    return true;
 }
+#include "ThermalServiceStart.inc"
+
 void Sm8750Thermal::stop(IOService *provider) {
-    __atomic_store_n(&schedState.active, 0u, __ATOMIC_RELEASE);
-    if (taskDemand) { sched_perfcontrol_register_callbacks(nullptr, 0); taskDemand = false; }
+    if (taskDemand) unregisterPerfcontrol();
     if (__atomic_exchange_n(&attached, false, __ATOMIC_ACQ_REL)) {
         timer->cancelTimeout();
         loop->removeEventSource(timer);
     }
+    taskDemand = false;
     for (unsigned i = sizeof(controls) / sizeof(controls[0]); i > 0; --i) sysctl_unregister_oid(controls[i - 1]);
     for (unsigned d = 0; d < 2; ++d) {
         if (saved[d] < 0 || !domains[d].canSet) continue;
         if (schedState.fcSet[d].ready()) {
-            FcGuard guard(schedState.fcLock[d]);
-            scmi::fastLevelSet(schedState.fcSet[d], domains[d], unsigned(saved[d]));
+            // No scheduler or timer writer remains. Honor the last write's
+            // firmware interval before restoring the boot OPP, with IRQs enabled.
+            auto &ds = schedState.sched[d];
+            if (ds.lastUpdate) clock_delay_until(ds.lastUpdate + ds.rateLimitAbs);
+            if (scmi::fastLevelSet(schedState.fcSet[d], domains[d], unsigned(saved[d])))
+                __atomic_store_n(&ds.lastUpdate, mach_absolute_time(), __ATOMIC_RELEASE);
         } else {
             scmi::levelSet(channel, domains[d], d, saved[d]);
         }

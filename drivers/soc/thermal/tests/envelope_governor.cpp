@@ -2,10 +2,13 @@
 #include "Governor.h"
 #include "ThermalEnvelope.h"
 
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <future>
+#include <mutex>
 
 #define CHECK(cond)                                                                                    \
     do {                                                                                               \
@@ -315,6 +318,87 @@ void testMultiThreadContinuityAndSubordinateInteractiveFloor()
     CHECK(perf.levels[scmi::slowestAtLeast(perf, idleReq)].khz == 384000u);
 }
 
+void testUninterruptedQuantumRise()
+{
+    const auto domain = makeDomain(kPerfOpps);
+    governor::Tracker tracker;
+    tracker.halfLife = 32000;
+    governor::SchedutilDomain policy;
+    policy.rateLimitAbs = governor::rateLimitUs(domain);
+    policy.maxLevel = domain.count - 1;
+    uint32_t reg = domain.levels[0].key;
+    scmi::FastChannel channel{&reg};
+
+    // An established worker just below the existing 80% target resumes at the lowest OPP.
+    constexpr uint64_t dispatch = 1000000;
+    governor::ThreadLoad worker{dispatch, governor::kUtilOne * 25 / 32, governor::kUtilOne / 16, 0, 0};
+    tracker.contextSwitch(0, dispatch, nullptr, &worker, kPerfOpps[0], kPerfOpps[15]);
+    const auto target = [&](uint64_t now) {
+        return scmi::slowestAtLeast(domain, tracker.domainDemandKhz(1, now, kPerfOpps[0], kPerfOpps[15]));
+    };
+    CHECK(target(dispatch) == 0u);
+    CHECK(target(dispatch + 500) == 0u);  // A short wake does not cross an OPP.
+
+    // XNU's normal AMP timeslice is 10 ms (sched_amp.c initial_quantum_size, sched_prim.c).
+    const uint64_t quantum = dispatch + 10000;
+    const unsigned requested = target(quantum);
+    uint64_t now = quantum;
+    const auto clock = [&] { return now; };
+    const auto rise = [&](unsigned level) {
+        return policy.commitFast(channel, domain, level, clock, governor::FastRequest::RiseOnly);
+    };
+    CHECK(requested == 1u);
+    CHECK(rise(requested) == 1 && reg == domain.levels[1].key);
+    CHECK(tracker.coreInteractiveFloorKhz(0, quantum) == 0u);
+    now += policy.rateLimitAbs - 1;
+    CHECK(rise(2) < 0);
+
+    // The preceding candidate is stale by the time this writer owns the shared domain.
+    ++now;
+    CHECK(policy.commitFast(channel, domain, 3, clock) == 3);
+    now += policy.rateLimitAbs;
+    CHECK(rise(requested) < 0);
+    policy.maxLevel = 2;
+    CHECK(rise(4) < 0);
+}
+
+void testDelayedSecondDomainWrite()
+{
+    const auto dom = makeDomain(kPrimeOpps);
+    governor::SchedutilDomain policy[2]{};
+    for (auto &ds : policy) {
+        ds.rateLimitAbs = 100;
+        ds.maxLevel = dom.count - 1;
+    }
+    uint32_t reg[2]{};
+    const scmi::FastChannel fc0{&reg[0]}, fc1{&reg[1]};
+    constexpr uint64_t pollSample = 1000;
+    CHECK(policy[0].commitFast(fc0, dom, 1, [] { return pollSample; }) == 1);
+
+    // Both domains share the load sample, but domain 0's telemetry delays domain 1.
+    // Its write is issued at 1300 and completes at 1310, after the register changes.
+    CHECK(policy[1].commitFast(fc1, dom, 2, [&] { return reg[1] == dom.levels[2].key ? 1310 : 1300; }) == 2);
+    CHECK(policy[1].lastUpdate == 1310);
+    uint64_t now = 1311;
+    const auto clock = [&] { return now; };
+    const auto rise = [&] { return policy[1].commitFast(fc1, dom, 3, clock, governor::FastRequest::RiseOnly); };
+    CHECK(rise() < 0 && reg[1] == dom.levels[2].key);
+    now = 1409;
+    CHECK(rise() < 0 && policy[1].lastUpdate == 1310);
+    ++now;
+    CHECK(rise() == 3 && reg[1] == dom.levels[3].key && policy[1].lastUpdate == 1410);
+
+    ++now;
+    CHECK(policy[1].commitFast(fc1, dom, 1, clock, governor::FastRequest::SetUnknown) < 0);
+    policy[1].maxLevel = 1;
+    CHECK(policy[1].commitFast(fc1, dom, 1, clock, governor::FastRequest::Clamp) == 1);
+    CHECK(reg[1] == dom.levels[1].key && policy[1].lastUpdate == now);
+    now += 100;
+    CHECK(policy[1].commitFast({}, dom, 0, clock) < 0 && policy[1].lastUpdate == 1411);
+}
+
+#include "registered_callbacks.inc"
+
 }  // namespace
 
 int main()
@@ -324,5 +408,12 @@ int main()
     testDynamicSiliconHotspotDampingAndRecovery();
     testSystemStageAndIopmBridgeMappings();
     testMultiThreadContinuityAndSubordinateInteractiveFloor();
+    testUninterruptedQuantumRise();
+    registered_callbacks::testRegisteredQuantum();
+    registered_callbacks::testUnregister(false);
+    registered_callbacks::testUnregister(true);
+    registered_callbacks::testUnregister(true, true);   // Secondary CPU with IPIs disabled
+    registered_callbacks::testOldDispatchAfterRestart();
+    testDelayedSecondDomainWrite();
     return 0;
 }

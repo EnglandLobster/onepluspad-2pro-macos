@@ -330,6 +330,8 @@ inline unsigned loadLevel(const scmi::Domain &dom, unsigned current, unsigned pe
   return scmi::slowestAtLeast(dom, uint32_t(uint64_t(dom.levels[current].khz) * permille / kTargetPermille));
 }
 
+enum class FastRequest { Demand, RiseOnly, SetUnknown, Clamp };
+
 // Per-domain schedutil state shared between IRQ-disabled csw fast-switch and the 100 ms poll loop.
 struct SchedutilDomain {
   uint64_t rateLimitAbs = 0;
@@ -358,17 +360,21 @@ struct SchedutilDomain {
     return idleNow == prev;
   }
 
-  // Commit a fast-channel switch if ceiling-clamped target differs and rate limit allows (or force=true
-  // when clamping down for thermal/cap changes). Caller serializes concurrent writers per domain.
-  bool commitFast(uint64_t now, unsigned target, bool force = false, unsigned *committed = nullptr)
+  // Caller holds the domain lock. Measure the firmware interval from the completed
+  // register/doorbell write, even when the load sample originated much earlier.
+  template <typename Clock>
+  int commitFast(const scmi::FastChannel &fc, const scmi::Domain &dom, unsigned target,
+                 Clock clock, FastRequest request = FastRequest::Demand)
   {
     target = clampLevel(target);
-    if (!force && !shouldUpdate(now)) return false;
-    if (target == __atomic_load_n(&nextLevel, __ATOMIC_RELAXED)) return false;
-    __atomic_store_n(&lastUpdate, now, __ATOMIC_RELEASE);
+    const unsigned current = __atomic_load_n(&nextLevel, __ATOMIC_RELAXED);
+    if ((request == FastRequest::RiseOnly && target <= current) ||
+        (request == FastRequest::Demand && target == current) ||
+        (request != FastRequest::Clamp && !shouldUpdate(clock())) ||
+        !scmi::fastLevelSet(fc, dom, target)) return -1;
+    __atomic_store_n(&lastUpdate, clock(), __ATOMIC_RELEASE);
     __atomic_store_n(&nextLevel, uint32_t(target), __ATOMIC_RELEASE);
-    if (committed) *committed = target;
-    return true;
+    return int(target);
   }
 };
 
