@@ -532,7 +532,7 @@ struct ErhaiBtHciShim {
         const uint32_t want = txDiscard < kTxBufBytes ? uint32_t(txDiscard) : uint32_t(kTxBufBytes);
         const size_t got = take(txBuf, want);
         txDiscard -= got;
-        if (txDiscard > 0) return 0;
+        if (got < want) return 0;
       }
       if (txHave == 0) {
         uint8_t type = 0;

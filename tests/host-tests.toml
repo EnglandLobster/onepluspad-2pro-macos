@@ -124,7 +124,17 @@ c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-
 [[test]]
 name = "bluetooth-hci-shim"
 paths = ["drivers/soc/bluetooth/"]
-run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/bluetooth drivers/soc/bluetooth/tests/hci_shim.cpp -o $OUT/t && $OUT/t"
+run = "c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/bluetooth drivers/soc/bluetooth/tests/hci_shim.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
+name = "bluetooth-h4-att-mtu-replay"
+paths = ["drivers/soc/bluetooth/"]
+run = "c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/bluetooth drivers/soc/bluetooth/tests/h4_att_mtu_replay.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
+name = "bluetooth-h4-decoder-replay"
+paths = ["drivers/soc/bluetooth/"]
+run = "c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/bluetooth drivers/soc/bluetooth/tests/h4_decoder_replay.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
 name = "bluetooth-uart-irq"

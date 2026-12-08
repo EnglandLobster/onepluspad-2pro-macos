@@ -1136,6 +1136,7 @@ void Sm8750Bluetooth::transportResult()
     if (freshBringup) {
       gB.port.rawHave = 0;
       fObserved = 0;
+      fRxDecoder.reset();
       fShim->resetController();
     }
     uint32_t rb = 0;
