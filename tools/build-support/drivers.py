@@ -491,7 +491,8 @@ def video_driver():
     run(sys.executable, video / 'video-pin.py', PROJECT / 'boards/erhai/board.toml',
         PROJECT / 'pins/vendor-firmware.lock.toml', INCLUDE / 'ErhaiVideoBoard.h')
     sources = [video / name for name in ('Sm8750Video.cpp', 'QcomMdt.c', 'Sm8750Scm.c',
-               'vt/Sm8750VideoVTParavirt.cpp', 'vt/Sm8750VideoVTHost.cpp')]
+               'vt/Sm8750VideoVTParavirt.cpp', 'vt/Sm8750VideoVTHost.cpp',
+               'vt/Sm8750VideoVTEncHost.cpp')]
     compile_driver('PianoVideo', sources, [video, video / 'vt', INCLUDE],
                    ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'], descriptor=video / 'PianoVideo.json')
 

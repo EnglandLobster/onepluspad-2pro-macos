@@ -63,6 +63,7 @@ extern volatile uint32_t piano_mm_votes[32];
 volatile int32_t piano_video_stage = 0;
 }
 #include "VideoBringup.h"
+#include "VideoEncSession.h"
 #include "VideoNativeState.h"
 #include "vt/Sm8750VideoNative.h"
 #include "vt/Sm8750VideoVTContract.h"
@@ -947,6 +948,14 @@ bool gSystemSleeping;
 bool gPmJoined;
 stream::Owner gNativeState;
 NativeOwner *gNativeOwner;
+struct NativeEncOwner {
+  Bringup<KernelHw> &core;
+  session::EncSession<Bringup<KernelHw>> tx;
+  int error = 0;
+  bool prepared = false, attempted = false, residentCleanReject = false;
+  NativeEncOwner() : core(gBringup), tx(core, core.layout) {}
+};
+NativeEncOwner *gNativeEncOwner;
 IOService *gVideoService;
 session::Observation gPreviousNative;
 bool gTimeoutCaptured=false;
@@ -1027,7 +1036,7 @@ extern "C" int piano_video_native_prepare(uint32_t sid, const codec::Config *for
   IOLockLock(gNativeLock);
   const bool ours=gNativeState.owns(sid);
   IOLockUnlock(gNativeLock);
-  if (!ours || gNativeOwner) return -22;
+  if (!ours || gNativeOwner || gNativeEncOwner) return -22;
   if (!gCoreLock) return -45;
   IOLockLock(gCoreLock);
   if (gSystemSleeping) {
@@ -1527,6 +1536,182 @@ extern "C" uint64_t piano_video_native_irq_count(void)
   return __atomic_load_n(&gIrisIrq.count, __ATOMIC_RELAXED);
 }
 
+extern "C" int piano_video_native_enc_prepare(uint32_t sid, const session::EncParams *params)
+{
+  if (!piano_video_native_ready() || !params) return -22;
+  session::EncGeometry geom;
+  if (!geom.configure(params->width, params->height, params->stage1,
+                      params->rateControl == 2 || params->rateControl == 3))
+    return -22;
+  IOLockLock(gNativeLock);
+  const bool ours = gNativeState.owns(sid);
+  IOLockUnlock(gNativeLock);
+  if (!ours || gNativeOwner || gNativeEncOwner) return -22;
+  if (!gCoreLock) return -45;
+  IOLockLock(gCoreLock);
+  if (gSystemSleeping) {
+    IOLockUnlock(gCoreLock);
+    note("V11 sleep deferred enc session %08x prepare while sleeping", sid);
+    return -35;
+  }
+  auto *owner = new NativeEncOwner;
+  if (!owner) { IOLockUnlock(gCoreLock); return kErrNoMemory; }
+  gNativeEncOwner = owner;
+  auto &core = owner->core;
+  int rc = 0;
+  const bool resident = core.firstHfi;
+  if (!session::populateEncLayout(core.layout, geom)) {
+    rc = kErrNoMemory;
+    owner->residentCleanReject = (!core.watchdogSeen && !core.rep.fsr && !core.quarantineReason);
+  } else {
+    core.customLayout = true;
+    if (resident) {
+      rc = core.prepareResidentSession();
+      if (!rc) irisIrqEnable();
+      // Layout > arena or OOM returns kErrNoMemory before mapArena() touches SMMU or HFI.
+      owner->residentCleanReject = (rc == kErrNoMemory && !core.watchdogSeen && !core.rep.fsr && !core.quarantineReason);
+    } else {
+      core.codec = caps::CodecId::Avc;
+      core.avcWidth = 0;
+      core.avcHeight = 0;
+      core.bitdepth = 8;
+      core.minDpb = 0;
+      Options options;
+      options.level = 6;
+      options.mmcxFloor = gArgs.mmcxFloor;
+      rc = core.run(options);
+      if (!rc) irisIrqEnable();
+    }
+    core.customLayout = false;
+  }
+  IOLockUnlock(gCoreLock);
+  owner->prepared = (rc == 0);
+  nativeStartTrace(core, sid, resident, rc);
+  if (!rc) {
+    owner->attempted = true;
+    rc = owner->tx.start(sid, *params);
+    if (!rc) {
+      IOLockLock(gNativeLock);
+      gNativeState.start(sid);
+      IOLockUnlock(gNativeLock);
+      note("V11 native enc ready session %08x %ux%u layout %u backing %u resident %u",
+           sid, params->width, params->height, core.layout.bytes, core.dma.arenaBytes, unsigned(resident));
+    }
+  }
+  if (rc) owner->error = rc;
+  return rc;
+}
+
+extern "C" int piano_video_native_enc_acquire_input(uint32_t sid, uint32_t *index, uint8_t **cpu, uint32_t *capacity)
+{
+  if (!index || !cpu || !capacity || !gNativeEncOwner || !gNativeState.owns(sid)) return -22;
+  return gNativeEncOwner->tx.acquireInput(*index, *cpu, *capacity);
+}
+
+extern "C" void piano_video_native_enc_abort_input(uint32_t sid, uint32_t index)
+{
+  if (gNativeEncOwner && gNativeState.owns(sid)) gNativeEncOwner->tx.abortInput(index);
+}
+
+extern "C" int piano_video_native_enc_submit_input(uint32_t sid, uint32_t index, uint64_t token, bool forceKeyFrame,
+                                                   uint32_t dynamicBitrate, int32_t dynamicGop, uint32_t dynamicColorInfo)
+{
+  if (!gNativeEncOwner || !gNativeState.owns(sid)) return -22;
+  return gNativeEncOwner->tx.submitInput(index, token, forceKeyFrame, dynamicBitrate, dynamicGop, dynamicColorInfo);
+}
+
+extern "C" int piano_video_native_enc_poll(uint32_t sid, native::EncOutput *out)
+{
+  if (!gNativeEncOwner || !gNativeState.owns(sid)) return -22;
+  auto &o = *gNativeEncOwner;
+  const uint32_t wd = __atomic_load_n(&gIrisIrq.watchdog, __ATOMIC_ACQUIRE);
+  if (wd) o.core.watchdogSeen |= wd;
+  const int rc = o.tx.pump();
+  if (rc) return rc;
+  if (!out) return 1;
+  session::EncOutput f;
+  if (!o.tx.popOutput(f)) return 1;
+  const auto *b = o.core.layout.find(session::Bitstream, f.index);
+  if (!b || f.offset > b->capacity || f.bytes > b->capacity - f.offset) return kErrHfi;
+  out->cpu = o.core.dma.arena + b->off + f.offset;
+  out->bytes = f.bytes;
+  out->index = f.index;
+  out->flags = f.flags;
+  out->token = f.token;
+  return 0;
+}
+
+extern "C" int piano_video_native_enc_release_output(uint32_t sid, uint32_t index)
+{
+  if (!gNativeEncOwner || !gNativeState.owns(sid)) return -22;
+  return gNativeEncOwner->tx.releaseOutput(index);
+}
+
+extern "C" void piano_video_native_enc_cancel(uint32_t sid)
+{
+  if (gNativeEncOwner && gNativeState.owns(sid)) gNativeEncOwner->tx.cleanup = true;
+}
+
+extern "C" int piano_video_native_enc_close(uint32_t sid)
+{
+  if (!gNativeLock) return -45;
+  IOLockLock(gNativeLock);
+  const int start = gNativeState.closing(sid, false);
+  IOLockUnlock(gNativeLock);
+  if (start) return start;
+  NativeEncOwner *owner = gNativeEncOwner;
+  int rc = 0;
+  bool held = false;
+  if (gCoreLock) IOLockLock(gCoreLock);
+  if (owner) {
+    const int coreRc = owner->core.rep.error ? owner->core.rep.error :
+                       owner->core.watchdogSeen ? kErrWatchdog :
+                       owner->core.rep.fsr ? kErrFault :
+                       owner->core.quarantineReason;
+    const int sessionRc = owner->error ? owner->error : owner->tx.stats.error;
+    bool recovered = false;
+    if (!coreRc && owner->residentCleanReject && !owner->prepared && !owner->attempted) {
+      rc = 0;
+      recovered = true;
+      note("V11 enc cycle end reason resident-layout-rejected session %08x error %d close 0", sid, sessionRc);
+    } else {
+      rc = coreRc ? coreRc : sessionRc;
+      if (!rc && owner->attempted) rc = owner->tx.shutdown();
+      if (rc) {
+        if (!owner->core.quarantineReason) owner->core.quarantineReason = rc;
+        irisIrqDisable(owner->core);
+        if (!owner->core.teardownRc) (void)owner->core.teardown();
+      }
+    }
+    held = owner->core.dmaHeld;
+    note("V11 native enc close session %08x result %d raw %u/%u bs %u/%u stop %u/%u close %u teardown %d",
+         sid, rc, owner->tx.stats.rawQueued, owner->tx.stats.rawDone,
+         owner->tx.stats.bsQueued, owner->tx.stats.bsDone,
+         unsigned(owner->tx.stats.stopRawAck), unsigned(owner->tx.stats.stopBsAck),
+         unsigned(owner->tx.stats.closeAck), owner->core.teardownRc);
+    if (!rc && !recovered) {
+      rc = owner->core.releaseResidentSession();
+      if (rc) {
+        irisIrqDisable(owner->core);
+        if (!owner->core.teardownRc) (void)owner->core.teardown();
+        held = owner->core.dmaHeld;
+      }
+    }
+    if (!rc) { delete owner; gNativeEncOwner = nullptr; }
+  }
+  if (gCoreLock) IOLockUnlock(gCoreLock);
+  IOLockLock(gNativeLock);
+  gNativeState.closed(rc && held, rc);
+  IOLockUnlock(gNativeLock);
+  return rc;
+}
+
+extern "C" uint64_t piano_video_native_enc_deadline_us(uint32_t sid)
+{
+  if (!gNativeEncOwner || !gNativeState.owns(sid)) return UINT64_MAX;
+  return gNativeEncOwner->tx.deadlineUs();
+}
+
 // ------------------------------------------------------------------------------------------------------------ the service
 class PianoVideo : public IOService {
   OSDeclareDefaultStructors(PianoVideo)
@@ -1635,7 +1820,7 @@ IOReturn PianoVideo::setPowerState(unsigned long state, IOService *)
   } else {
     gSystemSleeping = false;
     int rc = kOk;
-    if (gNativeOwner && gBringup.residentCollapsed) {
+    if ((gNativeOwner || gNativeEncOwner) && gBringup.residentCollapsed) {
       rc = gBringup.resumeResident();
       if (!rc) irisIrqEnable();
       note("sleep: kOn active-session resume rc=%d", rc);

@@ -6,7 +6,12 @@
 #pragma once
 #include <stdint.h>
 class IOMemoryDescriptor;
-namespace pianovideo { namespace codec { struct Config; } namespace native {
+namespace pianovideo { namespace codec { struct Config; } namespace session { struct EncParams; } namespace native {
+struct EncOutput {
+  const volatile uint8_t *cpu = nullptr;
+  uint32_t bytes = 0, index = ~0u, flags = 0;
+  uint64_t token = 0;
+};
 struct Layout {
   uint32_t width = 320, height = 240, stride = 384, scanlines = 256;
   uint32_t codedWidth = 320, codedHeight = 240, cropLeft = 0, cropTop = 0;
@@ -67,4 +72,16 @@ int piano_video_native_wait(uint32_t seen, uint64_t deadlineUs);
 uint64_t piano_video_native_deadline_us(uint32_t session);
 // Total decoder interrupts acknowledged by the primary handler since boot.
 uint64_t piano_video_native_irq_count(void);
+// Hardware H.264 encoder native lifecycle (shares exclusive core ownership via piano_video_native_open).
+int piano_video_native_enc_prepare(uint32_t session, const pianovideo::session::EncParams *params);
+int piano_video_native_enc_acquire_input(uint32_t session, uint32_t *index, uint8_t **cpu, uint32_t *capacity);
+void piano_video_native_enc_abort_input(uint32_t session, uint32_t index);
+int piano_video_native_enc_submit_input(uint32_t session, uint32_t index, uint64_t token, bool forceKeyFrame,
+                                        uint32_t dynamicBitrate, int32_t dynamicGop, uint32_t dynamicColorInfo = 0);
+// Pass out==nullptr to pump HFI RX without dequeuing completed bitstream frames.
+int piano_video_native_enc_poll(uint32_t session, pianovideo::native::EncOutput *out);
+int piano_video_native_enc_release_output(uint32_t session, uint32_t index);
+void piano_video_native_enc_cancel(uint32_t session);
+int piano_video_native_enc_close(uint32_t session);
+uint64_t piano_video_native_enc_deadline_us(uint32_t session);
 }

@@ -115,6 +115,7 @@ class Bringup {
   int quarantineReason = kOk; // native safety latch; dependencies live until boot reset
   bool firstHfi = false;
   bool residentCollapsed = false;
+  bool customLayout = false;
   session::Layout layout;
   session::Result v4;
   unsigned lifecycleEvent = 0;
@@ -552,6 +553,7 @@ class Bringup {
   }
   bool prepareLayout()
   {
+    if (customLayout) return layout.bytes != 0 && layout.arenaBytes() != 0;
     if (!avcWidth) return layout.init();
     return layout.initCodec(codec, avcWidth, avcHeight, bitdepth, minDpb);
   }

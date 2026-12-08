@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Copyright (c) 2026 OnePlus Pad 2 Pro macOS Port Contributors.
+// Host macOS CoreMedia + Foundation verification of PianoVideoVTEncoder.h:
+// validates encs/esup/Epba/Efds bplist00 payloads against NSPropertyListSerialization
+// and validates generated avcC against CMVideoFormatDescriptionCreate.
+#import <Foundation/Foundation.h>
+#import <CoreMedia/CoreMedia.h>
+#import <CoreMedia/CMFormatDescriptionBridge.h>
+#import <cassert>
+#import <cstdio>
+#import <memory>
+#import <vector>
+#include "../vt/Sm8750VideoVTEncoder.h"
+#include "../VideoFixture.h"
+
+using namespace vtwire;
+using namespace pianovideo::vtenc;
+
+int main()
+{
+  @autoreleasepool {
+    // 1. Validate encs inventory plist with Apple Foundation NSPropertyListSerialization.
+    {
+      Plist p;
+      const int entry = inventoryEntry(p);
+      const int list = p.array(&entry, 1);
+      uint8_t buf[1024];
+      const uint32_t len = p.write(list, buf, sizeof buf);
+      assert(len > 0);
+      NSError *err = nil;
+      id obj = [NSPropertyListSerialization propertyListWithData:[NSData dataWithBytes:buf length:len]
+                                                         options:0 format:nil error:&err];
+      assert(err == nil && [obj isKindOfClass:[NSArray class]]);
+      NSArray *arr = obj;
+      assert(arr.count == 1);
+      NSDictionary *d = arr[0];
+      assert([d[@"CMClassImplementationID"] isEqualToString:@(kAvcEncoderId)]);
+      assert([d[@"VTCodecName"] isEqualToString:@"H.264"]);
+      assert([d[@"VTCodecType"] unsignedIntValue] == cc("avc1"));
+      assert([d[@"VTRating"] intValue] == 400);
+    }
+
+    // 2. Validate esup supported-properties plist with Apple Foundation.
+    {
+      Plist p;
+      const int sup = supportedProperties(p);
+      uint8_t buf[2048];
+      const uint32_t len = p.write(sup, buf, sizeof buf);
+      assert(len > 0);
+      NSError *err = nil;
+      id obj = [NSPropertyListSerialization propertyListWithData:[NSData dataWithBytes:buf length:len]
+                                                         options:0 format:nil error:&err];
+      assert(err == nil && [obj isKindOfClass:[NSDictionary class]]);
+      NSDictionary *d = obj;
+      assert([d[@"UsingHardwareAcceleratedVideoEncoder"][@"ReadWriteStatus"] isEqualToString:@"ReadOnly"]);
+      assert([d[@"AverageBitRate"][@"PropertyType"] isEqualToString:@"Number"]);
+      assert([d[@"ProfileLevel"][@"PropertyType"] isEqualToString:@"String"]);
+    }
+
+    // 3. Convert real Annex-B H.264 fixture -> avcC -> Efds ,ext -> real CMVideoFormatDescriptionCreate!
+    {
+      AvcParamSets ps;
+      uint8_t avcc[2048];
+      uint32_t avccLen = 0;
+      bool isSync = false, psUpd = false;
+      assert(convertAnnexBToAvcc(pianovideo::session::kAccessUnit, sizeof(pianovideo::session::kAccessUnit),
+                                 avcc, sizeof avcc, avccLen, ps, isSync, psUpd));
+      assert(isSync && ps.valid());
+
+      uint8_t avcC[kMaxAvcC];
+      const uint32_t avcCLen = buildAvcC(ps, avcC, sizeof avcC);
+      assert(avcCLen > 11);
+
+      EncSettings st;
+      st.hasColorPrimaries = true; strcpy(st.colorPrimaries, "ITU_R_709_2");
+      st.hasTransfer = true; strcpy(st.transferFunction, "ITU_R_709_2");
+      st.hasMatrix = true; strcpy(st.ycbcrMatrix, "ITU_R_709_2");
+      uint8_t sessUuid[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
+      uint8_t efdsMsg[1024];
+      auto efdsP = std::make_unique<Plist>();
+      const uint32_t efdsLen = buildEfdsMessage(*efdsP, sessUuid, 200, 320, 240, avcC, avcCLen, st, efdsMsg, sizeof efdsMsg);
+      assert(efdsLen > HeaderBytes);
+
+      Param ext;
+      assert(param(efdsMsg, efdsLen, cc(",ext"), ext) && ext.type == cc("=pls"));
+      NSError *err = nil;
+      NSDictionary *extDict = [NSPropertyListSerialization propertyListWithData:[NSData dataWithBytes:ext.value length:ext.size]
+                                                                        options:0 format:nil error:&err];
+      assert(err == nil && [extDict isKindOfClass:[NSDictionary class]]);
+
+      CMVideoFormatDescriptionRef fdesc = nullptr;
+      const OSStatus cst = CMVideoFormatDescriptionCreate(
+        kCFAllocatorDefault, kCMVideoCodecType_H264, 320, 240, (__bridge CFDictionaryRef)extDict, &fdesc);
+      assert(cst == noErr && fdesc != nullptr);
+      const CMVideoDimensions dim = CMVideoFormatDescriptionGetDimensions(fdesc);
+      assert(dim.width == 320 && dim.height == 240);
+
+      // Verify Apple's CoreMedia ImageDescription bridge accepts our format description.
+      CMBlockBufferRef imgDesc = nullptr;
+      assert(CMVideoFormatDescriptionCopyAsBigEndianImageDescriptionBlockBuffer(
+               kCFAllocatorDefault, fdesc, kCFStringEncodingUTF8, nullptr, &imgDesc) == noErr && imgDesc != nullptr);
+      assert(CMBlockBufferGetDataLength(imgDesc) >= 86);
+      CFRelease(imgDesc);
+      CFRelease(fdesc);
+    }
+
+    std::printf("vt_enc_serializer_host: CoreMedia + Foundation roundtrip PASS\n");
+  }
+  return 0;
+}

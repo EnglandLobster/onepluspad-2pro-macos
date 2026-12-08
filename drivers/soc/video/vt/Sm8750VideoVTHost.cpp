@@ -16,6 +16,7 @@
 #include "Sm8750VideoVTWire.h"
 #include "Sm8750VideoVTContract.h"
 #include "Sm8750VideoHevcRandomAccess.h"
+#include "Sm8750VideoVTEncHost.h"
 #include "Sm8750VideoVTSurface.h"
 #include "../VideoOps.h"
 #include "../VideoSmmu.h"
@@ -95,6 +96,7 @@ struct Client {
   int pid = 0;
   IOLock *lock = nullptr;
   Session *session = nullptr;
+  void *encSession = nullptr;
 };
 void failure(Session *s, uint32_t stage, int error) {
   droidvm_vthost_errors = droidvm_vthost_errors + 1;
@@ -963,6 +965,8 @@ void inventory(Client *c,const Header &h) {
   if(h.type==cc("decs")&&ready){
     for(unsigned i=0;i<pianovideo::caps::kCodecCount;++i)
       entries[n++]=contract::inventoryEntry(*p,pianovideo::caps::kCodecs[i]);
+  } else if(h.type==cc("encs")&&ready){
+    n=piano_video_vtenc_inventory(p,entries,sizeof(entries)/sizeof(entries[0]));
   }
   const int list=p->array(entries,n);
   Writer w(b,sizeof b);w.header(h.type,FlagReply,h.uuid,h.request);w.plist(h.type==cc("decs")?cc(",dec"):cc(",enc"),*p,list);w.u32(cc(",ver"),6);send(c,w,b);delete p;
@@ -999,7 +1003,7 @@ void *droidvm_vthost_client_open(void *transport,bool (*sendFn)(void *,const uin
   Client *c=new Client();if(!c)return nullptr;c->lock=IOLockAlloc();if(!c->lock){delete c;return nullptr;}
   c->transport=transport;c->send=sendFn;c->task=task;c->pid=pid;return c;
 }
-void droidvm_vthost_client_close(void *host){Client *c=static_cast<Client *>(host);if(!c)return;destroy(c->session);IOLockFree(c->lock);delete c;}
+void droidvm_vthost_client_close(void *host){Client *c=static_cast<Client *>(host);if(!c)return;piano_video_vtenc_destroy(&c->encSession);destroy(c->session);IOLockFree(c->lock);delete c;}
 int droidvm_vthost_message(void *host,const uint8_t *m,uint32_t n,const uint32_t *ids,unsigned surfaces) {
   Client *c=static_cast<Client *>(host);Header h;if(!c||!m||n>contract::kMaxMessageBytes||!header(m,n,h))return -1;
   if(h.type==cc("dcan")){
@@ -1012,6 +1016,13 @@ int droidvm_vthost_message(void *host,const uint8_t *m,uint32_t n,const uint32_t
   if(!contract::message(m,n)){
     if(h.type==cc("dcan"))IOLog("PianoVideoVT V5b: dcan request %llu pid %d decision message-layout status -1 transport-rejected 1 no-answer 1\n",h.request,c->pid);
     return -1;
+  }
+  if(pianovideo::vtenc::isEncoderMessage(h.type)){
+    const pianovideo::vtenc::HostCallbacks cb{c->transport,c->send,c->task,c->pid};
+    IOLockLock(c->lock);
+    const int rc=piano_video_vtenc_message(&c->encSession,&cb,m,n,ids,surfaces);
+    IOLockUnlock(c->lock);
+    return rc;
   }
   Session *s=c->session;
   if(h.flags==FlagGuestReply){

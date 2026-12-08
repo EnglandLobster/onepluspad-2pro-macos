@@ -25,8 +25,15 @@ inline uint64_t be64(const uint8_t *p) { return uint64_t(be32(p)) << 32 | be32(p
 inline void put32(uint8_t *p, uint32_t v) { p[0] = uint8_t(v >> 24); p[1] = uint8_t(v >> 16); p[2] = uint8_t(v >> 8); p[3] = uint8_t(v); }
 inline void put64(uint8_t *p, uint64_t v) { put32(p, uint32_t(v >> 32)); put32(p + 4, uint32_t(v)); }
 
-enum : uint32_t { FlagRequest = 1, FlagHostRequest = 2, FlagReply = 4, FlagGuestReply = 8 };
+enum : uint32_t { FlagRequest = 1, FlagHostRequest = 2, FlagReply = 4, FlagGuestReply = 8, FlagFragment = 0x10 };
 constexpr uint32_t HeaderBytes = 48;
+
+struct Time {
+    int64_t value = 0;
+    int32_t timescale = 0;
+    uint32_t flags = 0;
+    int64_t epoch = 0;
+};
 
 struct Atom {
     uint32_t type = 0;
@@ -102,6 +109,22 @@ inline bool paramS32(const uint8_t *m, uint32_t n, uint32_t key, int32_t &v) {
     v = int32_t(be32(p.value));
     return true;
 }
+inline bool paramWxh(const uint8_t *m, uint32_t n, uint32_t key, int32_t &w, int32_t &h) {
+    Param p;
+    if (!param(m, n, key, p) || p.type != cc("=wxh") || p.size != 8) return false;
+    w = int32_t(be32(p.value));
+    h = int32_t(be32(p.value + 4));
+    return true;
+}
+inline bool paramTime(const uint8_t *m, uint32_t n, uint32_t key, Time &t) {
+    Param p;
+    if (!param(m, n, key, p) || p.type != cc("=tim") || p.size != 24) return false;
+    t.value = int64_t(be64(p.value));
+    t.timescale = int32_t(be32(p.value + 8));
+    t.flags = be32(p.value + 12);
+    t.epoch = int64_t(be64(p.value + 16));
+    return true;
+}
 
 // A binary property list whose top object is an ASCII string, into `out` (NUL-terminated).
 inline bool plistString(const uint8_t *p, uint32_t n, char *out, uint32_t outSize) {
@@ -137,11 +160,12 @@ inline bool plistString(const uint8_t *p, uint32_t n, char *out, uint32_t outSiz
 // the top one. Integers are written as 8 bytes, object references as 1 byte (at most 255 objects).
 class Plist {
 public:
-    enum Kind : uint8_t { False, True, Integer, String, Data, Array, Dict };
+    enum Kind : uint8_t { False, True, Integer, Real, String, Data, Array, Dict };
     static constexpr int MaxNodes = 255, MaxKids = 512;
 
     int boolean(bool v) { return add(v ? True : False); }
     int integer(int64_t v) { int n = add(Integer); if (n >= 0) nodes[n].value = v; return n; }
+    int realBits(uint64_t ieee64) { int n = add(Real); if (n >= 0) nodes[n].value = int64_t(ieee64); return n; }
     int string(const char *s) { int n = add(String); if (n >= 0) { nodes[n].bytes = reinterpret_cast<const uint8_t *>(s); nodes[n].length = uint32_t(strlen(s)); } return n; }
     int data(const uint8_t *d, uint32_t length) { int n = add(Data); if (n >= 0) { nodes[n].bytes = d; nodes[n].length = length; } return n; }
     int array(const int *items, uint32_t count) {
@@ -182,6 +206,7 @@ public:
             case False: byte(0x08); break;
             case True: byte(0x09); break;
             case Integer: { uint8_t v[8]; put64(v, uint64_t(node.value)); byte(0x13); put(v, 8); break; }
+            case Real: { uint8_t v[8]; put64(v, uint64_t(node.value)); byte(0x23); put(v, 8); break; }
             case String: marker(0x50, node.length); put(node.bytes, node.length); break;
             case Data: marker(0x40, node.length); put(node.bytes, node.length); break;
             case Array:
@@ -246,6 +271,7 @@ public:
     void u32(uint32_t key, uint32_t v) { uint8_t b[4]; put32(b, v); para(key, cc("=u32"), b, 4); }
     void s64(uint32_t key, int64_t v) { uint8_t b[8]; put64(b, uint64_t(v)); para(key, cc("=s64"), b, 8); }
     void uuid(uint32_t key, const uint8_t *u) { para(key, cc("=uui"), u, 16); }
+    void raw(uint32_t key, uint32_t type, const uint8_t *value, uint32_t n) { para(key, type, value, n); }
     void plist(uint32_t key, const Plist &p, int top) {
         uint8_t prefix[16];
         const uint32_t start = len;
