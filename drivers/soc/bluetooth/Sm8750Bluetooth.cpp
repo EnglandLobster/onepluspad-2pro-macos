@@ -1107,7 +1107,14 @@ int Sm8750Bluetooth::transportPower(void *context, bool enabled)
   if (!enabled) return ENOTSUP;
   IOLockLock(self->fLock);
   if (self->fSuspended) { IOLockUnlock(self->fLock); return ENETDOWN; }
-  self->fPowerRequest = true;
+  // Re-run hardware bring-up when a previous bring-up or runtime TX failure left the controller down.
+  if ((!gB.up || self->fBootError) && self->fBootError != EAGAIN) {
+    self->fWant = true;
+    self->fBootError = EAGAIN;
+    if (self->fTransport) qbt_transport_boot_pending();
+  } else {
+    self->fPowerRequest = true;
+  }
   self->fUartIrq.kick();
   IOLockUnlock(self->fLock);
   return 0;
@@ -1122,10 +1129,12 @@ uint8_t gStream[QBT_TTY_FIFO_BYTES];
 void Sm8750Bluetooth::transportResult()
 {
   if (!fBootError) {
+    const bool freshBringup = (gB.port.raw != gStream);
     gB.port.raw = gStream;
     gB.port.rawCap = sizeof gStream;
-    // A repeated boot/power query must not discard bytes already in flight.
-    if (!gB.port.rawHave) {
+    // Reset shim/stream state only on a fresh bring-up so a repeated healthy power query keeps live LE handles intact.
+    if (freshBringup) {
+      gB.port.rawHave = 0;
       fObserved = 0;
       fShim->resetController();
     }
@@ -1217,17 +1226,19 @@ void Sm8750Bluetooth::pump()
       });
       fObserved = p.rawHave;
     }
-    if (!p.rawHave || (fShim->rxFramer.pos == 0 && fShim->rxAvailable())) return;
-    const size_t taken = fShim->forwardRealRx(gStream, p.rawHave, [](const uint8_t *buf, size_t len) -> size_t {
-      return qbt_transport_receive(buf, uint32_t(len));
-    });
-    if (taken) {
+    while (p.rawHave && !(fShim->rxFramer.pos == 0 && fShim->rxAvailable())) {
+      const size_t taken = fShim->forwardRealRx(gStream, p.rawHave, [](const uint8_t *buf, size_t len) -> size_t {
+        return qbt_transport_receive(buf, uint32_t(len));
+      });
+      if (!taken) break;
       memmove(gStream, gStream + taken, p.rawHave - taken);
       p.rawHave -= taken;
       fObserved -= taken;
+      drainShimRx();
     }
-    drainShimRx();
   };
+  const bool lemask = qbt_bt_lemask == 1;
+  fShim->enableLeReadyEvents = lemask;
   flush();
   (void)portPoll(p);
   traceRx();
@@ -1235,11 +1246,9 @@ void Sm8750Bluetooth::pump()
   if (!attached) {
     qbt_transport_finish_close();
   } else {
-    const bool lemask = qbt_bt_lemask == 1;
     size_t budget = QBT_TTY_FIFO_BYTES;
     while (budget > 0) {
       drainShimRx();
-      fShim->enableLeReadyEvents = lemask;
       const int action = fShim->pullFrame([&](uint8_t *dst, uint32_t max) -> uint32_t {
         const uint32_t cap = max < budget ? max : uint32_t(budget);
         if (!cap) return 0;
@@ -1273,6 +1282,10 @@ void Sm8750Bluetooth::pump()
         note("bt-path1: H4 TX failed (%d); endpoint unavailable", rc);
         fUartIrq.mask(true);
         safeOff(gB, gHw, bringupOptions(4, false));
+        gB.port.raw = nullptr;
+        gB.port.rawHave = 0;
+        fObserved = 0;
+        fRxDecoder.reset();
         fShim->resetController();
         fSessionActive = false;
         qbt_transport_power_result(false, EIO, nullptr, kOperBaud);
@@ -1305,6 +1318,7 @@ void Sm8750Bluetooth::pump()
     setProperty("sm8750-bt-h4-le-masks-patched", fShim->leMaskPatched, 64);
     setProperty("sm8750-bt-lemask", (unsigned long long)qbt_bt_lemask, 32);
     setProperty("sm8750-bt-vsc-count", fShim->vscCount, 64);
+    setProperty("sm8750-bt-h4-le-pb-fixed", fShim->leAclPbFixed, 64);
     fUartIrq.publish(this);
     setProperty("sm8750-bt-h4-backpressure", p.backpressurePolls, 64);
     const auto &framing = fRxDecoder.stats();
@@ -1394,6 +1408,10 @@ void Sm8750Bluetooth::survey()
 void Sm8750Bluetooth::levels()
 {
   unsigned level = gArgs.level > 4 ? 4 : gArgs.level;
+  gB.port.raw = nullptr;
+  gB.port.rawHave = 0;
+  fObserved = 0;
+  fRxDecoder.reset();
   fBootError = EIO;
   ++fRuns;
   note("levels 2..%u: climb %u%s", level, fRuns, fRuns > 1 ? " (after a wake)" : "");
@@ -1510,6 +1528,7 @@ void Sm8750Bluetooth::run()
     }
     if (fWant) {
       fWant = false;
+      fPowerRequest = false;
       if (qbt_bt_trace_enabled) note("bt-reset-phase: hardware bring-up begin");
       levels();
       if (qbt_bt_trace_enabled) note("bt-reset-phase: hardware bring-up end error=%d", fBootError);
@@ -1529,7 +1548,7 @@ void Sm8750Bluetooth::run()
       const bool drainPending = __atomic_load_n(&qbt_transport_drain_waiters, __ATOMIC_ACQUIRE) != 0;
       const bool idle = !fWant && !fPowerRequest && !fSuspended && !fBootError &&
                         !__atomic_load_n(&gAbort, __ATOMIC_ACQUIRE) &&
-                        !qbt_transport_tx_pending() && !drainPending;
+                        !gB.port.rawHave && !qbt_transport_tx_pending() && !drainPending;
       slept = fUartIrq.sleepIfIdle(idle, obs, rxPending);
       const bool rxNow = (detail::seRd(gB.port, kRxFifoStatus) & kRxWordsMask) != 0;
       fastYield = !slept && (gB.port.rxBytes != rxBefore || fTxPackets != txBefore ||
@@ -1557,8 +1576,10 @@ void Sm8750Bluetooth::quiesce(const char *why)
   gB.port.raw = nullptr;
   gB.port.rawHave = 0;
   fObserved = 0;
+  fRxDecoder.reset();
   fBootError = ENETDOWN;
   fSuspended = true;
+  setProperty("sm8750-bt-host-ready", false);
   if (fTransport) {
     fShim->resetController();
     fSessionActive = false;

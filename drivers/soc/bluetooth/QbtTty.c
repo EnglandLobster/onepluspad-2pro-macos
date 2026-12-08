@@ -201,15 +201,23 @@ bool qbt_transport_active(void)
 static int bt_tty_power_on(void)
 {
     int error=0,result;
+    struct timespec timeout={30,0};
     lck_mtx_lock(&bt_tty_lock);
-    if(bt_tty.power_pending || !bt_ops.power){lck_mtx_unlock(&bt_tty_lock);return EBUSY;}
+    /* Wait for any in-flight bring-up (30 s bound as btopen/btboot) before starting power_pending. */
+    while(bt_tty.boot<0 && !error)error=msleep(&bt_tty.boot,&bt_tty_lock,PZERO|PCATCH,"btopen",&timeout);
+    if(error || bt_tty.power_pending || !bt_ops.power){lck_mtx_unlock(&bt_tty_lock);return error?error:EBUSY;}
     bt_tty.power_pending=true;bt_tty.power_result=EINPROGRESS;
     lck_mtx_unlock(&bt_tty_lock);
     error=bt_ops.power(bt_ops.context,true);
     lck_mtx_lock(&bt_tty_lock);
-    if(error){bt_tty.power_pending=false;bt_tty.power_result=error;}
-    struct timespec timeout={30,0};
+    if(error){
+        bt_tty.power_pending=false;bt_tty.power_result=error;
+    }else if(!bt_tty.power_pending && bt_tty.boot<0){
+        /* If an earlier H4 TX failure raced before transportPower took fLock and queued a fresh bring-up, wait for it. */
+        bt_tty.power_pending=true;bt_tty.power_result=EINPROGRESS;
+    }
     while(bt_tty.power_pending && !error)error=msleep(&bt_tty.power_pending,&bt_tty_lock,PZERO|PCATCH,"btpower",&timeout);
+    if(error && bt_tty.power_pending)bt_tty.power_pending=false;
     result=bt_tty.power_result;lck_mtx_unlock(&bt_tty_lock);
     return error?error:result;
 }
