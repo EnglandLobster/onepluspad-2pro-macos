@@ -1636,3 +1636,11 @@ needs = ["BUILD", "METAL_SDK"]
 run = '''
 PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/test_texture_hazard_mode.py "$BUILD" "$OUT" "$METAL_SDK"
 '''
+
+[[test]]
+name = "metal-texture-layout-protocol"
+paths = ["userland/metal/patches/metal-texture-layout-protocol.patch", "tests/metal/test_texture_layout_protocol.py"]
+needs = ["BUILD", "METAL_SDK"]
+run = '''
+PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/test_texture_layout_protocol.py "$BUILD" "$OUT" "$METAL_SDK"
+'''
