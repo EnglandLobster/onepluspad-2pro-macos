@@ -150,9 +150,9 @@ static uint32_t clusterSortKey(const ErhaiClusterInfo *c) {
     (void)host_page_size(_host, &_pageSize);
     (void)readSysctlU64("hw.memsize", &_totalMemBytes);
     _battery = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"));
-    _thermal = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoThermal"));
+    _thermal = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("Sm8750Thermal"));
     _dpu = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoDpu"));
-    _backlight = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoBacklight"));
+    _backlight = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("ErhaiBacklight"));
     [self resolveWifiInterfaceName];
 
     int total = 0;
@@ -467,7 +467,7 @@ static uint32_t clusterSortKey(const ErhaiClusterInfo *c) {
     ErhaiMenuDetails out = {0};
 
     if (!_thermal) {
-        _thermal = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoThermal"));
+        _thermal = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("Sm8750Thermal"));
     }
     io_service_t thermal = _thermal;
     if (thermal) {
@@ -615,7 +615,7 @@ static uint32_t clusterSortKey(const ErhaiClusterInfo *c) {
     }
 
     if (!_backlight) {
-        _backlight = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoBacklight"));
+        _backlight = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("ErhaiBacklight"));
     }
     if (_backlight) {
         CFTypeRef dpRef = IORegistryEntryCreateCFProperty(_backlight, CFSTR("IODisplayParameters"),

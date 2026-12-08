@@ -54,7 +54,7 @@ Demos and development updates are published on Xiaohongshu (RED) as [yzddmr6](ht
 | ✅ | Sleep and wake | Wake by power key, opening the keyboard cover or timer; Wi‑Fi reconnects after wake; closing the cover turns the screen off |
 | ✅ | Thermal protection | Reads hardware temperatures and throttles automatically when overheating |
 | 🟡 | Camera | Photos with front and rear cameras through the ErhaiCamera app (fixed focus); video recording is not yet supported and other apps cannot access the cameras |
-| ✅ | Flashlight | Run `erhai-torch on` or `erhai-torch off` in Terminal (`piano-torch` kept as a compatibility alias) |
+| ✅ | Flashlight | Run `erhai-torch on` or `erhai-torch off` in Terminal |
 | ✅ | Multi-boot | Coexists with Ubuntu and Android; switches via the UniXNU boot menu, the menu bar or `boot-switch` |
 | ✅ | Menu bar | Shows CPU, memory, charging protocol and power; restarts into Ubuntu or Android in one click; checks for project updates and shows the release notes |
 | ✅ | USB-C peripherals | External USB devices and docks (keyboards, mice, flash drives), including 5 V OTG power and powered docks |

@@ -5,7 +5,7 @@
 #include "ErhaiThermalBoard.h"
 #include "Scmi.h"
 
-namespace pianothermal::envelope {
+namespace sm8750thermal::envelope {
 
 // 4-stage thermal pressure levels matching NSProcessInfoThermalState (0..3):
 //   0 Nominal (< 80.0 C): 100% uncapped hardware OPP
@@ -344,4 +344,4 @@ constexpr uint32_t cpuSpeedLimitPercent(uint32_t effectivePermille, uint32_t min
     return pct < floorPct ? floorPct : (pct > 100u ? 100u : pct);
 }
 
-}  // namespace pianothermal::envelope
+}  // namespace sm8750thermal::envelope

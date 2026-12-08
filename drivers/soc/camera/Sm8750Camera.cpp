@@ -18,21 +18,21 @@
 #include "CameraRpmh.h"
 #include "CameraSurvey.h"
 #include "CameraPlan.h"
-#include "PianoCameraABI.h"
+#include "Sm8750CameraABI.h"
 #include "SpmiObserver.h"
 #include "CameraReset.h"
 #include "CameraLease.h"
 #include <Sm8750SmmuLock.h>
 extern "C" boolean_t pmap_valid_address(uint64_t);
 
-using namespace pianocamera;
+using namespace sm8750camera;
 using pianopower::Window;
 
 extern "C" {
 // Post-mortem breadcrumb (also in the console log): the last stage or step reached, negative when it failed there.
-volatile int32_t piano_camera_stage = 0;
+volatile int32_t sm8750_camera_stage = 0;
 // PianoA830's lock words (Sm8750Rpmh.h, Sm8750GpuPower.c): PianoA830 is listed before this kext and named as a library in
-// PianoCamera.json, so the KC link resolves both to its one copy (as for PianoWifi, PianoTouch, PianoBluetooth).
+// Sm8750Camera.json, so the KC link resolves both to its one copy (as for PianoWifi, PianoTouch, PianoBluetooth).
 extern volatile uint32_t sm8750_gcc_vote_owner;
 extern volatile uint32_t sm8750_rpmh_drv2_owner;
 // The shared multimedia votes (package/include/PianoMmVotes.h: MXC, MMCX, MM1 with PianoVideo), PianoA830's words too.
@@ -56,18 +56,18 @@ struct Args {
 };
 Args gArgs;
 bool gBootDiagnostic;
-char gPlanText[160];   // piano-camera-plan as given
+char gPlanText[160];   // sm8750-camera-plan as given
 Plan gPlan;
 
-// Level 5 (the user client, first version: one capture per call; PianoCameraABI.h): the request words under gServeLock, the last
+// Level 5 (the user client, first version: one capture per call; Sm8750CameraABI.h): the request words under gServeLock, the last
 // capture's description, and memory type 0 (the last capture's RAW10 frame, kRawCap bytes: the rear's 16 MiB frame buffer's worth).
 constexpr uint64_t kRawCap = 16ull << 20;
 static_assert(kLiveArenaCap == kRawCap, "two live targets must fit the early DMA reserve");
 IOLock *gServeLock;
 bool gRequestPending, gRequestDone, gRequestAbandoned, gServing;
 IOReturn gRequestResult;
-PianoCameraCaptureArgs gRequest;
-PianoCameraFrameInfo gInfo;
+Sm8750CameraCaptureArgs gRequest;
+Sm8750CameraFrameInfo gInfo;
 IOBufferMemoryDescriptor *gRawMem;
 uint8_t *gRawBytes;
 bool gKeepFrame;      // the next level-3 frameReady copies the frame into gRawMem
@@ -78,9 +78,9 @@ uint32_t gCaptures;
 // The DMA target is never mapped to userspace. Each connection gets different
 // memory, so a mapping retained after close cannot see a later session.
 
-LiveSlotState gSlotState[kPianoCameraSlots];
-PianoCameraLiveFrame gSlots[kPianoCameraSlots];
-PianoCameraLiveStatus gLiveStatus;
+LiveSlotState gSlotState[kSm8750CameraSlots];
+Sm8750CameraLiveFrame gSlots[kSm8750CameraSlots];
+Sm8750CameraLiveStatus gLiveStatus;
 // Under gServeLock, cleared with gLiveStatus; only the stop line reports them (the ABI's status is unchanged): the frames the
 // hardware did not write (liveFrame/livePaced `missing`) and the frames dropped with all three slots taken.
 uint64_t gLiveMissed, gLiveSlotFull;
@@ -114,39 +114,39 @@ uint32_t clampArg(uint32_t v, uint32_t lo, uint32_t hi) { return v < lo ? lo : v
 
 void readArgs()
 {
-  gArgs.level = bootArg("piano-camera", 0);
-  gArgs.sensor = clampArg(bootArg("piano-camera-sensor", 3), 1, 3);
-  gArgs.rearBus = bootArg("piano-camera-rear-bus", 0) ? 1 : 0;
+  gArgs.level = bootArg("sm8750-camera", 0);
+  gArgs.sensor = clampArg(bootArg("sm8750-camera-sensor", 3), 1, 3);
+  gArgs.rearBus = bootArg("sm8750-camera-rear-bus", 0) ? 1 : 0;
   gArgs.mclk24 = 1; // Both sensor register tables require 24 MHz.
-  gArgs.cciKhz = bootArg("piano-camera-cci-khz", 400) == 100 ? 100 : 400;
-  gArgs.halfUs = clampArg(bootArg("piano-camera-i2c-half-us", 5), 2, 50);
-  gArgs.pull = bootArg("piano-camera-pull", 1) ? 1 : 0;
-  gArgs.blind = bootArg("piano-camera-blind", 0) ? 1 : 0;
-  gArgs.hold = clampArg(bootArg("piano-camera-hold", 0), 0, 10000);
-  gArgs.stop = bootArg("piano-camera-stop", 0);
-  gArgs.cycles = clampArg(bootArg("piano-camera-cycles", 1), 1, 20);
-  gArgs.delay = clampArg(bootArg("piano-camera-delay", 0), 0, 600);
-  gArgs.cc = bootArg("piano-camera-cc", 1);
-  gArgs.mclkcc = bootArg("piano-camera-mclkcc", 1);
-  gArgs.blocks = bootArg("piano-camera-blocks", 1);
-  gArgs.qup = bootArg("piano-camera-qup", 1);
-  gArgs.spmi = bootArg("piano-camera-spmi", 1);
-  gArgs.smmu = bootArg("piano-camera-smmu", 1);
-  gArgs.votes = bootArg("piano-camera-votes", 1) ? 1 : 0;
-  gArgs.mmcxFloor = clampArg(bootArg("piano-camera-mmcx-floor", kCamMmcxFloor), 0, 0x1000);
-  gArgs.frames = clampArg(bootArg("piano-camera-frames", 2), 1, 8);
-  gArgs.pattern = bootArg("piano-camera-pattern", 0) ? 1 : 0;
-  gArgs.timeoutMs = clampArg(bootArg("piano-camera-timeout-ms", 3000), 500, 10000);
-  gArgs.gain = clampArg(bootArg("piano-camera-gain", 1024), 1024, 16384);
-  gArgs.full = bootArg("piano-camera-full", 0) != 0;
-  gArgs.ae = bootArg("piano-camera-ae", 1) ? 1 : 0;   // level 3: the exposure loop for the scene (CameraStream.h)
-  gArgs.aeTarget = clampArg(bootArg("piano-camera-ae-target", 160), 16, 800);
-  gArgs.aeSteps = clampArg(bootArg("piano-camera-ae-steps", 8), 1, 8);
-  gArgs.liveDiagnostics = bootArg("piano-camera-live-diagnostics", 0) != 0;
-  // piano-camera-plan (CameraPlan.h): its level for probe and the power tree; a plan that does not parse leaves level 1 (the survey
+  gArgs.cciKhz = bootArg("sm8750-camera-cci-khz", 400) == 100 ? 100 : 400;
+  gArgs.halfUs = clampArg(bootArg("sm8750-camera-i2c-half-us", 5), 2, 50);
+  gArgs.pull = bootArg("sm8750-camera-pull", 1) ? 1 : 0;
+  gArgs.blind = bootArg("sm8750-camera-blind", 0) ? 1 : 0;
+  gArgs.hold = clampArg(bootArg("sm8750-camera-hold", 0), 0, 10000);
+  gArgs.stop = bootArg("sm8750-camera-stop", 0);
+  gArgs.cycles = clampArg(bootArg("sm8750-camera-cycles", 1), 1, 20);
+  gArgs.delay = clampArg(bootArg("sm8750-camera-delay", 0), 0, 600);
+  gArgs.cc = bootArg("sm8750-camera-cc", 1);
+  gArgs.mclkcc = bootArg("sm8750-camera-mclkcc", 1);
+  gArgs.blocks = bootArg("sm8750-camera-blocks", 1);
+  gArgs.qup = bootArg("sm8750-camera-qup", 1);
+  gArgs.spmi = bootArg("sm8750-camera-spmi", 1);
+  gArgs.smmu = bootArg("sm8750-camera-smmu", 1);
+  gArgs.votes = bootArg("sm8750-camera-votes", 1) ? 1 : 0;
+  gArgs.mmcxFloor = clampArg(bootArg("sm8750-camera-mmcx-floor", kCamMmcxFloor), 0, 0x1000);
+  gArgs.frames = clampArg(bootArg("sm8750-camera-frames", 2), 1, 8);
+  gArgs.pattern = bootArg("sm8750-camera-pattern", 0) ? 1 : 0;
+  gArgs.timeoutMs = clampArg(bootArg("sm8750-camera-timeout-ms", 3000), 500, 10000);
+  gArgs.gain = clampArg(bootArg("sm8750-camera-gain", 1024), 1024, 16384);
+  gArgs.full = bootArg("sm8750-camera-full", 0) != 0;
+  gArgs.ae = bootArg("sm8750-camera-ae", 1) ? 1 : 0;   // level 3: the exposure loop for the scene (CameraStream.h)
+  gArgs.aeTarget = clampArg(bootArg("sm8750-camera-ae-target", 160), 16, 800);
+  gArgs.aeSteps = clampArg(bootArg("sm8750-camera-ae-steps", 8), 1, 8);
+  gArgs.liveDiagnostics = bootArg("sm8750-camera-live-diagnostics", 0) != 0;
+  // sm8750-camera-plan (CameraPlan.h): its level for probe and the power tree; a plan that does not parse leaves level 1 (the survey
   // and the plan's error line, nothing written).
   gPlanText[0] = 0;
-  if (PE_parse_boot_arg_str("piano-camera-plan", gPlanText, sizeof gPlanText) && gPlanText[0]) {
+  if (PE_parse_boot_arg_str("sm8750-camera-plan", gPlanText, sizeof gPlanText) && gPlanText[0]) {
     gPlan = parsePlan(gPlanText);
     gArgs.level = gPlan.error ? 1 : gPlan.level > gArgs.level ? gPlan.level : gArgs.level;
   }
@@ -172,7 +172,7 @@ void applyPlanItem(const PlanItem &p)
 constexpr vm_offset_t kStackBytes = 16384, kStackWarn = 6144;
 thread_t gThread;                    // the camera thread (the only one measured)
 vm_offset_t gStackStart, gStackLeast = kStackBytes;
-int32_t gStackLeastAt;               // piano_camera_stage when the least was seen
+int32_t gStackLeastAt;               // sm8750_camera_stage when the least was seen
 bool gStackWarned;
 vm_offset_t stackMark()
 {
@@ -180,7 +180,7 @@ vm_offset_t stackMark()
   const vm_offset_t left = ml_stack_remaining();
   if (left < gStackLeast) {
     gStackLeast = left;
-    gStackLeastAt = piano_camera_stage;
+    gStackLeastAt = sm8750_camera_stage;
   }
   return left;
 }
@@ -193,7 +193,7 @@ void stackCheck(const char *what)
   if (left >= kStackWarn || gStackWarned) return;
   gStackWarned = true;
   note("stack: only %lu bytes of the thread's stack left before %s at step %d (an overflow would follow as a panic)",
-       (unsigned long)left, what, piano_camera_stage);
+       (unsigned long)left, what, sm8750_camera_stage);
 }
 void reportStack()
 {
@@ -209,12 +209,12 @@ void note(const char *fmt, ...)
   va_start(ap, fmt);
   vsnprintf(line, sizeof line, fmt, ap);
   va_end(ap);
-  IOLog("PianoCamera: %s\n", line);
+  IOLog("Sm8750Camera: %s\n", line);
 }
 
 void stage(int32_t value, const char *what)
 {
-  piano_camera_stage = value;
+  sm8750_camera_stage = value;
   note("%s %d: %s", value < 0 ? "FAILED at stage" : "stage", value < 0 ? -value : value, what);
 }
 
@@ -637,7 +637,7 @@ void reportSurvey(const Survey &s)
     const Rail &t = kRails[i];
     if (!r.found)
       note("rail %s %s (%s, SID %u LDO %u): no LDO found at page %#x or %#x%s; cmd-db %s %#x", t.supply, t.regulator, t.cmdDb, t.sid,
-           t.ldo, ldoPage(t.ldo), ldoPageAlt(t.ldo), gArgs.spmi ? "" : " (piano-camera-spmi=0)", r.cmdDbRc ? "MISSING" : "at", r.address);
+           t.ldo, ldoPage(t.ldo), ldoPageAlt(t.ldo), gArgs.spmi ? "" : " (sm8750-camera-spmi=0)", r.cmdDbRc ? "MISSING" : "at", r.address);
     else
       note("rail %s %s (%s): PPID %#x%s APID %d owner EE %u: type %02x subtype %02x status %02x (%s) %u mV mode %02x en %02x (%s)%s; "
            "cmd-db %s %#x%s",
@@ -796,7 +796,7 @@ class Ops {
   }
   void step(int n, const char *what)
   {
-    piano_camera_stage = n;
+    sm8750_camera_stage = n;
     note("step %d: %s", n, what);
   }
   void note(const char *fmt, ...) __attribute__((format(printf, 2, 3)))
@@ -807,7 +807,7 @@ class Ops {
     va_start(ap, fmt);
     vsnprintf(line, sizeof line, fmt, ap);
     va_end(ap);
-    IOLog("PianoCamera: %s\n", line);
+    IOLog("Sm8750Camera: %s\n", line);
   }
   // Level 5 must reserve before the desktop fragments wired memory. This costs
   // 16 MiB + 16 KiB for the service's lifetime, not one allocation per app start.
@@ -960,8 +960,8 @@ class Ops {
       return;
     }
     unsigned slot = 0;
-    while (slot < kPianoCameraSlots && gSlotState[slot] != slotFree) ++slot;
-    if (slot == kPianoCameraSlots || bytes > kPianoCameraSlotBytes || !bytes) {
+    while (slot < kSm8750CameraSlots && gSlotState[slot] != slotFree) ++slot;
+    if (slot == kSm8750CameraSlots || bytes > kSm8750CameraSlotBytes || !bytes) {
       ++gLiveStatus.dropped;
       ++gLiveSlotFull;
       IOLockUnlock(gServeLock);
@@ -970,7 +970,7 @@ class Ops {
     auto *base = static_cast<uint8_t *>(gLiveMemory->getBytesNoCopy());
     gSlotState[slot] = slotWriting;
     IOLockUnlock(gServeLock);
-    memcpy(base + uint64_t(slot) * kPianoCameraSlotBytes, buf, bytes);
+    memcpy(base + uint64_t(slot) * kSm8750CameraSlotBytes, buf, bytes);
     IOLockLock(gServeLock);
     if (gLiveStop) {
       gSlotState[slot] = slotFree;
@@ -980,7 +980,7 @@ class Ops {
       // Unlock publishes both the metadata and completed payload. Wait acquires
       // the same lock before granting a lease.
       gSlotState[slot] = slotReady;
-      gLiveStatus.state = kPianoCameraStreaming;
+      gLiveStatus.state = kSm8750CameraStreaming;
       if (++gLiveStatus.produced == 1)
         ::note("abi2 first RAW sensor=%u seq=%llu sof=%llu bytes=%u", gLiveSensor, (unsigned long long)sequence,
                (unsigned long long)sof, bytes);
@@ -1056,13 +1056,13 @@ void reportStream(const StreamResult &r)
 // Level 5: the last capture's description from its stream's result.
 void fillInfo(const StreamResult &r)
 {
-  PianoCameraFrameInfo &i = gInfo;
+  Sm8750CameraFrameInfo &i = gInfo;
   const bool rear = r.which == Sensor::rear;
   const ExposureFacts &f = rear ? kRearExposure : kFrontExposure;
   memset(&i, 0, sizeof i);
-  i.version = kPianoCameraABIVersion;
+  i.version = kSm8750CameraABIVersion;
   i.status = r.ok && gKept ? 0u : r.failedStep ? uint32_t(-r.failedStep) : 2u;
-  i.sensor = rear ? kPianoCameraRear : kPianoCameraFront;
+  i.sensor = rear ? kSm8750CameraRear : kSm8750CameraFront;
   i.width = r.width;
   i.height = r.height;
   i.stride = r.stats.stride;
@@ -1121,8 +1121,8 @@ Work gWork;
 }  // namespace
 
 // ------------------------------------------------------------------------------------------------------------ the service
-class PianoCamera : public IOService {
-  OSDeclareDefaultStructors(PianoCamera)
+class Sm8750Camera : public IOService {
+  OSDeclareDefaultStructors(Sm8750Camera)
   void run();
   bool sequence(char *verdict, size_t size);
   void serveLive(uint32_t sensor);
@@ -1135,9 +1135,9 @@ class PianoCamera : public IOService {
   IOReturn setPowerState(unsigned long state, IOService *device) override;
 };
 
-OSDefineMetaClassAndStructors(PianoCamera, IOService)
+OSDefineMetaClassAndStructors(Sm8750Camera, IOService)
 
-IOService *PianoCamera::probe(IOService *provider, SInt32 *score)
+IOService *Sm8750Camera::probe(IOService *provider, SInt32 *score)
 {
   readArgs();
   gBootDiagnostic = gArgs.level != 0;
@@ -1146,19 +1146,19 @@ IOService *PianoCamera::probe(IOService *provider, SInt32 *score)
   return IOService::probe(provider, score);
 }
 
-bool PianoCamera::start(IOService *provider)
+bool Sm8750Camera::start(IOService *provider)
 {
   if (!IOService::start(provider)) return false;
-  note("start: piano-camera=%u sensor=%u rear-bus=%s mclk24=%u cci=%u kHz i2c-half=%u us pull=%u blind=%u hold=%u ms stop=%u cycles=%u "
+  note("start: sm8750-camera=%u sensor=%u rear-bus=%s mclk24=%u cci=%u kHz i2c-half=%u us pull=%u blind=%u hold=%u ms stop=%u cycles=%u "
        "delay=%u s; survey cc=%u mclkcc=%u blocks=%u qup=%u spmi=%u smmu=%u; votes=%u mmcx-floor=%#x ae=%u target=%u",
        gArgs.level, gArgs.sensor, gArgs.rearBus ? "gpio" : "cci", gArgs.mclk24, gArgs.cciKhz, gArgs.halfUs, gArgs.pull, gArgs.blind,
        gArgs.hold, gArgs.stop, gArgs.cycles, gArgs.delay, gArgs.cc, gArgs.mclkcc, gArgs.blocks, gArgs.qup, gArgs.spmi, gArgs.smmu,
        gArgs.votes, gArgs.mmcxFloor, gArgs.ae, gArgs.aeTarget);
   if (gArgs.level > 3) {   // 4 (the software ISP) lives in user space: both are level 5's kernel side
-    if (gArgs.level != 5) note("piano-camera=%u: level 4 is the user-space ISP; running 5", gArgs.level);
+    if (gArgs.level != 5) note("sm8750-camera=%u: level 4 is the user-space ISP; running 5", gArgs.level);
     gArgs.level = 5;
-    note("level 5: PianoCameraUserClient diagnostic ABI 1 and entitled live ABI 2");
-    setProperty("IOUserClientClass", "PianoCameraUserClient");
+    note("level 5: Sm8750CameraUserClient diagnostic ABI 1 and entitled live ABI 2");
+    setProperty("IOUserClientClass", "Sm8750CameraUserClient");
   }
   if (gPlanText[0] && gPlan.error)
     note("plan: '%s' not run (%s): the survey only", gPlanText,
@@ -1171,15 +1171,15 @@ bool PianoCamera::start(IOService *provider)
     note("level 3: %s sensor, frames=%u pattern=%u timeout=%u ms gain=%u mclk24=%u", gArgs.sensor == 2 ? "the front" : "the rear", gArgs.frames,
          gArgs.pattern, gArgs.timeoutMs, gArgs.gain, gArgs.mclk24);
   if (gArgs.level == 1) note("level 1: loads only, nothing written (the SPMI observer's read command is the only store)");
-  setProperty("piano-camera", gArgs.level, 32);
+  setProperty("sm8750-camera", gArgs.level, 32);
   // Share the actual boot policy with the CMIO publisher; synthetic cameras are
-  // diagnostic devices too, and must not survive piano-camera-pattern=0.
-  setProperty("piano-camera-pattern", gArgs.pattern, 32);
+  // diagnostic devices too, and must not survive sm8750-camera-pattern=0.
+  setProperty("sm8750-camera-pattern", gArgs.pattern, 32);
   note("cmio-apps3-device-policy-v1: pattern=%u", gArgs.pattern);
   gSequenceLock = IOLockAlloc();
   gServeLock = IOLockAlloc();
   thread_t t = nullptr;
-  if (!gSequenceLock || !gServeLock || kernel_thread_start(&PianoCamera::thread, this, &t) != KERN_SUCCESS) {
+  if (!gSequenceLock || !gServeLock || kernel_thread_start(&Sm8750Camera::thread, this, &t) != KERN_SUCCESS) {
     if (gSequenceLock) IOLockFree(gSequenceLock);
     if (gServeLock) IOLockFree(gServeLock);
     gSequenceLock = gServeLock = nullptr;
@@ -1192,18 +1192,18 @@ bool PianoCamera::start(IOService *provider)
   return true;
 }
 
-void PianoCamera::thread(void *self, wait_result_t)
+void Sm8750Camera::thread(void *self, wait_result_t)
 {
-  thread_set_thread_name(current_thread(), "piano-camera");
+  thread_set_thread_name(current_thread(), "sm8750-camera");
   gThread = current_thread();
   gStackStart = ml_stack_remaining();
   gStackLeast = gStackStart;
-  static_cast<PianoCamera *>(self)->run();
+  static_cast<Sm8750Camera *>(self)->run();
   reportStack();
 }
 
 // Everything of size in gWork (the camera thread's stack is 16 KiB; c3rp of 2026-11-13 overflowed it).
-void PianoCamera::run()
+void Sm8750Camera::run()
 {
   // Reserve managed memory before the desktop fragments it; this performs no MMIO.
   // Allocation on demand remains available if the early reserve cannot be made.
@@ -1227,7 +1227,7 @@ void PianoCamera::run()
   reportSurvey(s);
   char line[220];
   summary(s, line, sizeof line);
-  setProperty("piano-camera-survey", line);
+  setProperty("sm8750-camera-survey", line);
   note("summary: %s", line);
   BusChoice bus;
   bus.rearCci = !gArgs.rearBus;
@@ -1293,7 +1293,7 @@ void PianoCamera::run()
   }
   for (unsigned i = 0; i < ran; ++i) note("plan result %u/%u %s: %s", i + 1, gPlan.count, gPlan.item[i]->name, results[i]);
   note("plan: %u of %u run%s", ran, gPlan.count, stopped ? " (stopped)" : "");
-  setProperty("piano-camera-plan", gPlanText);
+  setProperty("sm8750-camera-plan", gPlanText);
   gArgs = image;
   if (gArgs.level >= 5) {
     if (stopped) {
@@ -1307,9 +1307,9 @@ void PianoCamera::run()
   cmdDbFree();
 }
 
-// One image's sequence after the survey, from gArgs (level 2: each sensor of piano-camera-sensor, cycles; level 3: one sensor). The
+// One image's sequence after the survey, from gArgs (level 2: each sensor of sm8750-camera-sensor, cycles; level 3: one sensor). The
 // verdict line is the image's property; true when the plan may go on (CameraPlan.h planGoesOn).
-bool PianoCamera::sequence(char *verdict, size_t size)
+bool Sm8750Camera::sequence(char *verdict, size_t size)
 {
   Work &k = gWork;
   const SurveyOptions &so = k.so;
@@ -1331,8 +1331,8 @@ bool PianoCamera::sequence(char *verdict, size_t size)
   Ops &ops = k.ops;
   ops.survey = &s;
   if (gArgs.level == 3) {
-    // One sensor (piano-camera-sensor=2: the front; else the rear), TITAN_TOP and CAMCC's domains for either bus, the rear's MCLK at
-    // Linux's 24 MHz (piano-camera-mclk24 defaults to 1 here); piano-camera-stop below 300 stops level 2's part.
+    // One sensor (sm8750-camera-sensor=2: the front; else the rear), TITAN_TOP and CAMCC's domains for either bus, the rear's MCLK at
+    // Linux's 24 MHz (sm8750-camera-mclk24 defaults to 1 here); sm8750-camera-stop below 300 stops level 2's part.
     const Sensor w = gArgs.sensor == 2 ? Sensor::front : Sensor::rear;
     po.camss = true;
     po.votes = true;
@@ -1373,7 +1373,7 @@ bool PianoCamera::sequence(char *verdict, size_t size)
       if (!r.cleanOff) gHardwareUnsafe = true;
       IOLockUnlock(gServeLock);
     }
-    setProperty("piano-camera-level3", gL3);
+    setProperty("sm8750-camera-level3", gL3);
     stage(r.failedStep ? -6 : 6, r.ok ? "done (level 3)" : "done (level 3, see the lines above)");
     note("done: level 3 %s; %llu MMIO loads, %llu stores logged, %llu quiet stores, %u map failures", r.ok ? "ok" : "not ok",
          (unsigned long long)gLoads, (unsigned long long)gStores, (unsigned long long)gQuietStores, gMapFailures);
@@ -1408,8 +1408,8 @@ bool PianoCamera::sequence(char *verdict, size_t size)
       k.session.drop();
     }
   }
-  if (gArgs.sensor & 1) setProperty("piano-camera-rear", gResult[0]);
-  if (gArgs.sensor & 2) setProperty("piano-camera-front", gResult[1]);
+  if (gArgs.sensor & 1) setProperty("sm8750-camera-rear", gResult[0]);
+  if (gArgs.sensor & 2) setProperty("sm8750-camera-front", gResult[1]);
   stage(4, "done (level 2)");
   note("done: rear %u/%u, front %u/%u (chip ID and a clean power-down); %llu MMIO loads, %llu stores logged, %llu software I2C line "
        "changes, %u map failures",
@@ -1421,7 +1421,7 @@ bool PianoCamera::sequence(char *verdict, size_t size)
 }
 
 // Run the same hardware sequence as ABI 1 with its live consumer and cancellation.
-void PianoCamera::serveLive(uint32_t sensor)
+void Sm8750Camera::serveLive(uint32_t sensor)
 {
   IOLockLock(gSequenceLock);
   Work &k = gWork;
@@ -1447,7 +1447,7 @@ void PianoCamera::serveLive(uint32_t sensor)
     k.o.aeTarget = gArgs.aeTarget;
     k.o.liveDiagnostics = gArgs.liveDiagnostics != 0;
     k.ops.survey = &k.survey;
-    const Sensor which = sensor == kPianoCameraRear ? Sensor::rear : Sensor::front;
+    const Sensor which = sensor == kSm8750CameraRear ? Sensor::rear : Sensor::front;
     auto run = [&](unsigned probeFrames) {
       k.o.liveProbeFrames = probeFrames;
       Session<Ops> &session = k.session.make(k.ops, k.po);
@@ -1480,7 +1480,7 @@ void PianoCamera::serveLive(uint32_t sensor)
   gLiveStatus.guardFault = result && result->failure == StreamFailure::guard;
   gLiveStatus.smmuFault = result ? result->fault.fsr & iova::kFsrFaults : 0;
   gLiveStatus.aeSamples = result ? result->aeCount : 0;
-  gLiveStatus.state = !result || result->ok ? kPianoCameraStopped : kPianoCameraFailed;
+  gLiveStatus.state = !result || result->ok ? kSm8750CameraStopped : kSm8750CameraFailed;
   if (!gLiveStatus.cleanOff || gLiveStatus.guardFault || gLiveStatus.smmuFault) gHardwareUnsafe = true;
   note("abi2 live stopped sensor=%u state=%u clean=%u guard=%u smmu=%#x frames=%llu drops=%llu paced=%llu ae=%u failedStep=%d "
        "sof=%u bufdone=%u missed=%llu slotfull=%llu drained=%u targets=%u",
@@ -1505,13 +1505,13 @@ void PianoCamera::serveLive(uint32_t sensor)
 // Level 5: the camera thread waits for a user client's capture (gRequest), runs it as a level-3 sequence with the request's sensor,
 // pattern and exposure loop (one frame after the loop), keeps the frame in memory type 0 and its description in gInfo, and is idle
 // (everything powered down) between captures.
-void PianoCamera::serve()
+void Sm8750Camera::serve()
 {
   gRawMem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryKernelUserShared),
                                                      kRawCap, 1);
   gRawBytes = gRawMem ? static_cast<uint8_t *>(gRawMem->getBytesNoCopy()) : nullptr;
   memset(&gInfo, 0, sizeof gInfo);
-  gInfo.version = kPianoCameraABIVersion;
+  gInfo.version = kSm8750CameraABIVersion;
   gInfo.status = 1;
   gInfo.level = 5;
   if (!gRawBytes) {
@@ -1525,7 +1525,7 @@ void PianoCamera::serve()
   IOLockLock(gServeLock);
   gServing = true;
   IOLockUnlock(gServeLock);
-  stage(7, "level 5: ready for captures (PianoCameraUserClient)");
+  stage(7, "level 5: ready for captures (Sm8750CameraUserClient)");
   for (;;) {
     IOLockLock(gServeLock);
     while ((!gRequestPending || gRequestDone) && !gLiveActive) IOLockSleep(gServeLock, &gRequestPending, THREAD_UNINT);
@@ -1535,13 +1535,13 @@ void PianoCamera::serve()
       serveLive(sensor);
       continue;
     }
-    const PianoCameraCaptureArgs q = gRequest;
+    const Sm8750CameraCaptureArgs q = gRequest;
     IOLockUnlock(gServeLock);
-    note("level 5: capture %u: the %s, %s, exposure loop %s (target %u)", gCaptures + 1, q.sensor == kPianoCameraFront ? "front" : "rear",
+    note("level 5: capture %u: the %s, %s, exposure loop %s (target %u)", gCaptures + 1, q.sensor == kSm8750CameraFront ? "front" : "rear",
          q.pattern ? "colour bars" : "the scene", q.ae ? "on" : "off", q.aeTarget ? q.aeTarget : gArgs.aeTarget);
     const Args saved = gArgs;
     gArgs.level = 3;
-    gArgs.sensor = q.sensor == kPianoCameraFront ? 2 : 1;
+    gArgs.sensor = q.sensor == kSm8750CameraFront ? 2 : 1;
     gArgs.pattern = q.pattern ? 1 : 0;
     gArgs.ae = q.ae ? 1 : 0;
     if (q.aeTarget) gArgs.aeTarget = clampArg(q.aeTarget, 16, 800);
@@ -1566,8 +1566,8 @@ void PianoCamera::serve()
 }
 
 // ------------------------------------------------------------------------------------------------------- the user client
-class PianoCameraUserClient : public IOUserClient {
-  OSDeclareDefaultStructors(PianoCameraUserClient)
+class Sm8750CameraUserClient : public IOUserClient {
+  OSDeclareDefaultStructors(Sm8750CameraUserClient)
 
  public:
   bool initWithTask(task_t owningTask, void *securityToken, UInt32 type, OSDictionary *properties) override;
@@ -1576,7 +1576,7 @@ class PianoCameraUserClient : public IOUserClient {
 
  private:
   IOReturn liveMethod(uint32_t selector, IOExternalMethodArguments *a);
-  IOReturn startLive(const PianoCameraLiveStartArgs &args);
+  IOReturn startLive(const Sm8750CameraLiveStartArgs &args);
   IOBufferMemoryDescriptor *ring_ = nullptr;
   uint64_t token_ = 0;
   bool admin_ = false, closed_ = false;
@@ -1587,10 +1587,10 @@ class PianoCameraUserClient : public IOUserClient {
   IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) override;
 };
 
-OSDefineMetaClassAndStructors(PianoCameraUserClient, IOUserClient)
+OSDefineMetaClassAndStructors(Sm8750CameraUserClient, IOUserClient)
 
 // The signed provider can use ABI 2. ABI 1 remains an administrator diagnostic.
-bool PianoCameraUserClient::initWithTask(task_t owningTask, void *securityToken, UInt32 type, OSDictionary *properties)
+bool Sm8750CameraUserClient::initWithTask(task_t owningTask, void *securityToken, UInt32 type, OSDictionary *properties)
 {
   admin_ = clientHasPrivilege(securityToken, kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
   if (type != 0) {
@@ -1598,7 +1598,7 @@ bool PianoCameraUserClient::initWithTask(task_t owningTask, void *securityToken,
     return false;
   }
   if (!admin_) {
-    OSObject *e = IOUserClient::copyClientEntitlement(owningTask, "com.unixnu.piano-camera.client");
+    OSObject *e = IOUserClient::copyClientEntitlement(owningTask, "org.erhai.camera.client");
     const bool allowed = e == kOSBooleanTrue;
     if (e) e->release();
     if (!allowed) {
@@ -1613,7 +1613,7 @@ bool PianoCameraUserClient::initWithTask(task_t owningTask, void *securityToken,
   return initialized;
 }
 
-IOReturn PianoCameraUserClient::clientClose()
+IOReturn Sm8750CameraUserClient::clientClose()
 {
   if (!gServeLock) return kIOReturnNotReady;
   IOLockLock(gServeLock);
@@ -1633,15 +1633,15 @@ IOReturn PianoCameraUserClient::clientClose()
   return result;
 }
 
-void PianoCameraUserClient::free()
+void Sm8750CameraUserClient::free()
 {
   if (ring_) ring_->release();
   IOUserClient::free();
 }
 
-IOReturn PianoCameraUserClient::startLive(const PianoCameraLiveStartArgs &args)
+IOReturn Sm8750CameraUserClient::startLive(const Sm8750CameraLiveStartArgs &args)
 {
-  if (args.version != kPianoCameraLiveVersion || (args.sensor != kPianoCameraRear && args.sensor != kPianoCameraFront)) {
+  if (args.version != kSm8750CameraLiveVersion || (args.sensor != kSm8750CameraRear && args.sensor != kSm8750CameraFront)) {
     note("abi2 start failed sensor=%u step=arguments version=%u result=%#x", args.sensor, args.version, kIOReturnBadArgument);
     return kIOReturnBadArgument;
   }
@@ -1656,7 +1656,7 @@ IOReturn PianoCameraUserClient::startLive(const PianoCameraLiveStartArgs &args)
   IOLockUnlock(gServeLock);
 
   const IOOptionBits options = IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryKernelUserShared);
-  const uint64_t ringBytes = kPianoCameraSlots * uint64_t(kPianoCameraSlotBytes);
+  const uint64_t ringBytes = kSm8750CameraSlots * uint64_t(kSm8750CameraSlotBytes);
   // The ring is CPU copy transport, never a DMA target. Sharing supplies runtime
   // page alignment; an explicit alignment above page_size makes IOBMD physically
   // contiguous (16 KiB alignment did so on our 4 KiB-page kernel).
@@ -1685,9 +1685,9 @@ IOReturn PianoCameraUserClient::startLive(const PianoCameraLiveStartArgs &args)
   gLiveSensor = args.sensor;
   gLiveStatus = {};
   gLiveMissed = gLiveSlotFull = 0;
-  gLiveStatus.version = kPianoCameraLiveVersion;
+  gLiveStatus.version = kSm8750CameraLiveVersion;
   gLiveStatus.sensor = args.sensor;
-  gLiveStatus.state = kPianoCameraStarting;
+  gLiveStatus.state = kSm8750CameraStarting;
   for (auto &state : gSlotState) state = slotFree;
   gLiveStop = false;
   gLiveActive = true;
@@ -1698,26 +1698,26 @@ IOReturn PianoCameraUserClient::startLive(const PianoCameraLiveStartArgs &args)
   return kIOReturnSuccess;
 }
 
-IOReturn PianoCameraUserClient::liveMethod(uint32_t selector, IOExternalMethodArguments *a)
+IOReturn Sm8750CameraUserClient::liveMethod(uint32_t selector, IOExternalMethodArguments *a)
 {
-  if (selector == kPianoCameraLiveStart) {
-    if (!a->structureInput || a->structureInputSize != sizeof(PianoCameraLiveStartArgs) || a->structureOutputSize) {
+  if (selector == kSm8750CameraLiveStart) {
+    if (!a->structureInput || a->structureInputSize != sizeof(Sm8750CameraLiveStartArgs) || a->structureOutputSize) {
       note("abi2 start failed step=method-layout input=%u output=%u result=%#x", a->structureInputSize, a->structureOutputSize,
            kIOReturnBadArgument);
       return kIOReturnBadArgument;
     }
-    PianoCameraLiveStartArgs args;
+    Sm8750CameraLiveStartArgs args;
     memcpy(&args, a->structureInput, sizeof args);
     return startLive(args);
   }
-  PianoCameraLiveReleaseArgs release = {};
-  if (selector == kPianoCameraLiveRelease) {
+  Sm8750CameraLiveReleaseArgs release = {};
+  if (selector == kSm8750CameraLiveRelease) {
     if (!a->structureInput || a->structureInputSize != sizeof release || a->structureOutputSize)
       return kIOReturnBadArgument;
     memcpy(&release, a->structureInput, sizeof release);
-    if (release.version != kPianoCameraLiveVersion || release.slot >= kPianoCameraSlots) return kIOReturnBadArgument;
+    if (release.version != kSm8750CameraLiveVersion || release.slot >= kSm8750CameraSlots) return kIOReturnBadArgument;
   } else {
-    const size_t size = selector == kPianoCameraLiveWait ? sizeof(PianoCameraLiveFrame) : sizeof(PianoCameraLiveStatus);
+    const size_t size = selector == kSm8750CameraLiveWait ? sizeof(Sm8750CameraLiveFrame) : sizeof(Sm8750CameraLiveStatus);
     if (a->structureInputSize || !a->structureOutput || a->structureOutputSize != size) return kIOReturnBadArgument;
   }
 
@@ -1728,7 +1728,7 @@ IOReturn PianoCameraUserClient::liveMethod(uint32_t selector, IOExternalMethodAr
     return rc;
   }
   switch (selector) {
-  case kPianoCameraLiveStop: {
+  case kSm8750CameraLiveStop: {
     cancelLiveLocked();
     uint64_t deadline;
     clock_interval_to_deadline(4000, kMillisecondScale, &deadline);
@@ -1739,17 +1739,17 @@ IOReturn PianoCameraUserClient::liveMethod(uint32_t selector, IOExternalMethodAr
     if (!rc) memcpy(a->structureOutput, &gLiveStatus, sizeof gLiveStatus);
     break;
   }
-  case kPianoCameraLiveInfo:
+  case kSm8750CameraLiveInfo:
     memcpy(a->structureOutput, &gLiveStatus, sizeof gLiveStatus);
     rc = kIOReturnSuccess;
     break;
-  case kPianoCameraLiveWait: {
+  case kSm8750CameraLiveWait: {
     uint64_t deadline;
     clock_interval_to_deadline(250, kMillisecondScale, &deadline);
     while (!closed_ && gLiveActive && !gLiveStop && token_ == gLiveToken) {
       const unsigned best = leaseOldest(gSlotState, gSlots);
-      if (best < kPianoCameraSlots) {
-        memcpy(a->structureOutput, &gSlots[best], sizeof(PianoCameraLiveFrame));
+      if (best < kSm8750CameraSlots) {
+        memcpy(a->structureOutput, &gSlots[best], sizeof(Sm8750CameraLiveFrame));
         rc = kIOReturnSuccess;
         break;
       }
@@ -1761,7 +1761,7 @@ IOReturn PianoCameraUserClient::liveMethod(uint32_t selector, IOExternalMethodAr
     }
     break;
   }
-  case kPianoCameraLiveRelease:
+  case kSm8750CameraLiveRelease:
     rc = kIOReturnBadArgument;
     if (releaseLease(gSlotState, gSlots, release)) rc = kIOReturnSuccess;
     break;
@@ -1773,7 +1773,7 @@ IOReturn PianoCameraUserClient::liveMethod(uint32_t selector, IOExternalMethodAr
 
 
 // One capture: posted to the camera thread, waited for (at most the request's timeout); one at a time.
-static IOReturn capture(const PianoCameraCaptureArgs &args, PianoCameraFrameInfo &out)
+static IOReturn capture(const Sm8750CameraCaptureArgs &args, Sm8750CameraFrameInfo &out)
 {
   IOLockLock(gServeLock);
   if (!gServing) {
@@ -1806,29 +1806,29 @@ static IOReturn capture(const PianoCameraCaptureArgs &args, PianoCameraFrameInfo
   return result;
 }
 
-IOReturn PianoCameraUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a, IOExternalMethodDispatch *, OSObject *,
-                                               void *)
+IOReturn Sm8750CameraUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a, IOExternalMethodDispatch *, OSObject *,
+                                                void *)
 {
   if (!a || a->scalarInputCount || a->scalarOutputCount || !gServeLock) {
     note("camera method failed selector=%u step=method-arguments result=%#x", selector, kIOReturnBadArgument);
     return kIOReturnBadArgument;
   }
-  if (selector >= kPianoCameraLiveStart && selector <= kPianoCameraLiveRelease) return liveMethod(selector, a);
-  if (!admin_ && selector != kPianoCameraInfo) return kIOReturnNotPrivileged;
-  if (!a->structureOutput || a->structureOutputSize < sizeof(PianoCameraFrameInfo)) return kIOReturnBadArgument;
-  PianoCameraFrameInfo info;
+  if (selector >= kSm8750CameraLiveStart && selector <= kSm8750CameraLiveRelease) return liveMethod(selector, a);
+  if (!admin_ && selector != kSm8750CameraInfo) return kIOReturnNotPrivileged;
+  if (!a->structureOutput || a->structureOutputSize < sizeof(Sm8750CameraFrameInfo)) return kIOReturnBadArgument;
+  Sm8750CameraFrameInfo info;
   IOReturn rc = kIOReturnSuccess;
   switch (selector) {
-  case kPianoCameraInfo:
+  case kSm8750CameraInfo:
     IOLockLock(gServeLock);
     info = gInfo;
     IOLockUnlock(gServeLock);
     break;
-  case kPianoCameraCapture: {
-    PianoCameraCaptureArgs args;
+  case kSm8750CameraCapture: {
+    Sm8750CameraCaptureArgs args;
     if (!a->structureInput || a->structureInputSize != sizeof args) return kIOReturnBadArgument;
     memcpy(&args, a->structureInput, sizeof args);
-    if (args.version != kPianoCameraABIVersion || (args.sensor != kPianoCameraRear && args.sensor != kPianoCameraFront))
+    if (args.version != kSm8750CameraABIVersion || (args.sensor != kSm8750CameraRear && args.sensor != kSm8750CameraFront))
       return kIOReturnBadArgument;
     rc = capture(args, info);
     if (rc) return rc;
@@ -1842,14 +1842,14 @@ IOReturn PianoCameraUserClient::externalMethod(uint32_t selector, IOExternalMeth
   return rc;
 }
 
-IOReturn PianoCameraUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory)
+IOReturn Sm8750CameraUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory)
 {
   if (!gServeLock) return kIOReturnNotReady;
   IOLockLock(gServeLock);
   IOBufferMemoryDescriptor *buffer = nullptr;
   if (!closed_) {
-    if (type == kPianoCameraMemoryRing) buffer = ring_;
-    if (type == kPianoCameraMemoryRaw && admin_ && gServing) buffer = gRawMem;
+    if (type == kSm8750CameraMemoryRing) buffer = ring_;
+    if (type == kSm8750CameraMemoryRaw && admin_ && gServing) buffer = gRawMem;
   }
   if (buffer) buffer->retain();
   IOLockUnlock(gServeLock);
@@ -1863,7 +1863,7 @@ IOReturn PianoCameraUserClient::clientMemoryForType(UInt32 type, IOOptionBits *o
 }
 
 // Block new capture requests and signal live cancellation before waiting for the hardware sequence.
-IOReturn PianoCamera::setPowerState(unsigned long state, IOService *)
+IOReturn Sm8750Camera::setPowerState(unsigned long state, IOService *)
 {
   const bool off = state == pianopower::kOff;
   if (gServeLock) {

@@ -62,7 +62,7 @@ typedef struct {
     BOOL cpuModeValid;
     int cpuMode;          // kern.erhai_cpu.mode: 0 boot, 1 fixed, 2 load governor
     BOOL cpuTempValid;
-    double cpuTempC;      // PianoThermal hottest-cpu-deci-c / 10.0
+    double cpuTempC;      // Sm8750Thermal hottest-cpu-deci-c / 10.0
     BOOL speedLimitValid;
     uint32_t cpuSpeedLimitPct;
     BOOL loadValid;

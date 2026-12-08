@@ -4,21 +4,21 @@
 #include <IOKit/IOLib.h>
 #include <PianoAdspContract.h>
 #include "DpPort.h"
-class PianoDp : public IOService {
-    OSDeclareDefaultStructors(PianoDp)
-    pianodp::PortState ports[pianodp::kPorts];
+class Sm8750Dp : public IOService {
+    OSDeclareDefaultStructors(Sm8750Dp)
+    sm8750dp::PortState ports[sm8750dp::kPorts];
     static void event(void *ctx, const PianoPortEvent *raw) {
-        auto *self = static_cast<PianoDp *>(ctx);
-        auto e = pianodp::decodePortEvent(raw->data, raw->length);
+        auto *self = static_cast<Sm8750Dp *>(ctx);
+        auto e = sm8750dp::decodePortEvent(raw->data, raw->length);
         if (!e.valid) return;
         auto &state = self->ports[e.port];
-        pianodp::portStep(state, e);
-        auto plan = pianodp::plugPlan(state);
+        sm8750dp::portStep(state, e);
+        auto plan = sm8750dp::plugPlan(state);
         self->setProperty("HPD", state.hpd ? kOSBooleanTrue : kOSBooleanFalse);
         self->setProperty("AltMode", state.dp ? kOSBooleanTrue : kOSBooleanFalse);
         self->setProperty("LaneCount", plan.lanes, 32);
         self->setProperty("Orientation", state.orientation, 32);
-        auto mux = pianodp::wcdPlan(state.dp, plan.usb3, state.orientation);
+        auto mux = sm8750dp::wcdPlan(state.dp, plan.usb3, state.orientation);
         self->setProperty("SBUPlanValid", (mux.valid && (!state.dp || plan.drive)) ? kOSBooleanTrue : kOSBooleanFalse);
     }
 public:
@@ -31,4 +31,4 @@ public:
         return true;
     }
 };
-OSDefineMetaClassAndStructors(PianoDp, IOService)
+OSDefineMetaClassAndStructors(Sm8750Dp, IOService)

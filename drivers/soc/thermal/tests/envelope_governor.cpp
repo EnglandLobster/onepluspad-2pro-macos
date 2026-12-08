@@ -17,8 +17,8 @@
 
 namespace {
 
-using namespace pianothermal;
-using namespace pianothermal::envelope;
+using namespace sm8750thermal;
+using namespace sm8750thermal::envelope;
 
 constexpr uint32_t kPerfOpps[16] = {
     384000,  556800,  748800,  960000,  1152000, 1363200, 1555200, 1785600,

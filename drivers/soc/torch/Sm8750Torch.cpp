@@ -1,21 +1,21 @@
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro, 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// PianoTorch: piano's rear torch (the PM8550 flash LED module at SID 1 0xee00, both factory-wired channels together) for macOS 27,
+// Sm8750Torch: erhai's rear torch (the PM8550 flash LED module at SID 1 0xee00, both factory-wired channels together) for macOS 27,
 // native at EL1. Design, facts, the control path and the test plan: docs/drivers/torch.md. Facts and sources: FlashHw.h.
-//   piano-torch=1  a read-only survey, logged as "PianoTorch: ..." lines: the SPMI arbiter, the flash module's APID and its owner
-//                  EE, identity, enables, per-channel current/strobe/timer, clamp, thermal thresholds, status bytes, raw bytes.
-//                  The only store is the SPMI observer channel's read command (package/PianoPower/SpmiObserver.h).
-//   piano-torch=2  the survey, then torch control: writes only to that peripheral, only the registers of TorchCore.h's
-//                  allowlist, each read back; a time limit (piano-torch-timeout), the module's own fault and over-temperature
-//                  bits, the SoC (PianoThermal) and battery (PianoPower) temperatures; off on system sleep and shutdown. Control:
-//                  an administrator's IORegistry property (tooling/native/piano-torch) or another driver's callPlatformFunction
-//                  (PianoTorchClient.h); piano-torch-test=S lights it once for S seconds at boot (the attended first test).
-// With piano-torch omitted or set to 0, the driver declines in probe() and maps nothing.
-// Other arguments: piano-torch-ma (default 400 mA total, 4 x 100 mA, the lamp current of an on without its own),
-// piano-torch-max-ma (default and hard cap 1000 mA total, 4 x 250 mA),
-// piano-torch-timeout=S (default 0 (no automatic deadline)), piano-torch-soc-max=C (default 0 (PMIC protection only)), piano-torch-batt-max=C (default 0 (PMIC protection only)),
-// piano-torch-delay=S (default 0), and piano-torch-probe=1 to replace the boot test with T4. The probe can add a spare-pair
-// window (piano-torch-probe-spare=1) or a timed FLASH pulse (piano-torch-flash=1). The separate piano-torch-ladder=1 mode
+//   sm8750-torch=1  a read-only survey, logged as "Sm8750Torch: ..." lines: the SPMI arbiter, the flash module's APID and its owner
+//                   EE, identity, enables, per-channel current/strobe/timer, clamp, thermal thresholds, status bytes, raw bytes.
+//                   The only store is the SPMI observer channel's read command (SpmiObserver.h).
+//   sm8750-torch=2  the survey, then torch control: writes only to that peripheral, only the registers of TorchCore.h's
+//                   allowlist, each read back; a time limit (sm8750-torch-timeout), the module's own fault and over-temperature
+//                   bits, the SoC (Sm8750Thermal) and battery (ErhaiPower) temperatures; off on system sleep and shutdown. Control:
+//                   an administrator's IORegistry property (erhai-torch) or another driver's callPlatformFunction
+//                   (Sm8750TorchClient.h); sm8750-torch-test=S lights it once for S seconds at boot (the attended first test).
+// With sm8750-torch omitted or set to 0, the driver declines in probe() and maps nothing.
+// Other arguments: sm8750-torch-ma (default 400 mA total, 4 x 100 mA, the lamp current of an on without its own),
+// sm8750-torch-max-ma (default and hard cap 1000 mA total, 4 x 250 mA),
+// sm8750-torch-timeout=S (default 0 (no automatic deadline)), sm8750-torch-soc-max=C (default 0 (PMIC protection only)), sm8750-torch-batt-max=C (default 0 (PMIC protection only)),
+// sm8750-torch-delay=S (default 0), and sm8750-torch-probe=1 to replace the boot test with T4. The probe can add a spare-pair
+// window (sm8750-torch-probe-spare=1) or a timed FLASH pulse (sm8750-torch-flash=1). The separate sm8750-torch-ladder=1 mode
 // runs 100/200/300/400 mA total steps within the configured cap.
 #include <IOKit/IOService.h>
 #include <IOKit/IOPlatformExpert.h>
@@ -32,14 +32,14 @@
 #include <PianoPowerContract.h>
 #include "TorchSpmi.h"
 #include <libkern/c++/OSData.h>
-#include "PianoTorchClient.h"
+#include "Sm8750TorchClient.h"
 
-using namespace pianotorch;
+using namespace sm8750torch;
 using pianopower::Window;
 
 extern "C" {
 // Post-mortem breadcrumb (also in the console log): the last stage reached, negative when it failed there.
-volatile int32_t piano_torch_stage = 0;
+volatile int32_t sm8750_torch_stage = 0;
 }
 
 namespace {
@@ -59,19 +59,19 @@ uint32_t clampArg(uint32_t v, uint32_t lo, uint32_t hi) { return v < lo ? lo : v
 
 void readArgs()
 {
-  gArgs.level = bootArg("piano-torch", kDefaultLevel);
-  gArgs.maxMa = clampMa(bootArg("piano-torch-max-ma", kDefaultMaxMa), kHardMaxMa);
-  gArgs.ma = clampMa(bootArg("piano-torch-ma", kDefaultOnMa), gArgs.maxMa);
-  gArgs.timeout = bootArg("piano-torch-timeout", 0);
-  gArgs.test = clampArg(bootArg("piano-torch-test", 0), 0, kProbeMaxSeconds);
-  gArgs.delay = clampArg(bootArg("piano-torch-delay", 0), 0, 600);
-  gArgs.socMax = clampArg(bootArg("piano-torch-soc-max", 0), 0, 105);
-  gArgs.battMax = clampArg(bootArg("piano-torch-batt-max", 0), 0, 60);
+  gArgs.level = bootArg("sm8750-torch", kDefaultLevel);
+  gArgs.maxMa = clampMa(bootArg("sm8750-torch-max-ma", kDefaultMaxMa), kHardMaxMa);
+  gArgs.ma = clampMa(bootArg("sm8750-torch-ma", kDefaultOnMa), gArgs.maxMa);
+  gArgs.timeout = bootArg("sm8750-torch-timeout", 0);
+  gArgs.test = clampArg(bootArg("sm8750-torch-test", 0), 0, kProbeMaxSeconds);
+  gArgs.delay = clampArg(bootArg("sm8750-torch-delay", 0), 0, 600);
+  gArgs.socMax = clampArg(bootArg("sm8750-torch-soc-max", 0), 0, 105);
+  gArgs.battMax = clampArg(bootArg("sm8750-torch-batt-max", 0), 0, 60);
   const char *args = PE_boot_args();
-  gArgs.probe = bootSwitchEnabled(args, "piano-torch-probe");
-  gArgs.probeSpare = bootSwitchEnabled(args, "piano-torch-probe-spare");
-  gArgs.flash = bootSwitchEnabled(args, "piano-torch-flash");
-  gArgs.ladder = bootSwitchEnabled(args, "piano-torch-ladder");
+  gArgs.probe = bootSwitchEnabled(args, "sm8750-torch-probe");
+  gArgs.probeSpare = bootSwitchEnabled(args, "sm8750-torch-probe-spare");
+  gArgs.flash = bootSwitchEnabled(args, "sm8750-torch-flash");
+  gArgs.ladder = bootSwitchEnabled(args, "sm8750-torch-ladder");
 }
 
 void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -82,12 +82,12 @@ void note(const char *fmt, ...)
   va_start(ap, fmt);
   vsnprintf(line, sizeof line, fmt, ap);
   va_end(ap);
-  IOLog("PianoTorch: %s\n", line);
+  IOLog("Sm8750Torch: %s\n", line);
 }
 
 void stage(int32_t value, const char *what)
 {
-  piano_torch_stage = value;
+  sm8750_torch_stage = value;
   note("%s %d: %s", value < 0 ? "FAILED at stage" : "stage", value < 0 ? -value : value, what);
 }
 
@@ -177,12 +177,12 @@ Temperatures readTemperatures(uint64_t now)
 {
   if ((!gThermal || !gBattery) && now >= gNextLookupMs) {
     gNextLookupMs = now + 10000;
-    if (!gThermal) gThermal = lookup("PianoThermal");
+    if (!gThermal) gThermal = lookup("Sm8750Thermal");
     if (!gBattery) gBattery = lookup("AppleSmartBattery");
   }
   Temperatures t;
   if (gThermal) {
-    OSObject *o = gThermal->copyProperty("TemperaturesDeciC");   // retained: PianoThermal replaces the dictionary each update
+    OSObject *o = gThermal->copyProperty("TemperaturesDeciC");   // retained: Sm8750Thermal replaces the dictionary each update
     if (OSDictionary *d = OSDynamicCast(OSDictionary, o)) {
       if (OSCollectionIterator *it = OSCollectionIterator::withCollection(d)) {
         while (OSSymbol *key = OSDynamicCast(OSSymbol, it->getNextObject())) {
@@ -255,18 +255,18 @@ void reportSurvey(const Survey &s)
     const ChannelView v = s.channel(ch);
     const unsigned ua = v.ua();
     note("flash ch%u%s: itarget %u (%u.%u mA in %s steps) strobe %02x (%s) timer %02x (%s)%s", ch,
-         (kPianoChannelMask & (1u << ch)) ? " (piano's lamp)" : " (not wired on piano)", v.itarget, ua / 1000, ua % 1000 / 100,
+         (kSm8750ChannelMask & (1u << ch)) ? " (erhai's lamp)" : " (not wired on erhai)", v.itarget, ua / 1000, ua % 1000 / 100,
          v.torchSteps ? "5 mA" : "12.5 mA", v.strobe, strobeName(v.strobe), v.timer,
          (v.timer & kTimerEnable) ? "safety timer on" : "safety timer off", v.on ? ", ON" : "");
   }
   const Faults f = s.faults();
   note("flash status1 %02x status2 %02x status3 %02x rt %02x: %s%s%s%s%s%s%s", s.reg[kRegStatus1], s.reg[kRegStatus2],
-       s.reg[kRegStatus3], s.reg[kRegIntRtSts], f.any() ? "" : "no fault on piano's channels", f.shortCircuit ? "SHORT " : "",
+       s.reg[kRegStatus3], s.reg[kRegIntRtSts], f.any() ? "" : "no fault on erhai's channels", f.shortCircuit ? "SHORT " : "",
        f.open ? "OPEN " : "", f.timeout ? "TIMER-EXPIRED " : "", f.thermal ? "OVER-TEMPERATURE " : "",
        f.current ? "CURRENT-LIMIT " : "", f.voltage ? "LOW-SUPPLY" : "");
 }
 
-// The probe of a no-light failure (piano-torch-probe=1): a full dump before the first window and after the last, and between
+// The probe of a no-light failure (sm8750-torch-probe=1): a full dump before the first window and after the last, and between
 // them only the registers that changed (a diff against the previous dump), so the log stays readable. The probe runs once on
 // this driver's own thread; gProbeLast is its private state.
 Survey gProbeLast;
@@ -392,8 +392,8 @@ void queueLocked(unsigned ma, unsigned seconds, const char *source)
 enum class ProbeResult { complete, alternate, stopped };
 
 // ------------------------------------------------------------------------------------------------------------ the service
-class PianoTorch : public IOService {
-  OSDeclareDefaultStructors(PianoTorch)
+class Sm8750Torch : public IOService {
+  OSDeclareDefaultStructors(Sm8750Torch)
   void run();
   void serve();
   void ladder();
@@ -413,16 +413,16 @@ class PianoTorch : public IOService {
   void systemWillShutdown(IOOptionBits specifier) override;
 };
 
-OSDefineMetaClassAndStructors(PianoTorch, IOService)
+OSDefineMetaClassAndStructors(Sm8750Torch, IOService)
 
-IOService *PianoTorch::probe(IOService *provider, SInt32 *score)
+IOService *Sm8750Torch::probe(IOService *provider, SInt32 *score)
 {
   readArgs();
   if (!gArgs.level || !OSDynamicCast(IOPlatformExpertDevice, provider)) return nullptr;
   return IOService::probe(provider, score);
 }
 
-bool PianoTorch::start(IOService *provider)
+bool Sm8750Torch::start(IOService *provider)
 {
   if (!IOService::start(provider)) return false;
   IORegistryEntry *board = IORegistryEntry::fromPath("/chosen/erhai-torch", gIODTPlane);
@@ -441,17 +441,17 @@ bool PianoTorch::start(IOService *provider)
       read("spmi-config", pianopower::kSpmiCnfg) && read("spmi-observer", pianopower::kSpmiObsv) &&
       read("spmi-channels", kSpmiChnls);
   board->release();
-  if (!valid || sid > 15 || base > 0xffff || (base & 255) || mask != kPianoChannelMask || maxMa != kHardMaxMa) return false;
+  if (!valid || sid > 15 || base > 0xffff || (base & 255) || mask != kSm8750ChannelMask || maxMa != kHardMaxMa) return false;
   kSid = uint32_t(sid); kBase = uint32_t(base); kPpid = uint16_t(sid << 8 | base >> 8);
-  note("start: piano-torch=%u ma=%u max=%u timeout=%u s test=%u s soc-max=%u C batt-max=%u C delay=%u probe=%u spare=%u flash=%u ladder=%u (PM8550 SID %u flash %#x, PPID %#x)",
+  note("start: sm8750-torch=%u ma=%u max=%u timeout=%u s test=%u s soc-max=%u C batt-max=%u C delay=%u probe=%u spare=%u flash=%u ladder=%u (PM8550 SID %u flash %#x, PPID %#x)",
        gArgs.level, gArgs.ma, gArgs.maxMa, gArgs.timeout, gArgs.test, gArgs.socMax, gArgs.battMax, gArgs.delay, gArgs.probe,
        gArgs.probeSpare, gArgs.flash, gArgs.ladder, kSid, kBase, kPpid);
   if (gArgs.level > 2) {
-    note("piano-torch=%u: only levels 1 and 2 exist (docs/drivers/torch.md section 8); running 2", gArgs.level);
+    note("sm8750-torch=%u: only levels 1 and 2 exist (docs/drivers/torch.md section 8); running 2", gArgs.level);
     gArgs.level = 2;
   }
   if (gArgs.level == 1) note("level 1: loads only, nothing written (the SPMI observer's read command is the only store)");
-  setProperty("piano-torch", gArgs.level, 32);
+  setProperty("sm8750-torch", gArgs.level, 32);
   gLock = IOLockAlloc();
   if (!gLock) {
     stage(-1, "no lock; nothing done");
@@ -459,22 +459,22 @@ bool PianoTorch::start(IOService *provider)
   }
   if (gArgs.level >= 2) gPowerJoined = pianopower::join(this) == kIOReturnSuccess;
   thread_t t = nullptr;
-  if (kernel_thread_start(&PianoTorch::thread, this, &t) != KERN_SUCCESS) {
+  if (kernel_thread_start(&Sm8750Torch::thread, this, &t) != KERN_SUCCESS) {
     stage(-1, "no thread; nothing done");
     return true;
   }
   thread_deallocate(t);
-  registerService();                               // tooling/native/piano-torch and other drivers find it by class
+  registerService();                               // erhai-torch and other drivers find it by class
   return true;
 }
 
-void PianoTorch::thread(void *self, wait_result_t)
+void Sm8750Torch::thread(void *self, wait_result_t)
 {
-  thread_set_thread_name(current_thread(), "piano-torch");
-  static_cast<PianoTorch *>(self)->run();
+  thread_set_thread_name(current_thread(), "sm8750-torch");
+  static_cast<Sm8750Torch *>(self)->run();
 }
 
-void PianoTorch::run()
+void Sm8750Torch::run()
 {
   if (gArgs.delay) {
     note("waiting %u s", gArgs.delay);
@@ -512,9 +512,9 @@ void PianoTorch::run()
   summary(gSurvey, refusal, line, sizeof line);
   setProperty(kPropertySurvey, line);
   note("summary: %s", line);
-  {   // the SPMI lock every kext shares (PianoSpmi.h): this kext's transactions and waits, and every kext's
+  {   // the SPMI lock every kext shares (Sm8750Spmi.h): this kext's transactions and waits, and every kext's
     char lockLine[360];
-    pianospmi::format(lockLine, sizeof lockLine);
+    sm8750spmi::format(lockLine, sizeof lockLine);
     note("%s", lockLine);
   }
 
@@ -522,7 +522,7 @@ void PianoTorch::run()
     stage(3, "done");
     note("done: %u observer reads (%u failed), 0 PMIC writes", gPort.reads, gPort.readFailures);
     IOLockLock(gLock);
-    snprintf(gState, sizeof gState, "unavailable: read-only survey (piano-torch=1)");
+    snprintf(gState, sizeof gState, "unavailable: read-only survey (sm8750-torch=1)");
     IOLockUnlock(gLock);
     publishState(this);
     unmapRegion(gCore);
@@ -564,7 +564,7 @@ void PianoTorch::run()
   } else if (t4) {
     probe();   // replaces the single boot test with the T4 windows, dumps and polls
   } else if (gArgs.test) {
-    note("test: on at %u mA for %u s (piano-torch-test)", gArgs.ma, gArgs.test);
+    note("test: on at %u mA for %u s (sm8750-torch-test)", gArgs.ma, gArgs.test);
     IOLockLock(gLock);
     if (!gReq.pending && gTorch.diagnosticAbort() == Reason::none)
       queueLocked(gArgs.ma, gArgs.test, "the boot test");
@@ -629,12 +629,12 @@ static void reportProbeSettings(uint8_t mask, const char *label, const Survey &s
   }
 }
 
-void PianoTorch::probe()
+void Sm8750Torch::probe()
 {
   note("probe: T4 starts at %u mA (cap %u mA), %u s per torch window, spare=%u flash=%u",
        maForItarget(itargetForMa(gArgs.ma)), gArgs.maxMa, gArgs.test, gArgs.probeSpare, gArgs.flash);
   probeSnapFull("before all windows");
-  const ProbeResult a = probeWindow(kPianoChannelMask, "A ch1+2");
+  const ProbeResult a = probeWindow(kSm8750ChannelMask, "A ch1+2");
   ProbeResult b = ProbeResult::complete;
   if (a != ProbeResult::stopped && gArgs.probeSpare) b = probeWindow(kOtherChannelMask, "B ch3+4");
   else if (gArgs.probeSpare) note("probe B ch3+4: skipped after window A stopped");
@@ -642,7 +642,7 @@ void PianoTorch::probe()
     if (gArgs.maxMa < kProbeFlashMa)
       note("probe FLASH ch1+2: skipped, %u mA exceeds the configured cap of %u mA", kProbeFlashMa, gArgs.maxMa);
     else if (a == ProbeResult::complete && b == ProbeResult::complete)
-      probeWindow(kPianoChannelMask, "FLASH ch1+2", true);
+      probeWindow(kSm8750ChannelMask, "FLASH ch1+2", true);
     else
       note("probe FLASH ch1+2: skipped after a prior window stopped");
   }
@@ -650,7 +650,7 @@ void PianoTorch::probe()
   note("probe: T4 finished");
 }
 
-void PianoTorch::probeIdleSamples(uint8_t mask, const char *label, const char *phase)
+void Sm8750Torch::probeIdleSamples(uint8_t mask, const char *label, const char *phase)
 {
   const uint64_t start = nowMs();
   for (unsigned i = 0; i < 3; ++i) {
@@ -666,7 +666,7 @@ void PianoTorch::probeIdleSamples(uint8_t mask, const char *label, const char *p
   }
 }
 
-ProbeResult PianoTorch::probeWindow(uint8_t mask, const char *label, bool flash)
+ProbeResult Sm8750Torch::probeWindow(uint8_t mask, const char *label, bool flash)
 {
   const unsigned duration = flash ? kProbeFlashMs : gArgs.test * 1000;
   const unsigned interval = flash ? kPulsePollMs : kProbePollMs;
@@ -756,7 +756,7 @@ ProbeResult PianoTorch::probeWindow(uint8_t mask, const char *label, bool flash)
   snprintf(diff, sizeof diff, "after %s", label);
   if (!offUnconfirmed) probeSnapDiff(diff, probeSnapshot(false));
   publishState(this);
-  const bool alternate = mask == kPianoChannelMask && !flash && ended == Reason::channelOpen && gArgs.probeSpare;
+  const bool alternate = mask == kSm8750ChannelMask && !flash && ended == Reason::channelOpen && gArgs.probeSpare;
   if (alternate && !offUnconfirmed) note("probe %s: open on factory pair, proceeding to the alternate-pair check", label);
   if (offUnconfirmed) {
     note("probe %s: stopped with OFF UNCONFIRMED", label);
@@ -772,8 +772,8 @@ static void logLadderSample(unsigned step, unsigned ma, const char *phase, unsig
 {
   char faults[80], channels[128];
   char flashTemp[24], socTemp[24], batteryTemp[24];
-  formatFaults(decodeFaults(live.status1, live.status2, live.status3, kPianoChannelMask), faults, sizeof faults);
-  formatChannels(live.status1, live.status3, kPianoChannelMask, channels, sizeof channels);
+  formatFaults(decodeFaults(live.status1, live.status2, live.status3, kSm8750ChannelMask), faults, sizeof faults);
+  formatChannels(live.status1, live.status3, kSm8750ChannelMask, channels, sizeof channels);
   temperatureText(t, flashTemp, socTemp, batteryTemp, sizeof flashTemp);
   note("ladder poll: step=%u ma=%u phase=%s t+%u ms STATUS1=%02x %s INT_RT_STS(0x10)=%02x status2=%02x status3=%02x enables=%02x/%02x faults=%s temp flash=%s SoC=%s battery=%s%s",
        step, ma, phase, elapsed, live.status1, channels, live.rt, live.status2, live.status3, live.moduleEn, live.chanEn, faults,
@@ -781,7 +781,7 @@ static void logLadderSample(unsigned step, unsigned ma, const char *phase, unsig
 }
 
 // Each step runs for ten seconds lit and ten seconds dark. Either phase stops on the first fault or unreadable status.
-void PianoTorch::ladder()
+void Sm8750Torch::ladder()
 {
   note("ladder: 10 s lit + 10 s dark per step, status/fault and temperatures every 500 ms; cap %u mA", gArgs.maxMa);
   unsigned step = 0;
@@ -862,7 +862,7 @@ void PianoTorch::ladder()
 }
 
 // The control loop: requests as they come; while lit, a poll every second (the time limit, the guard).
-void PianoTorch::serve()
+void Sm8750Torch::serve()
 {
   uint64_t lastLogMs = 0;
   uint8_t lastStatus[3] = {0, 0, 0};
@@ -932,7 +932,7 @@ void PianoTorch::serve()
 }
 
 // Verify OFF synchronously before acknowledging the power transition.
-void PianoTorch::offNow(Reason why, const char *what)
+void Sm8750Torch::offNow(Reason why, const char *what)
 {
   if (!gLock) return;
   IOLockLock(gLock);
@@ -949,7 +949,7 @@ void PianoTorch::offNow(Reason why, const char *what)
   }
 }
 
-IOReturn PianoTorch::setPowerState(unsigned long state, IOService *)
+IOReturn Sm8750Torch::setPowerState(unsigned long state, IOService *)
 {
   if (state == pianopower::kOff) offNow(Reason::sleep, "system sleep");
   else if (state == pianopower::kOn && gLock) {
@@ -961,15 +961,15 @@ IOReturn PianoTorch::setPowerState(unsigned long state, IOService *)
   return pianopower::kAckNow;
 }
 
-void PianoTorch::systemWillShutdown(IOOptionBits specifier)
+void Sm8750Torch::systemWillShutdown(IOOptionBits specifier)
 {
   offNow(Reason::shutdown, "shutdown or restart");
   IOService::systemWillShutdown(specifier);
 }
 
-// An administrator's request (IORegistryEntrySetCFProperties): "piano-torch-set" = mA (0 off) or a boolean, "piano-torch-seconds"
-// optional. Queued for the thread; the result is in "piano-torch-state".
-IOReturn PianoTorch::setProperties(OSObject *properties)
+// An administrator's request (IORegistryEntrySetCFProperties): "sm8750-torch-set" = mA (0 off) or a boolean, "sm8750-torch-seconds"
+// optional. Queued for the thread; the result is in "sm8750-torch-state".
+IOReturn Sm8750Torch::setProperties(OSObject *properties)
 {
   OSDictionary *d = OSDynamicCast(OSDictionary, properties);
   if (!d) return kIOReturnBadArgument;
@@ -991,7 +991,7 @@ IOReturn PianoTorch::setProperties(OSObject *properties)
   return ready ? kIOReturnSuccess : kIOReturnNotReady;
 }
 
-IOReturn PianoTorch::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4)
+IOReturn Sm8750Torch::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4)
 {
   const bool set = name && name->isEqualTo(kFunctionSet), toggle = name && name->isEqualTo(kFunctionToggle),
              status = name && name->isEqualTo(kFunctionStatus);

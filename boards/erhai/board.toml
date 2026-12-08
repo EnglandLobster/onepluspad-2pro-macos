@@ -500,7 +500,7 @@ rails = [["ldoi1", 8, 1, 1200], ["ldob4", 1, 4, 1800], ["ldob16", 1, 16, 2800],
 
 [gpu]
 # linux-sm8750 erhai-v0.12.2, sm8750.dtsi gpuss0..7 trips: passive 105 C, hysteresis 5 C.
-# PianoThermal owns the 125 C critical shutdown for all SoC zones.
+# Sm8750Thermal owns the 125 C critical shutdown for all SoC zones.
 thermal_passive_mc = 105000
 thermal_hysteresis_mc = 5000
 # GPU memory model (piano-gpu-mem): "paged" maps each buffer with one record and builds the

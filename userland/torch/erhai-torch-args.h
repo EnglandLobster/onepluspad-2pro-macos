@@ -1,7 +1,7 @@
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro, 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-#ifndef PIANO_TORCH_ARGS_H
-#define PIANO_TORCH_ARGS_H
+#ifndef ERHAI_TORCH_ARGS_H
+#define ERHAI_TORCH_ARGS_H
 
 #include <stdbool.h>
 #include <string.h>

@@ -25,12 +25,12 @@
 #include "ErhaiThermalConnectors.h"   // generated from boards/erhai/board.toml [thermal] (board-header.py)
 #include "Governor.h"
 #include "ThermalEnvelope.h"
-using namespace pianothermal;
+using namespace sm8750thermal;
 
 extern "C" {
 void adreno830_dcvs_park(void);
 int32_t adreno830_thermal_state(uint32_t *flags);
-volatile int32_t piano_thermal_state;
+volatile int32_t sm8750_thermal_state;
 int reboot_kernel(int howto, char *message);
 }
 
@@ -103,7 +103,7 @@ struct MmioMap {
     }
     void close() { OSSafeReleaseNULL(map); addr = nullptr; }
 };
-// The connector thermistors' last good readings, for the charge pump driver (piano_thermal_connector). The lock lives
+// The connector thermistors' last good readings, for the charge pump driver (sm8750_thermal_connector). The lock lives
 // as long as the kernel: a reader may come at any time.
 struct ConnectorReading { int32_t milliC; uint64_t atMs; bool valid; };
 constexpr unsigned kConnectors = sizeof(adc::connectors) / sizeof(adc::connectors[0]);
@@ -229,7 +229,7 @@ bool gpuCeiling(unsigned khz) {
 }
 // The last good reading of the connector thermistor `name` (board.toml [thermal]) and its uptime in ms: 0, or -61 for
 // a channel without one (not read yet, or failed for the boot), -2 for a name that is not a connector.
-extern "C" int piano_thermal_connector(const char *name, int32_t *milliC, uint64_t *atMs) {
+extern "C" int sm8750_thermal_connector(const char *name, int32_t *milliC, uint64_t *atMs) {
     IOSimpleLock *lock = __atomic_load_n(&connectorLock, __ATOMIC_ACQUIRE);
     for (unsigned i = 0; name && i < kConnectors; ++i) {
         if (strcmp(adc::connectors[i].name, name)) continue;
@@ -245,8 +245,8 @@ extern "C" int piano_thermal_connector(const char *name, int32_t *milliC, uint64
     return -2;
 }
 
-class PianoThermal : public IOService {
-    OSDeclareDefaultStructors(PianoThermal)
+class Sm8750Thermal : public IOService {
+    OSDeclareDefaultStructors(Sm8750Thermal)
     Region tm[4], shm, mbox, spmi[4];
     MmioMap fcSetChanMap[2], fcSetDbMap[2], fcGetMap[2];
     adc::Adc adc;
@@ -285,14 +285,14 @@ class PianoThermal : public IOService {
     void scaleCpu(unsigned domain, unsigned thermalCeilingLevel, unsigned pressure, uint64_t now, bool critical);
     void poll();
     void cleanup();
-    static void tick(OSObject *owner, IOTimerEventSource *) { static_cast<PianoThermal *>(owner)->poll(); }
+    static void tick(OSObject *owner, IOTimerEventSource *) { static_cast<Sm8750Thermal *>(owner)->poll(); }
 public:
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
 };
-OSDefineMetaClassAndStructors(PianoThermal, IOService)
+OSDefineMetaClassAndStructors(Sm8750Thermal, IOService)
 
-void PianoThermal::initScmi() {
+void Sm8750Thermal::initScmi() {
     fastSwitchReady = false;
     fastSwitchReason[0] = 0;
     for (auto &lock : schedState.fcLock)
@@ -305,9 +305,9 @@ void PianoThermal::initScmi() {
         return;
     }
     channel.io = {this,
-        [](void *p, uint32_t o) { return static_cast<PianoThermal *>(p)->shm.read(o); },
-        [](void *p, uint32_t o, uint32_t v) { static_cast<PianoThermal *>(p)->shm.write(o, v); },
-        [](void *p) { static_cast<PianoThermal *>(p)->mbox.write(scmi::kDoorbell, 1); }, nowUs, delayUs};
+        [](void *p, uint32_t o) { return static_cast<Sm8750Thermal *>(p)->shm.read(o); },
+        [](void *p, uint32_t o, uint32_t v) { static_cast<Sm8750Thermal *>(p)->shm.write(o, v); },
+        [](void *p) { static_cast<Sm8750Thermal *>(p)->mbox.write(scmi::kDoorbell, 1); }, nowUs, delayUs};
     scmi::Protocol protocol{};
     int r = scmi::queryProtocol(channel, protocol);
     if (r) {
@@ -315,7 +315,7 @@ void PianoThermal::initScmi() {
         __atomic_store_n(&cpuMode, 0, __ATOMIC_RELEASE);
         setProperty("cpu-fast-switch", false);
         setProperty("cpu-mode2-disabled-reason", fastSwitchReason);
-        IOLog("PianoThermal: SCMI protocol unavailable (%d)\n", r);
+        IOLog("Sm8750Thermal: SCMI protocol unavailable (%d)\n", r);
         return;
     }
     int32_t fcSetStatus[2] = {-1, -1};
@@ -379,7 +379,7 @@ void PianoThermal::initScmi() {
             snprintf(name, sizeof(name), "cpu%u-fc-get", d);
             setProperty(name, fcGet[d].ready());
         }
-        IOLog("PianoThermal: SCMI domain %u levels %u status %d fcSet %d(%s) fcGet %d(%s)\n",
+        IOLog("Sm8750Thermal: SCMI domain %u levels %u status %d fcSet %d(%s) fcGet %d(%s)\n",
               d, domains[d].count, r,
               schedState.fcSet[d].ready() ? 1 : 0, scmi::statusName(fcSetStatus[d]),
               fcGet[d].ready() ? 1 : 0, fcGet[d].ready() ? "ready" : "msg");
@@ -393,11 +393,11 @@ void PianoThermal::initScmi() {
         __atomic_store_n(&cpuMode, 0, __ATOMIC_RELEASE);
         setProperty("cpu-fast-switch", false);
         setProperty("cpu-mode2-disabled-reason", fastSwitchReason);
-        IOLog("PianoThermal: mode 2 unavailable (%s); running in mode 0\n", fastSwitchReason);
+        IOLog("Sm8750Thermal: mode 2 unavailable (%s); running in mode 0\n", fastSwitchReason);
     }
 }
 
-void PianoThermal::initAdc() {
+void Sm8750Thermal::initAdc() {
     using namespace adc;
     if (!spmi[0].open(kSpmiCore, kCoreBytes) || !spmi[1].open(kSpmiCnfg, kCnfgBytes) ||
         !spmi[2].open(kSpmiObsv, kObsvBytes)) return;
@@ -413,7 +413,7 @@ void PianoThermal::initAdc() {
 
 // The connector thermistors (board.toml [thermal]), published for the charge pump's guard. A channel that fails stays
 // off for the boot with its reason published, as the ADC driver's per-channel errors mean.
-void PianoThermal::readConnectors() {
+void Sm8750Thermal::readConnectors() {
     for (unsigned i = 0; i < sizeof(adc::connectors) / sizeof(adc::connectors[0]) && adcReady; ++i) {
         const auto &c = adc::connectors[i];
         if (connectorErr[i] != adc::Err::none) continue;
@@ -429,13 +429,13 @@ void PianoThermal::readConnectors() {
         if (connectorErr[i] == adc::Err::none) setProperty(key, uint64_t(uint32_t(reading.milliC)), 32);
         else {
             removeProperty(key);
-            IOLog("PianoThermal: %s unavailable (%s)\n", c.name, adc::errName(connectorErr[i]));
+            IOLog("Sm8750Thermal: %s unavailable (%s)\n", c.name, adc::errName(connectorErr[i]));
             if (adc.stopped != adc::Err::none) adcReady = false;
         }
     }
 }
 
-void PianoThermal::applyClassPolicy() {
+void Sm8750Thermal::applyClassPolicy() {
     const int value = __atomic_load_n(&allClusters, __ATOMIC_RELAXED);
     if (value == appliedClassPolicy) return;
     // The native platform supplies no Apple performance controller. AMP's
@@ -448,10 +448,10 @@ void PianoThermal::applyClassPolicy() {
     setProperty("all-clusters", value != 0);
 }
 
-void PianoThermal::publishThermalPressure(envelope::Stage stage, uint32_t speedLimitPct, int peakCpuDeciC) {
+void Sm8750Thermal::publishThermalPressure(envelope::Stage stage, uint32_t speedLimitPct, int peakCpuDeciC) {
     const int32_t stateVal = static_cast<int32_t>(stage);
     const uint32_t warnLevel = envelope::iopmThermalWarningLevel(stage);
-    __atomic_store_n(&piano_thermal_state, stateVal, __ATOMIC_RELEASE);
+    __atomic_store_n(&sm8750_thermal_state, stateVal, __ATOMIC_RELEASE);
     setProperty("thermal-state", uint64_t(uint32_t(stateVal)), 32);
     setProperty("thermal-warning-level", warnLevel, 32);
     setProperty("cpu-speed-limit", speedLimitPct, 32);
@@ -481,14 +481,14 @@ void PianoThermal::publishThermalPressure(envelope::Stage stage, uint32_t speedL
         OSSafeReleaseNULL(limits);
     }
     if (stateVal != publishedThermalState) {
-        IOLog("PianoThermal: thermal state %d -> %d (IOPM warning %u, CPU speed limit %u%%, peak CPU %d deci-C)\n",
+        IOLog("Sm8750Thermal: thermal state %d -> %d (IOPM warning %u, CPU speed limit %u%%, peak CPU %d deci-C)\n",
               publishedThermalState, stateVal, warnLevel, speedLimitPct, peakCpuDeciC);
         publishedThermalState = stateVal;
         messageClients(kIOMessageServicePropertyChange, const_cast<char *>("thermal-state"));
     }
 }
 
-void PianoThermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned pressure, uint64_t now, bool critical) {
+void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned pressure, uint64_t now, bool critical) {
     auto &dom = domains[d];
     if (!dom.count) return;
     const int rawMode = __atomic_load_n(&cpuMode, __ATOMIC_RELAXED);
@@ -611,7 +611,7 @@ void PianoThermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned p
     snprintf(name, sizeof(name), "cpu%u-demand-khz", d); setProperty(name, reqKhz, 32);
 }
 
-void PianoThermal::poll() {
+void Sm8750Thermal::poll() {
     const uint64_t tickNum = polls++;
     const bool doXo = adcReady && shouldPollXo(tickNum);
     const bool doLog = shouldLog(tickNum);
@@ -654,8 +654,8 @@ void PianoThermal::poll() {
             cpuEnv[c].update(passivePeak);
         }
         if (doLog || critical) {
-            if (valid) IOLog("PianoThermal: TSENS%u peak s%u = %d deci-C (%u valid)\n", c, hottest, peak, valid);
-            else IOLog("PianoThermal: TSENS%u no valid sensors\n", c);
+            if (valid) IOLog("Sm8750Thermal: TSENS%u peak s%u = %d deci-C (%u valid)\n", c, hottest, peak, valid);
+            else IOLog("Sm8750Thermal: TSENS%u no valid sensors\n", c);
         }
     }
     if (critical) {
@@ -665,7 +665,7 @@ void PianoThermal::poll() {
         adreno830_dcvs_park();
         if (!halting) {
             halting = true;
-            IOLog("PianoThermal: critical trip, requesting halt\n");
+            IOLog("Sm8750Thermal: critical trip, requesting halt\n");
             thread_call_enter(shutdownCall);
         }
         timer->setTimeoutMS(1000);
@@ -679,9 +679,9 @@ void PianoThermal::poll() {
             if (t >= erhai::xoUpper) xoStage = 2;
             else if (!xoStage && t >= erhai::xoPassive) xoStage = 1;
             else if (t < erhai::xoClear) xoStage = 0;
-            if (doLog || t >= erhai::xoHot) IOLog("PianoThermal: XO %d mC stage %u\n", t, xoStage);
+            if (doLog || t >= erhai::xoHot) IOLog("Sm8750Thermal: XO %d mC stage %u\n", t, xoStage);
         } else if (doLog || adc.stopped != adc::Err::none) {
-            IOLog("PianoThermal: XO unavailable (%s)\n", adc::errName(err));
+            IOLog("Sm8750Thermal: XO unavailable (%s)\n", adc::errName(err));
             if (adc.stopped != adc::Err::none) adcReady = false;
         }
         readConnectors();
@@ -715,14 +715,14 @@ void PianoThermal::poll() {
     if (doLog) {
         uint32_t flags = 0;
         int temperature = adreno830_thermal_state(&flags);
-        IOLog("PianoThermal: GPU %d deci-C flags %#x; thermal state %d (CPU peak %d/%d deci-C, permille %u/%u)\n",
-              temperature, flags, piano_thermal_state, hottestCpuDeciC[0], hottestCpuDeciC[1],
+        IOLog("Sm8750Thermal: GPU %d deci-C flags %#x; thermal state %d (CPU peak %d/%d deci-C, permille %u/%u)\n",
+              temperature, flags, sm8750_thermal_state, hottestCpuDeciC[0], hottestCpuDeciC[1],
               cpuPermille[0], cpuPermille[1]);
     }
     timer->setTimeoutMS(kThermalPeriodMs);
 }
 
-void PianoThermal::cleanup() {
+void Sm8750Thermal::cleanup() {
     __atomic_store_n(&schedState.fastSwitchReady, 0u, __ATOMIC_RELEASE);
     for (unsigned d = 0; d < 2; ++d) {
         schedState.fcSet[d] = {};
@@ -751,12 +751,12 @@ void PianoThermal::cleanup() {
     shm.close(); mbox.close();
 }
 
-bool PianoThermal::start(IOService *provider) {
+bool Sm8750Thermal::start(IOService *provider) {
     if (!IOService::start(provider)) return false;
     if (!connectorLock) __atomic_store_n(&connectorLock, IOSimpleLockAlloc(), __ATOMIC_RELEASE);
     for (unsigned c = 0; c < 4; ++c) {
         if (!tm[c].open(erhai::tsens[c].tm, 4096))
-            IOLog("PianoThermal: cannot map TSENS%u\n", c);
+            IOLog("Sm8750Thermal: cannot map TSENS%u\n", c);
     }
     loop = IOWorkLoop::workLoop();
     timer = IOTimerEventSource::timerEventSource(this, tick);
@@ -812,12 +812,12 @@ bool PianoThermal::start(IOService *provider) {
     setProperty("task-demand", taskDemand);
     applyClassPolicy();
     initAdc();
-    IOLog("PianoThermal: XO conversion %s\n", adcReady ? "available" : "unavailable");
+    IOLog("Sm8750Thermal: XO conversion %s\n", adcReady ? "available" : "unavailable");
     timer->setTimeoutMS(1);
     registerService();
     return true;
 }
-void PianoThermal::stop(IOService *provider) {
+void Sm8750Thermal::stop(IOService *provider) {
     __atomic_store_n(&schedState.active, 0u, __ATOMIC_RELEASE);
     if (taskDemand) { sched_perfcontrol_register_callbacks(nullptr, 0); taskDemand = false; }
     if (__atomic_exchange_n(&attached, false, __ATOMIC_ACQ_REL)) {

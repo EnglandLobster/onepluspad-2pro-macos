@@ -1,9 +1,9 @@
 {
   "copyright": "Copyright © 2026 Leo Zhang",
-  "name": "PianoTorch",
-  "bundle": "com.unixnu.driver.PianoTorch",
+  "name": "Sm8750Thermal",
+  "bundle": "org.erhai.driver.Sm8750Thermal",
   "version": "1.0.0",
-  "objects": "@OUT@/native-kexts/PianoTorch/objects.json",
+  "objects": "@OUT@/native-kexts/Sm8750Thermal/objects.json",
   "start": "_native_kext_start",
   "stop": "_native_kext_stop",
   "libraries": {
@@ -16,12 +16,12 @@
     "com.unixnu.driver.PianoA830": "1.0.0"
   },
   "personalities": {
-    "PianoTorch": {
-      "CFBundleIdentifier": "com.unixnu.driver.PianoTorch",
-      "IOClass": "PianoTorch",
+    "Sm8750Thermal": {
+      "CFBundleIdentifier": "org.erhai.driver.Sm8750Thermal",
+      "IOClass": "Sm8750Thermal",
       "IOProviderClass": "IOPlatformExpertDevice",
       "IOProbeScore": 100,
-      "IOMatchCategory": "PianoTorch"
+      "IOMatchCategory": "Sm8750Thermal"
     }
   }
 }

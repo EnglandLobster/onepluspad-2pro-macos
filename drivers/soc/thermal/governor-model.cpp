@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Load-sequence model of the PianoThermal CPU governor, built and run on the host:
+// Load-sequence model of the Sm8750Thermal CPU governor, built and run on the host:
 //   c++ -std=c++17 -O2 -Wall -Wextra -I drivers/soc/thermal drivers/soc/thermal/governor-model.cpp -o governor-model
 //   ./governor-model
 // Eight cores in two shared-clock domains (cores 0-5, cores 6-7); a priority scheduler in the manner
@@ -14,7 +14,7 @@
 #include <vector>
 #include "Governor.h"
 
-using namespace pianothermal;
+using namespace sm8750thermal;
 
 namespace {
 constexpr uint64_t kTicksPerUs = 192;   // timestamps in 1/192 us here; only ratios matter

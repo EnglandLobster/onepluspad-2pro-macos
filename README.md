@@ -54,7 +54,7 @@
 | ✅ | 睡眠与唤醒 | 支持电源键、打开键盘盖或定时唤醒，唤醒后 Wi‑Fi 自动重连；合上键盘盖时熄屏 |
 | ✅ | 温度保护 | 读取硬件温度，过热时自动降频 |
 | 🟡 | 相机 | 通过 ErhaiCamera 应用拍照，前后摄均可用（固定焦点）；暂不支持录像，其他应用无法调用 |
-| ✅ | 手电筒 | 在终端运行 `erhai-torch on` 开启，`erhai-torch off` 关闭（保留 `piano-torch` 兼容别名） |
+| ✅ | 手电筒 | 在终端运行 `erhai-torch on` 开启，`erhai-torch off` 关闭 |
 | ✅ | 多系统 | 可与 Ubuntu、Android 共存；通过 UniXNU 启动菜单、状态栏或 `boot-switch` 切换 |
 | ✅ | 状态栏 | 显示 CPU、内存、充电协议与功率；一键重启到 Ubuntu 或 Android；检查项目更新、查看更新日志 |
 | ✅ | USB-C 外设 | 支持外接 USB 设备与扩展坞（键盘、鼠标、U 盘等），支持 5 V OTG 供电与带独立供电的扩展坞 |

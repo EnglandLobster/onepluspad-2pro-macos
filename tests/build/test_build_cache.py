@@ -558,7 +558,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertIn('Applications/ErhaiStatus.app/Contents/MacOS/ErhaiStatus', util['REQUIRED'])
         self.assertIn('usr/local/bin/erhai-torch', util['BINARIES'])
         self.assertIn('usr/local/bin/erhai-torch', util['REQUIRED'])
-        self.assertIn('usr/local/bin/piano-torch', util['BINARIES'])
+        self.assertNotIn('usr/local/bin/piano-torch', util['BINARIES'])
         self.assertIn('Library/LaunchAgents/org.erhai.status.plist', util['REQUIRED'])
         self.assertIn('usr/local/bin/erhai-bt-probe', util['DEV_BINARIES'])
         self.assertIn('usr/local/bin/erhai-bt-probe', util['REQUIRED'])
@@ -569,7 +569,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
 
         # Utilities track userland sources (including usb-shell patch, osk, bt-probe and abi-probe), camera ABI headers, and VERSION.
         for rel in (
-            'userland/torch/piano-torch.c',
+            'userland/torch/erhai-torch.c',
             'userland/usb-shell/nonblocking-relay.patch',
             'userland/osk/erhai-osk.m',
             'userland/thermald/erhai-thermald.c',
@@ -579,7 +579,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
             'userland/bt-probe/erhai-bt-probe.m',
             'userland/bt-probe/build.py',
             'userland/abi-probe/erhai-abi-probe.c',
-            'drivers/soc/camera/PianoCameraABI.h',
+            'drivers/soc/camera/Sm8750CameraABI.h',
         ):
             p = repo / rel
             orig = p.read_text()

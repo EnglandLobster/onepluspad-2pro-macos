@@ -1,9 +1,9 @@
 {
   "copyright": "Copyright © 2026 Leo Zhang; Copyright © 2022 Qualcomm Innovation Center, Inc.; Copyright © 2023 Linaro Ltd.; Copyright © 2017 The Linux Foundation",
-  "name": "PianoDp",
-  "bundle": "com.unixnu.driver.PianoDp",
+  "name": "Sm8750Dp",
+  "bundle": "org.erhai.driver.Sm8750Dp",
   "version": "1.0.0",
-  "objects": "@OUT@/native-kexts/PianoDp/objects.json",
+  "objects": "@OUT@/native-kexts/Sm8750Dp/objects.json",
   "start": "_native_kext_start",
   "stop": "_native_kext_stop",
   "libraries": {
@@ -16,12 +16,12 @@
     "org.erhai.driver.ErhaiPower": "1.0.0"
   },
   "personalities": {
-    "PianoDp": {
-      "CFBundleIdentifier": "com.unixnu.driver.PianoDp",
-      "IOClass": "PianoDp",
+    "Sm8750Dp": {
+      "CFBundleIdentifier": "org.erhai.driver.Sm8750Dp",
+      "IOClass": "Sm8750Dp",
       "IOProviderClass": "IOPlatformExpertDevice",
       "IOProbeScore": 100,
-      "IOMatchCategory": "PianoDp"
+      "IOMatchCategory": "Sm8750Dp"
     }
   }
 }

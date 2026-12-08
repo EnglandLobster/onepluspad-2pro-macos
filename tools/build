@@ -478,7 +478,7 @@ def extra_version(name):
     if name == 'camera':
         cam_cfg = tomllib.loads((REPO / 'boards/erhai/board.toml').read_text())['camera']
         state.update(json.dumps(cam_cfg, sort_keys=True).encode())
-        files += [REPO / 'pins/camera.lock.toml', REPO / 'drivers/soc/camera/PianoCamera.json.license']
+        files += [REPO / 'pins/camera.lock.toml', REPO / 'drivers/soc/camera/Sm8750Camera.json.license']
     else:
         # torch and dp include headers staged from pins/audio.lock.toml (/build/audio/source/package/include).
         files += [REPO / 'pins/audio.lock.toml', REPO / 'tools/build-support/audio.py',
@@ -530,21 +530,21 @@ def _driver_artifacts(output, group, persistent=False):
     modules = {
         'gpu': ['PianoA830'],
         'usb': ['PianoDwc3', 'PianoUsbHost', 'PianoXhciHost'],
-        'backlight': ['PianoBacklight', 'PianoDpu', 'NativeGopDisplay'],
+        'backlight': ['ErhaiBacklight', 'PianoDpu', 'NativeGopDisplay'],
         'touch': ['ErhaiTouch'],
         'input': ['PianoInput'],
-        'thermal': ['PianoThermal'],
+        'thermal': ['Sm8750Thermal'],
         'policy': ['PianoPolicy'],
-        'video': ['PianoVideo'],
+        'video': ['Sm8750Video'],
         'sensors': ['PianoSensors'],
-        'bluetooth': ['PianoBluetooth'],
+        'bluetooth': ['Sm8750Bluetooth'],
         'wifi': ['PianoWifi', 'PianoWifiEthernet'],
         'audio': ['ErhaiAdsp', 'ErhaiAudio', 'ErhaiAudioOutput'],
         'power': ['ErhaiPower', 'ErhaiPump'],
         'keyboard': ['ErhaiKeyboard'],
-        'torch': ['PianoTorch'],
-        'dp': ['PianoDp'],
-        'camera': ['PianoCamera'],
+        'torch': ['Sm8750Torch'],
+        'dp': ['Sm8750Dp'],
+        'camera': ['Sm8750Camera'],
     }[group]
     items = []
     for n in modules:
@@ -553,7 +553,7 @@ def _driver_artifacts(output, group, persistent=False):
     if group == 'usb':
         items.append(('PianoUsbHostStackA2.json', objects / 'PianoUsbHostStackA2.json'))
     if group == 'camera':
-        items.append(('PianoCamera.json.license', objects / 'PianoCamera.json.license'))
+        items.append(('Sm8750Camera.json.license', objects / 'Sm8750Camera.json.license'))
     return items
 
 
@@ -1309,7 +1309,7 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
                  f' piano-gpu-idle={gpu["idle_mode"]} piano-gpu-idle-ddr={gpu["idle_ddr_level"]}')
         rtc_off = board['rtc']['sdam_offset']
         sleep_cfg = board['sleep']
-        args += ' piano-backlight=2 piano-rotate=3 native-gop-display-builtin=1 piano-input=1 piano-cpuidle=2'
+        args += ' erhai-backlight=2 piano-rotate=3 native-gop-display-builtin=1 piano-input=1 piano-cpuidle=2'
         args += f' piano-rtc=1 piano-rtc-sdam-offset={rtc_off:#x}'
         # piano-gpu-cohtest=1: the GPU self-test proves cached IO coherence (the Adreno SMMU is dma-coherent in Linux's
         # sm8750.dtsi) and then maps GPU-writable shared buffers cached and coherent instead of uncached.
@@ -1322,12 +1322,12 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
                  f' piano-llcc-island=0 piano-llcc-island-live=1 piano-sleep-wake=0x3'
                  f' piano-policy-lid={int(sleep_cfg["lid_enabled"])} piano-policy-lid-sleep-ac=1'
                  f' piano-sleep-hall-gpio={sleep_cfg["hall_gpio"]} piano-sleep-kbd-gpio={sleep_cfg["kbd_gpio"]}'
-                 f' piano-gpu-suspend=1 piano-gpu-cohtest=1 native-ufs-suspend=1 piano-wifi-sleepoff=2 piano-bt=5')
-        args += ' piano-dpu=2 piano-dpu-flip=4 native-gop-display-flip=1 native-gop-display-flip-lossless=1 native-gop-display-120=1 piano-dpu-pcc=1 piano-dpu-ahb-vote=1 piano-dpu-clean-skip=1 native-gop-display-night-shift=1 native-gop-display-shot=1 erhai-port-events=1 piano-torch=2 piano-dp=1'
+                 f' piano-gpu-suspend=1 piano-gpu-cohtest=1 native-ufs-suspend=1 piano-wifi-sleepoff=2 sm8750-bt=5')
+        args += ' piano-dpu=2 piano-dpu-flip=4 native-gop-display-flip=1 native-gop-display-flip-lossless=1 native-gop-display-120=1 piano-dpu-pcc=1 piano-dpu-ahb-vote=1 piano-dpu-clean-skip=1 native-gop-display-night-shift=1 native-gop-display-shot=1 erhai-port-events=1 sm8750-torch=2 piano-dp=1'
         # Publish the SM8750 Iris VPU 3.5 decoder to VideoToolbox at boot (allocates ~6 MiB core UC/SMMU
-        # tables and registers kern.piano_video_vt at stage 2; per-session DMA arenas are allocated
-        # dynamically and freed on clean close). Set piano-video-vt=0 to stay on software decode.
-        args += ' piano-video=6 piano-video-vt=1 piano-sensors=4'
+        # tables and registers kern.sm8750_video_vt at stage 2; per-session DMA arenas are allocated
+        # dynamically and freed on clean close). Set sm8750-video-vt=0 to stay on software decode.
+        args += ' sm8750-video=6 sm8750-video-vt=1 piano-sensors=4'
         args += ' piano-usb-handoff=1 piano-usb-smmu=2 piano-usbhost=4 piano-usbhost-handoff=6 piano-usbhost-a2=1'
     else:
         config = firmware_lock['erhai']

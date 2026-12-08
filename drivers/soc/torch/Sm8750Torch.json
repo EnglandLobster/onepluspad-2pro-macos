@@ -1,9 +1,9 @@
 {
   "copyright": "Copyright © 2026 Leo Zhang",
-  "name": "PianoBacklight",
-  "bundle": "org.erhai.driver.Backlight",
+  "name": "Sm8750Torch",
+  "bundle": "org.erhai.driver.Sm8750Torch",
   "version": "1.0.0",
-  "objects": "@OUT@/native-kexts/PianoBacklight/objects.json",
+  "objects": "@OUT@/native-kexts/Sm8750Torch/objects.json",
   "start": "_native_kext_start",
   "stop": "_native_kext_stop",
   "libraries": {
@@ -12,15 +12,16 @@
     "com.apple.kpi.libkern": "18.0.0",
     "com.apple.kpi.mach": "18.0.0",
     "com.apple.kpi.private": "18.0.0",
-    "com.apple.kpi.unsupported": "18.0.0"
+    "com.apple.kpi.unsupported": "18.0.0",
+    "com.unixnu.driver.PianoA830": "1.0.0"
   },
   "personalities": {
-    "PianoBacklight": {
-      "CFBundleIdentifier": "org.erhai.driver.Backlight",
-      "IOClass": "PianoBacklight",
+    "Sm8750Torch": {
+      "CFBundleIdentifier": "org.erhai.driver.Sm8750Torch",
+      "IOClass": "Sm8750Torch",
       "IOProviderClass": "IOPlatformExpertDevice",
       "IOProbeScore": 100,
-      "IOMatchCategory": "PianoBacklight"
+      "IOMatchCategory": "Sm8750Torch"
     }
   }
 }

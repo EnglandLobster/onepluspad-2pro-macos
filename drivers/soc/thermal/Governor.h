@@ -15,12 +15,12 @@
 // across multi-thread handoffs (effective_util = max(cpu_rq_util, thread_util))
 // so rapid WindowServer / Metal / worker context switches do not reset core
 // demand, plus a decaying ~1.69 GHz interactive activity floor subordinate to
-// PianoThermal's thermal ceiling.
+// Sm8750Thermal's thermal ceiling.
 #pragma once
 #include <stdint.h>
 #include "Scmi.h"
 
-namespace pianothermal::governor {
+namespace sm8750thermal::governor {
 
 constexpr unsigned kFracBits = 30;
 constexpr uint64_t kOneFrac = uint64_t(1) << kFracBits;
@@ -372,4 +372,4 @@ struct SchedutilDomain {
   }
 };
 
-}  // namespace pianothermal::governor
+}  // namespace sm8750thermal::governor
