@@ -278,7 +278,7 @@ cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-rec
 # Without -Werror: the upstream A830 headers it includes do not build warning-free with GCC.
 [[test]]
 name = "gpu-opp-policy"
-paths = ["drivers/soc/gpu/", "pins/gpu.lock.toml", "boards/erhai/board.toml"]
+paths = ["drivers/soc/gpu/", "drivers/soc/thermal/ThermalEnvelope.h", "pins/gpu.lock.toml", "boards/erhai/board.toml"]
 needs = ["BUILD"]
 run = '''
 c=$(sed -n 's/^commit = "\(.*\)"$/\1/p' pins/gpu.lock.toml | head -n1)
@@ -294,7 +294,7 @@ done
 echo '#include "Adreno830HostClock.h"' > "$OUT/host/kern/clock.h"
 python3 -c 'import sys, tomllib; g = tomllib.load(open("boards/erhai/board.toml", "rb"))["gpu"]; print("#pragma once\n#define ERHAI_GPU_PASSIVE_MC %d\n#define ERHAI_GPU_HYSTERESIS_MC %d" % (g["thermal_passive_mc"], g["thermal_hysteresis_mc"]))' > "$OUT/ErhaiGpuPolicy.h"
 cc -std=c11 -fsanitize=address,undefined -fno-sanitize-recover=all -I"$a/platform/sm8750" -I"$a" -I"$OUT/package/include" -c "$a/platform/sm8750/Sm8750Tsens.c" -o "$OUT/tsens.o"
-c++ -std=c++23 -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=all -DADRENO830_HOST_TEST -I"$OUT/host" -I"$a/tests" -I"$a" -I"$OUT/package/include" -I"$a/platform/sm8750" -Idrivers/soc/gpu -I"$OUT" drivers/soc/gpu/tests/opp-policy.cpp "$a/A830Dcvs.cpp" "$a/A830PowerState.cpp" "$a/A830Recovery.cpp" "$OUT/tsens.o" -o "$OUT/t"
+c++ -std=c++23 -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=all -DADRENO830_HOST_TEST -DADRENO830_MACOS -I"$OUT/host" -I"$a/tests" -I"$a" -I"$OUT/package/include" -I"$a/platform/sm8750" -Idrivers/soc/gpu -I"$OUT" drivers/soc/gpu/tests/opp-policy.cpp "$a/A830Dcvs.cpp" "$a/A830PowerState.cpp" "$a/A830Recovery.cpp" "$OUT/tsens.o" -o "$OUT/t"
 "$OUT/t"
 '''
 

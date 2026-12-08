@@ -4,6 +4,7 @@
 
 #include <chrono>
 #include <cmath>
+#include <initializer_list>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -216,14 +217,14 @@ void testDynamicSiliconHotspotDampingAndRecovery()
 
 void testSystemStageAndIopmBridgeMappings()
 {
-    CHECK(combineSystemStage(Stage::Nominal, Stage::Nominal, false, 0) == Stage::Nominal);
-    CHECK(combineSystemStage(Stage::Fair, Stage::Nominal, false, 0) == Stage::Fair);
-    CHECK(combineSystemStage(Stage::Nominal, Stage::Serious, false, 0) == Stage::Serious);
-    CHECK(combineSystemStage(Stage::Critical, Stage::Fair, false, 0) == Stage::Critical);
-    CHECK(combineSystemStage(Stage::Nominal, Stage::Nominal, true, 0) == Stage::Serious);
-    CHECK(combineSystemStage(Stage::Nominal, Stage::Nominal, false, 1) == Stage::Fair);
-    CHECK(combineSystemStage(Stage::Nominal, Stage::Nominal, false, 2) == Stage::Serious);
-    CHECK(combineSystemStage(Stage::Critical, Stage::Nominal, true, 2) == Stage::Critical);
+    CHECK(combineSystemStage(Stage::Nominal, Stage::Nominal, Stage::Nominal, 0) == Stage::Nominal);
+    CHECK(combineSystemStage(Stage::Fair, Stage::Nominal, Stage::Nominal, 0) == Stage::Fair);
+    CHECK(combineSystemStage(Stage::Nominal, Stage::Serious, Stage::Nominal, 0) == Stage::Serious);
+    CHECK(combineSystemStage(Stage::Critical, Stage::Fair, Stage::Nominal, 0) == Stage::Critical);
+    CHECK(combineSystemStage(Stage::Nominal, Stage::Nominal, Stage::Serious, 0) == Stage::Serious);
+    CHECK(combineSystemStage(Stage::Nominal, Stage::Nominal, Stage::Nominal, 1) == Stage::Fair);
+    CHECK(combineSystemStage(Stage::Nominal, Stage::Nominal, Stage::Nominal, 2) == Stage::Serious);
+    CHECK(combineSystemStage(Stage::Critical, Stage::Nominal, Stage::Serious, 2) == Stage::Critical);
 
     CHECK(iopmThermalWarningLevel(Stage::Nominal) == 0u);
     CHECK(iopmThermalWarningLevel(Stage::Fair) == 5u);
@@ -247,6 +248,126 @@ void testSystemStageAndIopmBridgeMappings()
     CHECK(cpuSpeedLimitPercent(750u, 1017600u, 4320000u) == 75u);
     CHECK(cpuSpeedLimitPercent(500u, 1017600u, 4320000u) == 50u);
     CHECK(cpuSpeedLimitPercent(0u, 1017600u, 4320000u) == 24u);
+}
+
+GpuScan scanGpu(int hot, bool valid = true)
+{
+    GpuScan scan;
+    for (unsigned s = 1; s <= erhai::tsens[2].passiveLast; ++s)
+        scan.sample(s == 1 ? hot : 250, s != 1 || valid);
+    return scan;
+}
+
+void testGpuPowerBudget()
+{
+    GpuEnvelope gpu;
+    const unsigned top = 1100;  // Sample selected bin, in MHz.
+    unsigned previous = top * 1000;
+    for (int t = 250; t <= erhai::gpuTrip; ++t) {
+        gpu.update(scanGpu(t));
+        const unsigned cap = gpu.ceilingKhz(top, 0);
+        CHECK((t < 800) == (cap == 0));
+        CHECK(cap <= previous);
+        if (cap) previous = cap;
+        if (t == 800) CHECK(cap == 968000);
+        if (t == 880) CHECK(cap == 825000);
+        if (t == 950) CHECK(cap == 550000);
+        if (t == 1049) CHECK(cap > erhai::lowestGpuKhz);
+        CHECK(gpu.cpuCeiling(1000) == (t >= 950 ? 700u : 1000u));
+    }
+    CHECK(gpu.passiveTrip && gpu.ceilingKhz(top, 0) == 160000);
+    CHECK(gpu.ceilingKhz(0, 1) == 160000 && gpu.pressure() == Stage::Serious);
+    for (const auto &cluster : {makeDomain(kPerfOpps), makeDomain(kPrimeOpps)}) {
+        DomainEnvelope own, peer;
+        own.update(700);
+        peer.update(700);
+        const unsigned coupled = gpu.cpuCeiling(packageCoupledPermille(own, peer));
+        CHECK(cluster.levels[ceilingLevelForPermille(cluster, coupled)].khz <=
+              cluster.levels[cluster.count - 1].khz * 7u / 10u);
+        CHECK(ceilingLevelForPermille(cluster, coupled, 2) == 0);
+        own.update(970);
+        CHECK(gpu.cpuCeiling(packageCoupledPermille(own, peer)) == own.ceilingPermille);
+        CHECK(gpu.cpuCeiling(packageCoupledPermille(peer, own)) == own.ceilingPermille);
+        own.update(1020);
+        CHECK(gpu.cpuCeiling(packageCoupledPermille(peer, own)) == 0);
+    }
+
+    for (int i = 0; i < 100; ++i) gpu.update(scanGpu(1000));
+    CHECK(gpu.passiveTrip && gpu.ceilingKhz(top, 0) == 160000);
+    for (int i = 0; i < 100; ++i) gpu.update(scanGpu(999));
+    CHECK(!gpu.passiveTrip && !gpu.domain.hardClamp && gpu.ceilingKhz(top, 0) > 160000);
+    for (const auto boundary : {915, 850, 770}) {
+        const auto held = gpu.domain.stage;
+        for (int i = 0; i < 100; ++i) gpu.update(scanGpu(boundary));
+        CHECK(gpu.domain.stage == held);
+        for (int i = 0; i < 100; ++i) gpu.update(scanGpu(boundary - 1));
+        CHECK(unsigned(gpu.domain.stage) + 1 == unsigned(held));
+    }
+    CHECK(gpu.cpuCeiling(1000) == 1000 && gpu.ceilingKhz(top, 0) == 0);
+    CHECK(gpu.ceilingKhz(top, 1) == erhai::xoGpuKhz);
+    gpu.update(scanGpu(880));
+    CHECK(gpu.ceilingKhz(top, 1) == erhai::xoGpuKhz);
+    CHECK(gpu.ceilingKhz(900, 1) == 675000);
+}
+
+void testGpuUnconfirmedSamples()
+{
+    GpuEnvelope held;
+    held.update(scanGpu(1050));
+    for (unsigned i = 0; i < gpuConfig().releaseHoldTicks; ++i) held.update(scanGpu(250));
+    CHECK(held.domain.hardClamp && !held.domain.holdTicks);
+    for (int t = 780; t <= 850; ++t) {
+        held.update(scanGpu(t, false));
+        CHECK(held.domain.hardClamp && held.ceilingKhz(1100, 0) == 160000);
+    }
+
+    GpuEnvelope gpu;
+    gpu.update({});
+    CHECK(gpu.ceilingKhz(0, 0) == 160000 && !gpu.passiveTrip);
+    gpu.update(scanGpu(1050, false));  // Stable hot reading with VALID clear.
+    CHECK(gpu.passiveTrip);
+    for (int i = 0; i < 100; ++i) {
+        gpu.update(scanGpu(250, false));
+        gpu.update(scanGpu(-2048));  // Saturated negative reading on the missing hotspot.
+        CHECK(gpu.passiveTrip && gpu.ceilingKhz(1100, 0) == 160000);
+    }
+    for (int i = 0; i < 150; ++i) gpu.update(scanGpu(250));
+    CHECK(!gpu.passiveTrip && gpu.ceilingKhz(1100, 0) == 0);
+    gpu.update(scanGpu(960, false));
+    CHECK(gpu.domain.stage == Stage::Critical && gpu.ceilingKhz(0, 0) == 160000);
+    gpu.update({});
+    CHECK(gpu.ceilingKhz(1100, 0) == 160000 && !gpu.passiveTrip);
+}
+
+void testGpuVoteFailures()
+{
+    GpuVote slot;
+    bool online = false;
+    unsigned checks = 0, votes = 0, requiredKhz = 0;
+    auto vote = [&](unsigned) { ++votes; return online; };
+    auto parkIfAbove = [&](unsigned required) {
+        ++checks;
+        requiredKhz = required;
+    };
+    slot.update(525000, 0, vote, parkIfAbove);
+    CHECK(votes == 1 && !checks && !slot.acceptedKhz);
+    slot.update(160000, 160000, vote, parkIfAbove);
+    CHECK(votes == 2 && checks == 1 && requiredKhz == 160000 && !slot.acceptedKhz);
+    online = true;  // GPU service starts after the emergency park found no live DCVS.
+    slot.update(160000, 160000, vote, parkIfAbove);
+    CHECK(slot.acceptedKhz == 160000 && votes == 3);
+    online = false;
+    slot.update(734000, 734000, vote, parkIfAbove);
+    CHECK(checks == 2 && slot.acceptedKhz == 160000 && requiredKhz == 734000);
+    slot.update(0, 0, vote, parkIfAbove);
+    CHECK(slot.acceptedKhz == 160000);
+    online = true;
+    slot.update(0, 0, vote, parkIfAbove);
+    slot.update(0, 0, vote, parkIfAbove);
+    CHECK(votes == 6 && checks == 2 && !slot.acceptedKhz);
+    online = false;
+    slot.update(734000, 734000, vote, parkIfAbove);
+    CHECK(checks == 3 && requiredKhz == 734000);
 }
 
 void testMultiThreadContinuityAndSubordinateInteractiveFloor()
@@ -407,6 +528,9 @@ int main()
     testProportionalMonotonicityAndHysteresis();
     testDynamicSiliconHotspotDampingAndRecovery();
     testSystemStageAndIopmBridgeMappings();
+    testGpuPowerBudget();
+    testGpuUnconfirmedSamples();
+    testGpuVoteFailures();
     testMultiThreadContinuityAndSubordinateInteractiveFloor();
     testUninterruptedQuantumRise();
     registered_callbacks::testRegisteredQuantum();

@@ -29,6 +29,8 @@ using namespace sm8750thermal;
 
 extern "C" {
 void adreno830_dcvs_park(void);
+void adreno830_dcvs_park_if_above(uint32_t requiredKhz);
+uint32_t erhai_gpu_max_mhz(void);
 int32_t adreno830_thermal_state(uint32_t *flags);
 volatile int32_t sm8750_thermal_state;
 int reboot_kernel(int howto, char *message);
@@ -190,7 +192,9 @@ class Sm8750Thermal : public IOService {
     envelope::DomainEnvelope cpuEnv[2]{};
     uint32_t cpuPermille[2] = {1000u, 1000u};
     int hottestCpuDeciC[2] = {-2049, -2049};
-    unsigned activeGpu = 0, gpuKhz = 0, xoStage = 0, lastPressure[2]{};
+    envelope::GpuEnvelope gpuEnv{};
+    envelope::GpuVote gpuVote{};
+    unsigned xoStage = 0, lastPressure[2]{};
     int publishedThermalState = -1;
     uint32_t publishedWarningLevel = UINT32_MAX;
     uint32_t publishedSpeedLimitPct = 0;
@@ -198,7 +202,7 @@ class Sm8750Thermal : public IOService {
     const OSSymbol *symThermalWarning = nullptr;
     const OSSymbol *symCpuPowerLimits = nullptr;
     adc::Err connectorErr[sizeof(adc::connectors) / sizeof(adc::connectors[0])]{};
-    bool parked = false, halting = false, attached = false;
+    bool halting = false, attached = false;
     uint64_t polls = 0;
     IOWorkLoop *loop = nullptr;
     IOTimerEventSource *timer = nullptr;
@@ -533,6 +537,7 @@ void Sm8750Thermal::poll() {
     const bool doLog = shouldLog(tickNum);
     applyClassPolicy();
     bool critical = false;
+    envelope::GpuScan gpuScan;
     for (unsigned c = 0; c < 4; ++c) {
         if (!tm[c].base) continue;
         int peak = -2049, passivePeak = -2049;
@@ -561,8 +566,7 @@ void Sm8750Thermal::poll() {
             if (c < 2) {
                 if (temp > passivePeak) passivePeak = temp;
             } else if (c == 2) {
-                if (temp >= erhai::gpuTrip) activeGpu |= 1u << s;
-                if (temp < erhai::gpuTrip - erhai::gpuHyst) activeGpu &= ~(1u << s);
+                gpuScan.sample(temp, got);
             }
         }
         if (c < 2 && passivePeak > -2049) {
@@ -602,23 +606,21 @@ void Sm8750Thermal::poll() {
         }
         readConnectors();
     }
+    gpuEnv.update(gpuScan);
     const uint64_t now = mach_absolute_time();
     for (unsigned d = 0; d < 2; ++d) {
-        cpuPermille[d] = envelope::packageCoupledPermille(cpuEnv[d], cpuEnv[1u - d]);
+        cpuPermille[d] = gpuEnv.cpuCeiling(envelope::packageCoupledPermille(cpuEnv[d], cpuEnv[1u - d]));
         const envelope::Stage peerCrit =
             cpuEnv[1u - d].stage == envelope::Stage::Critical ? envelope::Stage::Critical : envelope::Stage::Nominal;
-        lastPressure[d] = unsigned(envelope::combineSystemStage(cpuEnv[d].stage, peerCrit, false, xoStage));
+        lastPressure[d] = unsigned(envelope::combineSystemStage(cpuEnv[d].stage, peerCrit, gpuEnv.pressure(), xoStage));
         if (!domains[d].count) continue;
         const unsigned envCeiling = envelope::ceilingLevelForPermille(domains[d], cpuPermille[d], xoStage);
         scaleCpu(d, envCeiling, lastPressure[d], now, false);
     }
-    unsigned cap = activeGpu ? erhai::lowestGpuKhz : (xoStage ? erhai::xoGpuKhz : 0);
-    if (!parked && gpuKhz != cap) {
-        if (gpuCeiling(cap)) gpuKhz = cap;
-        else if (cap) { adreno830_dcvs_park(); parked = true; }
-    }
+    const unsigned required = gpuEnv.passiveTrip ? erhai::lowestGpuKhz : (xoStage ? erhai::xoGpuKhz : 0u);
+    gpuVote.update(gpuEnv.ceilingKhz(erhai_gpu_max_mhz(), xoStage), required, gpuCeiling, adreno830_dcvs_park_if_above);
     const envelope::Stage sysStage =
-        envelope::combineSystemStage(cpuEnv[0].stage, cpuEnv[1].stage, activeGpu != 0, xoStage);
+        envelope::combineSystemStage(cpuEnv[0].stage, cpuEnv[1].stage, gpuEnv.pressure(), xoStage);
     uint32_t effPermille = cpuPermille[0] < cpuPermille[1] ? cpuPermille[0] : cpuPermille[1];
     if (xoStage >= 2u) effPermille = 0u;
     else if (xoStage == 1u && effPermille > 880u) effPermille = 880u;
@@ -756,7 +758,7 @@ void Sm8750Thermal::stop(IOService *provider) {
             scmi::levelSet(channel, domains[d], d, saved[d]);
         }
     }
-    if (gpuKhz) gpuCeiling(0);
+    if (gpuVote.acceptedKhz) gpuCeiling(0);
     cleanup();
     IOService::stop(provider);
 }
