@@ -798,8 +798,16 @@ run = "python3 boot/menu/test_config.py"
 
 [[test]]
 name = "boot-manager"
-paths = ["firmware/boot-manager/", "boot/stage0/handoff.h"]
-run = "cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all firmware/boot-manager/tests/test_boot_manager.c -o $OUT/t && $OUT/t"
+paths = ["firmware/boot-manager/", "boot/stage0/handoff.h", "tools/gen-picker-assets.py"]
+run = '''
+cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all firmware/boot-manager/tests/test_boot_manager.c -o "$OUT/t"
+"$OUT/t"
+FONT=/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc
+PIN_SHA=b76b0433203017ca80401b2ee0dd69350349871c4b19d504c34dbdd80541690a
+if [ -f "$FONT" ] && [ "$(sha256sum "$FONT" | awk '{print $1}')" = "$PIN_SHA" ] && python3 -c "import PIL" 2>/dev/null; then
+  python3 tools/gen-picker-assets.py --check
+fi
+'''
 
 [[test]]
 name = "boot-mailbox-inventory"

@@ -670,6 +670,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
             'tools/erhai-memory.py',
             *(p.relative_to(repo).as_posix() for p in sorted((repo / 'firmware/boot-manager').iterdir())
               if p.is_file() and p.suffix in ('.c', '.h', '.inf', '.patch')),
+            'firmware/boot-manager/generated/PickerAssets.h',
         ]
         for rel in shared_fw_files:
             p = repo / rel

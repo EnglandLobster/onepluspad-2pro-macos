@@ -1104,6 +1104,7 @@ def firmware_version(esp, memory_map, board_config=None):
                                                  'DarwinBundle.c', 'DarwinBundle.h')]
     files += sorted(p.relative_to(REPO).as_posix() for p in (REPO / 'firmware/boot-manager').iterdir()
                     if p.is_file() and p.suffix in ('.c', '.h', '.inf', '.patch'))
+    files += ['firmware/boot-manager/generated/PickerAssets.h']
     files += ['boot/darwin/DarwinBoot/' + name for name in ('Entry.S', 'BootArgs.h', 'WindowSize.h', 'DarwinBoot.c')]
     if esp:
         files += ['tools/uefi-ufs-stage.py', 'drivers/soc/ufs/Erhai.h', 'drivers/soc/ufs/SmmuTakeover.h']
