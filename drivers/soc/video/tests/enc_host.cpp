@@ -6,6 +6,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <vector>
 #include "VideoArena.h"
@@ -62,6 +63,9 @@ void testGeometryAndArena()
 
   for (const auto &c : cases) {
     assert(g.configure(c.w, c.h, c.stage1, c.cq));
+    // Four-pipe AVC LINE from linux-sm8750 hfi_buffer_line_enc_vpu33.
+    if (c.w == 1920) assert(g.line == 984576);
+    if (c.w == 3840) assert(g.line == 1422080);
     Layout layout;
     assert(populateEncLayout(layout, g));
     assert(layout.used == 14);
@@ -162,17 +166,23 @@ struct MockHw {
   unsigned cleans = 0, invalidates = 0, barriers = 0;
   std::vector<std::string> notes;
   uint64_t nowUs() const { return now; }
-  void sleepMs(uint32_t ms) { now += uint64_t(ms) * 1000ull; }
+  std::function<void(uint32_t)> onSleep;
+  std::function<void(const std::string &)> onNote;
+  void sleepMs(uint32_t ms) {
+    now += uint64_t(ms) * 1000ull;
+    if (onSleep) onSleep(ms);
+  }
   void barrier() { ++barriers; }
   void cleanToPoc(const void *, uint64_t) { ++cleans; }
   void note(const char *fmt, ...)
   {
-    char buf[256];
+    char buf[480];
     va_list ap;
     va_start(ap, fmt);
     std::vsnprintf(buf, sizeof buf, fmt, ap);
     va_end(ap);
     notes.emplace_back(buf);
+    if (onNote) onNote(notes.back());
   }
 };
 
@@ -204,6 +214,7 @@ struct MockOwner {
   uint32_t bsHeld[4] = {};
   bool bsAvail[4] = {};
   unsigned bsNext = 0;
+  bool autoRespondStart = true;
   bool autoRespondStop = true;
   bool autoRespondClose = true;
   bool autoRespondRaw = true;
@@ -298,6 +309,9 @@ struct MockOwner {
               }
             }
           }
+        } else if (type == enc_hfi::kCmdStart && autoRespondStart) {
+          assert(flags & kHfiHostResponse);
+          pushMsg(sid, type, enc_hfi::kFwSuccess, port, enc_hfi::kPayloadNone, nullptr, 0);
         } else if (type == enc_hfi::kCmdStop && autoRespondStop) {
           const uint32_t stFlags = failStopOnce ? enc_hfi::kFwError : enc_hfi::kFwSuccess;
           failStopOnce = false;
@@ -532,6 +546,153 @@ void testScriptedHevc10Session()
   std::printf("enc_host: scripted HEVC10 session (P010=3, Main10=2, HDR10 LUT +8K, Q2 dbg, +12 QP) PASS\n");
 }
 
+void testVgaPrepare()
+{
+  using namespace enc_hfi;
+  constexpr uint32_t sid = 301;
+  enum Result { Accept, Reject, Missing };
+  struct Case { uint32_t lastPort, flags; Result result; };
+  const Case cases[] = {
+    {kPortRaw, kFwSuccess, Accept}, {kPortBitstream, kFwSuccess, Accept},
+    {kPortRaw, 0, Reject}, {kPortBitstream, kFwError, Reject},
+    {kPortRaw, kFwError | kFwSuccess, Reject},
+    {kPortRaw, 0, Missing}, {kPortBitstream, 0, Missing},
+  };
+  for (const auto &c : cases) {
+    MockOwner<MockHw<false>> owner;
+    Layout layout;
+    EncSession<decltype(owner)> enc(owner, layout);
+    EncParams p;
+    p.width = 640; p.height = 480; p.bitrate = 6000000; p.level = 9;
+    owner.autoRespondStart = false;
+    auto reply = [&](uint32_t session, uint32_t port, uint32_t flags) {
+      owner.pushMsg(session, kCmdStart, flags, port, kPayloadNone, nullptr, 0);
+    };
+    unsigned polls = 0;
+    owner.hw.onSleep = [&](uint32_t ms) {
+      if (ms != kPollSleepMs) return;
+      ++polls;
+      assert(!enc.stats.started && enc.stats.bsQueued == 0);
+      if (polls == 1) {
+        reply(sid + 1, c.lastPort, kFwError);
+        reply(sid + 1, c.lastPort, kFwSuccess);
+        reply(sid, kPortNone, kFwSuccess);
+        const auto first = c.lastPort == kPortRaw ? kPortBitstream : kPortRaw;
+        reply(sid, first, kFwSuccess);
+        reply(sid, first, kFwSuccess);
+        if (c.result == Missing) owner.hw.now += kCmdWaitMs * 500;
+      }
+      if (polls == 3 && c.result != Missing) reply(sid, c.lastPort, c.flags);
+    };
+    const int rc = enc.start(sid, p);
+    assert(polls >= 3);
+    unsigned outputBuffers = 0, lineBuffers = 0;
+    for (const auto &pkt : owner.seen) {
+      if (pkt.type != kCmdBuffer) continue;
+      if (pkt.words[0] == Bitstream) ++outputBuffers;
+      if (pkt.words[0] == Line) {
+        ++lineBuffers;
+        assert(pkt.port == kPortBitstream && pkt.words[5] == 700928);
+      }
+    }
+    assert(lineBuffers == 1);
+    if (c.result == Accept) {
+      assert(rc == 0 && enc.stats.started && outputBuffers == 4);
+    } else {
+      assert(rc == (c.result == Reject ? kErrHfi : kErrHfiTimeout));
+      assert(!enc.stats.started && !outputBuffers && enc.shutdown() == rc);
+      assert(enc.stats.errorType == kCmdStart && enc.stats.errorPort == c.lastPort);
+      assert(enc.stats.errorFlags == c.flags);
+      if (c.result == Missing) {
+        const auto deadline = kCmdWaitMs * 1000;
+        assert(owner.hw.now >= deadline && owner.hw.now <= deadline + 3000);
+      }
+    }
+  }
+}
+
+void testDebugSnapshots()
+{
+  MockOwner<MockHw<false>> owner;
+  Layout layout;
+  EncSession<decltype(owner)> enc(owner, layout);
+  auto enqueue = [&](const std::string &msg) {
+    std::vector<uint32_t> pkt((17 + msg.size() + 4) / 4);
+    pkt[0] = uint32_t(pkt.size() * 4);
+    pkt[1] = 2;
+    std::memcpy(reinterpret_cast<char *>(pkt.data()) + 17, msg.c_str(), msg.size() + 1);
+    assert(hfi::write(owner.mem, hfi::kDbgq, pkt.data(), pkt[0], [] {}) == 0);
+  };
+  const auto qh = hfi::qhdr(hfi::kDbgq);
+  owner.mem.st(qh + hfi::kQRead, kHfiQueueBytes / 4 - 5);
+  owner.mem.st(qh + hfi::kQWrite, kHfiQueueBytes / 4 - 5);
+  for (unsigned i = 0; i < 24; ++i) enqueue("backlog");
+  enqueue(std::string(800, 'x') + "rejection detail");
+  // An incomplete record at the snapshot boundary must not discard later publications.
+  const uint32_t incomplete = 0;
+  assert(hfi::write(owner.mem, hfi::kDbgq, &incomplete, sizeof incomplete, [] {}) == 0);
+  const auto initialEnd = owner.mem.ld(qh + hfi::kQWrite);
+  uint32_t trailingEnd = 0;
+  unsigned sleeps = 0, emitted = 0;
+  bool sawDetail = false, sawLate = false;
+  owner.hw.onNote = [&](const std::string &note) {
+    if (note.find("fw-dbg") == std::string::npos) return;
+    assert(++emitted < 256); // An unbounded drain would chase this producer forever.
+    sawDetail |= note.find("rejection detail") != std::string::npos;
+    sawLate |= note.find("late diagnostic") != std::string::npos;
+    enqueue("still publishing");
+  };
+  owner.hw.onSleep = [&](uint32_t ms) {
+    assert(++sleeps == 1 && ms == 2 && sawDetail);
+    assert(owner.mem.ld(qh + hfi::kQRead) == initialEnd);
+    enqueue("late diagnostic");
+    trailingEnd = owner.mem.ld(qh + hfi::kQWrite);
+  };
+  enc.dumpFwDiag();
+  assert(sleeps == 1 && sawLate && owner.mem.ld(qh + hfi::kQRead) == trailingEnd);
+  assert(trailingEnd != owner.mem.ld(qh + hfi::kQWrite));
+}
+
+void testSubpacketSizeWraparound()
+{
+  MockOwner<MockHw<false>> owner;
+  Layout layout;
+  EncSession<decltype(owner)> enc(owner, layout);
+  enc.sessionId = 1;
+
+  uint32_t msg[(kHfiHeaderBytes + kHfiPacketBytes) / 4] = {};
+  hfi::Ids fwIds;
+  hfi::begin(msg, enc.sessionId, fwIds);
+  hfi::add(msg, enc_hfi::kCmdStart, enc_hfi::kFwSuccess, enc_hfi::kPayloadNone,
+           nullptr, 0, fwIds, enc_hfi::kPortRaw);
+  // At the first subpacket, the old offset + size check wrapped to zero.
+  msg[kHfiHeaderBytes / 4] = UINT32_MAX - kHfiHeaderBytes + 1;
+  assert(hfi::write(owner.mem, hfi::kMsgq, msg, msg[0], [] {}) == 0);
+  assert(enc.pump() == kErrHfi);
+  assert(!enc.stats.startRawAck);
+  std::printf("enc_host: HFI subpacket size wraparound rejected\n");
+}
+
+void testSubpacketCountUnderrun()
+{
+  MockOwner<MockHw<false>> owner;
+  Layout layout;
+  EncSession<decltype(owner)> enc(owner, layout);
+  enc.sessionId = 1;
+
+  uint32_t msg[(kHfiHeaderBytes + 2 * kHfiPacketBytes) / 4] = {};
+  hfi::Ids fwIds;
+  hfi::begin(msg, enc.sessionId, fwIds);
+  hfi::add(msg, enc_hfi::kCmdStart, enc_hfi::kFwSuccess, enc_hfi::kPayloadNone,
+           nullptr, 0, fwIds, enc_hfi::kPortRaw);
+  hfi::add(msg, enc_hfi::kCmdStart, enc_hfi::kFwSuccess, enc_hfi::kPayloadNone,
+           nullptr, 0, fwIds, enc_hfi::kPortBitstream);
+  --msg[7]; // The header advertises one START reply, but the bytes include both.
+  assert(hfi::write(owner.mem, hfi::kMsgq, msg, msg[0], [] {}) == 0);
+  assert(enc.pump() == kErrHfi);
+  assert(!enc.stats.startRawAck && !enc.stats.startBsAck);
+}
+
 void testBackpressureAndErrorPaths()
 {
   // 1. Backpressure when all 4 RAW slots are occupied + abortInput releases slot.
@@ -755,6 +916,10 @@ int main()
   testScriptedEncodeSession<MockHwCached>(true);
   testScriptedHevcSession();
   testScriptedHevc10Session();
+  testVgaPrepare();
+  testDebugSnapshots();
+  testSubpacketSizeWraparound();
+  testSubpacketCountUnderrun();
   testBackpressureAndErrorPaths();
   testV11DecodeToEncodeDynamicArenaLifecycle();
   std::printf("enc_host: ALL PASS\n");

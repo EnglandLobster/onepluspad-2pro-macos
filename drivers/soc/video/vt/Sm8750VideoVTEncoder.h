@@ -486,7 +486,7 @@ struct EncSettings {
     } else {
       p.rateControl = 0; // HFI_RC_VBR_CFR
       p.peakBitrate = peakBitRate >= p.bitrate ? peakBitRate : 0;
-      p.stage1 = realTime || prioritizeSpeed;
+      // iris_set_stage keeps VBR on stage 2, including real-time sessions.
     }
     return p;
   }

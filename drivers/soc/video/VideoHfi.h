@@ -106,33 +106,38 @@ int write(Mem &m, unsigned q, const uint32_t *packet, uint32_t bytes, Barrier ba
   return 0;
 }
 
-// iris_hfi_queue_read: one packet (its first word is its size in bytes) into out. 1 when the queue is empty, 0 with *bytes set, -1
-// for a zero size, -2 for a packet larger than IFACEQ_CORE_PKT_SIZE (dropped: the read index jumps to the write index), -3 for
-// indices outside the queue.
+// Read one packet. snapshotWrite fixes the producer cursor (in words) for both reading and error recovery.
+// Return 0 with *bytes set on success, 1 at the producer cursor, or -3 for an out-of-range cursor.
+// A zero size on a live read returns -1 without advancing. Any other invalid size, including zero
+// in a snapshot, returns -2 and advances the reader to the producer cursor used for this read.
 template <class Barrier>
-int read(Mem &m, unsigned q, uint32_t *out, uint32_t cap, uint32_t *bytes, Barrier barrier)
+int read(Mem &m, unsigned q, uint32_t *out, uint32_t cap, uint32_t *bytes, Barrier barrier,
+         const uint32_t *snapshotWrite = nullptr)
 {
-  const uint32_t h = qhdr(q), r = m.ld(h + kQRead) * 4, rxReq = q == kMsgq ? 1 : 0;
-  uint32_t w = m.ld(h + kQWrite) * 4;
+  const uint32_t h = qhdr(q), readWord = m.ld(h + kQRead), rxReq = q == kMsgq ? 1 : 0;
+  const uint32_t writeWord = snapshotWrite ? *snapshotWrite : m.ld(h + kQWrite);
   *bytes = 0;
-  if (w >= kHfiQueueBytes || r >= kHfiQueueBytes) return -3;
+  if (writeWord >= kHfiQueueBytes / 4 || readWord >= kHfiQueueBytes / 4) return -3;
+  const uint32_t r = readWord * 4;
+  uint32_t w = writeWord * 4;
   if (r == w) {
     m.st(h + kQRxReq, rxReq);
     barrier();
-    if (!rxReq) return 1;
+    if (!rxReq || snapshotWrite) return 1;
     // Re-check write_idx after publishing rx_req = 1 so a packet written just
     // before rx_req became visible is never missed before the worker blocks.
-    w = m.ld(h + kQWrite) * 4;
-    if (w >= kHfiQueueBytes) return -3;
+    const uint32_t publishedWord = m.ld(h + kQWrite);
+    if (publishedWord >= kHfiQueueBytes / 4) return -3;
+    w = publishedWord * 4;
     if (r == w) return 1;
   }
   barrier();   // the packet after the index that announced it
   const uint32_t size = m.ld(qbase(q) + r);
-  if (!size) return -1;
+  if (!size && !snapshotWrite) return -1;
   const uint32_t available = w >= r ? w - r : kHfiQueueBytes - r + w;
   int rc = 0;
   uint32_t next = w;
-  if (size <= kHfiCorePacketBytes && size <= cap && size <= available && !(size & 3)) {
+  if (size && size <= kHfiCorePacketBytes && size <= cap && size <= available && !(size & 3)) {
     uint32_t at = r;
     for (uint32_t i = 0; i < size / 4; ++i) {
       out[i] = m.ld(qbase(q) + at);
@@ -144,6 +149,7 @@ int read(Mem &m, unsigned q, uint32_t *out, uint32_t cap, uint32_t *bytes, Barri
     rc = -2;
   }
   m.st(h + kQRxReq, rxReq);
+  barrier();   // complete the packet reads before firmware can reuse the freed space
   m.st(h + kQRead, next / 4);
   barrier();
   return rc;

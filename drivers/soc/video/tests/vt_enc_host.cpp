@@ -122,6 +122,22 @@ void testInventoryAndProperties()
 
   // 4. EncSettings property parsing (including IEEE-754 float/double Quality & AutoLevel).
   {
+    for (bool realTime : {false, true}) {
+      for (bool speed : {false, true}) {
+        EncSettings vga;
+        vga.width = 640; vga.height = 480; vga.fps = 30;
+        vga.averageBitRate = 6000000;
+        vga.realTime = realTime; vga.prioritizeSpeed = speed;
+        const auto vbr = vga.toHfiParams();
+        assert(vbr.rateControl == 0 && !vbr.stage1 && vbr.level == 9 && vbr.bitrate == 6000000);
+        vga.averageBitRate = 0; vga.qualityMilli = 750;
+        const auto cq = vga.toHfiParams();
+        assert(cq.rateControl == 2 && cq.stage1 == (realTime || speed));
+        vga.constantBitRate = 6000000;
+        const auto cbr = vga.toHfiParams();
+        assert(cbr.rateControl == 1 && cbr.stage1);
+      }
+    }
     EncSettings st;
     st.width = 3840; st.height = 2160; st.fps = 60;
     assert(st.toHfiParams().level == 16); // Level 5.2 for 4K60

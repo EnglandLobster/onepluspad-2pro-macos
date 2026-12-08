@@ -121,6 +121,7 @@ struct EncStats {
   unsigned rawQueued = 0, rawDone = 0;
   unsigned bsQueued = 0, bsDone = 0;
   bool opened = false, started = false;
+  bool startRawAck = false, startBsAck = false;
   bool stopRawAck = false, stopBsAck = false, closeAck = false;
 };
 
@@ -153,31 +154,33 @@ public:
   void dumpFwDiag()
   {
     if (!o.mem.uc) return;
-    // Drain firmware debug queue (Q2, hfi::kDbgq) using idle o.tx scratch buffer (zero stack bloat).
-    uint32_t bytes = 0;
-    char line[160];
-    unsigned drained = 0;
+    const uint32_t qh = hfi::qhdr(hfi::kDbgq);
+    bool drained = false;
     auto drainQ2 = [&] {
-      for (unsigned n = 0; n < 16; ++n) {
-        const int rc = hfi::read(o.mem, hfi::kDbgq, o.tx, sizeof o.tx, &bytes, [&] { o.hw.barrier(); });
-        if (rc == 1) break;
-        if (!rc && hfi::debugText(o.tx, bytes, line, sizeof line) && line[0]) {
-          o.hw.note("V11 enc fw-dbg level %08x [%s]", bytes >= 8 ? o.tx[1] : 0u, line);
-          ++drained;
+      // Use the same boundary for every read, including malformed packet recovery.
+      const uint32_t end = o.mem.ld(qh + hfi::kQWrite);
+      uint32_t bytes = 0;
+      while (!hfi::read(o.mem, hfi::kDbgq, o.tx, sizeof o.tx, &bytes, [&] { o.hw.barrier(); }, &end)) {
+        char *line = reinterpret_cast<char *>(o.tx) + 16;
+        if (!hfi::debugText(o.tx, bytes, line, sizeof o.tx - 16)) continue;
+        while (*line) {
+          // Leave room for the prefix in the driver's 480-byte log line.
+          const size_t chunk = strnlen(line, 400);
+          o.hw.note("V11 enc fw-dbg level %08x [%.*s]", o.tx[1], int(chunk), line);
+          line += chunk;
+          drained = true;
         }
       }
     };
     drainQ2();
+    // MSGQ may publish an error before Q2 publishes its diagnostic text.
+    o.hw.sleepMs(2);
+    drainQ2();
     if (!drained) {
-      // Allow trailing Q2 log commit right after an error packet lands on MSGQ.
-      o.hw.sleepMs(2);
-      drainQ2();
-    }
-    if (!drained) {
-      const uint32_t qh = hfi::qhdr(hfi::kDbgq);
       o.hw.note("V11 enc fw-dbg empty q2 r=%u w=%u", o.mem.ld(qh + hfi::kQRead), o.mem.ld(qh + hfi::kQWrite));
     }
     o.hw.barrier();
+    char line[160];
     hfi::sfrText(o.mem, line, sizeof line);
     if (line[0]) o.hw.note("V11 enc SFR size %u [%s]", o.mem.ld(kSfrOffset), line);
   }
@@ -361,7 +364,15 @@ public:
     // Start both ports (no PSC / SETTINGS_CHANGE phase for encoders; matches VideoSession.h:813).
     if (int rc = txPkt(enc_hfi::kCmdStart, kHfiHostIntr | kHfiHostResponse, enc_hfi::kPortRaw, enc_hfi::kPayloadNone)) return rc;
     if (int rc = txPkt(enc_hfi::kCmdStart, kHfiHostIntr | kHfiHostResponse, enc_hfi::kPortBitstream, enc_hfi::kPayloadNone)) return rc;
-    if (!waitCmdqDrained(enc_hfi::kCmdWaitMs)) return fail(kErrHfiTimeout);
+    const uint64_t end = o.hw.nowUs() + enc_hfi::kCmdWaitMs * 1000ull;
+    for (;;) {
+      if (int rc = pump()) return rc;
+      if (stats.startRawAck && stats.startBsAck) break;
+      if (o.hw.nowUs() >= end)
+        return fail(kErrHfiTimeout, enc_hfi::kCmdStart, 0,
+                    stats.startRawAck ? enc_hfi::kPortBitstream : enc_hfi::kPortRaw);
+      o.hw.sleepMs(enc_hfi::kPollSleepMs);
+    }
     stats.started = true;
 
     // Pre-queue all 4 BITSTREAM output buffers on Port 1.
@@ -452,15 +463,19 @@ public:
 
   int handleMessage(const uint32_t *msg, uint32_t bytes)
   {
-    if (bytes < kHfiHeaderBytes + kHfiPacketBytes || msg[0] != bytes) return fail(kErrHfi);
+    if (bytes < kHfiHeaderBytes + kHfiPacketBytes || bytes > kHfiCorePacketBytes ||
+        (bytes & 3) || msg[0] != bytes)
+      return fail(kErrHfi);
     const uint32_t sid = msg[1], count = msg[7];
+    if (!count || count > (bytes - kHfiHeaderBytes) / kHfiPacketBytes) return fail(kErrHfi);
     uint32_t at = kHfiHeaderBytes;
     for (uint32_t i = 0; i < count; ++i) {
-      if (at + kHfiPacketBytes > bytes) return fail(kErrHfi);
+      if (at > bytes || bytes - at < kHfiPacketBytes) return fail(kErrHfi);
       const uint32_t sz = msg[at / 4];
-      if (sz < kHfiPacketBytes || (sz & 3) || at + sz > bytes) return fail(kErrHfi);
+      if (sz < kHfiPacketBytes || (sz & 3) || sz > bytes - at) return fail(kErrHfi);
       at += sz;
     }
+    if (at != bytes) return fail(kErrHfi);
     at = kHfiHeaderBytes;
     for (uint32_t i = 0; i < count; ++i) {
       const uint32_t *p = msg + at / 4;
@@ -468,7 +483,12 @@ public:
       if ((flags & kHfiFwSystemError) || (type > kHfiSysErrorBegin && type < kHfiSysErrorEnd))
         return fail(kErrHfi, type, flags, port);
       if (sid && sid == sessionId) {
-        if (type == enc_hfi::kCmdStop) {
+        if (type == enc_hfi::kCmdStart) {
+          if (!(flags & enc_hfi::kFwSuccess) || (flags & enc_hfi::kFwError))
+            return fail(kErrHfi, type, flags, port);
+          if (port == enc_hfi::kPortRaw) stats.startRawAck = true;
+          else if (port == enc_hfi::kPortBitstream) stats.startBsAck = true;
+        } else if (type == enc_hfi::kCmdStop) {
           if (flags & enc_hfi::kFwSuccess) {
             if (port == enc_hfi::kPortRaw) stats.stopRawAck = true;
             else if (port == enc_hfi::kPortBitstream) stats.stopBsAck = true;
