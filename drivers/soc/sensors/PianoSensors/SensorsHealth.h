@@ -14,12 +14,14 @@ static inline SgDsp sensors_dsp_of(const PianoAdspHealth *h)
     SgDsp d;
     const int known = h->version == PIANO_ADSP_HEALTH_VERSION;
     d.dsp_up = known && h->dsp_up ? 1 : 0;
-    d.fatal = !known || h->fatal || h->fatal_reports ? 1 : 0;
+    d.fatal = !known || h->fatal ? 1 : 0;
     d.quiet = h->quiet ? 1 : 0;
     d.charger_state = h->charger_pd;
     d.charger_ups = h->charger_generation;
     d.link_generation = h->link_generation;
-    d.crash = h->crash[0] ? h->crash : 0;
+    /* SMEM crash text and fatal_reports are historical. A ready link with
+     * the current fatal bit clear must not inherit the previous failure. */
+    d.crash = (!d.dsp_up || d.fatal) && h->crash[0] ? h->crash : 0;
     return d;
 }
 #endif

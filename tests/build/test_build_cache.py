@@ -478,11 +478,11 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         p.write_text(p.read_text() + '\n# touch test\n')
         self.assertNotEqual(build_mod['touch_version'](), t0)
 
-    def test_sensors_key_tracks_patches(self):
+    def test_sensors_key_tracks_sources(self):
         repo = cloned_repo(self.root, ['tools', 'drivers'])
         build_mod = runpy.run_path(str(repo / 'tools/build'))
         s0 = build_mod['sensors_version']()
-        p = repo / 'drivers/soc/sensors/erhai-sensors.patch'
+        p = repo / 'drivers/soc/sensors/PianoSensors/PianoSensors.cpp'
         p.write_text(p.read_text() + '\n')
         self.assertNotEqual(build_mod['sensors_version'](), s0)
 

@@ -46,27 +46,22 @@ ALL_SCOPED_FUNCTIONS = {fn for fns in DRIVER_GROUP_FUNCTIONS.values() for fn in 
 
 
 def drivers_py_digest(group=None, drivers_path=None):
-    """Hash tools/build-support/drivers.py with DRIVER_SPECS and per-group recipes scoped to group."""
+    """Hash tools/build-support/drivers.py with the per-group recipes scoped to group."""
     drivers_path = drivers_path or (PROJECT / 'tools/build-support/drivers.py')
     raw = drivers_path.read_text(encoding='utf-8')
     if group is None:
         return hashlib.sha256(raw.encode('utf-8')).digest()
     tree = ast.parse(raw)
-    specs = {}
     fn_sources = {}
     common_nodes = []
     for node in tree.body:
-        if (isinstance(node, ast.Assign) and len(node.targets) == 1
-                and isinstance(node.targets[0], ast.Name) and node.targets[0].id == 'DRIVER_SPECS'):
-            specs = ast.literal_eval(node.value)
-        elif isinstance(node, ast.FunctionDef) and node.name in ALL_SCOPED_FUNCTIONS:
+        if isinstance(node, ast.FunctionDef) and node.name in ALL_SCOPED_FUNCTIONS:
             fn_sources[node.name] = ast.unparse(node)
         elif isinstance(node, ast.If) and ast.unparse(node.test) == "__name__ == '__main__'":
             continue
         else:
             common_nodes.append(ast.unparse(node))
     state = hashlib.sha256('\n'.join(common_nodes).encode('utf-8') + b'\0')
-    state.update(json.dumps(specs.get(group), sort_keys=True).encode('utf-8') + b'\0')
     for fn in DRIVER_GROUP_FUNCTIONS.get(group, ()):
         state.update(fn.encode('utf-8') + b'\0' + fn_sources.get(fn, '').encode('utf-8') + b'\0')
     return state.digest()

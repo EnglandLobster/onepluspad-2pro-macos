@@ -12,9 +12,7 @@
 extern "C" {
 #endif
 
-#define SL_PARTITION "esp"                   /* GPT partition 37 on LUN 0, FAT32 with 4096-byte sectors (persistent-boot.md) */
-#define SL_PATH "EFI/UniXNU/piano-sensors.pack"   /* where tooling/persist/build-esp.py --sensor-pack puts it (a long name:
-                                                * FAT keeps its case) */
+#include "ErhaiSensorsBoard.h"
 #define SL_MAX_BYTES (4u << 20)              /* a pack is a few hundred KiB; more is refused */
 enum {SL_OK = 0, SL_NOT_FAT = 1, SL_NOT_FOUND = 2, SL_TOO_BIG = 3, SL_READ = 4, SL_INVALID = 5};
 

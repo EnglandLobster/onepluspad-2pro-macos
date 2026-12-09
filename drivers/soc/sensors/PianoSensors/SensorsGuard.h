@@ -1,23 +1,8 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Copyright (c) 2026, Leo Zhang. All rights reserved. */
-/* The safety governor of piano's sensors (docs/drivers/sensors.md section 7). The audio DSP that hosts the sensor protection domain also
- * runs the charger firmware (charging.md); natively nothing restarts that DSP (no subsystem restart), so one DSP crash ends charging until
- * the next boot, and Ubuntu's issue #3 showed the sensor PD's watchdog taking the whole DSP down (device.md section 2.14). The sensors are
- * a client of the running DSP: they never start, stop or restart it and never vote its rails (PianoPower does, piano-power>=2). This file
- * decides when the client may act at all. Portable C, integer only, no allocation, no C library; host-tested (tests/piano.c).
- *
- * The glue feeds it one observation of the DSP per tick (read only, from PianoPower's status) and asks it before each request it starts;
- * the DSP's own file calls are never refused silently: in SG_OFF the file service still answers each call, with an error, at once (a call
- * left unanswered blocks a sensor PD thread, which is what its watchdog kills the DSP for).
- *
- *   SG_WAIT     the DSP is not up, its charger domain is not up, PianoPower asks for quiet, or the charger's newest generation has not
- *               been up for settle_ms: nothing is sent (the charger's own configuration goes first)
- *   SG_RUN      requests may go, at most bucket at once, refilled at refill_per_s
- *   SG_BACKOFF  a request failed: nothing new until the backoff ends (first_ms, doubling to max_ms; a success resets it)
- *   SG_OFF      for the rest of the boot: the DSP's fatal bit or a crash reason, the charger domain restarted (a new generation) or the
- *               link went down after we started, strikes failures within window_ms, the DSP asking for files in a loop, or the file
- *               service failing after the attach (its session released: without its files the sensor PD has no sensors, and nothing
- *               more is asked of it) */
+/* Requests follow DSP and charger readiness. Link generations reset the retry
+ * state. Only an explicit owner disable lasts for the rest of the boot.
+ * Failed requests retain bounded backoff; file calls always receive a reply. */
 #ifndef SENSORS_GUARD_H
 #define SENSORS_GUARD_H
 #include <stdint.h>
@@ -33,9 +18,9 @@ enum {
 #define SG_CHARGER_UP 0x1fffffffu        /* SERVREG_STATE_UP, as piano_qrtr_charger_pd() reports it */
 
 typedef struct {
-    uint32_t settle_ms;                  /* the charger domain up this long before the first action (default 20 s) */
+    uint32_t settle_ms;                  /* the charger domain up this long before the first action (default 0) */
     uint32_t backoff_first_ms, backoff_max_ms;   /* 1 s, 64 s */
-    uint32_t strikes, window_ms;         /* this many failures within the window: off (6 in 10 min) */
+    uint32_t strikes, window_ms;         /* legacy telemetry configuration */
     uint32_t bucket, refill_per_s;       /* our requests: 8 at once, 4 per second */
     uint32_t file_calls_per_min;         /* more DSP file calls than this in one minute: a loop (default 3000) */
 } SgConfig;
@@ -75,9 +60,9 @@ void sg_init(SgGuard *g, const SgConfig *config);
 int sg_observe(SgGuard *g, const SgDsp *d, uint64_t now_ms);
 /* Before each request of ours (a QMI request, a FastRPC invoke we start): 1 and a token taken, or 0 (wait, backoff, off, no token). */
 int sg_may_request(SgGuard *g, uint64_t now_ms);
-/* The outcome of a request (or an error event of the hub): failures back off and count toward SG_OFF; a success ends the backoff. */
+/* The outcome of a request (or an error event of the hub): failures back off without disabling the service; a success ends the backoff. */
 void sg_result(SgGuard *g, int ok, uint64_t now_ms);
-/* Each file call of the DSP served or declined: counts toward the loop detector. */
+/* Each file call of the DSP served or declined: updates telemetry. */
 void sg_file_call(SgGuard *g, uint64_t now_ms);
 /* 1 when the file service serves the DSP's calls; 0 when it declines them (answers with an error, at once). */
 int sg_serve_files(const SgGuard *g);

@@ -473,32 +473,20 @@ run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sa
 
 [[test]]
 name = "sensors-lifecycle"
-paths = ["drivers/soc/sensors/", "pins/sensors.lock.toml"]
-needs = ["BUILD"]
+paths = ["drivers/soc/sensors/"]
 run = '''
-c=$(sed -n 's/^commit = "\(.*\)"$/\1/p' pins/sensors.lock.toml | head -n1)
-git -C "$BUILD/sensors-upstream" archive "$c" package/PianoSensors package/include | tar -x -C "$OUT"
-for p in erhai-sensors service-lifecycle; do
-  patch -s --batch --fuzz=0 -p1 -d "$OUT" -i "$PWD/drivers/soc/sensors/$p.patch"
-done
-s="$OUT/package/PianoSensors"
-cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$s" -I"$OUT/package/include" drivers/soc/sensors/tests/lifecycle.c "$s/SensorsRpc.c" "$s/SensorsArena.c" "$s/SensorsPack.c" "$s/SensorsGuard.c" -o "$OUT/t"
+s=drivers/soc/sensors/PianoSensors
+cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$s" -Idrivers/soc/sensors/include drivers/soc/sensors/tests/lifecycle.c "$s/SensorsRpc.c" "$s/SensorsArena.c" "$s/SensorsPack.c" "$s/SensorsGuard.c" -o "$OUT/t"
 "$OUT/t"
 '''
 
 [[test]]
 name = "sensors-als-stream"
-paths = ["drivers/soc/sensors/", "boards/erhai/board.toml", "pins/sensors.lock.toml"]
-needs = ["BUILD"]
+paths = ["drivers/soc/sensors/", "boards/erhai/board.toml"]
 run = '''
-c=$(sed -n 's/^commit = "\(.*\)"$/\1/p' pins/sensors.lock.toml | head -n1)
-git -C "$BUILD/sensors-upstream" archive "$c" package/PianoSensors package/PianoAuto package/include | tar -x -C "$OUT"
-for p in erhai-sensors service-lifecycle; do
-  patch -s --batch --fuzz=0 -p1 -d "$OUT" -i "$PWD/drivers/soc/sensors/$p.patch"
-done
-s="$OUT/package/PianoSensors"
-python3 drivers/soc/sensors/board-header.py boards/erhai/board.toml "$s/ErhaiSensorsBoard.h"
-cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$s" -I"$OUT/package/PianoAuto" -I"$OUT/package/include" drivers/soc/sensors/tests/als_stream.c "$s/SensorsStream.c" "$s/SensorsFixed.c" "$s/SensorsPolicy.c" "$s/SensorsOrient.c" "$s/SensorsSsc.c" "$s/SensorsPb.c" "$s/SensorsClient.c" "$OUT/package/PianoAuto/AutoStream.c" -o "$OUT/t"
+s=drivers/soc/sensors/PianoSensors
+python3 drivers/soc/sensors/board-header.py boards/erhai/board.toml "$OUT/ErhaiSensorsBoard.h"
+cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$s" -Idrivers/soc/sensors/PianoAuto -Idrivers/soc/sensors/include -I"$OUT" drivers/soc/sensors/tests/als_stream.c "$s/SensorsStream.c" "$s/SensorsFixed.c" "$s/SensorsPolicy.c" "$s/SensorsOrient.c" "$s/SensorsSsc.c" "$s/SensorsPb.c" "$s/SensorsClient.c" drivers/soc/sensors/PianoAuto/AutoStream.c -o "$OUT/t"
 "$OUT/t"
 '''
 

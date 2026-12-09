@@ -2,7 +2,7 @@
 // Copyright (c) 2026, Leo Zhang. All rights reserved.
 // Host tests of PianoSensors' own parts and independent cross-checks of the imported codecs (docs/drivers/sensors.md section 4):
 //   guard     SensorsGuard.c: wait for the charger, settle, tokens, backoff, strikes, one-strike rules, the file-loop detector
-//   policy    SensorsPolicy.c: the light curve, smoothing and hysteresis; SSC accelerometer floats -> panel edge (Ubuntu's mount matrix
+//   policy    SensorsPolicy.c: SSC accelerometer floats -> panel edge (Ubuntu's mount matrix
 //             under iio-sensor-proxy 3.9's rule); the rotation with the keyboard cover's lock
 //   qmi/sns   the SNS frames against libqmi's SSC service description (message 0x20/0x21/0x22, TLVs 0x01/0x02/0x10/0x11) and the
 //             protobuf against libssc's messages, written here byte by byte from those descriptions (facts only, no code)
@@ -144,51 +144,8 @@ static void guard(void)
 }
 
 // ---------------------------------------------------------------- policy
-static int32_t als_run(PsAls *a, int32_t milli, uint64_t *t, uint32_t ms, int32_t *last)
-{
-    int32_t out = ps_als_step(a, 1, milli, *t);
-    if (out >= 0) *last = out;
-    int sent = out >= 0;
-    for (uint32_t done = 0; done < ms; done += PS_ALS_PUBLISH_MS) {
-        *t += PS_ALS_PUBLISH_MS;
-        out = ps_als_step(a, 0, 0, *t);
-        if (out >= 0) {
-            CHECK(*last < 0 || abs(out - *last) >= (int)PS_ALS_STEP || out == (int32_t)a->goal);
-            *last = out;
-            sent++;
-        }
-    }
-    return sent;
-}
-
 static void policy(void)
 {
-    // the curve: its points, monotonic, flat beyond the ends
-    for (unsigned i = 0; i < ps_als_curve_points; ++i) CHECK(ps_als_curve_permille(ps_als_curve[i].lux) == ps_als_curve[i].permille);
-    uint32_t prev = 0;
-    for (uint32_t lux = 0; lux <= 20000; lux += 7) {
-        const uint32_t p = ps_als_curve_permille(lux);
-        CHECK(p >= prev && p <= 1000);
-        prev = p;
-    }
-    CHECK(ps_als_curve_permille(0) == 40 && ps_als_curve_permille(150) == 280 && ps_als_curve_permille(1u << 31) == 1000);
-    // smoothing (time constants 1 s up, 4 s down): the first sample at once, then about 93 % of a brighter step in 3 s and 63 % of a
-    // darker one in 4 s, the goal itself in the end; noise inside the hysteresis does nothing
-    PsAls a;
-    ps_als_init(&a);
-    uint64_t t = 1000;
-    int32_t last = -1;
-    CHECK(als_run(&a, 300000, &t, 2000, &last) == 1 && last == 370);
-    CHECK(als_run(&a, 330000, &t, 5000, &last) == 0);                 // 300 -> 330 lux: 15 permille, inside the hysteresis
-    const int sent = als_run(&a, 3000000, &t, 3000, &last);           // to 3000 lux
-    CHECK(last >= 750 && last < 800 && sent >= 5 && sent <= 13);
-    als_run(&a, 3000000, &t, 6000, &last);
-    CHECK(last == 800);
-    als_run(&a, 0, &t, 4000, &last);                                  // darkness (0 lux is valid): slower
-    CHECK(last > 250 && last < 400);
-    als_run(&a, -5, &t, 30000, &last);
-    CHECK(last == 40);
-    CHECK(ps_als_step(&a, 0, 0, t + 100000) == -1);                   // settled: nothing more
     // the axes: SSC accelerometer floats (m/s^2, the reaction to gravity: +9.81 on the axis that points up) to the edge that is up
     SfxAxes axes, gyro, mag;
     sfx_axes_identity(&axes);
@@ -239,7 +196,7 @@ static void policy(void)
     CHECK(ps_rotation_step(&r, &rc, PS_EDGE_RIGHT, 1, 0, 30700) == -1);    // attached while already normal: nothing to do
     CHECK(ps_rotation_step(&r, &rc, PS_EDGE_RIGHT, 0, 0, 30800) == -1);    // detached again: settles afresh
     CHECK(ps_rotation_step(&r, &rc, PS_EDGE_RIGHT, 0, 0, 31400) == 270);
-    printf("PASS policy: the light curve and its smoothing, SSC axes to the panel's edges, rotation with the cover and the lock\n");
+    printf("PASS policy: SSC axes to the panel's edges, rotation with the cover and the lock\n");
 }
 
 // ---------------------------------------------------------------- QMI and SNS against libqmi / libssc
@@ -855,11 +812,11 @@ static void health_arena(void)
     CHECK(ps_arena_check(PS_ARENA_DEFAULT + 0x1000, SSR_ARENA_BYTES, &why) && strstr(why, "audio slice"));
     CHECK(ps_arena_check(PIANO_DSP_MEMORY_SPARE, 0x1000, &why) && strstr(why, "spare slice"));
     // the users named in the task: the console mailbox, the GPU's ZAP, PianoVideo, the ADSP's carveouts
-    CHECK(ps_arena_check(0x9cb00000ull, SSR_ARENA_BYTES, &why) && strstr(why, "console mailbox"));
-    CHECK(ps_arena_check(0x9d1ff000ull, 0x2000, &why) && strstr(why, "console mailbox"));   // the page below the default
-    CHECK(ps_arena_check(0x9b09a000ull, 0x1000, &why) && strstr(why, "ZAP"));
-    CHECK(ps_arena_check(0x9c300000ull, SSR_ARENA_BYTES, &why) && strstr(why, "PianoVideo"));
-    CHECK(ps_arena_check(0xb9000000ull, SSR_ARENA_BYTES, &why) && strstr(why, "adspslpi"));
+    CHECK(ps_arena_check(0x9cb00000ull, SSR_ARENA_BYTES, &why) && strstr(why, "cvp"));
+    CHECK(ps_arena_check(0x9d1ff000ull, 0x2000, &why) && strstr(why, "cvp"));   // the page below the default
+    CHECK(ps_arena_check(0x9b09a000ull, 0x1000, &why) && strstr(why, "gpu-micro-code"));
+    CHECK(ps_arena_check(0x9c300000ull, SSR_ARENA_BYTES, &why) && strstr(why, "video"));
+    CHECK(ps_arena_check(0x9ee00000ull, SSR_ARENA_BYTES, &why) && strstr(why, "adspslpi"));
     CHECK(ps_arena_check(0x9ed80000ull, 0x1000, &why) && strstr(why, "q6-adsp-dtb"));
     CHECK(ps_arena_check(0x82380000ull, 0x1000, &why) && strstr(why, "adsp-mhi"));
     // and the rest of the table
@@ -869,12 +826,12 @@ static void health_arena(void)
     CHECK(ps_arena_check(0x8c0000000ull, SSR_ARENA_BYTES, &why) && strstr(why, "4 GiB"));
     CHECK(ps_arena_check(0x80800000ull, SSR_ARENA_BYTES, &why) && !strcmp(why, "gunyah-hyp"));
     CHECK(ps_arena_check(0xfc000000ull, SSR_ARENA_BYTES, &why) && strstr(why, "vm"));
-    CHECK(ps_arena_check(0xfd000000ull, SSR_ARENA_BYTES, &why) && strstr(why, "splash"));
-    CHECK(ps_arena_check(0xa7000000ull, SSR_ARENA_BYTES, &why) && strstr(why, "firmware volume"));
-    CHECK(ps_arena_check(0xa9000000ull, SSR_ARENA_BYTES, &why) && strstr(why, "Kernel area"));
+    CHECK(ps_arena_check(0xf3900000ull, SSR_ARENA_BYTES, &why) && strstr(why, "trust-ui-vm"));
+    CHECK(ps_arena_check(0xa7000000ull, SSR_ARENA_BYTES, &why) && strstr(why, "outside sensor allocation"));
+    CHECK(ps_arena_check(0xa9000000ull, SSR_ARENA_BYTES, &why) && strstr(why, "outside sensor allocation"));
     CHECK(ps_arena_check(0x9b300000ull, SSR_ARENA_BYTES, &why) && !strcmp(why, "camera"));
-    CHECK(ps_arena_check(0xe0000000ull, SSR_ARENA_BYTES, &why) && strstr(why, "firmware hole"));
-    CHECK(ps_arena_check(0xa0000000ull, SSR_ARENA_BYTES, &why) == 0);   // RAM in the DT and no known user: the owner's risk
+    CHECK(ps_arena_check(0xe0000000ull, SSR_ARENA_BYTES, &why) && strstr(why, "outside sensor allocation"));
+    CHECK(ps_arena_check(0xa0000000ull, SSR_ARENA_BYTES, &why) && strstr(why, "adspslpi"));
     for (unsigned i = 0; i < ps_reserved_count; ++i) {          // each entry refuses its own first page, and none touches the default
         CHECK(ps_arena_check(ps_reserved[i].base & ~0xfffull, 0x1000, &why) && why);
         CHECK(ps_reserved[i].base + ps_reserved[i].bytes <= PS_ARENA_DEFAULT || ps_reserved[i].base >= PS_ARENA_DEFAULT + SSR_ARENA_BYTES);

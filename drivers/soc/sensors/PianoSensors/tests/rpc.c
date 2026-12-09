@@ -94,7 +94,11 @@ static int op_pack_read(void *x, uint64_t offset, void *to, uint32_t length)
     memcpy(to, pack_bytes + offset, length);
     return 0;
 }
-static void *op_alloc(void *x, uint32_t bytes) {(void)x; return malloc(bytes);}
+static void *op_alloc(void *x, uint32_t bytes) {
+    static uint8_t pool[65536]; static size_t used;
+    (void)x; if (bytes > sizeof pool - used) return NULL;
+    void *p = pool + used; used += (bytes + 7u) & ~7u; return p;
+}
 
 /* The clock runs on while the service waits for something that is no next2; a next2 waits for the DSP's turn. */
 static void op_wait(void *x, uint32_t ms)
@@ -964,7 +968,7 @@ static void fuzz(void)
         seed = seed * 1103515245u + 12345u;
         const uint32_t method = methods[(seed >> 16) % (sizeof methods / sizeof methods[0])];
         seed = seed * 1103515245u + 12345u;
-        const uint32_t sc = (method > 30 ? 31u : method) << 24 | ((seed >> 8) & 7) << 16 | ((seed >> 12) & 7) << 8 | ((seed >> 20) & 31) == 0;
+        const uint32_t sc = (method > 30 ? 31u : method) << 24 | ((seed >> 8) & 7) << 16 | ((seed >> 12) & 7) << 8 | (((seed >> 20) & 31) == 0);
         const uint32_t handle = (seed >> 16) & 3;
         release_next2(0, blob, n, handle, sc);
         CHECK(await_next2());

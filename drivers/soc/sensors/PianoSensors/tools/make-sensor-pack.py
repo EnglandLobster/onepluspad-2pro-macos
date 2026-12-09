@@ -18,7 +18,7 @@ Sources, all optional but at least one must give something (later ones replace a
                        printed, only their count.
   --rom-config DIR     the stock ROM's sensor configuration with its manifest DIR/source.json ({"stock_build", "files": [{"path",
                        "source", "sha256"}]}, as xiaomipad-8pro-mainline's firmware/sensors): every file is checked against its sha256 and
-                       served at /<source> (only under /vendor/etc/sensors/ and /odm/etc/sensors/).
+                       served at /<source> (only under /vendor/etc/sensors/ and /odm/etc/sensor/).
   --dump DIR           archives whose member names are the DSP's paths (made on a tablet that runs Linux; docs/drivers/sensors.md 5b):
                        vendor-etc-sensors.tar, odm-etc-sensors.tar, persist-sensors.tar, dsp-libs.tar (only with --libs), soc0.txt
   --soc0 FILE          name=value lines of /sys/devices/soc0 (also DIR/soc0.txt of --dump), each served as /sys/devices/soc0/NAME; only
@@ -37,7 +37,7 @@ from pathlib import Path, PurePosixPath
 SOC0_NAMES = ('soc_id', 'revision', 'machine', 'family', 'platform_subtype', 'platform_subtype_id', 'platform_version', 'hw_platform')
 ARCHIVES = ('vendor-etc-sensors.tar', 'odm-etc-sensors.tar', 'persist-sensors.tar')
 REGISTRY = '/mnt/vendor/persist/sensors/registry/'
-ROM_PREFIXES = ('vendor/etc/sensors/', 'odm/etc/sensors/')
+ROM_PREFIXES = ('vendor/etc/sensors/', 'odm/etc/sensor/')
 REPO = Path(__file__).resolve().parents[3]     # package/PianoSensors/tools/ -> the checkout
 
 MAX_ENTRIES = 8192
@@ -227,7 +227,7 @@ def main():
         files['/.pagani/library_path'] = args.library_path.encode()
     if not files:
         fail('nothing to pack (give --registry-tar, --rom-config or --dump)')
-    for needed in ('/vendor/etc/sensors/sns_reg_config', '/odm/etc/sensors/config/json.lst'):
+    for needed in ('/vendor/etc/sensors/sns_reg_config', '/odm/etc/sensor/config/json_list'):
         if needed not in files:
             print(f'make-sensor-pack: warning: no {needed}: the sensor PD will not find its registry configuration', file=sys.stderr)
     if not any(name.startswith(REGISTRY) for name in files):

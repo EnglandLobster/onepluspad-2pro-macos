@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026, Leo Zhang. All rights reserved.
-// Host tests of level 4 (SensorsStream.c over PianoAuto's AutoStream.c and AutoLight.c, docs/drivers/sensors.md section 5c) against a
+// Host tests of level 4 (SensorsStream.c over PianoAuto's AutoStream.c, docs/drivers/sensors.md section 5c) against a
 // simulated hub that reads every request as the hub would (QMI 0x20, TLV 0x01, sns_client_request_msg) and answers with the message
 // shapes of the sensor client service (libqmi's SSC description, libssc's and Android's sns_client / sns_std_sensor messages, facts
 // only): responses with the client id, reports 0x21 carrying sns_client_event_msg with sensor events 1025 (lux; m/s^2 vectors,
@@ -33,7 +33,7 @@ static const SscSuid kAccel = {0x0123456789abcdefull, 0xfedcba9876543210ull};
 static SsEngine eng;
 static uint64_t clock_ms;
 static int allow = 1;
-static uint32_t tokens_taken, results_ok, results_bad, publishes, leaves, closes[SS_STREAMS], trace_lines;
+static uint32_t tokens_taken, results_ok, results_bad, publishes, closes[SS_STREAMS], trace_lines;
 static int verbose;
 static char last_trace[256];
 static SsOutputs out;
@@ -66,9 +66,8 @@ static void op_publish(void *c, const SsOutputs *o)
     publishes++;
     if ((o->changed & SS_OUT_EDGE) && edge_count < 64) edges[edge_count++] = o->edge;
 }
-static void op_leave(void *c) {(void)c; leaves++;}
 static void op_close(void *c, int stream) {(void)c; closes[stream]++;}
-static const SsOps kOps = {NULL, op_now, op_send, op_may, op_result, op_trace, op_publish, op_leave, op_close};
+static const SsOps kOps = {NULL, op_now, op_send, op_may, op_result, op_trace, op_publish, op_close};
 
 // ---------------------------------------------------------------- the simulated hub
 typedef struct {
@@ -384,7 +383,7 @@ static void fresh(const SsConfig *cfg)
     for (int i = 0; i < SS_STREAMS; ++i) hub[i].client = 0x7700 + (uint64_t)i;
     allow = 1;
     memset(port_refuse, 0, sizeof port_refuse);
-    tokens_taken = results_ok = results_bad = publishes = leaves = trace_lines = 0;
+    tokens_taken = results_ok = results_bad = publishes = trace_lines = 0;
     memset(closes, 0, sizeof closes);
     memset(last_req_length, 0, sizeof last_req_length);
     memset(&out, 0, sizeof out);
@@ -393,7 +392,6 @@ static void fresh(const SsConfig *cfg)
     pose[0] = 9.81f; pose[1] = 0; pose[2] = 0;
     clock_ms = 1000;
     ss_init(&eng, &kOps, cfg);
-    out.target = -1;
     out.edge = PS_EDGE_NONE;
 }
 
@@ -483,7 +481,7 @@ static void test_bytes(void)
     CHECK(same_bytes(last_req[SS_ACCEL] + 43, sizeof request, request, sizeof request));
     CHECK(hub[SS_ACCEL].batch_us == 200000 && hub[SS_ACCEL].rate_bits == fb(10.0f) && hub[SS_LIGHT].requests == 0);
     // a report written byte for byte (QMI 0x21: TLV 0x01 u64 client id, TLV 0x02 u16 n + {suid, events {1025, timestamp, {data
-    // 300.0f, status 3}}}), into the light's stream: its first target
+    // 300.0f, status 3}}}), into the light's stream: its first sample
     fresh(&cfg);
     bring_up(0);
     conditions(1, 0, 1, 1, 0);
@@ -506,7 +504,7 @@ static void test_bytes(void)
     wr16(ind + body - 4, n - body + 2);
     wr16(ind + body - 2, n - body);
     deliver(SS_LIGHT, ind, n);
-    CHECK(out.target == 370 && out.lux == 300 && out.seq == 1 && (out.changed & (SS_OUT_TARGET | SS_OUT_LUX)) == (SS_OUT_TARGET | SS_OUT_LUX));
+    CHECK(out.lux == 300 && out.seq == 1 && (out.changed & (SS_OUT_LIGHT_STATE | SS_OUT_LUX)) == (SS_OUT_LIGHT_STATE | SS_OUT_LUX));
     printf("PASS bytes: 514, 513 {10 Hz}, batching and 10 as libssc's request messages; a report byte for byte\n");
 }
 
@@ -552,40 +550,20 @@ static void test_light(void)
     conditions(1, 0, 1, -1, 0);                  // a consumer, the display on, the lid unknown (open)
     run(100);
     CHECK(hub[SS_LIGHT].enables == 1 && hub[SS_ACCEL].requests == 0);
-    CHECK(out.target == 370 && out.lux == 300 && out.seq == 1 && out.light_valid && !out.light_fault && results_ok == 1);   // the first sample at once: 300 lux -> 370
-    // brighter: smoothed towards 574 (1000 lux) at most every 250 ms, rising
+    CHECK(out.lux == 300 && out.seq == 1 && out.light_valid && !out.light_fault && results_ok == 1);
     set_lux(1000.0f);
-    int32_t last = out.target;
-    uint64_t last_at = 0;
-    unsigned targets = 0;
-    for (unsigned k = 0; k < 1000 && out.target != 574; ++k) {
-        const uint64_t seq = out.seq;
-        run(10);
-        if (out.seq != seq && (out.changed & SS_OUT_TARGET)) {
-            CHECK(out.target > last && (!last_at || clock_ms - last_at >= PS_ALS_PUBLISH_MS));
-            last = out.target;
-            last_at = clock_ms;
-            targets++;
-        }
-    }
-    CHECK(out.target == 574 && out.lux == 1000 && targets >= 3);
+    CHECK(out.lux == 1000 && out.seq == 2 && out.changed == SS_OUT_LUX);
     run(5000);
     CHECK(ss_deadline(&eng) == 0);               // at rest: no timer
-    // inside the hysteresis: no target; the lux moves at most every 250 ms
     const uint64_t seq = out.seq;
     set_lux(990.0f);
-    CHECK(out.seq == seq + 1 && out.lux == 990 && out.changed == SS_OUT_LUX && out.target == 574);
-    run(100);
+    CHECK(out.seq == seq + 1 && out.lux == 990 && out.changed == SS_OUT_LUX);
     set_lux(985.0f);
-    CHECK(out.lux == 990 && ss_deadline(&eng) == clock_ms + 150);   // pending
-    run(160);
-    CHECK(out.lux == 985 && out.seq == seq + 2 && out.target == 574);
-    // darkness is valid: 0 lux -> the curve's floor, slowly (4 s towards darker)
+    CHECK(out.lux == 985 && out.seq == seq + 2 && out.changed == SS_OUT_LUX);
     set_lux(0.0f);
-    run(30000);
-    CHECK(out.target == 40 && out.lux == 0);
+    CHECK(out.lux == 0 && out.light_valid);
     CHECK(clean() == 0 && results_bad == 0);
-    printf("PASS light: the first sample at once, smoothing at most every 250 ms, the hysteresis, lux rate limited, darkness\n");
+    printf("PASS light: direct calibrated lux publication, no timer at rest, darkness\n");
 }
 
 static void test_light_cycles(void)
@@ -596,7 +574,7 @@ static void test_light_cycles(void)
     bring_up(0);
     conditions(1, 0, 1, 1, 0);
     run(200);
-    CHECK(out.target == 370);
+    CHECK(out.lux == 300 && out.light_valid);
     // 20 display sleep/wake cycles (Ubuntu v1.1.1's "light stops after off/on"): the room's level at once after each wake, never a
     // fade from the level before the sleep; samples while the display sleeps are not used
     static const float rooms[] = {0.0f, 5.0f, 20.0f, 100.0f, 400.0f, 1500.0f, 10000.0f, 50.0f, 200.0f, 3000.0f};
@@ -613,14 +591,14 @@ static void test_light_cycles(void)
         conditions(1, 0, 1, 1, 0);
         run(100);
         const uint32_t lux = (uint32_t)rooms[cycle % 10];
-        CHECK(out.seq > seq && out.lux == lux && out.target == (int32_t)ps_als_curve_permille(lux));
+        CHECK(out.seq > seq && out.lux == lux && out.light_valid);
         if (cycle % 4 == 3) {                    // the lid as well
             conditions(1, 0, 1, 0, 0);
             run(200);
             CHECK(!hub[SS_LIGHT].enabled && !out.light_valid);
             conditions(1, 0, 1, 1, 0);
             run(200);
-            CHECK(hub[SS_LIGHT].enabled && out.target == (int32_t)ps_als_curve_permille(lux));
+            CHECK(hub[SS_LIGHT].enabled && out.lux == lux && out.light_valid);
         }
     }
     CHECK(clean() == 0 && results_bad == 0 && eng.ch[SS_LIGHT].dropped >= 20 && eng.light.stream.sessions >= 21);
@@ -631,7 +609,7 @@ static void test_light_cycles(void)
     bring_up(0);
     conditions(1, 0, 1, 1, 0);
     run(5000);
-    CHECK(out.target == 370 && eng.light.stream.rearmed == 0 && hub[SS_LIGHT].enables == 1);
+    CHECK(out.lux == 300 && out.light_valid && eng.light.stream.rearmed == 0 && hub[SS_LIGHT].enables == 1);
     // no first event at all: re-armed twice (disable, enable), then quiet until a sample comes
     fresh(&cfg);
     hub[SS_LIGHT].silent = 1;
@@ -641,13 +619,13 @@ static void test_light_cycles(void)
     CHECK(eng.light.stream.rearmed == 2 && hub[SS_LIGHT].enables == 3 && hub[SS_LIGHT].disables == 2 && out.seq == 0);
     hub[SS_LIGHT].silent = 0;
     set_lux(400.0f);
-    CHECK(out.target == 420 && clean() == 0);
+    CHECK(out.lux == 400 && out.light_valid && clean() == 0);
     // a light sensor whose attributes say "streaming": 513 at its lowest advertised rate (1 Hz), samples used the same way
     fresh(&cfg);
     bring_up(1);
     conditions(1, 0, 1, 1, 0);
     run(100);
-    CHECK(hub[SS_LIGHT].enables == 1 && hub[SS_LIGHT].rate_bits == fb(1.0f) && out.target == 370);
+    CHECK(hub[SS_LIGHT].enables == 1 && hub[SS_LIGHT].rate_bits == fb(1.0f) && out.lux == 300 && out.light_valid);
     printf("PASS light cycles: 20 display/lid off-on cycles resume at the room's level, late samples dropped, the first event before "
            "the answer, re-arm, a streaming light sensor at its lowest rate\n");
 }
@@ -808,47 +786,47 @@ static void test_guard(void)
     run(1200);
     CHECK(hub[SS_LIGHT].enables == enables + 2 && hub[SS_LIGHT].enabled && eng.light.stream.state == PAS_ON && !eng.light.stream.dirty);
     CHECK(clean() == 0);
-    // the hub refuses every enable: the stream fails for the boot; the light's consumer told to leave automatic mode once
+    // the hub refuses every enable: the stream fails for the boot and latches light_fault
     hub[SS_LIGHT].refuse = 1;
     ss_service(&eng, SS_LIGHT, 1, 2);            // a restart of the service: a fresh client, which the hub now refuses
     hub[SS_LIGHT].enabled = 0;
     run(70000);
-    CHECK(eng.light.stream.state == PAS_FAILED && leaves == 1 && hub[SS_LIGHT].enables == enables + 2 + 6);
+    CHECK(eng.light.stream.state == PAS_FAILED && out.light_fault && !out.light_valid && hub[SS_LIGHT].enables == enables + 2 + 6);
     run(70000);
-    CHECK(hub[SS_LIGHT].enables == enables + 8 && leaves == 1);
+    CHECK(hub[SS_LIGHT].enables == enables + 8);
     ss_service(&eng, SS_LIGHT, 1, 3);
     conditions(0, 0, 0, 0, 0);
     conditions(1, 0, 1, 1, 0);
     run(1000);
-    CHECK(eng.light.stream.state == PAS_FAILED && out.light_fault && !out.light_valid && leaves == 1);
+    CHECK(eng.light.stream.state == PAS_FAILED && out.light_fault && !out.light_valid);
     // a strike: nothing more is sent, packets are ignored, the outputs at rest; the ports that carried a request are closed when the
     // glue says the DSP may still be told
     fresh(&cfg);
     bring_up(0);
     conditions(1, 1, 1, 1, 0);
     hold_pose(0, 9.81f, 0, 600);
-    CHECK(out.edge == PS_EDGE_LEFT && out.target == 370 && hub[0].enabled && hub[1].enabled);
+    CHECK(out.edge == PS_EDGE_LEFT && out.lux == 300 && out.light_valid && hub[0].enabled && hub[1].enabled);
     const uint32_t sent = hub[0].requests + hub[1].requests, s0 = out.seq;
     ss_off(&eng);
-    CHECK(out.edge == PS_EDGE_NONE && leaves == 1 && out.seq == s0 + 2 && !out.light_valid && out.light_fault);
+    CHECK(out.edge == PS_EDGE_NONE && out.seq == s0 + 2 && !out.light_valid && out.light_fault);
     run(10000);
     set_lux(5000.0f);
     conditions(1, 1, 0, 1, 1);
     run(1000);
-    CHECK(hub[0].requests + hub[1].requests == sent && out.seq == s0 + 2 && out.target == 370 && ss_deadline(&eng) == 0 && ss_idle(&eng));
+    CHECK(hub[0].requests + hub[1].requests == sent && out.seq == s0 + 2 && out.lux == 300 && ss_deadline(&eng) == 0 && ss_idle(&eng));
     CHECK(eng.ch[SS_LIGHT].ignored > 0 && eng.ch[SS_ACCEL].ignored > 0);
     ss_close_all(&eng);
     CHECK(closes[SS_LIGHT] == 1 && closes[SS_ACCEL] == 1);
     ss_close_all(&eng);
     CHECK(closes[SS_LIGHT] == 1);
-    // ... a stream that never sent anything keeps its port (nothing to forget at the hub); no target given: nobody to tell
+    // ... a stream that never sent anything keeps its port (nothing to forget at the hub)
     fresh(&cfg);
     bring_up(0);
     conditions(0, 1, 1, 1, 0);
     run(200);
     ss_off(&eng);
     ss_close_all(&eng);
-    CHECK(closes[SS_LIGHT] == 0 && closes[SS_ACCEL] == 1 && leaves == 0);
+    CHECK(closes[SS_LIGHT] == 0 && closes[SS_ACCEL] == 1);
     // ... and through the real guard: its tokens pace the requests (8 at once, then 4 per second)
     SgGuard g;
     sg_init(&g, NULL);
@@ -859,7 +837,7 @@ static void test_guard(void)
     for (unsigned k = 0; k < 40; ++k) granted += (unsigned)sg_may_request(&g, g.cfg.settle_ms);
     CHECK(granted == g.cfg.bucket);
     printf("PASS guard: no token no request, port and hub refusals, missing answers and error events told to the guard, failed for the "
-           "boot with one leave, a strike: nothing more, outputs at rest, ports closed\n");
+           "boot with light_fault, a strike: nothing more, outputs at rest, ports closed\n");
 }
 
 // ---------------------------------------------------------------- sleep
@@ -884,7 +862,7 @@ static void test_sleep(void)
     ss_sleep(&eng, 0);                           // the wake: fresh sessions, the room's level at once
     hub_lux = 50.0f;
     run(100);
-    CHECK(hub[0].enabled && hub[1].enabled && out.target == (int32_t)ps_als_curve_permille(50) && clean() == 0);
+    CHECK(hub[0].enabled && hub[1].enabled && out.lux == 50 && out.light_valid && clean() == 0);
     // a hub that does not answer the disables: the wait ends, the ports are closed (the hub forgets the clients), new ones after the wake
     hub[0].mute = hub[1].mute = 1;
     ss_sleep(&eng, 1);
@@ -1024,7 +1002,7 @@ static void test_service(void)
     ss_from_list(&eng, &list);
     CHECK(eng.ch[SS_LIGHT].found && eng.ch[SS_LIGHT].on_change && eng.ch[SS_ACCEL].found && eng.ch[SS_ACCEL].rate_bits == fb(10.0f));
     run(700);
-    CHECK(hub[0].enabled && hub[1].enabled && out.target == 370 && out.edge == PS_EDGE_TOP);
+    CHECK(hub[0].enabled && hub[1].enabled && out.lux == 300 && out.light_valid && out.edge == PS_EDGE_TOP);
     ss_from_list(&eng, &list);                   // the same list again: nothing changes
     run(100);
     CHECK(hub[0].enables == 1 && hub[1].enables == 1);

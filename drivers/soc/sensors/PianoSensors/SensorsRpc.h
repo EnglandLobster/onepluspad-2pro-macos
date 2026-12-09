@@ -206,6 +206,8 @@ void ssr_core_channel(SsrCore *c, int up);
 void ssr_core_receive(SsrCore *c, const uint8_t *data, uint32_t length);
 /* One step of the thread (a stage, or one call of the DSP served): 1 go on, 0 stopped for good (the status says why). */
 int ssr_core_step(SsrCore *c);
+/* Retry only after a session was released, or before one was attached. */
+int ssr_core_retry(SsrCore *c);
 /* PianoSensors (UPSTREAM). 1 between an answered attach and the listening (the window in which the sensor PD may wait for us). */
 int ssr_core_bringing_up(const SsrCore *c);
 /* 1 when that window has lasted the deadline: the glue calls ssr_core_abort (also while it holds the steps back). */

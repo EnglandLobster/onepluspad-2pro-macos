@@ -27,12 +27,6 @@ PIN = tomllib.loads((PROJECT / 'pins/kernel-build.lock.toml').read_text())
 GLUE = K27 / 'NativeKextGlue.cpp'
 os.environ['PIANO_K27_TREE'] = str(WORK)
 
-DRIVER_SPECS = {
-    'sensors': {
-        'patches': ('erhai-sensors.patch', 'service-lifecycle.patch'),
-    },
-}
-
 
 @contextmanager
 def stage_dir(name):
@@ -394,23 +388,11 @@ def video_driver():
 def sensors_driver():
     sdk_headers()
     folder = DRIVERS / 'soc/sensors'
-    pin = tomllib.loads((PROJECT / 'pins/sensors.lock.toml').read_text())['source']
-    with stage_dir('sensors') as root:
-        archive = root / 'source.tar'
-        run('git', '-C', '/build/sensors-upstream', 'archive', '--output', archive, pin['commit'],
-            'package/PianoSensors', 'package/PianoAuto', 'package/include')
-        with tarfile.open(archive) as files:
-            files.extractall(root, filter='data')
-        for patch in DRIVER_SPECS['sensors']['patches']:
-            run('patch', '--batch', '--fuzz=0', '-p1', '-d', root, '-i', folder / patch)
-        pkg = root / 'package'
-        sensors = pkg / 'PianoSensors'
-        run(sys.executable, folder / 'board-header.py', PROJECT / 'boards/erhai/board.toml',
-            sensors / 'ErhaiSensorsBoard.h')
-        auto = pkg / 'PianoAuto'
-        sources = [sensors / 'PianoSensors.cpp', *sorted(sensors.glob('*.c')), auto / 'AutoStream.c']
-        compile_driver('PianoSensors', sources, [sensors, auto, pkg / 'include', INCLUDE],
-                       ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'], descriptor=folder / 'PianoSensors.json')
+    sensors, auto = folder / 'PianoSensors', folder / 'PianoAuto'
+    run(sys.executable, folder / 'board-header.py', PROJECT / 'boards/erhai/board.toml', INCLUDE / 'ErhaiSensorsBoard.h')
+    sources = [sensors / 'PianoSensors.cpp', *sorted(sensors.glob('*.c')), auto / 'AutoStream.c']
+    compile_driver('PianoSensors', sources, [sensors, auto, folder / 'include', INCLUDE],
+                   ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'], descriptor=folder / 'PianoSensors.json')
 
 
 def touch_driver():

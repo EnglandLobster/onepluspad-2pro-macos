@@ -3,6 +3,7 @@
 // Host tests of SensorsOrient.c: each state from the gravity vector, the hold, the hysteresis around the diagonal, the dead zones
 // (nothing reported), shaking and free fall ignored, noise, the extremes of the input, and a sweep of every direction of the sphere
 // against the floating point geometry (the angles the header promises).
+#define _XOPEN_SOURCE 700
 #include <math.h>
 #include "check.h"
 #include "../SensorsOrient.h"

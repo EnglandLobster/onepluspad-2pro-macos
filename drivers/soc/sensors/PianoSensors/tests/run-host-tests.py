@@ -14,7 +14,7 @@
   pack     the pack tool: piano's archives, soc0 allowlist, unsafe names, no pack inside a repository's tracked tree
   piano    SensorsGuard, SensorsPolicy, SensorsClient against a simulated hub, SensorsHealth (PianoPower's report), the arena check, a
            declined DSP call, and the independent cross-checks against libqmi, libssc, Linux fastrpc.c and qualcomm/fastrpc
-  streams  level 4: SensorsStream over PianoAuto's AutoStream and AutoLight (compiled from their package) against a simulated hub
+  streams  level 4: SensorsStream over PianoAuto's AutoStream (compiled from their package) against a simulated hub
            with the service's message shapes: the requests byte for byte, the light and the accelerometer, off/on cycles, the
            guard, a strike, a sleep, generations, the level-3 list feeding the streams
   load     SensorsLoad + FatVolume on a FAT32 image made by mtools as build-esp.py makes the ESP (skipped without mtools)
@@ -41,7 +41,7 @@ HERE = Path(__file__).resolve().parent
 PKG = HERE.parent
 REPO_OUT = PKG.parents[1] / 'out' / 'host-tests'   # ignored; the pack tool writes only under out/ or private/
 POWER = PKG.parent / 'PianoPower'
-AUTO = PKG.parent / 'PianoAuto'   # AutoStream.c, AutoLight.c: the streams' off/on lifecycle and the light chain (level 4)
+AUTO = PKG.parent / 'PianoAuto'   # AutoStream.c: the streams' off/on lifecycle (level 4)
 PORTABLE = ('SensorsGuard.c', 'SensorsPolicy.c', 'SensorsPb.c', 'SensorsSsc.c', 'SensorsRpc.c', 'SensorsArena.c', 'SensorsPack.c', 'SensorsFixed.c',
             'SensorsOrient.c', 'SensorsClient.c', 'SensorsLoad.c', 'FatVolume.c', 'SensorsStream.c', 'SensorsAddon.c')
 INCLUDE = PKG.parent / 'include'   # PianoAdspContract.h
@@ -81,8 +81,8 @@ def sample_dump(d):
         member(tar, 'vendor/etc/sensors/alias.json', link='config/a.json')
         member(tar, 'vendor/etc/sensors/escape', link='/etc/passwd')
     with tarfile.open(d / 'odm-etc-sensors.tar', 'w') as tar:
-        member(tar, 'odm/etc/sensors/config/json.lst', b'b.json\n')
-        member(tar, 'odm/etc/sensors/config/b.json', b'{"b":1}')
+        member(tar, 'odm/etc/sensor/config/json_list', b'b.json\n')
+        member(tar, 'odm/etc/sensor/config/b.json', b'{"b":1}')
     with tarfile.open(d / 'persist-sensors.tar', 'w') as tar:
         member(tar, 'mnt/vendor/persist/sensors/registry/registry/sensors_registry', b'calib')
     (d / 'soc0.txt').write_text('soc_id=618\nhw_platform=MTP\n')
@@ -113,8 +113,8 @@ def rom_config(d, tamper=False, outside=False):
     (d / 'vendor').mkdir(exist_ok=True)
     (d / 'odm/config').mkdir(parents=True, exist_ok=True)
     bodies = {'vendor/sns_reg_config': b'version=1\n', 'odm/config/json.lst': b'b.json\n', 'odm/config/b.json': b'{"b":1}'}
-    sources = {'vendor/sns_reg_config': 'vendor/etc/sensors/sns_reg_config', 'odm/config/json.lst': 'odm/etc/sensors/config/json.lst',
-               'odm/config/b.json': 'odm/etc/sensors/config/b.json'}
+    sources = {'vendor/sns_reg_config': 'vendor/etc/sensors/sns_reg_config', 'odm/config/json.lst': 'odm/etc/sensor/config/json_list',
+               'odm/config/b.json': 'odm/etc/sensor/config/b.json'}
     if outside:
         sources['odm/config/b.json'] = 'odm/etc/init/b.json'
     files = []
@@ -133,7 +133,7 @@ def pack_checks(d, scratch):
     pack = scratch / 'pack.bin'
     done = tool('--dump', d, '--out', pack, '--library-path', '/vendor/dsp/sensors;/x', '--add', f'/vendor/extra/added={d / "added"}',
                 '--list')
-    if done.returncode or 'skipped vendor/etc/sensors/escape' not in done.stderr or '/odm/etc/sensors/config/json.lst' not in done.stdout:
+    if done.returncode or 'skipped vendor/etc/sensors/escape' not in done.stderr or '/odm/etc/sensor/config/json_list' not in done.stdout:
         sys.exit(f'FAIL: make-sensor-pack: {done.stdout}{done.stderr}')
     if pack.stat().st_mode & 0o077:
         sys.exit('FAIL: make-sensor-pack: the pack is readable by others')
@@ -169,7 +169,7 @@ def pack_checks(d, scratch):
     for path, body in (('/mnt/vendor/persist/sensors/registry/registry/group_a', b'made-up group a'),
                        ('/mnt/vendor/persist/sensors/registry/registry/sub/group_b', b'made-up group b'),
                        ('/mnt/vendor/persist/sensors/registry/sns_reg_version', b'1\n'),
-                       ('/vendor/etc/sensors/sns_reg_config', b'version=1\n'), ('/odm/etc/sensors/config/json.lst', b'b.json\n')):
+                       ('/vendor/etc/sensors/sns_reg_config', b'version=1\n'), ('/odm/etc/sensor/config/json_list', b'b.json\n')):
         if path.encode() + b'\0' not in blob or body not in blob:
             sys.exit(f'FAIL: make-sensor-pack (local sources): {path} missing')
     for label, args, expect in (
@@ -196,15 +196,15 @@ def esp_image(out, pack):
     image = out / 'esp.img'
     mtools = lambda *a: subprocess.run(list(a), check=True, capture_output=True)
     mtools('mformat', '-C', '-F', '-S', '5', '-M', '4096', '-T', '70000', '-h', '1', '-s', '1', '-c', '1', '-i', str(image), '::')
-    mtools('mmd', '-i', str(image), '::/EFI', '::/EFI/UniXNU')
+    mtools('mmd', '-i', str(image), '::/EFI', '::/EFI/DARWIN')
     data = pack.read_bytes()
     bad = bytearray(data)
     bad[40] ^= 0xff                                   # inside the table: the sum no longer holds
-    files = {'piano-sensors.pack': data, 'bad-sensors.pack': bytes(bad), 'short-sensors.pack': data[:16],
+    files = {'erhai-sensors.pack': data, 'bad-sensors.pack': bytes(bad), 'short-sensors.pack': data[:16],
              'big-sensors.pack': data[:32] + bytes(5 << 20)}
     for name, body in files.items():
         (out / name).write_bytes(body)
-        mtools('mcopy', '-i', str(image), str(out / name), f'::/EFI/UniXNU/{name}')
+        mtools('mcopy', '-i', str(image), str(out / name), f'::/EFI/DARWIN/{name}')
     return image
 
 
@@ -264,7 +264,7 @@ def main():
         if 'streams' in want:
             run(build(out, 'streams', [HERE / 'streams.c', *src('SensorsStream.c', 'SensorsSsc.c', 'SensorsPb.c', 'SensorsPolicy.c',
                                                                'SensorsFixed.c', 'SensorsOrient.c', 'SensorsGuard.c', 'SensorsClient.c'),
-                                       AUTO / 'AutoStream.c', AUTO / 'AutoLight.c'],
+                                       AUTO / 'AutoStream.c'],
                       ['-lm', '-I', str(PKG), '-I', str(INCLUDE), '-I', str(AUTO)]))
         if 'load' in want:
             image = esp_image(out, pack)

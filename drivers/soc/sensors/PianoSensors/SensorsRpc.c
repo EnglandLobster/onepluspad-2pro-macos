@@ -1129,18 +1129,33 @@ void ssr_core_init(SsrCore *c, const SsrOps *ops, const SsrConfig *config)
     snt_str(&t, SSR_LIBRARY_PATH);
 }
 
+int ssr_core_retry(SsrCore *c)
+{
+    /* Reuse the parsed pack, never reset callback-owned atomics or context IDs.
+     * A release not acknowledged needs a new channel, not another attach. */
+    if (c->phase != PhaseStopped) return 1;
+    if (c->status.release != SSR_RELEASE_NONE && c->status.release != SSR_RELEASE_DONE)
+        return 0;
+    forget_session(c);
+    c->phase = PhaseChannel;
+    c->status.stage = SsrStChannel;
+    c->status.release = SSR_RELEASE_NONE;
+    return 1;
+}
+
 int ssr_core_step(SsrCore *c)
 {
     SntText t;
     const uint32_t changes = __atomic_load_n(&c->link_changes, __ATOMIC_ACQUIRE);
     if (changes != c->seen_changes) {
         c->seen_changes = changes;
-        if (c->phase > PhaseChannel && c->phase != PhaseStopped) {
+        if (c->phase > PhaseChannel) {
             begin(c, &t, "channel went away: the session is over");
             end(c);
             forget_session(c);
             c->phase = PhaseChannel;
             c->status.stage = SsrStChannel;
+            c->status.release = SSR_RELEASE_NONE;
         }
     }
     switch (c->phase) {

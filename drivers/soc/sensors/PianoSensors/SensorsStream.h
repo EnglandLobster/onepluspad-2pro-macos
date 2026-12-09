@@ -4,9 +4,8 @@
  * (its own QRTR port: libssc and Android's sensors HAL keep one client per sensor) of the hub's sensor client service 400:
  *
  *   light  the default "ambient_light" sensor on change (request 514, no payload; 513 at its lowest advertised rate if its attributes
- *          say it is a streaming sensor), wanted while a consumer takes its targets, the display is on and the cover's lid is open.
- *          Each sample (event 1025, data[0] = lux) goes through AutoLight.h (SensorsPolicy's ps_als_step: curve, smoothing,
- *          hysteresis, a fresh start after every off/on) into the outputs lux and target (permille).
+ *          say it is a streaming sensor), wanted while a native HID consumer has the ALS service open, the display is on and any cover
+ *          lid is open. Each sample (event 1025, data[0] = calibrated float lux) is rounded to integer lux via sfx_lux(bits, 1000).
  *   accel  the default "accel" sensor streaming at 10 Hz (request 513 {sample_rate}), wanted while the rotation agent reads the edge,
  *          the display is on and the keyboard cover is detached. Each sample (event 1025, data[0..2] = m/s^2) goes through
  *          ps_accel_sample (SensorsFixed's axis map, SensorsOrient's state machine) into the output edge (ps_edge_of).
@@ -32,25 +31,23 @@
 #include "SensorsSsc.h"
 #include "SensorsClient.h"
 #include "SensorsPolicy.h"
-#include "AutoLight.h"
+#include "AutoStream.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 enum {SS_LIGHT = 0, SS_ACCEL = 1, SS_STREAMS = 2};
-enum {SS_OUT_LUX = 1, SS_OUT_TARGET = 2, SS_OUT_EDGE = 4, SS_OUT_LIGHT_STATE = 8};
+enum {SS_OUT_LUX = 1, SS_OUT_EDGE = 4, SS_OUT_LIGHT_STATE = 8};
 #define SS_ACCEL_HZ 10u                  /* the rotation's rate (sensors.md 5a.5): the lowest that still turns within a second */
-#define SS_LUX_MS 250u                   /* the lux output moves at most this often between targets */
 #define SS_LOG_BURST 8u
 #define SS_LOG_REFILL_MS 30000u
 
 typedef struct {
     uint32_t lux;                        /* piano-sensors-lux: the front light sensor's last reading, integer lux */
-    int32_t target;                      /* piano-sensors-light-target: permille 0..1000, -1 before the first */
     int edge;                            /* piano-sensors-edge: PS_EDGE_* (ps_edge_name), PS_EDGE_NONE while the stream is off */
-    uint64_t seq;                        /* piano-sensors-seq: moves with every change of the three */
+    uint64_t seq;                        /* piano-sensors-seq: moves with every change of the outputs */
     unsigned changed;                    /* SS_OUT_*: what moved in this publication */
-    int light_valid, light_fault;         /* target belongs to this live session; fault latches for the boot */
+    int light_valid, light_fault;         /* lux belongs to this live session; fault latches for the boot */
     uint32_t light_session;
 } SsOutputs;
 
@@ -66,9 +63,6 @@ typedef struct {
     void (*trace)(void *context, const char *line);
     /* The outputs changed (SsOutputs.changed says which). */
     void (*publish)(void *context, const SsOutputs *out);
-    /* The light's consumer is told to leave automatic mode (PianoBacklightAmbient -1): the stream failed for the boot or the guard
-     * struck after a target was given. At most once per boot. */
-    void (*leave)(void *context);
     /* Close the stream's port (the glue's piano_qrtr_close: DEL_CLIENT); a later ss_port_opened gives it a new one. */
     void (*close_port)(void *context, int stream);
 } SsOps;
@@ -82,7 +76,7 @@ typedef struct {
 void ss_defaults(SsConfig *c);
 
 typedef struct {
-    int light_consumer;                  /* the light's targets are taken (piano-sensors-als, PianoBacklight's automatic mode) */
+    int light_consumer;                  /* the ALS HID service has an open client (piano-sensors-als) */
     int accel_consumer;                  /* the edge is read (piano-sensors-rotate, piano-rotated) */
     int display;                         /* NativeGopDisplay's piano-display-power: 1 on, 0 off, -1 unknown (counts as on) */
     int lid;                             /* PianoKeyboard's piano-keyboard-hall: 1 open, 0 closed, -1 unknown (counts as open) */
@@ -122,20 +116,25 @@ typedef struct {
 } SsChannel;
 
 typedef struct {
+    PasStream stream;
+    uint32_t lux;
+    uint32_t raw_bits;
+    int sample_valid;
+    uint32_t samples, invalid;
+    uint64_t sample_ms, valid_ms;
+} SsLight;
+
+typedef struct {
     const SsOps *ops;
     SsConfig cfg;
-    PalLight light;                      /* the light's stream, policy and smoothing (AutoLight.h) */
+    SsLight light;                       /* the ambient light stream and direct lux sample state */
     PasStream accel;                     /* the accelerometer's stream (AutoStream.h) */
     SnoState orient;
     SsChannel ch[SS_STREAMS];
     SsConditions cond;
     int asleep;                          /* ss_sleep: a system sleep is under way */
     int off;                             /* ss_off: the guard struck (for the rest of the boot) */
-    int left;                            /* ops->leave was called */
-    int target_given;                    /* a target was published (leaving automatic mode then means something) */
     SsOutputs out;
-    int lux_pending;
-    uint64_t lux_ms;
 } SsEngine;
 
 void ss_init(SsEngine *e, const SsOps *ops, const SsConfig *config);
@@ -151,6 +150,11 @@ void ss_sensor(SsEngine *e, int stream, int found, const SscSuid *suid, int64_t 
 void ss_from_list(SsEngine *e, const ScClient *list);
 /* The consumers' and the hardware's state (repeating it is harmless). */
 void ss_conditions(SsEngine *e, const SsConditions *c);
+/* 1 for a non-negative finite IEEE-754 float (including -0.0f); 0 for negative, NaN or infinity. */
+int ss_lux_valid(uint32_t bits);
+/* The level-4 ambient light gate: consumer, display on, and lid not closed. */
+int ss_light_wanted(const SsConditions *c);
+const char *ss_light_blocker(const SsConditions *c);
 /* The level-4 accelerometer gate: consumer, display on, and MCU cover detached (or explicit bench acquisition). */
 int ss_accel_wanted(const SsConditions *c);
 /* The actual condition holding acquisition, or null when wanted. Sleep/guard are applied separately. */

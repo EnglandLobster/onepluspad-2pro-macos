@@ -13,6 +13,22 @@ static uint64_t now(const SsEngine *e) {return e->ops->now_ms(e->ops->context);}
 static PasStream *stream_of(SsEngine *e, int i) {return i == SS_LIGHT ? &e->light.stream : &e->accel;}
 static const PasStream *cstream_of(const SsEngine *e, int i) {return i == SS_LIGHT ? &e->light.stream : &e->accel;}
 
+int ss_lux_valid(uint32_t bits)
+{
+    return ((bits >> 23) & 255u) != 255u && (!(bits >> 31) || !(bits << 1));
+}
+
+int ss_light_wanted(const SsConditions *c)
+{
+    return c && !ss_light_blocker(c);
+}
+
+const char *ss_light_blocker(const SsConditions *c)
+{
+    return !c || !c->light_consumer ? "no consumer" : c->display == 0 ? "display off"
+           : c->lid == 0 ? "lid closed" : 0;
+}
+
 int ss_accel_wanted(const SsConditions *c)
 {
     return c && !ss_accel_blocker(c);
@@ -94,25 +110,19 @@ static void set_edge(SsEngine *e, int edge, uint64_t at)
     emit(e, SS_ACCEL, &t, at, 0);
 }
 
-static void light_target(SsEngine *e, int32_t target, uint64_t at)
+static void light_sample(SsEngine *e)
 {
     unsigned changed = 0;
-    if (target >= 0 && (!e->out.light_valid || e->out.light_session != e->light.stream.sessions)) {
+    const int fresh = !e->out.light_valid || e->out.light_session != e->light.stream.sessions;
+    if (fresh) {
         e->out.light_valid = 1;
         e->out.light_session = e->light.stream.sessions;
         changed |= SS_OUT_LIGHT_STATE;
     }
-    if (target >= 0 && target != e->out.target) {
-        e->out.target = target;
-        changed |= SS_OUT_TARGET;
-    }
-    if (target >= 0) e->target_given = 1;
-    if (e->light.lux != e->out.lux && (changed || at - e->lux_ms >= SS_LUX_MS || !e->lux_ms)) {
+    if (fresh || e->light.lux != e->out.lux) {
         e->out.lux = e->light.lux;
-        e->lux_ms = at ? at : 1;
         changed |= SS_OUT_LUX;
     }
-    e->lux_pending = e->light.lux != e->out.lux;
     publish(e, changed);
 }
 
@@ -121,16 +131,7 @@ static void light_invalid(SsEngine *e, int fault)
     const int changed = e->out.light_valid || (fault && !e->out.light_fault);
     e->out.light_valid = 0;
     if (fault) e->out.light_fault = 1;
-    e->lux_pending = 0;
-    e->light.tick_at = 0;
     if (changed) publish(e, SS_OUT_LIGHT_STATE);
-}
-
-static void leave(SsEngine *e)
-{
-    if (e->left || !e->target_given) return;
-    e->left = 1;
-    if (e->ops->leave) e->ops->leave(e->ops->context);
 }
 
 /* ---- the conditions -> what each stream wants ---- */
@@ -138,11 +139,10 @@ static void apply(SsEngine *e, uint64_t at)
 {
     const SsConditions *c = &e->cond;
     const char *held = e->off ? "the guard is off" : e->asleep ? "system sleep" : 0;
-    const int light = !held && c->light_consumer;
-    pal_conditions(&e->light, light, c->display != 0, c->lid, at);
+    const int light = !held && ss_light_wanted(c);
+    pas_want(&e->light.stream, light, at);
     if (!e->light.stream.want) light_invalid(e, e->off);
-    e->ch[SS_LIGHT].why = held ? held : !c->light_consumer ? "no consumer" : c->display == 0 ? "display off"
-                        : c->lid == 0 ? "lid closed" : 0;
+    e->ch[SS_LIGHT].why = held ? held : ss_light_blocker(c);
     const int accel = !held && ss_accel_wanted(c);
     pas_want(&e->accel, accel, at);
     e->ch[SS_ACCEL].why = held ? held : ss_accel_blocker(c);
@@ -180,11 +180,10 @@ void ss_init(SsEngine *e, const SsOps *ops, const SsConfig *config)
     if (e->cfg.accel_hz < 1) e->cfg.accel_hz = 1;
     if (e->cfg.accel_hz > 100) e->cfg.accel_hz = 100;
     if (e->cfg.accel_batch_ms > 1000) e->cfg.accel_batch_ms = 1000;
-    pal_init(&e->light, &e->cfg.stream);
+    pas_init(&e->light.stream, &e->cfg.stream);
     pas_init(&e->accel, &e->cfg.stream);
     sno_init(&e->orient);
     e->cond.display = e->cond.lid = e->cond.attached = -1;
-    e->out.target = -1;
     e->out.edge = PS_EDGE_NONE;
     const uint64_t t = now(e);
     for (int i = 0; i < SS_STREAMS; ++i) {
@@ -381,7 +380,7 @@ static void observe(SsEngine *e, int i, uint64_t at)
         snt_udec(&t, s->fails);
         snt_str(&t, " failures in a row); its outputs at rest");
         emit(e, i, &t, at, 1);
-        if (i == SS_LIGHT) leave(e);
+        if (i == SS_LIGHT) light_invalid(e, 1);
         else set_edge(e, PS_EDGE_NONE, at);
     }
 }
@@ -469,19 +468,25 @@ static void sample(SsEngine *e, int i, const SscSensorEvent *se, uint64_t at)
     if (i == SS_LIGHT) {
         if (se->count < 1) {ch->malformed++; return;}
         ch->sample_status = se->status;
-        const uint32_t before = e->light.samples;
-        const int32_t target = pal_event(&e->light, se->data[0], at);
-        if (e->light.samples == before) {ch->dropped++; return;}
+        SsLight *l = &e->light;
+        l->raw_bits = se->data[0];
+        l->sample_ms = at;
+        l->sample_valid = ss_lux_valid(se->data[0]);
+        if (!l->sample_valid) {l->invalid++; ch->dropped++; return;}
+        if (pas_event(s, at) == PAS_EV_DROP) {ch->dropped++; return;}
+        l->samples++;
+        l->valid_ms = at;
+        l->lux = sfx_lux(se->data[0], 1000);
         ch->samples++;
         if (se->status == 0) ch->unreliable++;
         if (ch->sample_session != s->sessions) {
             ch->sample_session = s->sessions;
             snt_str(line(e, i, &t), "first sample:");
-            snt_kd(&t, "lux", e->light.lux);
+            snt_kd(&t, "lux", l->lux);
             snt_kd(&t, "session", s->sessions);
             emit(e, i, &t, at, 0);
         }
-        light_target(e, target, at);
+        light_sample(e);
         return;
     }
     if (se->count < 3) {ch->malformed++; return;}
@@ -580,16 +585,10 @@ void ss_tick(SsEngine *e)
     const uint64_t at = now(e);
     for (int i = 0; i < SS_STREAMS; ++i) {
         if (!e->ch[i].open) continue;
-        if (i == SS_LIGHT) {
-            const int32_t target = pal_tick(&e->light, at);
-            if (target >= 0) light_target(e, target, at);
-        } else {
-            pas_tick(&e->accel, at);
-        }
+        pas_tick(stream_of(e, i), at);
         observe(e, i, at);
         send_due(e, i, at);
     }
-    if (e->lux_pending && at - e->lux_ms >= SS_LUX_MS) light_target(e, -1, at);
 }
 
 uint64_t ss_deadline(const SsEngine *e)
@@ -600,15 +599,11 @@ uint64_t ss_deadline(const SsEngine *e)
     for (int i = 0; i < SS_STREAMS; ++i) {
         const SsChannel *ch = &e->ch[i];
         if (!ch->open) continue;
-        uint64_t d = i == SS_LIGHT ? pal_deadline(&e->light, at) : pas_deadline(&e->accel, at);
+        uint64_t d = pas_deadline(cstream_of(e, i), at);
         /* due now after a tick: a request that is held (the guard's tokens: try again at the next regular tick; no port or sensor
          * yet: only their arrival changes anything) */
         if (d && d <= at) d = ch->up && ch->found ? at + 250 : 0;
         if (d && (!best || d < best)) best = d;
-    }
-    if (e->lux_pending) {
-        const uint64_t d = e->lux_ms + SS_LUX_MS;
-        if (!best || d < best) best = d;
     }
     return best;
 }
@@ -648,7 +643,6 @@ void ss_off(SsEngine *e)
     e->off = 1;
     apply(e, at);
     set_edge(e, PS_EDGE_NONE, at);
-    leave(e);
     for (int i = 0; i < SS_STREAMS; ++i) {
         SntText t;
         snt_str(line(e, i, &t), "the guard is off: nothing more is sent, every packet is ignored, the outputs at rest");
