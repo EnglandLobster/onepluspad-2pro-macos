@@ -777,7 +777,15 @@ Disk image tools
   with the patches in image/patches. image/apfs_vm.py runs them in a
   throwaway KVM guest that boots the pinned Ubuntu
   linux-image-6.14.0-29-generic and its headers packages; the packages keep
-  their copyright files. tools/installer-build and tools/boot-hook.py
+  their copyright files. image/macOS-DroidVM holds, at their upstream
+  paths, scripts/apfs-add-volumes.py, scripts/grow-data-store.py and
+  scripts/data_store.py (the offline container growth, volume addition
+  and volume group of the system disk) and
+  patches/apfsprogs/0001-apfsck-weird-compressed-metadata.patch of
+  Droid-VM/macOS-DroidVM 524d27bf57ae92375aa39e3a81e11727c08973ff
+  (lateautumn233; GPL-2.0-or-later as yzddmr6/GunyahVM distributes them,
+  that revision having no top-level licence file), named in its ORIGIN.toml.
+  tools/installer-build and tools/boot-hook.py
   use tools/build-support/avbtool.py,
   avbtool.py of AOSP platform/external/avb
   c92ce4cb9a1b6d20a1bc11b7e5864af9f78615bb, unchanged (MIT, The Android
