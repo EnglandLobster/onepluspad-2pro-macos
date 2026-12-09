@@ -381,8 +381,9 @@ WCN7860 Wi-Fi and macOS network services
   the piano-wifi-supplicant, piano-wifi-controls and piano-wifi-join
   helpers, and the piano-airportd-kick script and launchd jobs. Upstream
   package/PianoWifi/UPSTREAM and LICENSE accompany the extracted source.
-  drivers/soc/wifi holds package/PianoWifi and package/include unchanged
-  without the package/ prefix (drivers/soc/wifi/ORIGIN.toml).
+  drivers/soc/wifi holds package/PianoWifi and package/include/PianoWcnRails.h
+  unchanged without the package/ prefix (drivers/soc/wifi/ORIGIN.toml); the
+  rest of package/include is the one in drivers/soc/power, the same files.
   drivers/soc/wifi adapts board resources, power, firmware delivery and
   WLAN configuration. userland/wifi-services/erhai-interface.patch
   discovers the actual BSD interface and waits for its publication.

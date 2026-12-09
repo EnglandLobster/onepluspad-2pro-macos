@@ -6,5 +6,5 @@ commit = "3365412ecd7bfe63fd7a7c83e309a25c8bec6119"
 license = "BSD-2-Clause-Patent AND MIT"
 paths = [
     "package/PianoWifi",
-    "package/include",
+    "package/include/PianoWcnRails.h",
 ]

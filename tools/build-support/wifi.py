@@ -63,8 +63,10 @@ def board():
 def kext_version():
     digest = hashlib.sha256()
     digest.update(runpy.run_path(str(PROJECT / 'tools/build-support/audio.py'))['compiler_inputs']('wifi'))
+    shared = PROJECT / 'drivers/soc/power/include'
     for path in [PROJECT / 'tools/build-support/wifi-kexts.py',
-                 *sorted(p for p in KEXT.rglob('*') if p.is_file() and 'tests' not in p.relative_to(KEXT).parts)]:
+                 *sorted(p for p in KEXT.rglob('*') if p.is_file() and 'tests' not in p.relative_to(KEXT).parts),
+                 *sorted(p for p in shared.rglob('*') if p.is_file() and 'tests' not in p.relative_to(shared).parts)]:
         digest.update(path.relative_to(PROJECT).as_posix().encode() + b'\0' + path.read_bytes() + b'\0')
     digest.update(json.dumps(board(), sort_keys=True).encode())
     return digest.hexdigest()
