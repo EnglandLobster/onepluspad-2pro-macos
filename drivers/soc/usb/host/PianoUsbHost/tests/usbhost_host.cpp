@@ -61,7 +61,7 @@ struct Soc {
     regs[x + 0x18] = 0x440;
     regs[x + 0x880] = 0x02000402;   // protocol 2.0, next 4 dwords
     regs[x + 0x884] = 0x20425355;
-    regs[x + 0x888] = 0x00000101;   // ports 1..1
+    regs[x + 0x888] = 0x00180101;   // ports 1..1, hardware LPM (HLC) and BESL LPM (BLC)
     regs[x + 0x890] = 0x03100402;   // protocol 3.1, next 4 dwords
     regs[x + 0x894] = 0x20425355;
     regs[x + 0x898] = 0x00000102;   // port 2
@@ -80,9 +80,6 @@ static auto loader(Soc &s)
 static bool allowed(uint64_t pa)
 {
   using namespace pianohw;
-  const uint64_t tlmmPins[3] = {kGpioOrientation, kGpioMuxSda, kGpioMuxScl};
-  for (uint64_t g : tlmmPins)
-    if (pa == tlmmCfg(unsigned(g)) || pa == tlmmIo(unsigned(g))) return true;
   if (pa >= kGcc + 0x39000 && pa < kGcc + 0x3a000) return true;
   if (pa == kGcc + kGccUsb3PhyGdsc || pa == kTcsrUsb2ClkRef || pa == kTcsrUsb3ClkRef) return true;
   if (pa >= kXhci && pa < kXhci + kXhciBytes) return true;
@@ -98,8 +95,6 @@ static bool allAllowed(const Soc &s)
       std::printf("  load outside the list: %#llx\n", (unsigned long long)pa);
       return false;
     }
-    for (unsigned g = 0; g < 216; ++g)
-      if (tlmmReserved(g) && (pa == tlmmCfg(g) || pa == tlmmIo(g))) return false;
   }
   return true;
 }
@@ -111,17 +106,15 @@ static void testGates()
   s.coreClocks(false);
   s.phyClocks(false);
   s.xhci();
-  const Pins p = surveyPins(loader(s));
   const Clocks c = surveyClocks(loader(s));
   CHECK(!c.coreOn && !c.phyOn);
   const Core k = surveyCore(c, loader(s));
   const Xhci x = surveyXhci(c, k, 2, loader(s));
   const Qmp q = surveyQmp(c, true, loader(s));
   CHECK(!k.read && !x.caps && !q.read);
-  CHECK(s.loads.size() == 6 + 12);
+  CHECK(s.loads.size() == 12);
   CHECK(s.in(pianohw::kDwc3, 0x100000) == 0 && s.in(kQmp, kQmpBytes) == 0);
   CHECK(allAllowed(s));
-  (void)p;
 
   // The core powered, one of its clocks off: still not loaded.
   Soc t;
@@ -181,6 +174,8 @@ static void testXhci()
   CHECK(x.protocols[0].major == 2 && x.protocols[0].minor == 0 && x.protocols[0].portOffset == 1 && x.protocols[0].portCount == 1);
   CHECK(x.protocols[1].major == 3 && x.protocols[1].minor == 0x10 && x.protocols[1].portOffset == 2);
   CHECK(x.protocols[0].name == 0x20425355);
+  CHECK(x.protocols[0].ports == 0x00180101 && (x.protocols[0].ports & kProtoHlc) && (x.protocols[0].ports & kProtoBlc) &&
+        x.protocols[1].ports == 0x00000102);
   CHECK(x.portCount == 2);
   CHECK((x.portsc[0] & kPortCcs) && (x.portsc[0] & kPortPed) && portSpeed(x.portsc[0]) == 3);
   CHECK(std::strcmp(speedName(portSpeed(x.portsc[0])), "high") == 0);
@@ -305,20 +300,18 @@ static void testOrientation()
   t.misc = kMiscAttached | kMiscCc2 | kMiscSourceMode;
   t.src = kSrcRdOpen;
   const TypecView v = decodeTypec(t);
-  Pins p;
-  p.orientation.io = 1;   // gpio61 high: reverse
   Qmp q;
   q.read = true;
   q.typec = kTypecPortSelectMux | kTypecPortSelectVal;
-  Orientation o = orientation(v, p, q);
-  CHECK(o.known && o.agree && o.pmic == 2 && o.gpio == 2 && o.qmp == 2);
-  p.orientation.io = 0;
-  o = orientation(v, p, q);
+  Orientation o = orientation(v, q);
+  CHECK(o.known && o.agree && o.pmic == 2 && o.gpio == 0 && o.qmp == 2);
+  q.typec = kTypecPortSelectMux;
+  o = orientation(v, q);
   CHECK(o.known && !o.agree);
   // No cable: gpio61 means nothing and is not a witness; the PHY's select alone is.
   TypecView none;
   q.read = false;
-  o = orientation(none, p, q);
+  o = orientation(none, q);
   CHECK(!o.known && o.agree && o.gpio == 0);
 }
 
@@ -374,7 +367,6 @@ static void testCoreDecode()
   CHECK(!utmiAsPipe(k));
   CHECK(std::strcmp(ipName(0x33313130), "DWC_usb31") == 0 && std::strcmp(ipName(0x5533330a), "DWC_usb3") == 0);
   CHECK(std::strcmp(prtcapName(prtcap(2u << 12)), "device") == 0 && std::strcmp(prtcapName(prtcap(1u << 12)), "host") == 0);
-  CHECK(tlmmReserved(36) && tlmmReserved(51) && tlmmReserved(74) && !tlmmReserved(61) && !tlmmReserved(44) && !tlmmReserved(45));
 }
 
 int main()

@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // The PianoBacklight service's interface for other drivers, header only (no link dependency: a caller finds the service by class
 // name and calls IOService::callPlatformFunction, which every IOService has):
-//   "PianoBacklightDisplay"  param1 = on (0/1), param2 = the system power state, param3 = WindowServer's (setAPIPowerState)
+//   "ErhaiBacklightDisplay"  param1 = on (0/1), param2 = the system power state, param3 = WindowServer's (setAPIPowerState)
 //                            power state: NativeGopDisplay's display power, from its do_power_state_change_gated (piano-backlight>=2)
-//   "PianoBacklightStep"     param1 = steps (intptr_t, + brighter, - darker), param2 = the caller's name (a static C string)
-//   "PianoBacklightAmbient"  param1 = a target of the ambient light policy, permille of the code range (intptr_t; -1 leaves
+//   "ErhaiBacklightStep"     param1 = steps (intptr_t, + brighter, - darker), param2 = the caller's name (a static C string)
+//   "ErhaiBacklightAmbient"  param1 = a target of the ambient light policy, permille of the code range (intptr_t; -1 leaves
 //                            automatic mode), param2 = the caller's name, param3 = the lux it came from (uintptr_t); only with
 //                            piano-backlight-auto=1 (else kIOReturnUnsupported). PianoSensors' piano-sensors-light-target property is
 //                            read as well (docs/drivers/sensors.md 5a.4)
@@ -26,10 +26,10 @@
 
 namespace pianobacklight {
 
-constexpr const char *kServiceClass = "PianoBacklight";
-constexpr const char *kFunctionDisplay = "PianoBacklightDisplay";
-constexpr const char *kFunctionStep = "PianoBacklightStep";
-constexpr const char *kFunctionAmbient = "PianoBacklightAmbient";   // = pianoauto::kFunctionAmbient (AmbientBacklight.h)
+constexpr const char *kServiceClass = "ErhaiBacklight";
+constexpr const char *kFunctionDisplay = "ErhaiBacklightDisplay";
+constexpr const char *kFunctionStep = "ErhaiBacklightStep";
+constexpr const char *kFunctionAmbient = "ErhaiBacklightAmbient";   // = pianoauto::kFunctionAmbient (AmbientBacklight.h)
 // PianoSensors' level 4 properties (sensors.md section 5) the automatic mode reads.
 constexpr const char *kSensorsTargetProperty = "piano-sensors-light-target", *kSensorsSeqProperty = "piano-sensors-seq",
                      *kSensorsLuxProperty = "piano-sensors-lux";

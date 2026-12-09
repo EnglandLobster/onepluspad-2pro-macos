@@ -451,20 +451,23 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
                         'def main(', "'sdk-headers'", "'display-abi'"):
             self.assertNotIn(removed, source, f'drivers.py still contains removed code {removed!r}')
 
-    def test_usb_key_tracks_new_patches_and_host_patches(self):
+    def test_usb_key_tracks_the_device_and_host_trees_and_ignores_tests(self):
         repo = cloned_repo(self.root, ['tools', 'drivers'])
         build_mod = runpy.run_path(str(repo / 'tools/build'))
         u0 = build_mod['usb_version']()
         for rel in (
-            'drivers/soc/usb/patches/usb-acm-rx.patch',
-            'drivers/soc/usb/patches/usb-smmu-dram.patch',
-            'drivers/soc/usb/host/handoff-cancel.patch',
+            'drivers/soc/usb/PianoDwc3/PianoDwc3.cpp',
+            'drivers/soc/usb/common/PianoIrq.h',
+            'drivers/soc/usb/host/PianoUsbHost/PianoUsbHost.cpp',
+            'drivers/soc/usb/host/tooling/k27/xhci-abi.py',
         ):
             p = repo / rel
             orig = p.read_text()
             p.write_text(orig + '\n')
             self.assertNotEqual(build_mod['usb_version'](), u0, f'{rel} did not invalidate usb_version()')
             p.write_text(orig)
+        test_file = repo / 'drivers/soc/usb/PianoDwc3/tests/usb_gadget_host.cpp'
+        test_file.write_text(test_file.read_text() + '\n')
         self.assertEqual(build_mod['usb_version'](), u0)
 
     def test_touch_key_tracks_board_header_script(self):

@@ -71,6 +71,11 @@ inline bool needsGctlSoftReset(uint32_t gsnpsid, uint32_t gversion)
   const uint32_t ip = gsnpsid >> 16;
   return ip == kIpDwc3 || (ip == kIpDwc31 && gversion < kDwc31Version190a);
 }
+// GCTL.DSBLCLKGTNG while the core is a host: Linux's rule for DWC_usb31 2.00a (STAR 4846132, UsbHostHw.h).
+inline bool needsClockGatingOff(uint32_t gsnpsid, uint32_t gversion)
+{
+  return gsnpsid >> 16 == kIpDwc31 && gversion == kDwc31Version200a;
+}
 inline bool knownIp(uint32_t gsnpsid)
 {
   const uint32_t ip = gsnpsid >> 16;
@@ -78,7 +83,7 @@ inline bool knownIp(uint32_t gsnpsid)
 }
 
 struct CoreWords {
-  uint32_t gctl = 0, gsts = 0, guctl = 0, gusb2 = 0, gusb3 = 0, gevntsiz = 0, dctl = 0, dsts = 0, qsGeneral = 0, qsHs = 0, qsSs = 0;
+  uint32_t gctl = 0, gsts = 0, guctl = 0, guctl1 = 0, gusb2 = 0, gusb3 = 0, gevntsiz = 0, dctl = 0, dsts = 0, qsGeneral = 0, qsHs = 0, qsSs = 0;
 };
 template <class Hal> CoreWords readCoreWords(Hal &h)
 {
@@ -87,6 +92,7 @@ template <class Hal> CoreWords readCoreWords(Hal &h)
   w.gctl = h.rd(kDwc3 + kGctl);
   w.gsts = h.rd(kDwc3 + kGsts);
   w.guctl = h.rd(kDwc3 + kGuctl);
+  w.guctl1 = h.rd(kDwc3 + kGuctl1);
   w.gusb2 = h.rd(kDwc3 + kGusb2PhyCfg);
   w.gusb3 = h.rd(kDwc3 + kGusb3PipeCtl);
   w.gevntsiz = h.rd(kDwc3 + kGevntSiz);
@@ -105,7 +111,7 @@ struct SwitchResult {
   uint32_t gsnpsid = 0, gversion = 0;
   CoreWords found, now;
   bool wasRunning = false, devHalted = false, csftrst = false, gctlReset = false, overrideCleared = false, utmiSelected = false,
-       hostMode = false;
+       hostMode = false, clockGatingOff = false;   // clockGatingOff: GCTL.DSBLCLKGTNG set by the switch (it was found clear)
   uint32_t haltUs = 0, csftrstUs = 0, curmodUs = 0;
   unsigned stores = 0, glueStores = 0;
 };
@@ -135,7 +141,8 @@ template <class Hal> bool selectUtmiAsPipe(Hal &h, unsigned &stores, unsigned &g
 // Device (the firmware's, or PianoDwc3's before a timed hand-off) -> host. Order: the device controller stopped and its event
 // interrupt masked; the glue (VBUS/session override off: the host role; the UTMI clock as PIPE clock, before the soft reset so the
 // PIPE domain has a clock); the device-side soft reset (DCTL.CSFTRST, as Linux's core init from a non-host role); GCTL.CORESOFTRESET
-// by the policy; the PHY suspend bits off; PRTCAPDIR = host and HSTINAUTORETRY; GSTS.CURMOD read back as host.
+// by the policy; the PHY suspend bits off; PRTCAPDIR = host (with the clock gating off on DWC_usb31 2.00a), HSTINAUTORETRY and
+// RESUME_OPMODE_HS_HOST; GSTS.CURMOD read back as host.
 template <class Hal> SwitchResult hostSwitch(Hal &h, const HostPolicy &policy)
 {
   using namespace pianohw;
@@ -208,8 +215,11 @@ template <class Hal> SwitchResult hostSwitch(Hal &h, const HostPolicy &policy)
   }
   wr(kGusb2PhyCfg, rd(kGusb2PhyCfg) & ~(kGusb2PhySusphy | kGusb2PhyEnblslpm));
   wr(kGusb3PipeCtl, rd(kGusb3PipeCtl) & ~kGusb3PipeSusphy);
-  wr(kGctl, (rd(kGctl) & ~kGctlPrtcapMask) | kPrtcapHost << kGctlPrtcapShift);
+  const uint32_t gating = needsClockGatingOff(r.gsnpsid, r.gversion) ? kGctlDsblClkGtng : 0;
+  r.clockGatingOff = gating && !(rd(kGctl) & kGctlDsblClkGtng);
+  wr(kGctl, (rd(kGctl) & ~kGctlPrtcapMask) | kPrtcapHost << kGctlPrtcapShift | gating);
   if (policy.autoRetry) wr(kGuctl, rd(kGuctl) | kGuctlHstInAutoRetry);
+  wr(kGuctl1, rd(kGuctl1) | kGuctl1ResumeOpmodeHsHost);
   r.hostMode = waitBits(h, kDwc3 + kGsts, kGstsCurmodMask, 1, 10000, 100, &r.curmodUs);
   r.now = readCoreWords(h);
   if (prtcap(r.now.gctl) != kPrtcapHost) {
@@ -231,8 +241,8 @@ struct BackResult {
   CoreWords now;
   unsigned stores = 0, glueStores = 0;
 };
-// Host -> device, the xHCI halted first (xhciStop): GCTL.CORESOFTRESET by the policy, PRTCAPDIR = device, the PHY and GUCTL words
-// and the VBUS/session override as the switch found them (the glue store behind its gate). The UTMI-as-PIPE selection stays
+// Host -> device, the xHCI halted first (xhciStop): GCTL.CORESOFTRESET by the policy, PRTCAPDIR = device, the PHY and GUCTL words,
+// the clock gating and the VBUS/session override as the switch found them (the glue store behind its gate). The UTMI-as-PIPE selection stays
 // (PianoDwc3 selects it for its device mode too). PianoDwc3's takeover then resets and programs the device side itself.
 template <class Hal> BackResult backToDevice(Hal &h, const SwitchResult &sw, const HostPolicy &policy)
 {
@@ -258,6 +268,8 @@ template <class Hal> BackResult backToDevice(Hal &h, const SwitchResult &sw, con
   wr(kGusb2PhyCfg, sw.found.gusb2);
   wr(kGusb3PipeCtl, sw.found.gusb3);
   wr(kGuctl, sw.found.guctl);
+  wr(kGuctl1, sw.found.guctl1);
+  if (sw.clockGatingOff) wr(kGctl, rd(kGctl) & ~kGctlDsblClkGtng);   // as found, once the core no longer reads host
   if (sw.overrideCleared) {
     if (!glueStore(h, kQsSsPhyCtrl, h.rd(kQscratch + kQsSsPhyCtrl) | (sw.found.qsSs & kOverrideSs), b.stores, b.glueStores) ||
         !glueStore(h, kQsHsPhyCtrl, h.rd(kQscratch + kQsHsPhyCtrl) | (sw.found.qsHs & kOverrideHs), b.stores, b.glueStores)) {

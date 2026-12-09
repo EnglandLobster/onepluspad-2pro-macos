@@ -165,12 +165,11 @@ Native build inputs
   package/common/PianoIrq.h and package/PianoBacklight/PianoBacklightClient.h
   of this revision, imported unchanged without the package/ prefix
   (drivers/soc/usb/ORIGIN.toml); later commits carry the local changes.
-  drivers/soc/usb/patches/erhai-usb.patch (BSD-2-Clause-Patent) adapts the
-  retained console reader and USB repeater tuning in package/PianoDwc3;
-  usb-host-repeater.patch sets the repeater's host mode and the board's
-  tuning while the controller is lent.
-  usb-acm-rx.patch arms each serial bulk OUT transfer one maximum packet
-  long, as Linux drivers/usb/gadget/function/u_serial.c does.
+  The local changes there (BSD-2-Clause-Patent) adapt the retained console
+  reader and USB repeater tuning in PianoDwc3, set the repeater's host mode
+  and the board's tuning while the controller is lent, and arm each serial
+  bulk OUT transfer one maximum packet long, as Linux
+  drivers/usb/gadget/function/u_serial.c does.
   drivers/soc/power/pump/TimedI2c.h derives from
   package/PianoBacklight/BitI2c.h at this revision: the open-drain software
   I2C master on two TLMM pins, with the bus timing kept by the counter to
@@ -493,19 +492,18 @@ Erhai panel backlight
 
 USB Ethernet transmit flow control
   UniXNU-xiaomipad8pro (Leo Zhang), revision 9ee6020c9d1b36b39664c0a4ed61d5bb787f5a3a,
-  BSD-2-Clause-Patent. drivers/soc/usb/patches/usb-output-queue.patch imports the
-  transmit queue, link lifecycle and host model from package/PianoDwc3 at this
-  revision onto the existing USB driver: Ncm.h, PianoDwc3.cpp,
-  PianoUsbNet.cpp, UsbNet.h and tests/ncm_host.cpp, as that commit changes
-  them on 2438556c77c90c22c7b76e57eb8b40c44b35f1af.
+  BSD-2-Clause-Patent. drivers/soc/usb/PianoDwc3 carries the transmit queue,
+  link lifecycle and host model of package/PianoDwc3 at this revision: Ncm.h,
+  PianoDwc3.cpp, PianoUsbNet.cpp, UsbNet.h and tests/ncm_host.cpp, as that
+  commit changes them on 2438556c77c90c22c7b76e57eb8b40c44b35f1af.
 
 USB device controller recovery and lid policy hardening
   UniXNU-xiaomipad8pro (Leo Zhang), BSD-2-Clause-Patent.
-  drivers/soc/usb/patches/usb-wedge-recovery.patch carries 6c8d15bc (EP0 left
-  with SET STALL, a wedged core recovered by a soft reset) and the controller
-  recovery of 75faca5e in PianoDwc3.cpp. drivers/common/policy/
-  policy-hardening.patch carries PianoPolicy's part of 9cea58ce. Both apply
-  on 2438556c77c90c22c7b76e57eb8b40c44b35f1af.
+  drivers/soc/usb/PianoDwc3 carries 6c8d15bc (EP0 left with SET STALL, a
+  wedged core recovered by a soft reset) and the controller recovery of
+  75faca5e in PianoDwc3.cpp. drivers/common/policy/
+  policy-hardening.patch carries PianoPolicy's part of 9cea58ce. Both start
+  from 2438556c77c90c22c7b76e57eb8b40c44b35f1af.
 
 Erhai keyboard cover
   The frame codec, GPIO power and half-duplex direction, attach and heartbeat
@@ -590,16 +588,16 @@ USB host controller and Type-C observations
   UniXNU-xiaomipad8pro (Leo Zhang), BSD-2-Clause-Patent. The USB host and
   xHCI driver packages, build descriptors, mac17j ABI fixture and generator
   come from https://github.com/lenzhang/UniXNU-xiaomipad8pro
-  at 3365412ecd7bfe63fd7a7c83e309a25c8bec6119 (pins/usb-host.lock.toml).
+  at 3365412ecd7bfe63fd7a7c83e309a25c8bec6119.
   drivers/soc/usb/host holds the files the build takes at this revision,
   imported unchanged without the package/ prefix: PianoUsbHost, PianoXhciHost,
   PianoDwc3, PianoPower, include, common, data/usb-xhci and the ABI tooling
-  (drivers/soc/usb/host/ORIGIN.toml). Board patches select the
-  SBU switch, serialize SMMU setup and borrow the gadget's domain;
-  nub-interrupt.patch keeps the nub's interrupt deliverable when Apple's
-  driver registers it again. stack-a2-match.patch carries the storage and
-  HID matching rules of tooling/k27/kext/PianoUsbHostStackA2.json from the
-  later revision 8fa8179666fd38049727f390d1f693808b3cbe77. See the
+  (drivers/soc/usb/host/ORIGIN.toml). Local changes select the
+  SBU switch, serialize SMMU setup, borrow the gadget's domain and keep the
+  nub's interrupt deliverable when Apple's driver registers it again;
+  tooling/k27/kext/PianoUsbHostStackA2.json carries the storage and HID
+  matching rules of the later revision
+  8fa8179666fd38049727f390d1f693808b3cbe77. See the
   original PianoUsbHost/UPSTREAM and PianoXhciHost/UPSTREAM for credits.
   The power provider uses PortEvents, the PAN codec and UsbcObservation from
   the existing audio/power source at 3365412ecd7bfe63fd7a7c83e309a25c8bec6119.

@@ -89,6 +89,14 @@ inline PortView portView(const PortWitnesses &w)
   return v;
 }
 
+// The host witness: a fresh view, a cable in and the decision host (the partner is a UFP, or a powered cable + UFP). The data role
+// is not the power direction: a dock or hub with its own supply powers the tablet and is still a USB peripheral (Linux's Type-C
+// class keeps the two roles apart; ucsi_glink reports them as separate fields), so either direction qualifies once it is known.
+inline bool hostGate(bool fresh, const PortView &v)
+{
+  return fresh && v.known && v.connected && v.role.role == Role::host && v.vbus >= 0;
+}
+
 // ------------------------------------------------------------------------------------------------------------ the switch
 enum class SwitchAction : uint8_t { none, toHost, toDevice };
 inline const char *actionName(SwitchAction a)

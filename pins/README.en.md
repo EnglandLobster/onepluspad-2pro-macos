@@ -21,7 +21,6 @@ Git inputs are pinned by URL and commit; downloaded files by SHA-256. SDK settin
 - [sensors.lock.toml](sensors.lock.toml)
 - [software-aes.lock.toml](software-aes.lock.toml)
 - [stock-license-status.lock.toml](stock-license-status.lock.toml)
-- [usb-host.lock.toml](usb-host.lock.toml)
 - [vendor-firmware.lock.toml](vendor-firmware.lock.toml)
 - [wifi.lock.toml](wifi.lock.toml)
 

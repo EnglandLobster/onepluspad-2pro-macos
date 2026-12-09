@@ -73,8 +73,17 @@ With the additional diagnostic-only `piano-usbhost-test-loan=1`, root writes
 the partner/VBUS entry policy to test an empty root port; it does not assert VBUS
 negotiation or source power. The deadline still applies even with no partner,
 no port event, or no further control-channel traffic. Normal role entry is
-suppressed in this diagnostic mode. Host uses the polled path, retaining the
-gadget's SPI handler. Tests: `tests/smmu_identity_host.cpp` covers hardware-shaped
+suppressed in this diagnostic mode. Apple's driver sets USBCMD.EWE, so even an
+empty port gives an MFINDEX Wrap Event every 2.048 s: the watch's interrupt
+counts and ERDP show whether events reach Apple's handler.
+
+The nub's interrupt source follows IOService's contract (`NubInterrupt.h`):
+Apple's driver registers it, unregisters it when its event source leaves the
+work loop and registers it again within one session, and every registration
+can be enabled. Only the end of the session refuses enables. The source is
+SPI 133, taken at Apple's first registration unless the gadget holds it
+(`piano-usb-irq=1`); then, or after an interrupt storm, a thread polls every
+millisecond while the source is enabled. Tests: `tests/smmu_identity_host.cpp` covers hardware-shaped
 readback, ownership changes, rollback and bounded loan decisions.
 
 With `piano-power-policy=1`, PianoPower alone drives the UCSI mailbox.

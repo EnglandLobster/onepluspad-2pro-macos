@@ -313,11 +313,8 @@ def usb_version():
     usb = tomllib.loads((REPO / 'boards/erhai/board.toml').read_text())['usb']
     state = hashlib.sha256(json.dumps(usb, sort_keys=True).encode())
     state.update(audio_tools()['compiler_inputs']('usb'))
-    state.update((REPO / 'pins/usb-host.lock.toml').read_bytes())
-    for path in sorted((REPO / 'drivers/soc/usb/host').iterdir()):
-        if path.is_file() and path.suffix in ('.patch', '.json', '.py', '.cpp', '.h'):
-            state.update(path.name.encode() + b'\0' + path.read_bytes() + b'\0')
-    for path in sorted((REPO / 'drivers/soc/usb/patches').glob('*.patch')):
+    root = REPO / 'drivers/soc/usb'
+    for path in sorted(p for p in root.rglob('*') if p.is_file() and 'tests' not in p.relative_to(root).parts):
         state.update(path.relative_to(REPO).as_posix().encode() + b'\0' + path.read_bytes() + b'\0')
     return state.hexdigest()
 
@@ -640,9 +637,6 @@ def ensure_driver_groups(output, inputs, groups, versions, persistent=False):
     if 'bluetooth' in missing or 'wifi' in missing:
         wifi['stage'](output, wifi['source'](output, inputs, checkout), True)
         wifi_staged = True
-    if 'usb' in missing:
-        pin = tomllib.loads((REPO / 'pins/usb-host.lock.toml').read_text())['source']
-        checkout('usb-host', pin, inputs, output / 'usb-host-upstream', objects_only=True)
     if 'gpu' in missing:
         gpu_source(output, inputs)
     if 'sensors' in missing:

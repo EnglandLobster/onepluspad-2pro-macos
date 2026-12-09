@@ -32,7 +32,7 @@ struct Model {
   int dropClockAfterStores = -1;   // the aggre clock goes off after this many stores (-1: never)
   // DWC3
   uint32_t gsnpsid = 0x33310000, gversion = 0x3230302a;   // DWC_usb31 2.00a: no GCTL soft reset by Linux's rule
-  uint32_t gctl = kPrtcapDevice << kGctlPrtcapShift, gsts = 0, guctl = 0x0c808010, gusb2 = kGusb2PhySusphy | kGusb2PhyEnblslpm | 0x1400,
+  uint32_t gctl = kPrtcapDevice << kGctlPrtcapShift, gsts = 0, guctl = 0x0c808010, guctl1 = 0x00040000, gusb2 = kGusb2PhySusphy | kGusb2PhyEnblslpm | 0x1400,
            gusb3 = kGusb3PipeSusphy | 0x0100000, gevntsiz = 0x1000, dctl = kDctlRunStop, dsts = 0;
   int csftrstReads = 0, haltReads = 0;
   bool deviceCanHalt = true;
@@ -201,6 +201,7 @@ struct Model {
     if (pa == kDwc3 + kGctl) return gctl;
     if (pa == kDwc3 + kGsts) return gsts;
     if (pa == kDwc3 + kGuctl) return guctl;
+    if (pa == kDwc3 + kGuctl1) return guctl1;
     if (pa == kDwc3 + kGusb2PhyCfg) return gusb2;
     if (pa == kDwc3 + kGusb3PipeCtl) return gusb3;
     if (pa == kDwc3 + kGevntSiz) return gevntsiz;
@@ -271,6 +272,7 @@ struct Model {
       return;
     }
     if (pa == kDwc3 + kGuctl) { guctl = v; return; }
+    if (pa == kDwc3 + kGuctl1) { guctl1 = v; return; }
     if (pa == kDwc3 + kGusb2PhyCfg) { gusb2 = v; return; }
     if (pa == kDwc3 + kGusb3PipeCtl) { gusb3 = v; return; }
     if (pa == kDwc3 + kGevntSiz) { gevntsiz = v; return; }
@@ -445,8 +447,10 @@ void testSwitch()
   CHECK(sw.ok);
   CHECK(sw.wasRunning && sw.devHalted && sw.csftrst && !sw.gctlReset && sw.overrideCleared && sw.utmiSelected && sw.hostMode);
   CHECK(prtcap(m.gctl) == kPrtcapHost && (m.gsts & 3) == 1);
+  CHECK((m.gctl & kGctlDsblClkGtng) && sw.clockGatingOff && (sw.now.gctl & kGctlDsblClkGtng));   // DWC_usb31 2.00a: STAR 4846132
   CHECK(!(m.gusb2 & (kGusb2PhySusphy | kGusb2PhyEnblslpm)) && (m.gusb2 & 0x1400) && !(m.gusb3 & kGusb3PipeSusphy));
   CHECK(m.guctl & kGuctlHstInAutoRetry);
+  CHECK(m.guctl1 == (0x00040000 | kGuctl1ResumeOpmodeHsHost));
   CHECK(!(m.qsHs & kOverrideHs) && (m.qsHs & 0x10) && !(m.qsSs & kOverrideSs));
   CHECK(utmiAsPipeBits(m.qsGeneral) && !(m.qsGeneral & kQsPipeUtmiClkDis));
   CHECK(m.gevntsiz & kGevntSizIntMask);
@@ -463,20 +467,43 @@ void testSwitch()
     if (s.first == kDwc3 + kGctl && prtcap(s.second) == kPrtcapHost) prtcapAt = int(i);
   }
   CHECK(glue >= 0 && csftrst > glue && prtcapAt > csftrst);
+  CHECK(m.stores[size_t(prtcapAt)].second & kGctlDsblClkGtng);   // the clock gating off with the host role, not after it
 
   // Back to device: PRTCAPDIR device, the PHY words and the override as found.
   const BackResult b = backToDevice(h, sw, HostPolicy{});
   CHECK(b.ok && b.overrideRestored && !b.gctlReset);
   CHECK(prtcap(m.gctl) == kPrtcapDevice && m.gusb2 == sw.found.gusb2 && m.gusb3 == sw.found.gusb3 && m.guctl == sw.found.guctl);
+  CHECK(m.guctl1 == sw.found.guctl1 && m.guctl1 == 0x00040000);
+  CHECK(!(m.gctl & kGctlDsblClkGtng) && !(b.now.gctl & kGctlDsblClkGtng));   // as found
+  {   // the clock gating comes back only after PRTCAPDIR reads device
+    int device = -1, gating = -1;
+    for (size_t i = 0; i < m.stores.size(); ++i) {
+      const auto &s = m.stores[i];
+      if (s.first != kDwc3 + kGctl) continue;
+      if (prtcap(s.second) == kPrtcapDevice && device < 0 && int(i) > prtcapAt) device = int(i);
+      if (int(i) > prtcapAt && !(s.second & kGctlDsblClkGtng)) gating = int(i);
+    }
+    CHECK(device > prtcapAt && gating >= device);
+  }
   CHECK((m.qsHs & kOverrideHs) == kOverrideHs && (m.qsSs & kOverrideSs));
   CHECK(clean(m));
+
+  // PianoDwc3's device mode leaves the clock gating off already: the switch keeps it, the way back leaves it off.
+  Model g;
+  g.gctl |= kGctlDsblClkGtng;
+  TestHal hg{g};
+  const SwitchResult sg = hostSwitch(hg, HostPolicy{});
+  CHECK(sg.ok && !sg.clockGatingOff && (g.gctl & kGctlDsblClkGtng));
+  CHECK(backToDevice(hg, sg, HostPolicy{}).ok && prtcap(g.gctl) == kPrtcapDevice && (g.gctl & kGctlDsblClkGtng));
+  CHECK(needsClockGatingOff(0x33310000, 0x3230302a) && !needsClockGatingOff(0x33310000, 0x3139302a) &&
+        !needsClockGatingOff(0x5533300a, 0x3230302a) && !needsClockGatingOff(0x33320000, 0x3230302a));
 
   // DWC_usb31 1.80a: the GCTL soft reset by Linux's rule, there and back; policy 0 never, 1 always.
   Model o;
   o.gversion = 0x3138302a;
   TestHal ho{o};
   const SwitchResult so = hostSwitch(ho, HostPolicy{});
-  CHECK(so.ok && so.gctlReset && o.timeUs >= 150000);
+  CHECK(so.ok && so.gctlReset && o.timeUs >= 150000 && !so.clockGatingOff && !(o.gctl & kGctlDsblClkGtng));   // not 2.00a
   CHECK(backToDevice(ho, so, HostPolicy{}).gctlReset);
   Model p;
   p.gversion = 0x3138302a;
@@ -702,26 +729,28 @@ void testAppleDmaReadback()
   TestHal h{m};
   const Run r = bringUp(m);
   CHECK(r.noop.ok && m.cmdDeq > m.bus && m.doorbells != 0);
+  smmudram::Map window;
+  window.add(2ull << 30, 1ull << 36);
   AppleDmaReadback dma = appleDmaReadback(h, r.x);
   CHECK(dma.dcbaap == m.dcbaap && dma.erstba == m.erstba && dma.erdp == m.erdp);
-  CHECK((dma.crcr & ~0x3full) == 0 && !identityRange(dma.crcr & ~0x3full, 64));
-  CHECK(dma.failure() == nullptr);
+  CHECK((dma.crcr & ~0x3full) == 0 && !window.covers(dma.crcr & ~0x3full, 64));
+  CHECK(dma.failure(window) == nullptr);
   m.crcr |= kCrcrCrr;
   CHECK(appleDmaReadback(h, r.x).crcr == kCrcrCrr);
-  CHECK(appleDmaReadback(h, r.x).failure() == nullptr);
+  CHECK(appleDmaReadback(h, r.x).failure(window) == nullptr);
   const uint64_t good = m.dcbaap;
   for (uint64_t bad : {0ull, (2ull << 30) - 64, 1ull << 36}) {
     m.dcbaap = bad;
-    CHECK(std::strcmp(appleDmaReadback(h, r.x).failure(), "apple-dma-dcbaap") == 0);
+    CHECK(std::strcmp(appleDmaReadback(h, r.x).failure(window), "apple-dma-dcbaap") == 0);
     m.dcbaap = good;
     m.erstba = bad;
-    CHECK(std::strcmp(appleDmaReadback(h, r.x).failure(), "apple-dma-erstba") == 0);
+    CHECK(std::strcmp(appleDmaReadback(h, r.x).failure(window), "apple-dma-erstba") == 0);
     m.erstba = dma.erstba;
     m.erdp = bad;
-    CHECK(std::strcmp(appleDmaReadback(h, r.x).failure(), "apple-dma-erdp") == 0);
+    CHECK(std::strcmp(appleDmaReadback(h, r.x).failure(window), "apple-dma-erdp") == 0);
     m.erdp = dma.erdp;
   }
-  CHECK(appleDmaReadback(h, r.x).failure() == nullptr && clean(m));
+  CHECK(appleDmaReadback(h, r.x).failure(window) == nullptr && clean(m));
 }
 
 }  // namespace

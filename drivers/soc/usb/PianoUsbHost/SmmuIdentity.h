@@ -4,24 +4,19 @@
 // VideoSmmu.h (the apps SMMU's observed ASIDPNE/TBI and legal-release contract).
 // One owner configures it with DWC3 halted; borrowers only verify it. Tables stay
 // pinned across gadget/host loans. No restoration of unsupported reset CBAR words.
+// The table maps only the memory XNU manages (DramStage1.h): a stray DMA address takes a context
+// fault instead of reaching a firmware carveout.
 #pragma once
 #include <stdint.h>
+#include <DramStage1.h>
 
 namespace pianousbhost {
 constexpr uint32_t kCbSctlr=0, kCbTcr2=0x10, kCbTtbr0=0x20, kCbTtbr1=0x28, kCbTcr=0x30,
-  kCbContextIdr=0x34, kCbMair0=0x38, kCbMair1=0x3c, kCbFsr=0x58,
+  kCbContextIdr=0x34, kCbMair0=0x38, kCbMair1=0x3c, kCbFsr=0x58, kCbFar=0x60, kCbFsynr0=0x68,
   kCbTlbiAll=0x618, kCbTlbSync=0x7f0, kCbTlbStatus=0x7f4;
 constexpr uint32_t kSctlrIdentity=0x1027, kSctlrRequired=0x27, kCbarStage1=0x1f300,
   kTcr2Identity=0x38001, kTcr2Fields=0x3801f, kTcrIdentity=0x80351c,
   kFsrFaults=0xc00001fe, kS2crFields=0x300ff;
-constexpr unsigned kIdentityEntries=64, kIdentityFirstGiB=2;
-constexpr uint64_t identityBlock(uint64_t gib) { return gib<<30 | 0x741ull; }
-constexpr bool identityRange(uint64_t pa, uint64_t bytes) {
-  return bytes && pa >= (2ull<<30) && pa < (1ull<<36) && bytes <= (1ull<<36)-pa;
-}
-template<class Put> void identityTable(Put put) {
-  for(unsigned i=0;i<kIdentityEntries;++i) put(i,i>=kIdentityFirstGiB?identityBlock(i):0);
-}
 struct IdentityPlan {
   unsigned groups=0,banks=0,pages=0,slot=~0u,bank=~0u,asid=0;
   bool reuse=false;
@@ -112,7 +107,7 @@ template<class Read,class Write,class Expired> bool identitySync(uint32_t invali
 template<class Read,class Write,class Expired,class Audit>
 const char *applySmmuIdentity(const IdentityPlan &p,uint16_t stream,uint64_t table,Read rd,Write wr,Expired expired,IdentityTxn &tx,Audit audit) {
   if(p.error)return p.error;
-  if((table&4095)||!identityRange(table,4096))return "table outside identity DMA window";
+  if((table&4095)||table>=smmudram::kInputLimit)return "table outside the 36-bit window";
   if(rd(0)!=p.scr0||rd(0x20)!=p.idr0||rd(0x24)!=p.idr1||rd(0x28)!=p.idr2||rd(0x800+4*p.slot)!=p.smr||rd(0xc00+4*p.slot)!=p.s2cr)
     return "geometry or route changed since plan";
   for(unsigned i=0;i<12;++i)if(rd(identityWord(p,i))!=p.baseline[i])return "bank changed since plan";

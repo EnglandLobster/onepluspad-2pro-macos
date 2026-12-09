@@ -148,7 +148,9 @@ inline uint16_t voteMv(const Rail &r, const RailRead &s) { return s.read && s.mv
 // 7, qcom,tune-usb2-preem 6, qcom,squelch-detector-bp -3000 = code 3 of the -6000..+1000 bp scale in steps of 1000), into the
 // registers Linux's repeater driver names for those properties. Board facts, the same on every unit (no calibration).
 struct RegByte { uint8_t reg, value; };
-constexpr RegByte kRptTune[] = {{0x51, 0x0e}, {0x52, 0x01}, {0x53, 0x07}, {0x54, 0x03}, {0x57, 0x06}};
+constexpr RegByte kRptTune[] = {
+#include "ErhaiUsbRepeater.inc"
+};
 constexpr unsigned kRptTuneCount = sizeof kRptTune / sizeof kRptTune[0];
 
 // The M31 PHY's state words (byte-wide registers, the low byte of a 32-bit read; bit names after Linux's phy-qcom-m31-eusb2.c):
@@ -836,10 +838,11 @@ template <class H> void stepRepeater(H &h, uint32_t steps, Result &res)
     ready = h.spmiRead(p, kRepeaterStatus, &v) == 0 && (v & kRptOk);
     if (!ready) h.udelay(100);
   }
-  uint8_t st2 = 0, en2 = 0, fe2 = 0, fv2 = 0, t[kRptTuneCount] = {};
+  constexpr uint8_t reportRegs[] = {0x51, 0x52, 0x53, 0x54, 0x57};
+  uint8_t st2 = 0, en2 = 0, fe2 = 0, fv2 = 0, t[sizeof reportRegs] = {};
   (void)(h.spmiRead(p, kRepeaterStatus, &st2) || h.spmiRead(p, kRepeaterEnable, &en2) || h.spmiRead(p, kRptForceEn5, &fe2) ||
          h.spmiRead(p, kRptForceVal5, &fv2));
-  for (unsigned i = 0; i < kRptTuneCount; ++i) (void)h.spmiRead(p, kRptTune[i].reg, &t[i]);
+  for (unsigned i = 0; i < sizeof reportRegs; ++i) (void)h.spmiRead(p, reportRegs[i], &t[i]);
   res.rptInit = ok && ready;
   res.tuned = tuneNow && ok;
   h.note("cold c4 repeater: before%s status %02x enable %02x force %02x/%02x tune [51] %02x [52] %02x [53] %02x [54] %02x [57] %02x; "

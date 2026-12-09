@@ -605,77 +605,38 @@ run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sa
 
 [[test]]
 name = "usb-acm-rx"
-paths = ["drivers/soc/usb/patches/", "pins/kernel.lock.toml"]
-needs = ["BUILD"]
-run = '''
-c=$(python3 -c 'import tomllib; print([o["commit"] for o in tomllib.load(open("pins/kernel.lock.toml", "rb"))["origin"] if o["name"] == "native"][0])')
-git -C "$BUILD/driver-inputs/native" archive "$c" package/PianoDwc3 | tar -x -C "$OUT"
-for p in erhai-usb usb-output-queue usb-wedge-recovery usb-host-repeater usb-acm-rx; do
-  patch -s --batch --forward --fuzz=0 -p1 -d "$OUT" -i "$PWD/drivers/soc/usb/patches/$p.patch"
-done
-c++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT/package/PianoDwc3" "$OUT/package/PianoDwc3/tests/usb_gadget_host.cpp" -o "$OUT/t"
-"$OUT/t"
-'''
+paths = ["drivers/soc/usb/PianoDwc3/"]
+run = "c++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/usb/PianoDwc3 drivers/soc/usb/PianoDwc3/tests/usb_gadget_host.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
 name = "usb-sleep"
-paths = ["drivers/soc/usb/patches/", "drivers/soc/usb/tests/", "pins/kernel.lock.toml"]
-needs = ["BUILD"]
+paths = ["drivers/soc/usb/PianoDwc3/", "drivers/soc/usb/PianoUsbHost/", "drivers/soc/usb/common/", "drivers/soc/usb/tests/"]
 run = '''
-c=$(python3 -c 'import tomllib; print([o["commit"] for o in tomllib.load(open("pins/kernel.lock.toml", "rb"))["origin"] if o["name"] == "native"][0])')
-git -C "$BUILD/driver-inputs/native" archive "$c" package/PianoDwc3 package/PianoUsbHost/SmmuIdentity.h package/common/PianoIrq.h | tar -x -C "$OUT"
-for p in erhai-usb usb-output-queue usb-wedge-recovery usb-host-repeater usb-acm-rx usb-shared usb-smmu-dram usb-handoff-cancel usb-sleep-clocks-gdsc; do
-  patch -s --batch --forward --fuzz=0 -p1 -d "$OUT" -i "$PWD/drivers/soc/usb/patches/$p.patch"
-done
-c++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT/package/PianoDwc3" "$OUT/package/PianoDwc3/tests/usb_sleep_host.cpp" -o "$OUT/t_sleep"
+c++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/usb/PianoDwc3 drivers/soc/usb/PianoDwc3/tests/usb_sleep_host.cpp -o "$OUT/t_sleep"
 "$OUT/t_sleep"
-c++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT/package/PianoDwc3" "$OUT/package/PianoDwc3/tests/usb_gadget_host.cpp" -o "$OUT/t_gadget"
+c++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/usb/PianoDwc3 drivers/soc/usb/PianoDwc3/tests/usb_gadget_host.cpp -o "$OUT/t_gadget"
 "$OUT/t_gadget"
-c++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT/package/PianoDwc3" drivers/soc/usb/tests/sleep_clocks_gdsc.cpp -o "$OUT/t_clocks"
+c++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/usb/PianoDwc3 drivers/soc/usb/tests/sleep_clocks_gdsc.cpp -o "$OUT/t_clocks"
 "$OUT/t_clocks"
 '''
 
 [[test]]
 name = "usb-host-lifecycle"
-paths = ["drivers/soc/usb/host/", "pins/usb-host.lock.toml"]
-needs = ["BUILD"]
-run = '''
-c=$(sed -n 's/^commit = "\(.*\)"$/\1/p' pins/usb-host.lock.toml | head -n1)
-git -C "$BUILD/usb-host-upstream" archive "$c" package/PianoUsbHost package/PianoXhciHost | tar -x -C "$OUT"
-for p in erhai-usb-host erhai-usb-host-loan session-lifecycle nub-interrupt host-role; do
-  patch -s --batch --fuzz=0 -p1 -d "$OUT" -i "$PWD/drivers/soc/usb/host/$p.patch"
-done
-c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT/package/PianoUsbHost" drivers/soc/usb/host/tests/lifecycle.cpp -o "$OUT/t"
-"$OUT/t"
-'''
+paths = ["drivers/soc/usb/host/"]
+run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/usb/host/PianoUsbHost drivers/soc/usb/host/tests/lifecycle.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
 name = "usb-host-nub-interrupt"
-paths = ["drivers/soc/usb/host/", "pins/usb-host.lock.toml"]
-needs = ["BUILD"]
-run = '''
-c=$(sed -n 's/^commit = "\(.*\)"$/\1/p' pins/usb-host.lock.toml | head -n1)
-git -C "$BUILD/usb-host-upstream" archive "$c" package/PianoUsbHost package/PianoXhciHost | tar -x -C "$OUT"
-for p in erhai-usb-host erhai-usb-host-loan session-lifecycle nub-interrupt host-role; do
-  patch -s --batch --fuzz=0 -p1 -d "$OUT" -i "$PWD/drivers/soc/usb/host/$p.patch"
-done
-c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT/package/PianoUsbHost" drivers/soc/usb/host/tests/nub_interrupt.cpp -o "$OUT/t"
-"$OUT/t"
-'''
+paths = ["drivers/soc/usb/host/"]
+run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/usb/host/PianoUsbHost drivers/soc/usb/host/tests/nub_interrupt.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
 name = "usb-host-dock-power"
-paths = ["drivers/soc/usb/", "drivers/common/smmu/", "pins/usb-host.lock.toml", "boards/erhai/board.toml"]
-needs = ["BUILD"]
+paths = ["drivers/soc/usb/", "drivers/common/smmu/", "boards/erhai/board.toml"]
 run = '''
-c=$(sed -n 's/^commit = "\(.*\)"$/\1/p' pins/usb-host.lock.toml | head -n1)
-git -C "$BUILD/usb-host-upstream" archive "$c" package | tar -x -C "$OUT"
-for p in erhai-usb-host erhai-usb-host-loan session-lifecycle nub-interrupt host-role ../patches/usb-shared smmu-dram dock-power; do
-  patch -s --batch --fuzz=0 -p1 -d "$OUT" -i "$PWD/drivers/soc/usb/host/$p.patch"
-done
 python3 drivers/soc/usb/host/board-header.py boards/erhai/board.toml "$OUT/ErhaiUsbHostBoard.h"
-c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" -I"$OUT/package/include" \
-  -I"$OUT/package/PianoUsbHost" -I"$OUT/package/PianoDwc3" -I"$OUT/package/PianoPower" -Idrivers/common/smmu \
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" -Idrivers/soc/usb/host/include \
+  -Idrivers/soc/usb/host/PianoUsbHost -Idrivers/soc/usb/host/PianoDwc3 -Idrivers/soc/usb/host/PianoPower -Idrivers/common/smmu \
   drivers/soc/usb/host/tests/dock_power.cpp -o "$OUT/t"
 "$OUT/t"
 '''

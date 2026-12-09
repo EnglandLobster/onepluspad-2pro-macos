@@ -47,13 +47,21 @@ struct Window {
 };
 
 // Evidence for the first tablet boot at no cost in the steady state: the first few accesses of each kind only. Those are the ones
-// that matter (the rings are programmed once: DCBAAP, CRCR, ERSTBA, ERDP), and they happen in Apple's start() on its work loop,
-// not in interrupt context; later accesses (an ERDP update per event batch) log nothing, so no IOLog can reach a primary
-// interrupt handler. The totals go out in the module's stop line.
+// that matter (the rings are programmed once: DCBAAP, CRCR, ERSTBA, ERDP, in Apple's start() on its work loop). Start may make
+// fewer than eight of a kind, so an access is logged only with interrupts unmasked (interruptsOn below); later accesses (an ERDP
+// update per event batch) log nothing. The totals go out in the module's stop line.
 uint64_t gReads, gWrites;
 constexpr uint64_t kLogFirst = 8;
 
-bool logging(uint64_t count) { return count <= kLogFirst; }
+// Never with interrupts masked: Apple's interrupt filter reaches these accessors in primary interrupt context (and from the nub's
+// poll thread with interrupts off), where IOLog must not run. DAIF.I read directly: this kext imports no machine routine.
+bool interruptsOn()
+{
+  uint64_t daif;
+  __asm__ volatile("mrs %0, daif" : "=r"(daif));
+  return !(daif & (1u << 7));
+}
+bool logging(uint64_t count) { return count <= kLogFirst && interruptsOn(); }
 
 }   // namespace
 

@@ -46,18 +46,6 @@ DRIVER_SPECS = {
             'dpu/sleep-scanout-status.patch', 'dpu-sleep-scanout.patch',
         ),
     },
-    'usb': {
-        'dwc3_patches': (
-            'erhai-usb.patch', 'usb-output-queue.patch', 'usb-wedge-recovery.patch',
-            'usb-host-repeater.patch', 'usb-acm-rx.patch', 'usb-shared.patch', 'usb-smmu-dram.patch',
-            'usb-handoff-cancel.patch', 'usb-sleep-clocks-gdsc.patch',
-        ),
-        'host_patches': (
-            'erhai-usb-host.patch', 'erhai-usb-host-loan.patch', 'session-lifecycle.patch', 'nub-interrupt.patch',
-            'host-role.patch', '../patches/usb-shared.patch', 'smmu-dram.patch',
-            'dock-power.patch', 'stack-a2-match.patch', 'handoff-cancel.patch', 'lpm-ucsi-wake.patch',
-        ),
-    },
     'input': {
         'patches': ('erhai-buttons.patch',),
     },
@@ -347,43 +335,30 @@ def storage_driver(persistent=False):
 def usb_host():
     board = PROJECT / 'boards/erhai/board.toml'
     host = DRIVERS / 'soc/usb/host'
-    pin = tomllib.loads((PROJECT / 'pins/usb-host.lock.toml').read_text())['source']
-    checkout = Path('/build/usb-host-upstream')
     run(sys.executable, host / 'board-header.py', board, INCLUDE / 'ErhaiUsbHostBoard.h')
-    with stage_dir('usb-host') as stage:
-        archive = stage / 'usb-host.tar'
-        run('git', '-C', checkout, 'archive', '--output', archive, pin['commit'],
-            'package/PianoUsbHost', 'package/PianoXhciHost', 'package/PianoDwc3', 'package/PianoPower',
-            'package/include', 'package/common', 'data/usb-xhci', 'tooling/k27/xhci-abi.py',
-            'tooling/k27/k27_tree.py', 'tooling/k27/kext/PianoUsbHostStackA2.json')
-        with tarfile.open(archive) as files:
-            files.extractall(stage, filter='data')
-        for name in DRIVER_SPECS['usb']['host_patches']:
-            run('patch', '--batch', '--fuzz=0', '-p1', '-d', stage, '-i', host / name)
-        pkg = stage / 'package'
-        compile_driver('PianoUsbHost', [pkg / 'PianoUsbHost/PianoUsbHost.cpp'],
-                       [pkg / name for name in ('PianoUsbHost', 'PianoDwc3', 'PianoPower', 'include')] + [INCLUDE],
-                       descriptor=host / 'PianoUsbHost.json')
-        abi = stage / 'tooling/k27/xhci-abi.py'
-        base = INPUTS / 'desktop_collection.bin'
-        out = OUTPUT / 'PianoXhciHost'
-        shutil.rmtree(out, ignore_errors=True)
-        out.mkdir(exist_ok=True)
-        obj = out / 'PianoXhciHost.o'
-        thunks = out / 'xhci-thunks.o'
-        run(sys.executable, abi, 'check-kc', base)
-        run(sys.executable, abi, 'header', '--out', out)
-        _compile_objects('PianoXhciHost', [pkg / 'PianoXhciHost/PianoXhciHost.cpp'], out, includes=[out])
-        run(sys.executable, abi, 'thunks', obj, '--out', out)
-        run('/usr/bin/ccache', '/usr/lib/llvm-21/bin/clang', '-target', 'arm64e-apple-ios', '-c',
-            out / 'xhci-thunks.S', '-o', thunks)
-        run(sys.executable, abi, 'check-object', obj, '--thunks', thunks)
-        run(sys.executable, abi, 'check-imports', base, '--objects', obj, thunks, '--descriptor', host / 'PianoXhciHost.json')
-        (out / 'objects.json').write_text(json.dumps([str(obj), str(thunks)]))
-        spec = json.loads((host / 'PianoXhciHost.json').read_text())
-        spec['objects'] = str(out / 'objects.json')
-        (OUTPUT / 'PianoXhciHost.json').write_text(json.dumps(spec, indent=2))
-        shutil.copyfile(stage / 'tooling/k27/kext/PianoUsbHostStackA2.json', OUTPUT / 'PianoUsbHostStackA2.json')
+    compile_driver('PianoUsbHost', [host / 'PianoUsbHost/PianoUsbHost.cpp'],
+                   [host / name for name in ('PianoUsbHost', 'PianoDwc3', 'PianoPower', 'include')] + [INCLUDE],
+                   descriptor=host / 'PianoUsbHost.json')
+    abi = host / 'tooling/k27/xhci-abi.py'
+    base = INPUTS / 'desktop_collection.bin'
+    out = OUTPUT / 'PianoXhciHost'
+    shutil.rmtree(out, ignore_errors=True)
+    out.mkdir(exist_ok=True)
+    obj = out / 'PianoXhciHost.o'
+    thunks = out / 'xhci-thunks.o'
+    run(sys.executable, abi, 'check-kc', base)
+    run(sys.executable, abi, 'header', '--out', out)
+    _compile_objects('PianoXhciHost', [host / 'PianoXhciHost/PianoXhciHost.cpp'], out, includes=[out])
+    run(sys.executable, abi, 'thunks', obj, '--out', out)
+    run('/usr/bin/ccache', '/usr/lib/llvm-21/bin/clang', '-target', 'arm64e-apple-ios', '-c',
+        out / 'xhci-thunks.S', '-o', thunks)
+    run(sys.executable, abi, 'check-object', obj, '--thunks', thunks)
+    run(sys.executable, abi, 'check-imports', base, '--objects', obj, thunks, '--descriptor', host / 'PianoXhciHost.json')
+    (out / 'objects.json').write_text(json.dumps([str(obj), str(thunks)]))
+    spec = json.loads((host / 'PianoXhciHost.json').read_text())
+    spec['objects'] = str(out / 'objects.json')
+    (OUTPUT / 'PianoXhciHost.json').write_text(json.dumps(spec, indent=2))
+    shutil.copyfile(host / 'tooling/k27/kext/PianoUsbHostStackA2.json', OUTPUT / 'PianoUsbHostStackA2.json')
 
 
 def usb_driver():
@@ -391,32 +366,11 @@ def usb_driver():
     (INCLUDE / 'ErhaiUsbRepeater.inc').write_text(''.join(
         f'{{0x{reg:02x}, 0x{value:02x}}},\n' for reg, value in board['usb']['repeater']['tuning']))
     headers = INPUTS / PIN['mac_sdk']['directory'] / 'System/Library/Frameworks/Kernel.framework/Headers'
-    with stage_dir('usb') as stage:
-        # Start from the pin even if an older build modified this checkout.
-        archive = stage / 'usb.tar'
-        run('git', '-C', NATIVE, 'archive', '--output', archive, 'HEAD', 'package/PianoDwc3',
-            'package/PianoUsbHost/SmmuIdentity.h', 'package/common/PianoIrq.h',
-            'package/PianoBacklight/PianoBacklightClient.h')
-        with tarfile.open(archive) as files:
-            files.extractall(stage, filter='data')
-        for patch in DRIVER_SPECS['usb']['dwc3_patches']:
-            run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', stage,
-                '-i', DRIVERS / 'soc/usb/patches' / patch)
-        bkl_hdr = stage / 'package/PianoBacklight/PianoBacklightClient.h'
-        bkl_text = bkl_hdr.read_text()
-        for old, new, expected in [
-            ('"PianoBacklightDisplay"', '"ErhaiBacklightDisplay"', 2),
-            ('"PianoBacklightStep"', '"ErhaiBacklightStep"', 2),
-            ('"PianoBacklightAmbient"', '"ErhaiBacklightAmbient"', 2),
-            ('"PianoBacklight"', '"ErhaiBacklight"', 1),
-        ]:
-            bkl_text = replace_count(bkl_text, old, new, expected, f'usb backlight {old}')
-        bkl_hdr.write_text(bkl_text)
-        usb = stage / 'package/PianoDwc3'
-        compile_driver('PianoDwc3', [usb / 'PianoDwc3.cpp', usb / 'PianoUsbNet.cpp'],
-                       [usb, stage / 'package/PianoBacklight',
-                        *(PACKAGE / d for d in ('PianoKeyboard', 'PianoBluetooth', 'PianoPower')),
-                        INCLUDE, headers], ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'])
+    usb = DRIVERS / 'soc/usb'
+    compile_driver('PianoDwc3', [usb / 'PianoDwc3/PianoDwc3.cpp', usb / 'PianoDwc3/PianoUsbNet.cpp'],
+                   [usb / 'PianoDwc3', usb / 'PianoBacklight',
+                    *(PACKAGE / d for d in ('PianoKeyboard', 'PianoBluetooth', 'PianoPower')),
+                    INCLUDE, headers], ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'])
 
     usb_host()
 

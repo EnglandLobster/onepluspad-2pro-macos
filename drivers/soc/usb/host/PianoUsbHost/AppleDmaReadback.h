@@ -10,11 +10,11 @@
 namespace pianousbhost {
 struct AppleDmaReadback {
   uint64_t dcbaap, crcr, erstba, erdp;
-  const char *failure() const
+  const char *failure(const smmudram::Map &mapped) const
   {
-    if (!identityRange(dcbaap & ~0x3full, 64)) return "apple-dma-dcbaap";
-    if (!identityRange(erstba & ~0x3full, 16)) return "apple-dma-erstba";
-    if (!identityRange(erdp & ~0xfull, 16)) return "apple-dma-erdp";
+    if (!mapped.covers(dcbaap & ~0x3full, 64)) return "apple-dma-dcbaap";
+    if (!mapped.covers(erstba & ~0x3full, 16)) return "apple-dma-erstba";
+    if (!mapped.covers(erdp & ~0xfull, 16)) return "apple-dma-erdp";
     return nullptr;
   }
 };

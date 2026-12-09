@@ -57,6 +57,18 @@ static void testOffOn()
     k.off(true, true, true);   // kept, then unclocked at the wake: stuck as well
     CHECK(!k.on(false).touch && k.state() == SleepState::stuck);
   }
+  {   // A failed physical restore must suppress core access, but allow the next PM wake.
+    UsbSleep s(false);
+    s.off(true, true, true);
+    s.on(false);
+    s.restoreFailed();
+    CHECK(!s.coreUsable() && !s.qscratchWrite(0x10, 1, true));
+    const SleepOn next = s.on(true);
+    CHECK(next.touch && next.reconnect && next.replay && s.coreUsable());
+    s.restoreFailed();   // Clocks were on but PHY or controller initialization failed.
+    CHECK(!s.coreUsable());
+    CHECK(s.on(true).reconnect);
+  }
   {   // many cycles alternate cleanly
     UsbSleep s;
     for (unsigned i = 0; i < 10; ++i) {

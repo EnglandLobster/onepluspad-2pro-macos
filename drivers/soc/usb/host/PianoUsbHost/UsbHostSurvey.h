@@ -6,8 +6,7 @@
 // channel's read command; their decoders are here.)
 //
 // What is read, and the rule for each (docs/drivers/usb-host.md section 8):
-//   always      the TLMM words of gpio61 (the Type-C orientation line), gpio44/45 (the DIO4485's I2C bus): always-on block;
-//               the GCC words of the USB30 and USB3 PHY power domains and branch clocks, the TCSR clock references: always-on
+//   always      the GCC USB power domains and branch clocks, and TCSR clock references
 //   core on     (USB30 GDSC on, master, cfg_noc and aggre AXI clocks running: PianoDwc3's rule) the DWC3 globals (GCTL with
 //               PRTCAPDIR, GSTS, GUSB2PHYCFG, GUSB3PIPECTL, ...), the device-mode DCTL/DSTS and the QSCRATCH glue words; the eight
 //               xHCI capability words (constants of the core)
@@ -40,21 +39,6 @@ inline PinDecode decodePin(uint32_t cfg, uint32_t io)
   return d;
 }
 inline const char *pullName(unsigned pull) { return pull == 0 ? "none" : pull == 1 ? "down" : pull == 2 ? "keeper" : "up"; }
-
-struct PinWords {
-  uint32_t cfg = 0, io = 0;
-};
-struct Pins {
-  PinWords orientation, sda, scl;
-};
-template <class Load> Pins surveyPins(Load &&load)
-{
-  Pins p;
-  p.orientation = {load(tlmmCfg(kGpioOrientation)), load(tlmmIo(kGpioOrientation))};
-  p.sda = {load(tlmmCfg(kGpioMuxSda)), load(tlmmIo(kGpioMuxSda))};
-  p.scl = {load(tlmmCfg(kGpioMuxScl)), load(tlmmIo(kGpioMuxScl))};
-  return p;
-}
 
 // ---------------------------------------------------------------------------------------------------------- clocks (GCC)
 struct Clocks {
@@ -142,7 +126,8 @@ inline bool utmiAsPipe(const Core &k)
 // ------------------------------------------------------------------------------------------------------------------ xHCI
 struct Protocol {
   uint8_t major = 0, minor = 0, portOffset = 0, portCount = 0;
-  uint32_t name = 0;   // "USB " = 0x20425355
+  uint32_t name = 0;     // "USB " = 0x20425355
+  uint32_t ports = 0;    // dword 2 whole: the port offset and count, the protocol-defined bits 27:16 (USB 2: HLC, BLC), PSIC 31:28
 };
 struct Xhci {
   bool caps = false, sane = false, walked = false;
@@ -224,6 +209,7 @@ template <class Load> Xhci surveyXhci(const Clocks &c, const Core &k, unsigned l
       p.major = uint8_t(head >> 24);
       p.name = load(kXhci + at + 4);
       const uint32_t ports = load(kXhci + at + 8);
+      p.ports = ports;
       p.portOffset = uint8_t(ports & 0xffu);
       p.portCount = uint8_t((ports >> 8) & 0xffu);
     }
@@ -363,11 +349,11 @@ struct Orientation {
   unsigned pmic = 0, gpio = 0, qmp = 0;
   bool agree = false, known = false;
 };
-inline Orientation orientation(const TypecView &v, const Pins &p, const Qmp &q)
+inline Orientation orientation(const TypecView &v, const Qmp &q)
 {
   Orientation o;
   o.pmic = v.attached ? v.cc : 0;
-  o.gpio = v.attached ? (decodePin(p.orientation.cfg, p.orientation.io).in ? 2 : 1) : 0;
+  // This board has no orientation GPIO.
   o.qmp = q.read ? qmpOrientation(q.typec) : 0;
   const unsigned seen[3] = {o.pmic, o.gpio, o.qmp};
   unsigned first = 0;

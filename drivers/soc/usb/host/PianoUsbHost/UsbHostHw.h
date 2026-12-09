@@ -1,37 +1,12 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// piano (Xiaomi Pad 8 Pro, SM8750) facts for USB host mode and the Type-C port, as PianoUsbHost's level 1 survey reads them. Names
-// and layout are ours; no code or table is copied from any source. Each block says where its facts come from and how sure they are
-// (docs/drivers/usb-host.md section 2 has the same facts with their state):
-//   DT    = out/inputs/piano-boot.dtb (dtc -I dtb -O dts): usb@a600000, phy@88e8000, i2c@a8c000/typec-mux@42, pmic-glink
-//           (orientation-gpios), pinctrl@f100000 (gpio-reserved-ranges, usb-orientation-default-state, qup-i2c3-data-clk-state)
-//   LNX   = the Ubuntu piano kernel (GPL-2.0, read as a specification only): drivers/usb/dwc3/{core.h,core.c,drd.c,host.c,
-//           dwc3-qcom.c}, drivers/phy/qualcomm/phy-qcom-qmp-combo.c (+ phy-qcom-qmp-dp-com-v3.h, phy-qcom-qmp-pcs-v8.h),
-//           drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c, drivers/usb/typec/ucsi/{ucsi.h,ucsi_glink.c},
-//           drivers/soc/qcom/pmic_glink_altmode.c, drivers/usb/typec/mux/fsa4480.c, phy-qcom-eusb2-repeater.c
-//   XHCI  = the xHCI 1.2 specification's register layout (capability, operational, port and extended-capability registers)
-//   SUN   = Project-SunUEFI (BSD-2-Clause-Patent) PianoUsbTypec.c and docs/archive/storage-usb/usb-host-port-plan.md (piano-measured)
+// SM8750 USB register definitions. Board-specific survey data comes from the board manifest.
 // The shared USB facts (GCC clocks, QSCRATCH, SPMI windows) are PianoDwc3's (package/PianoDwc3/PianoUsbHw.h, included).
 #pragma once
 #include <stdint.h>
 #include "PianoUsbHw.h"
+#include "ErhaiUsbHostBoard.h"
 
 namespace pianousbhost {
-
-// ------------------------------------------------------------------------------------------------------------------- TLMM (DT)
-// GPIO n: configuration at n * 0x1000 (pull 1:0, function 5:2, drive 8:6, output enable 9), level at +4 (in bit 0, out bit 1).
-// Reserved for other execution environments (never loaded): 36-39, 48-51, 74 (gpio-reserved-ranges).
-constexpr uint64_t kTlmm = 0x0f100000;
-constexpr uint32_t kTlmmStride = 0x1000, kTlmmCfg = 0x0, kTlmmIo = 0x4;
-constexpr unsigned kGpioOrientation = 61;   // pmic-glink orientation-gpios: input, pull-down, 2 mA; LNX ucsi_glink: high = reverse
-constexpr unsigned kGpioMuxSda = 44, kGpioMuxScl = 45;   // i2c@a8c000 (QUP1 SE3, function qup1_se3, pull-up): the DIO4485's bus
-constexpr bool tlmmReserved(unsigned gpio) { return (gpio >= 36 && gpio <= 39) || (gpio >= 48 && gpio <= 51) || gpio == 74; }
-constexpr uint64_t tlmmCfg(unsigned gpio) { return kTlmm + uint64_t(gpio) * kTlmmStride + kTlmmCfg; }
-constexpr uint64_t tlmmIo(unsigned gpio) { return kTlmm + uint64_t(gpio) * kTlmmStride + kTlmmIo; }
-
-// DIO4485 (DT typec-mux@42 "dioo,dio4485" on i2c@a8c000; LNX fsa4480.c): not read at level 1 (a bus transaction needs the pins and
-// the QUP engine set up: writes). Facts for later levels: ID register 0x00 reads 0xf6; 0x04 switch enable, 0x05 switch select,
-// 0x12 function enable; Linux's USB-only state 0x04 = 0x98, 0x05 = 0x18; DP-only (pin assignment C/E) turns the USB switch off.
-constexpr uint8_t kMuxAddress = 0x42, kMuxIdReg = 0x00, kMuxIdDio4485 = 0xf6, kMuxEnableReg = 0x04, kMuxSelectReg = 0x05;
 
 // ------------------------------------------------------------------------------------------------------ DWC3 core (DT, LNX)
 // usb@a600000: the xHCI registers are the first 32 KiB (DWC3_XHCI_REGS_END 0x7fff), the global registers start at +0xc100.
@@ -71,13 +46,20 @@ constexpr uint32_t kDctlRunStop = 1u << 31, kDctlCsftrst = 1u << 30, kDctlUlstCh
 constexpr uint32_t kDstsDevCtrlHlt = 1u << 22;
 constexpr uint32_t kGevntSizIntMask = 1u << 31;
 constexpr uint32_t kGuctlHstInAutoRetry = 1u << 14;
-constexpr uint32_t kDwc31Version190a = 0x3139302a;
+// GUCTL1.RESUME_OPMODE_HS_HOST (bit 10): the host keeps high-speed terminations through a resume, or the first packets after
+// it can be sent with a bad CRC (LNX dwc3 core.c, snps,resume-hs-terminations, which sm8750.dtsi sets). Host role only.
+constexpr uint32_t kGuctl1 = 0xc11c, kGuctl1ResumeOpmodeHsHost = 1u << 10;
+// GCTL.DSBLCLKGTNG (kGctlDsblClkGtng) in host mode on DWC_usb31 2.00a, this SoC's core: a CSR read that coincides with the core's
+// RAM clock gating entry times out (Synopsys STAR 4846132), so Linux turns the clock gating off on that version for a core that can
+// be a host (LNX dwc3 core.c, dwc3_core_setup_global_control).
+constexpr uint32_t kDwc31Version190a = 0x3139302a, kDwc31Version200a = 0x3230302a;
 constexpr uint32_t kIpDwc3 = 0x5533, kIpDwc31 = 0x3331, kIpDwc32 = 0x3332;   // GSNPSID[31:16]
 
 // ------------------------------------------------------------------------------------- host mode: xHCI side (XHCI 1.2, LNX)
 // Operational registers beyond the survey's (from CAPLENGTH): the command ring control, the device context base array, CONFIG.
 constexpr uint32_t kOpDnCtrl = 0x14, kOpCrcr = 0x18, kOpDcbaap = 0x30;
 constexpr uint32_t kUsbCmdHcrst = 1u << 1, kUsbCmdInte = 1u << 2, kUsbCmdHsee = 1u << 3;
+constexpr uint32_t kRtMfindex = 0x00;   // runtime +0: the microframe index (14 bits, a wrap every 2.048 s)
 constexpr uint32_t kUsbStsHse = 1u << 2, kUsbStsEint = 1u << 3, kUsbStsPcd = 1u << 4;
 constexpr uint32_t kCrcrRcs = 1u << 0, kCrcrCrr = 1u << 3;
 // PORTSC beyond the survey's: the change bits are write-1-to-clear, PED is write-1-to-clear (a 1 disables the port), PR and WPR start
@@ -92,6 +74,13 @@ constexpr uint32_t kPortNeutral = kPortCcs | kPortOca | kPortPlsMask | kPortPp |
                                   kPortWoe | kPortDr;
 // Runtime registers (from RTSOFF): interrupter 0 at +0x20.
 constexpr uint32_t kRtIr0 = 0x20, kIrIman = 0x00, kIrImod = 0x04, kIrErstsz = 0x08, kIrErstba = 0x10, kIrErdp = 0x18;
+// USB 2 link power management (L1). A supported protocol capability's dword 2 carries the protocol-defined bits 27:16; for USB 2,
+// HLC (bit 19: hardware LPM) and BLC (bit 20: BESL LPM). A USB 2 port's PORTPMSC (PORTSC + 4): L1S 2:0, RWE 3, BESL 7:4, the L1
+// device slot 15:8, HLE 16 (hardware LPM on); PORTHLPMC (PORTSC + 12): HIRDM 1:0, L1 timeout 9:2, BESLD 13:10. A host enables
+// hardware LPM for a device only when the port has HLC and the device's USB 2.0 extension capability has LPM; Linux never does on
+// this controller (sm8750.dtsi snps,usb2-lpm-disable: the xHCI's XHCI_HW_LPM_DISABLE).
+constexpr uint32_t kProtoHlc = 1u << 19, kProtoBlc = 1u << 20;
+constexpr uint32_t kPortPmsc = 0x04, kPortHlpmc = 0x0c, kPmscL1sMask = 7u, kPmscHle = 1u << 16;
 constexpr uint32_t kImanIp = 1u << 0, kImanIe = 1u << 1, kErdpEhb = 1u << 3;
 // HCSPARAMS2: the scratchpad buffers the controller asks for (Hi 25:21, Lo 31:27), ERST Max 7:4 (2^n entries).
 constexpr uint32_t hcsScratchpads(uint32_t hcs2) { return ((hcs2 >> 27) & 0x1fu) | (((hcs2 >> 21) & 0x1fu) << 5); }
@@ -141,9 +130,7 @@ constexpr uint8_t kModeDisabled = 1u << 0, kModeSinkOnly = 1u << 1, kModeSourceO
 
 // ------------------------------------------------------------------------------------------- eUSB2 repeater (DT, LNX, SUN)
 // pmih0108 SID 7 @0xfd00 (PPID 0x7fd, pianohw::kRepeaterPpid): status 0x08 / enable 0x46 (SUN: 0x80 / 0x80); host mode forces the
-// 19.2 MHz clock: FORCE_EN_5 0xe8 bit 6 and FORCE_VAL_5 0xed bit 6 (0 in device mode, LNX); tuning 0x51/0x54/0x56/0x57 (SUN: the
-// stock host overrides 0f/01/03/05 vs the device values 0a/03/03 seen after the firmware).
+// 19.2 MHz clock: FORCE_EN_5 and FORCE_VAL_5 bit 6.
 constexpr uint8_t kRepStatus = 0x08, kRepEnable = 0x46, kRepForceEn5 = 0xe8, kRepForceVal5 = 0xed, kRepForce19p2 = 1u << 6;
-constexpr uint8_t kRepTune[] = {0x51, 0x54, 0x56, 0x57};
 
 }  // namespace pianousbhost
