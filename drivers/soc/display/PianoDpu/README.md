@@ -33,7 +33,11 @@ flips, a ladder of four steps (`piano-dpu-flip=1..4`), the last of which serves 
   `sysctl machdep.piano_dpu_cold=N` sets the depth of the next sleeps, from 0 up to the boot's value, so one boot can compare
   depths. Lines: `cold #N: off to depth ...`, `cold #N: on from depth ...`.
 
-Design, hardware facts, the staged plan, the boot arguments and the test plan with the expected lines: `docs/drivers/dpu.md`.
+Design, hardware facts, the staged plan, the boot arguments and the test plan with the expected lines: `docs/drivers/dpu.md` in
+UniXNU-xiaomipad8pro, where this driver comes from (revision 2438556, see `NOTICE`):
+<https://github.com/lenzhang/UniXNU-xiaomipad8pro/blob/2438556c77c90c22c7b76e57eb8b40c44b35f1af/docs/drivers/dpu.md>. It was
+written for the Xiaomi Pad 8 Pro; the comments that cite `docs/drivers/dpu.md` mean that document. The cold path (`piano-dpu-cold`)
+is described above and in `DpuCold.h`.
 
 | File | What |
 |---|---|
