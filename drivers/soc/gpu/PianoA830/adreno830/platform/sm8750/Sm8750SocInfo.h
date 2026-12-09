@@ -128,7 +128,7 @@ typedef struct {
     uint8_t count;
     uint8_t initial;                           /* index into levels; GMU level = index + 1 */
     int8_t bin;                                /* matched bin, -1 = none */
-    uint8_t fused;                             /* 1: the matched bin's faster levels are appended */
+    uint8_t fused;                             /* 1: the complete matched bin is selected */
 } Sm8750GpuLevelTable;
 
 /* KGSL adreno_of_get_pwrlevels: index of the first bin whose qcom,speed-bin equals speed_bin, or whose
@@ -139,10 +139,9 @@ int Sm8750GpuBinMatch(const Sm8750GpuBin *bins, unsigned count, uint32_t speed_b
  * gives. initial is the slowest level any bin starts at. bin = -1, fused = 0. */
 Sm8750SocInfoStatus Sm8750GpuLevelsCommon(const Sm8750GpuBin *bins, unsigned count, Sm8750GpuLevelTable *out);
 
-/* The driver's table (docs/ARCHITECTURE.md 4.1.4): the common table, the matched bin only recorded; with
- * fused != 0 (pagani-gpu-speedbin=1) the matched bin's levels faster than the last common one are appended
- * (a repeated (khz, vlvl) level once). The common levels keep their bus votes and GMU numbering, and the
- * initial level stays the common one; without a matched bin the table is the common one. */
+/* With fused != 0, use the complete matched DT bin (duplicate frequency/voltage
+ * entries once), including its bus votes and initial level. An unknown fuse or
+ * fused == 0 uses the common table. */
 Sm8750SocInfoStatus Sm8750GpuLevelsSelect(const Sm8750GpuBin *bins, unsigned count, uint32_t speed_bin,
                                           uint32_t soc_code, int fused, Sm8750GpuLevelTable *out);
 

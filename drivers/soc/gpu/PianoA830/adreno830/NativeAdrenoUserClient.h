@@ -181,6 +181,7 @@ class NativeAdrenoUserClient final {
     Entry *free();
     void clear(Entry &);
     void publish(Entry &);
+    const volatile uint32_t *allocation_cancel_=nullptr;
     IOReturn allocBoInner(const NativeAdrenoAbiBoAlloc *,NativeAdrenoAbiBoAllocReply *,const NativeAdrenoRingClock *);
     IOReturn zeroPooled(Entry &,const NativeAdrenoRingClock *);   /* a pooled BO's zero fill, timed for the call meter */
     void releaseEntry(Entry &);   /* a failed allocation/import: release what it left, quarantine the slot if that fails */
@@ -225,6 +226,8 @@ public:
      * first refusal, but every other object is still freed: one refusal no longer keeps every later object of the connection for
      * the rest of the boot. A refused wait frees nothing; nothing is forced. */
     IOReturn releaseAll(const NativeAdrenoRingClock *,uint32_t timeout_us);
+    uint32_t context() const {return context_;}
+    bool cancelJobs() {return open_ && submit_->cancelContext(context_);}
     /* Backing object of a token returned by cpuMap while its lease is held (clientMemoryForType); null otherwise. */
     NativeAdrenoMemory *memoryForToken(uint32_t token);
     /* CPU mappings of the BO of this token that BoCpuMap handed out and BoCpuUnmap has not given back; 0 for no such BO. */
@@ -265,6 +268,7 @@ public:
     IOReturn query(NativeAdrenoAbiParams *);
     /* clock (dispatch's; optional): the contiguous backoff's time and the zero fill's. Without one nothing is remembered or timed. */
     IOReturn allocBo(const NativeAdrenoAbiBoAlloc *,NativeAdrenoAbiBoAllocReply *,const NativeAdrenoRingClock *clock=nullptr);
+    void setAllocationCancel(const volatile uint32_t *cancel) {allocation_cancel_=cancel;}
     IOReturn mapBo(const NativeAdrenoAbiBoMap *,NativeAdrenoAbiBoMapReply *);
     /* BoImport: pins the caller's pages. Only the IOKit wrapper can call it, with the calling task; dispatch() refuses the method
      * because it has no task (the kernel mailbox path cannot import). An address range inside the task's scanout mapping (setScanout)

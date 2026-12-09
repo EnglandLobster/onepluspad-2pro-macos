@@ -50,6 +50,7 @@ enum : uint8_t {NativeAdrenoSubmitFallbackNone,NativeAdrenoSubmitFallbackPoisone
 struct NativeAdrenoSubmitPlan {
     uint8_t mode,fallback;
     uint32_t done,issued,restart;          /* the CP's completed fence at the plan, the last issued, the fence the CP restarts at */
+    uint32_t culprit_context;              /* owner token, including clients sharing range zero */
     uint32_t culprit_range,culprit_fence;  /* UINT32_MAX / 0: no culprit */
     uint32_t retired,failed,replay_jobs,replay_words;
     uint32_t first_replay,last_replay;     /* fences of the first and last job replayed (0: none) */
@@ -134,7 +135,7 @@ class NativeAdrenoSubmit final {
         /* UniXNU-piano (2026-11-22): what the ring got, for a recovery's replay: the packets (in the replay store's slice of this job
          * slot, kept says they are there), the client's GPU context, the source. */
         uint32_t word_count=0,context=0,source=0;
-        bool kept=false;
+        bool kept=false,cancelled=false;
     } jobs_[NativeAdrenoSubmitJobs];
     NativeAdrenoVm *vm_=nullptr;
     NativeAdrenoRing *ring_=nullptr;
@@ -160,7 +161,7 @@ class NativeAdrenoSubmit final {
     /* The unlocked bodies; every public method takes the Ring lock around one of them. */
     Job *findLocked(uint32_t fence);
     Job *slotLocked(uint32_t range);
-    bool rangeOutstandingLocked(uint32_t first,uint32_t count) const;
+    bool rangeOutstandingLocked(uint32_t first,uint32_t count,uint32_t context=0) const;
     size_t outstandingLocked() const;
     IOReturn releaseLocked(Job &);
     IOReturn retireCompletedLocked();
@@ -200,14 +201,14 @@ public:
 #ifdef ADRENO830_MACOS
         ,NativeAdrenoSubmitRefusal *refusal=nullptr
 #endif
-        );
+        ,const NativeAdrenoStatus *owner=nullptr);
     bool queueOutstanding(uint32_t queue) const;
     /* Queues [first, first+count): whether any of their jobs is outstanding, and a wait for every one of them (oldest first) that
      * leaves other queues' jobs alone. Each client of the shared ring owns one such range. The waits poll with the clock's idle hook
      * between zero-timeout checks and hold no lock while idle (connection teardown only; fence waits of clients sleep on the fence
      * event in the publish shell instead). */
-    bool rangeOutstanding(uint32_t first,uint32_t count) const;
-    IOReturn waitRange(uint32_t first,uint32_t count,const NativeAdrenoRingClock *,uint32_t timeout_us);
+    bool rangeOutstanding(uint32_t first,uint32_t count,uint32_t context=0) const;
+    IOReturn waitRange(uint32_t first,uint32_t count,const NativeAdrenoRingClock *,uint32_t timeout_us,uint32_t context=0);
     /* Retires (without waiting) every job whose fence the CP has already passed, so completed work never pins buffers or job slots
      * just because nobody called wait(). The fence interrupt's retire_call runs it (native_adreno_retire_completed). */
     IOReturn retireCompleted();
@@ -216,7 +217,7 @@ public:
     /* Checks the fence (timeout_us 0: once, which is all the kernel's WaitFence does after its lock-free sleep) and on completion
      * retires the job's references. A fence whose job was already retired succeeds once the CP has passed it; a fence the ring never
      * issued is kIOReturnBadArgument. */
-    IOReturn wait(uint32_t fence,const NativeAdrenoRingClock *,uint32_t timeout_us);
+    IOReturn wait(uint32_t fence,const NativeAdrenoRingClock *,uint32_t timeout_us,const NativeAdrenoStatus *owner=nullptr);
     /* Whether the ring issued this fence (nonzero, at most the newest handed out): the only check a submission's wait_fence needs, as
      * the one ring executes in order and every framed submission starts with the BR/BV sync (ARCHITECTURE 4.13.3). */
     bool issued(uint64_t fence) const;
@@ -242,6 +243,8 @@ public:
     void resume();
     bool halted() const {return __atomic_load_n(&halted_,__ATOMIC_ACQUIRE);}
     IOReturn recover(NativeAdrenoRangeMask *abandoned_ranges);
+    /* Mark jobs of a closing or lost context cancelled so replay replaces their IBs with fence-only markers. */
+    bool cancelContext(uint32_t context);
     /* UniXNU-piano (2026-11-22, replay; NativeAdrenoSubmitPlan above). plan(): once the GPU stopped (no fence moves any more), while
      * halted: the jobs the CP passed retire, the culprit is found (charge: the job at the completed fence + 1, never a kernel fence) and
      * *out says what the restart does; nothing is dropped yet. replay(): after the CP restarted at out->restart (NativeAdrenoRing::

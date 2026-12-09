@@ -3,16 +3,25 @@
 #include "A830Fence.h"
 #include "A830Regs.h"
 #include "Adreno830Status.h"
+#if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
+#include "FrameTrace.h"   /* erhai: the frame timeline ring (PianoA830.cpp), off by default */
+extern "C" ErhaiTraceRing erhai_trace_gpu;
+#endif
 
-/* The PaganiArmCpu exports, as weak defaults: the static kernel link refuses an undefined weak reference, and a board whose
- * ArmCpu lacks an export must still link (ARCHITECTURE 4.12.1). Unsupported reads as "missing". */
+/* Resolve kernel SPI exports as imports. The native collection linker keeps local
+ * weak definitions, so an unsupported fallback here would shadow the real GIC. */
+#if defined(ADRENO830_MACOS)
+extern "C" IOReturn armcpu_spi_set_enabled(uint32_t, bool);
+extern "C" IOReturn armcpu_spi_disable(uint32_t id) {return armcpu_spi_set_enabled(id,false);}
+extern "C" IOReturn armcpu_spi_enable(uint32_t id) {return armcpu_spi_set_enabled(id,true);}
+#else
+/* Host tests supply their own platform; keep unsupported defaults for them. */
 extern "C" __attribute__((weak)) IOReturn armcpu_spi_attach(uint32_t,bool,void (*)(void *),void *,uint32_t *,uint64_t *)
-{
-    return kIOReturnUnsupported;
-}
+{return kIOReturnUnsupported;}
 extern "C" __attribute__((weak)) uint64_t armcpu_spi_count(uint32_t) {return 0;}
 extern "C" __attribute__((weak)) IOReturn armcpu_spi_disable(uint32_t) {return kIOReturnUnsupported;}
 extern "C" __attribute__((weak)) IOReturn armcpu_spi_enable(uint32_t) {return kIOReturnUnsupported;}
+#endif
 
 extern "C" A830FaultReport a830_fault_last;
 A830FaultReport a830_fault_last;
@@ -156,6 +165,11 @@ void A830Irq::unlockMmio()
     __atomic_store_n(&self_lock_,0u,__ATOMIC_RELEASE);
 }
 
+void A830Irq::syncFenceFlags()
+{
+    if(A830Fence *fence=config_.fence)fence->syncFencePage();
+}
+
 /* Pipe-banked registers: CP_APERTURE_CNTL_HOST selects the pipe and goes back to 0 after use (ARCHITECTURE 4.8). The caller
  * holds lockMmio() and writes the aperture back to 0 when it is done. */
 uint32_t A830Irq::readPipe(unsigned pipe,uint32_t dword)
@@ -251,6 +265,30 @@ IOReturn A830Irq::attach(uint32_t intid)
     /* annibale with pagani-gpu-irq=1: its hw_init left every RBBM interrupt masked; only the fence one is unmasked, once the
      * line is attached (nothing is pending: cleared above). */
     if(result==kIOReturnSuccess && config_.own_mask && !gpu_guard_.off())gpuWrite(A8XX_RBBM_INT_0_MASK,config_.own_mask);
+    syncFenceFlags();
+    return result;
+}
+
+IOReturn A830Irq::setUserEnabled(bool enabled,uint32_t intid)
+{
+    if(!started_)return kIOReturnNotReady;
+    if(!enabled) {
+        if(__atomic_exchange_n(&user_polled_,true,__ATOMIC_ACQ_REL))return kIOReturnSuccess;
+        gpuWrite(A8XX_RBBM_INT_0_MASK,0);
+        const IOReturn result=gpu_guard_.suspend();
+        syncFenceFlags();
+        return result;
+    }
+    if(__atomic_load_n(&polled_,__ATOMIC_ACQUIRE) || gpu_guard_.off())return kIOReturnNotReady;
+    const bool wasPolled=__atomic_exchange_n(&user_polled_,false,__ATOMIC_ACQ_REL);
+    if(!gpu_guard_.attached())return attach(intid);
+    if(!wasPolled)return kIOReturnSuccess;
+    const uint32_t status=gpuRead(A8XX_RBBM_INT_0_STATUS);
+    gpuWrite(A8XX_RBBM_INT_CLEAR_CMD,status);
+    const IOReturn result=gpu_guard_.resume();
+    if(result==kIOReturnSuccess)gpuWrite(A8XX_RBBM_INT_0_MASK,config_.own_mask?config_.own_mask:A8XX_INT_MASK);
+    else __atomic_store_n(&user_polled_,true,__ATOMIC_RELEASE);
+    syncFenceFlags();
     return result;
 }
 
@@ -262,6 +300,7 @@ void A830Irq::fallBack()
     __atomic_store_n(&polled_,true,__ATOMIC_RELEASE);
     /* The storm guard's own switch-off: RBBM_INT_0_MASK = 0 (GX on), armcpu_spi_disable, irq_off bit 0; off() from now on. */
     gpu_guard_.trip();
+    syncFenceFlags();
 }
 
 /* ARCHITECTURE 4.12.3. No lock; with IFPC off only RBBM_INT_0_STATUS, RBBM_INT_CLEAR_CMD and RBBM_INT_0_MASK are touched. */
@@ -273,11 +312,18 @@ void A830Irq::primary()
     adreno830_status_add64(&adreno830_status.irqs,1);
     if(!__atomic_load_n(&gx_on_,__ATOMIC_ACQUIRE)) {
         /* GX is off (slumber, recovery): nothing may be read. A level line cannot be pending; count it as no progress. */
+#if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
+        ERHAI_TRACE(&erhai_trace_gpu,kErhaiTraceGpuIrq,0,0,0);
+#endif
         bump(stats_.spurious);
         gpu_guard_.noteProgress(false);
         return;
     }
     const bool ifpc=this->ifpc();
+#if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
+    const bool traceIrq=erhaiTraceOn(&erhai_trace_gpu);
+    const uint64_t tKeep0=traceIrq && ifpc?a830Now():0;
+#endif
     if(ifpc && !keepAlive(true)) {
         /* The AHB fence stayed closed: status and clear are unreachable (KGSL gen8_irq_handler: GMU fault). */
         bump(stats_.keepalive_timeouts);
@@ -290,6 +336,17 @@ void A830Irq::primary()
     /* 1. read, clear what was read, then dispatch (Linux a8xx_irq, KGSL gen8_irq_handler). */
     const uint32_t status=gpuRead(A8XX_RBBM_INT_0_STATUS);
     if(status)gpuWrite(A8XX_RBBM_INT_CLEAR_CMD,status);
+#if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
+    if(traceIrq) {
+        uint32_t keepUs=0;
+        if(ifpc) {
+            const uint64_t us=a830AbsToNs(a830Now()-tKeep0)/1000u;
+            keepUs=us>0xFFFFu?0xFFFFu:uint32_t(us);
+        }
+        const uint32_t completed=config_.fence?config_.fence->completed():0;
+        erhaiTraceSlow(&erhai_trace_gpu,kErhaiTraceGpuIrq,status,completed,(ifpc?1u:0u)|2u|(keepUs<<16));
+    }
+#endif
     /* 2. */
     __atomic_fetch_or(&pending_,status,__ATOMIC_RELAXED);
     __atomic_store_n(&stats_.last_status,status,__ATOMIC_RELAXED);
@@ -327,7 +384,7 @@ void A830Irq::primary()
      *    the other lines (A830IrqGuard::note): a fence bit the clear does not take ends in polling, not in a livelock. */
     const uint32_t reread=gpuRead(A8XX_RBBM_INT_0_STATUS);
     const bool stuck=config_.own_mask?(status && (reread&status)==status):(errors && (reread&errors)==errors);
-    gpu_guard_.noteProgress(status!=0 && !stuck);
+    if(gpu_guard_.noteProgress(status!=0 && !stuck))syncFenceFlags();
     if(ifpc && !hard)keepAlive(false);
 }
 
@@ -358,9 +415,23 @@ void A830Irq::retireWork()
 {
     A830Fence *fence=config_.fence;
     if(!fence)return;
+#if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
+    const bool traceRetire=erhaiTraceOn(&erhai_trace_gpu);
+    const uint64_t tStart=traceRetire?a830Now():0;
+#endif
     const uint32_t completed=fence->completed();
     if(config_.hooks.retire)config_.hooks.retire(config_.hooks.cookie,completed);
     fence->noteRetired(completed);
+#if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
+    if(traceRetire) {
+        const uint64_t lastIrq=__atomic_load_n(&stats_.last_fence_irq,__ATOMIC_ACQUIRE);
+        const uint64_t irqLagNs=lastIrq && tStart>=lastIrq?a830AbsToNs(tStart-lastIrq):0;
+        const uint64_t workNs=a830AbsToNs(a830Now()-tStart);
+        const uint32_t lagUs=irqLagNs/1000u>0xFFFFFFFFu?0xFFFFFFFFu:uint32_t(irqLagNs/1000u);
+        const uint32_t durUs=workNs/1000u>0xFFFFFFFFu?0xFFFFFFFFu:uint32_t(workNs/1000u);
+        erhaiTraceSlow(&erhai_trace_gpu,kErhaiTraceGpuRetireWork,completed,lagUs,durUs);
+    }
+#endif
 }
 
 void A830Irq::kickRetire()
@@ -560,6 +631,7 @@ IOReturn A830Irq::restore()
             cx_guard_.rearm();
         } else cx_guard_.resume();
     }
+    syncFenceFlags();
     return result;
 }
 

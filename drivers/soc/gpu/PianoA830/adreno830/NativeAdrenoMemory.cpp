@@ -49,14 +49,30 @@ volatile uint64_t native_adreno_p0b_submit[3];
  * wiring parts of its own batch too and then waiting until every part answered. A batch lives on the caller's stack: it leaves the
  * queue (under the lock) before the caller returns, and a worker only touches it under the lock or between taking a part and
  * counting it done. */
+namespace {
+inline void memoryBarrier()
+{
+#if defined(__aarch64__)
+    __asm__ volatile("dsb sy" ::: "memory");
+#else
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+}
+}
 extern "C" {volatile uint32_t native_adreno_wire_workers;volatile uint64_t native_adreno_wire_stats[6];
 volatile uint32_t native_adreno_wire_priority=NativeAdrenoWirePriorityDefault;}
 namespace {
-struct WireBatch {IOBufferMemoryDescriptor **parts;IOReturn *results;unsigned count,next,done;WireBatch *link;};
+struct WireBatch {
+    IOBufferMemoryDescriptor **parts;
+    IOReturn *results;
+    const volatile uint32_t *cancel;
+    unsigned count,next,done;
+    WireBatch *link;
+};
 WireBatch *wireHead;
 unsigned wireThreads;
 #ifdef ADRENO830_HOST_TEST
-std::mutex wireMutex;std::condition_variable wireCv;
+std::mutex &wireMutex=*new std::mutex;std::condition_variable &wireCv=*new std::condition_variable;
 struct WireLocked {std::unique_lock<std::mutex> l{wireMutex};};
 void wireWaitLocked(WireLocked &w) {wireCv.wait(w.l);}
 void wireWakeLocked() {wireCv.notify_all();}
@@ -86,9 +102,23 @@ void wireUnlink(WireBatch *batch)
 {
     for(WireBatch **at=&wireHead;*at;at=&(*at)->link)if(*at==batch) {*at=batch->link;return;}
 }
+bool wireCancelled(const volatile uint32_t *cancel)
+{
+    return cancel && __atomic_load_n(cancel,__ATOMIC_ACQUIRE);
+}
+/* A batch can stop taking parts, but still owns every prepare already running. */
+void wireSkip(WireBatch &batch)
+{
+    while(batch.next<batch.count) {
+        batch.results[batch.next++]=kIOReturnAborted;
+        ++batch.done;
+    }
+    if(batch.done==batch.count)wireWakeLocked();
+}
 /* Under the lock: one part taken, wired without it, counted done under it again. */
 void wireOne(WireLocked &w,WireBatch *b,bool worker)
 {
+    if(wireCancelled(b->cancel)) {wireSkip(*b);return;}
     const unsigned i=b->next++;
     IOBufferMemoryDescriptor *part=b->parts[i];
 #ifdef ADRENO830_HOST_TEST
@@ -103,7 +133,9 @@ void wireOne(WireLocked &w,WireBatch *b,bool worker)
 #endif
     b->results[i]=r;
     if(worker)__atomic_fetch_add(&native_adreno_wire_stats[5],1u,__ATOMIC_RELAXED);
-    if(++b->done==b->count)wireWakeLocked();
+    ++b->done;
+    if(r!=kIOReturnSuccess)wireSkip(*b);
+    else if(b->done==b->count)wireWakeLocked();
 }
 /* The worker's own priority (P1d): THREAD_PRECEDENCE_POLICY's importance is relative to kernel_task's BASEPRI_KERNEL. */
 uint32_t wireWanted()
@@ -164,12 +196,19 @@ void wireStart(unsigned wanted)
         __atomic_fetch_add(&native_adreno_wire_stats[4],1u,__ATOMIC_RELAXED);
     }
 }
-/* Every part prepared (results[i] each), by the workers and this thread. */
-void wireParts(IOBufferMemoryDescriptor **parts,IOReturn *results,unsigned count,unsigned workers)
+/* Report every part's result, including parts skipped after failure or close. */
+void wireParts(IOBufferMemoryDescriptor **parts,IOReturn *results,unsigned count,unsigned workers,const volatile uint32_t *cancel)
 {
-    if(!workers || !wireReady()) {for(unsigned i=0;i<count;++i)results[i]=parts[i]->prepare();return;}
+    if(!workers || !wireReady()) {
+        bool stop=false;
+        for(unsigned i=0;i<count;++i) {
+            results[i]=stop || wireCancelled(cancel)?kIOReturnAborted:parts[i]->prepare();
+            stop=results[i]!=kIOReturnSuccess;
+        }
+        return;
+    }
     wireStart(workers);
-    WireBatch b={parts,results,count,0,0,nullptr};
+    WireBatch b={parts,results,cancel,count,0,0,nullptr};
     WireLocked w;
     WireBatch **tail=&wireHead;while(*tail)tail=&(*tail)->link;
     *tail=&b;
@@ -718,23 +757,21 @@ IOReturn NativeAdrenoMemory::finishPooled()
             bzero_phys(span.physical,bytes);
 #endif
         }
-#if defined(__aarch64__)
-        __asm__ volatile("dsb sy":::"memory");
-#endif
+        memoryBarrier();
         unzeroed_=false;
         return kIOReturnSuccess;
     }
 #ifdef ADRENO830_MACOS
     if(!mapping_) {   /* UniXNU-piano: cut from several extents (poolTakeMany, a write-combined pool only): each through the pool's mapping */
         for(size_t i=0;i<span_count_;++i)bzero(pool.virt+(spans_[i].physical-pool.physical),(size_t)spans_[i].bytes);
-        __asm__ volatile("dsb sy":::"memory");
+        memoryBarrier();
         unzeroed_=false;
         return kIOReturnSuccess;
     }
 #endif
     bzero(mapping_,bytes_);
     /* Through a write-combined pool's own mapping the zeros go to DRAM; the barrier completes them. */
-    if(pool.write_combined)__asm__ volatile("dsb sy":::"memory");
+    if(pool.write_combined)memoryBarrier();
     else {
         const IOReturn status=NativeAdrenoMaintainOwnedPages(mapping_,bytes_,NativeAdrenoClean);
         if(status)return status;
@@ -763,6 +800,7 @@ IOReturn NativeAdrenoMemory::allocateBacking(size_t bytes,unsigned bits,bool con
     if(!bytes || (bytes&4095) || !outputWidth(bits) || !budget || budget>NativeAdrenoMemoryMaxBytes)
         return kIOReturnBadArgument;
     if(bytes>budget)return kIOReturnNoResources;
+    if(wireCancelled(cancel_)) {failure_={"prepare",kIOReturnAborted};return kIOReturnAborted;}
     NativeAdrenoCpuState cpu{};
     IOReturn status=NativeAdrenoQueryCpu4K(&cpu);if(status!=kIOReturnSuccess) {failure_={"cpu-abi",status};return status;}
     uint64_t limit=UINT64_C(1)<<bits;
@@ -815,6 +853,7 @@ IOReturn NativeAdrenoMemory::allocateBacking(size_t bytes,unsigned bits,bool con
     unmapped_=vm;write_combined_=vm && wc;
     accountBacking(bytes,vm);accounted_=true;
     prepared_=true;bytes_=bytes;mapping_=descriptor_->getBytesNoCopy();
+    if(wireCancelled(cancel_)) {failure_={"prepare",kIOReturnAborted};(void)release();return kIOReturnAborted;}
     status=kIOReturnUnsupported;
     failure_.stage="layout";
     if((vm?mapping_!=nullptr:(!mapping_ || ((uintptr_t)mapping_&4095) || bytes>UINTPTR_MAX-(uintptr_t)mapping_)) ||
@@ -843,11 +882,7 @@ IOReturn NativeAdrenoMemory::allocateBacking(size_t bytes,unsigned bits,bool con
         /* VM provided the zeros, then set WCOMB if requested. Complete zero-fill publication before the GPU sees pages.
          * Cached mode still needs the physical cache path because mapping_ is deliberately null. */
         status=wc?kIOReturnSuccess:maintainImported(0,bytes,NativeAdrenoClean);
-#if defined(__aarch64__)
-        __asm__ volatile("dsb sy" ::: "memory");
-#else
-        __atomic_thread_fence(__ATOMIC_SEQ_CST);
-#endif
+        memoryBarrier();
     } else {
         bzero(mapping_,bytes);
         status=NativeAdrenoMaintainOwnedPages(mapping_,bytes,NativeAdrenoClean);
@@ -1139,14 +1174,16 @@ IOReturn NativeAdrenoMemory::allocateParts(size_t bytes,uint64_t limit,unsigned 
     if(wc)options|=kIOMapWriteCombineCache;
     IOReturn results[NativeAdrenoWireMaxParts];
     for(unsigned i=0;i<count;++i) {
+        if(wireCancelled(cancel_)) {failure_={"prepare",kIOReturnAborted};releaseParts();return kIOReturnAborted;}
         const size_t size=i+1<count?each:bytes-each*(count-1);
         parts_[i]=IOBufferMemoryDescriptor::inTaskWithOptions(nullptr,options,size,4096);
         if(!parts_[i]) {releaseParts();return kIOReturnNoMemory;}
         results[i]=kIOReturnSuccess;
     }
-    wireParts(parts_,results,count,__atomic_load_n(&native_adreno_wire_workers,__ATOMIC_RELAXED));
+    wireParts(parts_,results,count,__atomic_load_n(&native_adreno_wire_workers,__ATOMIC_RELAXED),cancel_);
     IOReturn status=kIOReturnSuccess;
     for(unsigned i=0;i<count;++i)if(results[i]!=kIOReturnSuccess && !status)status=results[i];
+    if(!status && wireCancelled(cancel_))status=kIOReturnAborted;
     if(status) {
         /* the parts that were wired are completed before they go */
         failure_={"prepare",status};
@@ -1187,11 +1224,7 @@ IOReturn NativeAdrenoMemory::allocateParts(size_t bytes,uint64_t limit,unsigned 
     if(!multi_) {status=kIOReturnNoMemory;failure_.status=status;(void)release();return status;}
     failure_.stage="zero-cache";
     status=wc?kIOReturnSuccess:maintainImported(0,bytes,NativeAdrenoClean);
-#if defined(__aarch64__)
-    __asm__ volatile("dsb sy" ::: "memory");
-#else
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
-#endif
+    memoryBarrier();
     if(status) {failure_.status=status;(void)release();return status;}
     failure_={};
     __atomic_fetch_add(&native_adreno_wire_stats[0],1u,__ATOMIC_RELAXED);

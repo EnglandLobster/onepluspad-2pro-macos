@@ -133,6 +133,7 @@ class NativeAdrenoMemory final {
     bool read_only_=false,device_=false,live_import_=false;
     bool unmapped_=false,accounted_=false;
     NativeAdrenoMemoryFailure failure_{};
+    const volatile uint32_t *cancel_=nullptr;
     IOReturn allocateBacking(size_t,unsigned,bool,size_t,bool,bool,bool);
     void *mapping_=nullptr;
     NativeAdrenoPhysicalSpan *spans_=nullptr;
@@ -166,6 +167,7 @@ public:
     IOReturn allocate(size_t bytes,unsigned output_bits,bool contiguous,size_t byte_budget,bool pooled=false);
     /* Only the user BO fallback opts in; kernel objects and explicit contiguous requests keep allocate().
      * Named VM object, no lifetime KVA, explicitly prepared until fences and CPU leases retire. */
+    void setCancel(const volatile uint32_t *cancel) {cancel_=cancel;}
     IOReturn allocateUser(size_t bytes,unsigned bits,size_t budget,bool write_combined)
     {return allocateBacking(bytes,bits,false,budget,false,true,write_combined);}
     static void setUnmappedUser(bool enabled);

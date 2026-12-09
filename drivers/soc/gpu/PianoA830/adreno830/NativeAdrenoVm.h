@@ -221,6 +221,17 @@ class NativeAdrenoVm final {
         uint64_t retired[NativeAdrenoVmPagedTrimBatch]{};
         NativeAdrenoVmPagedStats stats{};
         size_t short_pages=0;                              /* table pages the last refused map lacked (0: another reason) */
+        /* Per-PFN unprivileged alias index: each bucket owns an exact 4096-byte leaf (1024 x uint32_t) covering 4 MiB of PA
+         * (key = pa >> 22). Each word is 0 (unmapped) or ((count << 2) | cls2) where cls2 = (writeback & 1) | ((shareability & 1) << 1).
+         * With 30 count bits (>> cap_bytes / 4096 = 1,835,008), refcount cannot overflow. */
+        struct AliasBucket {
+            uint32_t key;
+            uint32_t active;
+            uint32_t *pages;
+        };
+        AliasBucket *alias_buckets=nullptr;
+        size_t alias_cap=0,alias_used=0;
+        bool short_alias=false;
     };
     PagedState *pg_=nullptr;
     void *grow_lock_=nullptr;
@@ -231,6 +242,13 @@ class NativeAdrenoVm final {
     int chunkAt(uint64_t physical) const;
     bool onTables(uint64_t physical,uint64_t bytes) const;
     IOReturn addChunk(size_t bytes);
+    PagedState::AliasBucket *aliasFind(uint32_t key) const;
+    bool aliasHasAll(const NativeAdrenoMemory *) const;
+    IOReturn growAlias(const NativeAdrenoMemory *);
+    void aliasRecord(const NativeAdrenoMemory *,unsigned cls2);
+    void aliasDrop(const NativeAdrenoMemory *);
+    uint64_t findConflictIova(uint64_t physical,unsigned mine) const;
+    void releaseAliasState();
     IOReturn preflightPaged(const NativeAdrenoMemory *,uint64_t,unsigned,unsigned,unsigned) const;
     IOReturn mapPagedLocked(NativeAdrenoMemory *,uint64_t,unsigned,unsigned,unsigned,uint64_t *,bool client,bool keep_reserve);
     IOReturn mapPaged(NativeAdrenoMemory *,uint64_t,unsigned,unsigned,unsigned,uint64_t *,bool client,size_t keep_objects,bool keep_reserve,
@@ -287,7 +305,7 @@ public:
     IOReturn holdJob(uint64_t handle);
     /* Only a scheduler's actual successful GPU completion may call this.
      * A timeout, interrupt bit alone or CPU-written timestamp is insufficient. */
-    IOReturn retireJobAfterCompletion(uint64_t handle);
+    IOReturn retireJobAfterCompletion(uint64_t handle,uint32_t fence=0);
     /* The fence the CP writes when a submission completed (memptrs + 4, the BR fence; 32 bits wrap) for unmap and idle. Null:
      * a mapping that was ever used counts as busy. */
     void setFenceSource(const volatile uint32_t *completed);

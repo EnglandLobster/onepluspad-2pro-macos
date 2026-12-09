@@ -2,6 +2,7 @@
 #ifndef A830_POWER_STATE_H
 #define A830_POWER_STATE_H
 #include "A830ExitTrace.h"
+#include "A830RsccSnap.h"
 #include <IOKit/IOTypes.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -108,6 +109,7 @@ struct A830PowerOps {
     void (*irqEnable)(void *context,uint32_t lines,bool enable);
     uint32_t (*lastSubmitted)(void *context);                         /* NativeAdrenoRing: last seqno written */
     uint32_t (*retired)(void *context);                               /* memptrs fence (BR completed seqno) */
+    IOReturn (*prepareCxCollapse)(void *context)=nullptr;             /* recovery: hold CM3 reset and ensure GX is off */
 };
 
 enum A830PowerPhase : uint8_t {
@@ -292,6 +294,7 @@ public:
      * returns to Active (ok) or Lost; markLost is final. */
     void pinQualificationWake() {qualificationLowAtWake_=true;} // power mutex held
     IOReturn beginRecovery();
+    IOReturn collapseCxForRecovery();
     void endRecovery(bool ok,uint8_t level,uint8_t bus);
     void markLost();
     /* Where slumber/wake failures go (A830Recovery::report). */
@@ -312,12 +315,15 @@ public:
     uint8_t votedLevel() const {return __atomic_load_n(&votedLevel_,__ATOMIC_RELAXED);}
     uint8_t votedBus() const {return __atomic_load_n(&votedBus_,__ATOMIC_RELAXED);}
     uint32_t submittedSeqno() const {return ops_.lastSubmitted(ops_.context);}
+    uint32_t retiredSeqno() const {return ops_.retired(ops_.context);}
     /* Work submitted and not yet retired (memptrs fence behind the last seqno written). */
     bool inFlight() const {return ops_.retired(ops_.context)!=ops_.lastSubmitted(ops_.context);}
     uint32_t holders() const {return __atomic_load_n(&refs_,__ATOMIC_SEQ_CST);}
+    bool registerAccessInProgress() const {return __atomic_load_n(&access_,__ATOMIC_SEQ_CST)!=0;}
     uint64_t lastActivityNs() const {return __atomic_load_n(&lastActivity_,__ATOMIC_ACQUIRE);}
     const A830PowerStats &stats() const {return stats_;}
     const A830PowerConfig &config() const {return config_;}
+    const A830RsccSnap &lastRsccSnap() const {return lastRsccSnap_;}
     uint64_t now() const {return env_.nowNs(env_.context);}
 
     /* M13 c (4.4.2): AHB accesses that hang get an AHB error before the NOC times out. CX_MISC loses it with CX, so
@@ -351,6 +357,7 @@ private:
     A830PowerEnv env_{};
     A830PowerOps ops_{};
     A830PowerStats stats_{};
+    A830RsccSnap lastRsccSnap_{};
     void (*sink_)(void *,uint8_t,uint64_t)=nullptr;
     void *sinkContext_=nullptr;
     uint8_t phase_=A830PowerDown;

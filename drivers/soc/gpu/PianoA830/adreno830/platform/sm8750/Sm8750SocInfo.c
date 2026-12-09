@@ -337,13 +337,13 @@ Sm8750SocInfoStatus Sm8750GpuLevelsSelect(const Sm8750GpuBin *bins, unsigned cou
     out->bin = (int8_t)bin;
     if (!fused || bin < 0)
         return Sm8750SocInfoOk;
-    /* ARCHITECTURE 4.1.4: with pagani-gpu-speedbin=1 the matched bin's 967..1200 MHz levels are appended. The
-     * common prefix is shared by every bin, so only the levels above its fastest one are new. */
+    /* A matched fuse selects that complete DT table, including its bandwidth votes.
+     * The common table is only the fallback for an unknown fuse or an explicit opt-out. */
     const Sm8750GpuBin *b = &bins[bin];
-    const uint32_t top = out->levels[out->count - 1].khz;
+    out->count = 0;
     for (unsigned i = 0; i < b->count; i++)
-        if (b->levels[i].khz > top)
-            push(out, &b->levels[i]);
+        push(out, &b->levels[i]);
+    out->initial = at_or_below(out, initial_level(b)->khz);
     out->fused = 1;
     return Sm8750SocInfoOk;
 }

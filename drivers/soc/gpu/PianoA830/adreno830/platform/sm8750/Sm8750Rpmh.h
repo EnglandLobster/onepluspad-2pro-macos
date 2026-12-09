@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #ifndef SM8750_RPMH_H
 #define SM8750_RPMH_H
+#include <stddef.h>
 #include <stdint.h>
 #ifdef __cplusplus
 extern "C" {
@@ -204,6 +205,8 @@ int Sm8750CmdDbBcm(const Sm8750CmdDb *db, const char *name, uint32_t *addr, uint
     uint16_t *width, uint8_t *vcd);
 /* VRM: base address, 16-byte aligned (voltage +0, enable +4, mode +8). */
 int Sm8750CmdDbVrm(const Sm8750CmdDb *db, const char *name, uint32_t *addr);
+/* Decode an RPMh address back to its cmd-db resource name (or VRM base+0xN), writing "?" if absent. */
+int Sm8750CmdDbDecodeAddr(const Sm8750CmdDb *db, uint32_t addr, char *out, size_t out_len);
 
 /* Parse every resource of Sm8750RpmhResources. SH0, MC0 and ACV need their 8-byte aux, and SH0/MC0
  * a nonzero unit and width (their votes scale by the width and divide by the unit). CN0 needs only
@@ -250,16 +253,16 @@ int Sm8750RpmhHostCn0Request(const Sm8750RpmhResources *res, Sm8750RpmhRequest *
  *     or 2; anything else is refused. NTCS [17:12] and NCMD [31:27] in 3..16, n <= NCMD;
  *  3. the first of TCS 0..2 with CONTROL, CMD_ENABLE and WAIT_FOR_CMPL 0, its IRQ_STATUS bit 0
  *     and STATUS 1;
- *  4. clear its IRQ_ENABLE bit; per command MSGID 0x10108, ADDR, DATA; WAIT_FOR_CMPL =
+ *  4. enable its IRQ and confirm it has no pending completion; per command MSGID 0x10108, ADDR, DATA; WAIT_FOR_CMPL =
  *     wait_mask; CMD_ENABLE = (1<<n)-1; CONTROL 0x10000, then trigger with 0x01010000. Every
  *     write except the trigger must read back within 100 x 1 us;
- *  5. every 1 ms, at most 2000 times: STATUS 1 and every CMD_STATUS has 0x10100 (and is not
- *     0xffffffff);
+ *  5. every 1 ms, at most 2000 times: wait for the selected slot's new IRQ_STATUS bit. TCS STATUS and
+ *     CMD_STATUS are recorded for diagnostics.
  *  6. CONTROL 0x10000 then 0, CMD_ENABLE 0, WAIT_FOR_CMPL 0, IRQ_CLEAR the TCS bit, put back
  *     the TCS's original IRQ_ENABLE bit keeping the others as read now.
- * A TCS that timed out is left triggered with its IRQ masked: it is never idle again, so it is
- * not reused, and its registers stay as evidence. A TCS that failed before the trigger is
- * cleaned as in step 6. Commands are checked first: 4-byte aligned address of slave 3, 4 or 5;
+ * A triggered TCS without its completion stays programmed. Its original IRQ_ENABLE bit is
+ * restored on every exit. Before the trigger the caller can undo its own programming without
+ * acknowledging an interrupt. Commands are checked first: 4-byte aligned address of slave 3, 4 or 5;
  * ARC data <= 0xff, VRM data < 0x2000, BCM data with bits 31 and 28 clear. */
 int Sm8750RpmhWriteActive(const Sm8750RpmhIo *drv2, const Sm8750RpmhCmd *cmds, unsigned n,
     uint32_t wait_mask, Sm8750RpmhResult *result);

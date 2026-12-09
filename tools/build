@@ -137,7 +137,7 @@ def reset_checkout(name, pin, inputs, destination, *, clean_excludes=()):
 
 
 def gpu_source(output, inputs):
-    # The GPU driver's own pin: package/PianoA830, its package/include headers and Turnip's ABI header (drivers.py graphics).
+    # Turnip's ABI header: NativeAdrenoABI.h at the upstream GPU driver commit of pins/gpu.lock.toml.
     pin = tomllib.loads((REPO / 'pins/gpu.lock.toml').read_text())['source']
     source = output / 'gpu-source'
     checkout('gpu', pin, inputs, source, objects_only=True)
@@ -302,9 +302,8 @@ def gpu_version():
     policy = tomllib.loads((REPO / 'boards/erhai/board.toml').read_text())['gpu']
     state = hashlib.sha256(json.dumps(policy, sort_keys=True).encode())
     state.update(audio_tools()['compiler_inputs']('gpu'))
-    state.update((REPO / 'pins/gpu.lock.toml').read_bytes())
     state.update((REPO / 'drivers/soc/frametrace/FrameTrace.h').read_bytes())
-    for path in sorted(p for p in root.rglob('*') if p.is_file() and p.suffix in ('.patch', '.cpp', '.h', '.json')):
+    for path in sorted(p for p in root.rglob('*') if p.is_file() and 'tests' not in p.relative_to(root).parts):
         state.update(path.relative_to(root).as_posix().encode() + b'\0' + path.read_bytes() + b'\0')
     return state.hexdigest()
 
@@ -619,8 +618,6 @@ def ensure_driver_groups(output, inputs, groups, versions, persistent=False):
     if 'bluetooth' in missing or 'wifi' in missing:
         wifi['stage'](output, wifi['source'](output, inputs, checkout), True)
         wifi_staged = True
-    if 'gpu' in missing:
-        gpu_source(output, inputs)
     if 'sensors' in missing:
         source = tomllib.loads((REPO / 'pins/sensors.lock.toml').read_text())['source']
         checkout('sensors', source, inputs, output / 'sensors-upstream', objects_only=True)

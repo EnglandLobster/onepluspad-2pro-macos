@@ -29,14 +29,6 @@ GLUE = K27 / 'NativeKextGlue.cpp'
 os.environ['PIANO_K27_TREE'] = str(WORK)
 
 DRIVER_SPECS = {
-    'gpu': {
-        'patches': (
-            'a830-board', 'smoothness', 'irq-platform', 'fault-report', 'diagnostics-sysctl', 'frame-trace',
-            'hangcheck-timeout', 'display-hold', 'hang-containment', 'gmu-cold-recovery', 'rscc-dump',
-            'sleep-drop-display-floor', 'slumber-zero-vote',
-            'paged-alias-index', 'error-contract', 'retired-fence-memstore',
-        ),
-    },
     'input': {
         'patches': ('erhai-buttons.patch',),
     },
@@ -227,18 +219,8 @@ def graphics():
         '// SPDX-License-Identifier: BSD-2-Clause-Patent\n#pragma once\n'
         f'#define ERHAI_GPU_PASSIVE_MC {policy["thermal_passive_mc"]}\n'
         f'#define ERHAI_GPU_HYSTERESIS_MC {policy["thermal_hysteresis_mc"]}\n')
-    # The driver and the shared headers it includes come from their own pin (pins/gpu.lock.toml), not the native checkout.
-    pin = tomllib.loads((PROJECT / 'pins/gpu.lock.toml').read_text())['source']
-    with stage_dir('gpu') as stage:
-        archive = stage / 'gpu.tar'
-        run('git', '-C', '/build/gpu-source', 'archive', '--output', archive, pin['commit'],
-            'package/PianoA830', 'package/include')
-        with tarfile.open(archive) as files:
-            files.extractall(stage, filter='data')
-        for name in DRIVER_SPECS['gpu']['patches']:
-            run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', stage,
-                '-i', PROJECT / 'drivers/soc/gpu' / (name + '.patch'))
-        compile_graphics(stage / 'package/PianoA830')
+    # The driver and the shared headers it includes are drivers/soc/gpu's, not the native checkout's.
+    compile_graphics(DRIVERS / 'soc/gpu/PianoA830')
 
 
 def compile_graphics(root):
@@ -257,7 +239,7 @@ def compile_graphics(root):
     sources += [kits / 'AdrenoPM4/AdrenoPM4.c', *sorted((kits / 'ArmSmmu4K').glob('ArmSmmu4K*.c'))]
     sources += [board / n for n in ['PianoA830.cpp', 'PianoA830Board.cpp', 'PianoA830Survey.cpp']]
     gpu = DRIVERS / 'soc/gpu'
-    # The driver's shared headers come from its own pin (root.parent), ahead of the native checkout's package/include.
+    # The driver's shared headers (root.parent / 'include') come ahead of the native checkout's package/include.
     compile_driver('PianoA830', [*sources, gpu / 'VendorFirmware.cpp'],
                    [a, soc, kits / 'ArmSmmu4K', kits / 'AdrenoPM4', board, INCLUDE, gpu, root.parent / 'include'],
                    ['ADRENO830_MACOS'])

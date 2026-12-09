@@ -16,16 +16,11 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <string.h>
 #include "PianoA830.h"
-#include "PianoGpuInputs.h"
-#include "PianoGpuFirmwarePins.h"
+#include "erhai/ErhaiGpuInputs.h"
+#include "VendorFirmware.h"
 #include "Adreno830Board.h"
 #include "A830Regs.h"
 #include "NativeAdrenoSha256.h"
-
-extern "C" const uint8_t native_adreno_firmware_image[], native_adreno_sqe_firmware_image[], native_adreno_aqe_firmware_image[],
-    native_adreno_zap_image[];
-extern "C" const uint64_t native_adreno_firmware_image_size, native_adreno_sqe_firmware_image_size,
-    native_adreno_aqe_firmware_image_size, native_adreno_zap_image_size;
 
 namespace {
 struct Win {
@@ -100,21 +95,9 @@ void survey_inputs()
   piano_a830_note("inputs: INTID gpu %u cx_host %u hfi %u gmu %u smmu %u cb %u..%u scm-waitq %u; SID gpu %u lpac %u gmu %u; digest %.16s",
                   PIANO_GPU_IRQ_GPU, PIANO_GPU_IRQ_CX_HOST, PIANO_GPU_IRQ_HFI, PIANO_GPU_IRQ_GMU, PIANO_GPU_IRQ_SMMU_GLOBAL, cb[0], cb[3],
                   PIANO_GPU_IRQ_SCM_WAITQ, PIANO_GPU_SID_GPU, PIANO_GPU_SID_LPAC, PIANO_GPU_SID_GMU, PIANO_GPU_INPUTS_DIGEST);
-  const struct {
-    const char *name;
-    const uint8_t *bytes;
-    uint64_t length;
-    const uint8_t *pin;
-  } images[] = {{"gen80000_gmu.bin", native_adreno_firmware_image, native_adreno_firmware_image_size, PIANO_GPU_FW_GMU_SHA256},
-                {"gen80000_sqe.fw", native_adreno_sqe_firmware_image, native_adreno_sqe_firmware_image_size, PIANO_GPU_FW_SQE_SHA256},
-                {"gen80000_aqe.fw", native_adreno_aqe_firmware_image, native_adreno_aqe_firmware_image_size, PIANO_GPU_FW_AQE_SHA256},
-                {"gen80000_zap.mbn", native_adreno_zap_image, native_adreno_zap_image_size, PIANO_GPU_FW_ZAP_SHA256}};
-  for (const auto &image : images) {
-    uint8_t digest[32];
-    NativeAdrenoSha256::hash(image.bytes, size_t(image.length), digest);
-    piano_a830_note("firmware %s: %llu bytes, sha256 %02x%02x%02x%02x... %s", image.name, image.length, digest[0], digest[1], digest[2],
-                    digest[3], memcmp(digest, image.pin, 32) ? "DIFFERS from its pin" : "= pin");
-  }
+  for (const auto &image : gpuFirmware)
+    piano_a830_note("vendor firmware: %llu bytes, expected sha256 %02x%02x%02x%02x...",
+                    image.length, image.sha256[0], image.sha256[1], image.sha256[2], image.sha256[3]);
 }
 
 void survey_gcc(bool *gpuccReadable)

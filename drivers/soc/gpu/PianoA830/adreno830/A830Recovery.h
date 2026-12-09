@@ -47,6 +47,9 @@ struct A830HangSnapshot {
     uint32_t smmuFsr[2];
     uint64_t smmuFar[2];
     uint64_t detail;
+#ifdef ADRENO830_MACOS
+    uint32_t ucheClientPf;   /* UniXNU-piano: UCHE_CLIENT_PF bits 6:0, the UCHE client of the last page fault (Linux a8xx_uche_fault_block) */
+#endif
 };
 
 /* One pipe's IB1 and IB2 (CP_IB1/IB2_BASE and _REM_SIZE through CP_APERTURE_CNTL_HOST): base and the dwords left. A830Recovery::readIbs
@@ -94,6 +97,8 @@ struct A830RecoveryOps {
     IOReturn (*qualificationQuiesce)(void *context)=nullptr;
     bool (*qualificationGxOff)(void *context)=nullptr;
     void (*qualificationStage)(void *context,const char *stage,IOReturn result)=nullptr;
+    IOReturn (*discardInflight)(void *context)=nullptr;   /* legacy mode, after reset and before reopen */
+    bool (*cxAccessible)(void *context)=nullptr;         /* hardware preflight for CX-aperture access */
 };
 
 struct A830RecoveryConfig {
@@ -101,8 +106,10 @@ struct A830RecoveryConfig {
     bool replay=true;               /* the replay ops are used (and adreno830_recovery_set_replay did not turn it off) */
     uint32_t windowMs=60000;        /* the 3rd report within this window is final */
     uint8_t maxInWindow=2;          /* recoveries allowed within the window */
-    uint32_t watchdogPeriodMs=500;  /* progress check period while work is in flight */
-    uint32_t watchdogLimitMs=2000;  /* no progress for this long = hang */
+    /* Linux erhai-v1.0.2 msm_gpu.h:240-241, msm_gpu.c:1032-1040, msm_ringbuffer.h:89-94, a8xx_gpu.c:1336:
+     * DRM_MSM_HANGCHECK_DEFAULT_PERIOD (500 ms) halved to 250 ms with CP progress probing, 500 ms no-progress limit. */
+    uint32_t watchdogPeriodMs=250;  /* progress check period while work is in flight */
+    uint32_t watchdogLimitMs=500;   /* no progress for this long = hang */
     uint32_t gbifTimeoutUs=100000;  /* each GBIF halt acknowledgement */
 };
 
@@ -119,6 +126,8 @@ struct A830RecoveryStats {
 };
 /* The step a failed replay is lost at (stage S6, A830Recovery::recoverLocked): after A830WakeStepIrq. */
 enum : uint16_t {A830RecoveryStepReplay=0x18};
+/* plan cannot reconstruct the innocent fence stream; the stopped GPU goes to final loss. */
+constexpr uint32_t A830RecoveryPlanUnavailable=UINT32_MAX;
 
 class A830Recovery {
 public:
@@ -126,6 +135,10 @@ public:
                   const A830RecoveryOps &recoveryOps,A830PowerState *power);
     /* Any context: remember the first cause and wake the service thread. Reports during a recovery are coalesced. */
     void report(uint8_t cause,uint64_t detail);
+    bool faultPending() const {
+        const auto cause=__atomic_load_n(&pendingCause_,__ATOMIC_ACQUIRE);
+        return cause!=A830FaultNone && cause!=Publishing;
+    }
     bool pending() const {return faultPending() || __atomic_load_n(&lowRequest_,__ATOMIC_ACQUIRE);}
     void requestQualificationLow(uint32_t reason,uint64_t now,bool dropAck=false);
     uint64_t protectionAt() const {return __atomic_load_n(&protectionAt_,__ATOMIC_ACQUIRE);}
@@ -138,6 +151,7 @@ public:
     void declareLost(uint8_t cause,uint64_t detail,IOReturn result);
     /* Service thread, every watchdogPeriodMs while work is in flight (A830Dcvs calls it); returns true on a new hang. */
     bool watchdogTick(uint64_t now);
+    static uint16_t reasonOf(uint8_t cause);
     bool lost() const {return __atomic_load_n(&lost_,__ATOMIC_ACQUIRE);}
     bool busy() const {return __atomic_load_n(&running_,__ATOMIC_ACQUIRE);}   /* a recovery is running */
     /* The running (or last) recovery replays: decided once at its start (config, ops, adreno830_recovery_set_replay). The gate op
@@ -170,10 +184,6 @@ public:
 
 private:
     static constexpr uint8_t Publishing=A830FaultCount;
-    bool faultPending() const {
-        const auto cause=__atomic_load_n(&pendingCause_,__ATOMIC_ACQUIRE);
-        return cause!=A830FaultNone && cause!=Publishing;
-    }
     void stage(const char *name,IOReturn result=kIOReturnSuccess) {
         if(rops_.qualificationStage)rops_.qualificationStage(rops_.context,name,result);
     }
@@ -182,7 +192,8 @@ private:
         return power_->phase()==A830PowerSlumber && power_->rsccSlept() &&
             (!power_->cxOn() || (rops_.qualificationGxOff && rops_.qualificationGxOff(rops_.context)));
     }
-    IOReturn strictOff(bool provenAsleep);
+    IOReturn strictOff(bool provenAsleep,bool *forceOffAttempted=nullptr);
+    bool cxAccessible() const {return power_->cxOn() && (!rops_.cxAccessible || rops_.cxAccessible(rops_.context));}
     void minimalSnapshot(uint8_t cause,uint64_t detail);
     void loseLocked(uint8_t cause,uint8_t stage,uint16_t step,IOReturn result);
     bool allowed(uint64_t now);
@@ -213,7 +224,7 @@ private:
     uint64_t history_[4]={};            /* start times of the recent recoveries */
     /* watchdog */
     uint64_t wdLastProgress_=0;
-    uint32_t wdFence_=0,wdRptr_=0,wdIb1Rem_=0;
+    uint32_t wdFence_=0,wdRptr_=0,wdIb1Rem_=0,wdProgressRetries_=0;
     uint64_t wdIb1_=0;
     bool wdArmed_=false;
 };
@@ -224,6 +235,8 @@ extern "C" {
 void adreno830_recovery_report(uint8_t cause,uint64_t detail);
 /* 0 open, 1 recovering, 2 lost (A830Gate): what the ABI shell checks before a submission or a new connection. */
 uint8_t adreno830_recovery_gate(void);
+/* Handoff to the ABI gate, from report publication until the worker has stopped admission. */
+bool adreno830_recovery_report_pending(void);
 /* UniXNU-piano (2026-11-22): 1 (the default) the recoveries replay the jobs of innocent clients, 0 every job in flight fails as before
  * (piano-gpu-recovery-replay=0, machdep.piano_gpu_recovery_replay: an A/B switch). Read at each recovery's start; any context. */
 void adreno830_recovery_set_replay(uint32_t on);

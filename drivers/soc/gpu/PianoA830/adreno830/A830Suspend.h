@@ -127,6 +127,7 @@ struct A830SuspendReport {
     bool alreadyAsleep;          /* the GPU was in a full slumber already (piano-gpu-idle=2) */
 };
 
+struct A830RsccSnap;
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -137,6 +138,7 @@ int32_t adreno830_resume_votes(A830SuspendReport *report);
 int32_t adreno830_resume_gpu(bool wake,A830SuspendReport *report);
 /* The host votes as held now (for lines; vlvl and kBps), and whether a suspend's votes are down. */
 void adreno830_host_votes(uint32_t *ddrKbps,uint32_t *cxVlvl,uint32_t *mxVlvl,bool *votesDown);
+const struct A830RsccSnap *adreno830_last_rscc_snap(void);
 #ifdef __cplusplus
 }
 #endif

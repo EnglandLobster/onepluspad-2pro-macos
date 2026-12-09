@@ -368,11 +368,10 @@ IOReturn A830PowerState::enterLocked(uint8_t mode,uint64_t now)
             fail(A830SlumberStepRpmh,kIOReturnTimeout,A830FaultSlumber);
             return kIOReturnTimeout;
         }
-    /* S5: stop the busy counter, PREPARE_SLUMBER at the default level, fence to ALLOW, keep GEMNOC out of collapse. */
+    /* S5: stop the busy counter, PREPARE_SLUMBER with zero vote (Linux drivers/gpu/drm/msm/adreno/a6xx_hfi.c
+     * a6xx_hfi_send_prep_slumber sends bw=0, freq=0), fence to ALLOW, keep GEMNOC out of collapse. */
     wr(A830PowerWinGmu,gmuReg(A8XX_GMUCX_POWER_COUNTER_ENABLE),0);
-    uint8_t prepareLevel=config_.defaultLevel,prepareBus=config_.defaultBus;
-    limitQualification(prepareLevel,prepareBus);
-    const uint32_t prepare[2]={uint32_t(prepareBus)|A830_HFI_BW_NO_AB,prepareLevel};
+    const uint32_t prepare[2]={0,0};
     result=ops_.hfiSend(ops_.context,A830_HFI_H2F_PREPARE_SLUMBER,prepare,2);
     wr(A830PowerWinGmu,gmuReg(A8XX_GMUAO_AHB_FENCE_CTRL),A830_AHB_FENCE_CTRL_ALLOW);
     wr(A830PowerWinGmu,gmuReg(A8XX_GMUCX_CX_FALNEXT_INTF),A830_GMU_CX_FAL_VETO);
@@ -387,6 +386,12 @@ IOReturn A830PowerState::enterLocked(uint8_t mode,uint64_t now)
     result=ops_.rsccSleep(ops_.context);
     if(result!=kIOReturnSuccess) {fail(A830SlumberStepRscc,result,A830FaultSlumber);return result;}
     rsccSlept_=true;
+    /* Capture GPU RSCC DRV status and TCS slots after RSCC sleep completes and strictly before CX GDSC collapses. */
+    if(mode==A830SlumberFull) {
+        a830CaptureRsccSnap([](void *c,uint32_t offset) {
+            return static_cast<const A830PowerState *>(c)->rd(A830PowerWinRscc,offset);
+        },this,&lastRsccSnap_);
+    }
     /* S8: GBIF halt, client then arbiter, then released (KGSL gen8_halt_gbif). */
     wr(A830PowerWinGpu,gpuReg(A8XX_GBIF_HALT),A8XX_GBIF_HALT_CLIENT);
     io_.barrier(io_.context);
@@ -623,6 +628,21 @@ IOReturn A830PowerState::beginRecovery()
     __atomic_store_n(&phase_,uint8_t(A830PowerRecovering),__ATOMIC_SEQ_CST);
     /* A holder that does not leave within drainUs is stuck behind the hang itself; the recovery goes on. */
     return drain(config_.drainUs)?kIOReturnSuccess:kIOReturnTimeout;
+}
+
+IOReturn A830PowerState::collapseCxForRecovery()
+{
+    if(!ops_.prepareCxCollapse || !ops_.cxPowerOff || !ops_.cxPowerOn)return kIOReturnUnsupported;
+    IOReturn result=ops_.prepareCxCollapse(ops_.context);
+    if(result!=kIOReturnSuccess)return result;
+    uint32_t warnings=0;
+    result=ops_.cxPowerOff(ops_.context,&warnings);
+    if(result!=kIOReturnSuccess)return result;
+    if(warnings&Sm8750GpuOffCxStillOn)return kIOReturnNotReady;
+    setCxState(false,true);
+    rsccSlept_=false;
+    __atomic_store_n(&ifpcActive_,false,__ATOMIC_RELEASE);
+    return kIOReturnSuccess;
 }
 
 void A830PowerState::endRecovery(bool ok,uint8_t level,uint8_t bus)

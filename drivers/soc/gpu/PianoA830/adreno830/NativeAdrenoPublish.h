@@ -506,6 +506,29 @@ static inline NativeAdrenoClientTerms NativeAdrenoClientTermsFor(bool kernel,boo
     const bool own=kernel || render_server;
     return {NativeAdrenoClientObjectsFor(own,large),!own,!kernel && render_server && slot==0};
 }
+/* Called under the registry lock. With zero recoveries this matches existing mount order:
+ * wait out an active close/reset, check admission, then sweep once and refuse a pinned slot 0.
+ * Only a slot-0 orphan that actually survived a reset may need another wait for VM teardown. */
+template<class Blocked,class Refusal,class Reap,class RenderOrphan,class Sleep>
+static inline IOReturn NativeAdrenoPrepareMount(Blocked blocked,Refusal refusal,Reap reap,
+    RenderOrphan renderOrphan,Sleep sleep,const char *&why,bool &orphanBusy)
+{
+    bool expired=false;
+    for(;;) {
+        while(!expired && blocked())expired=!sleep();
+        if(IOReturn status=refusal())return status;
+        if(blocked()) {why="GPU recovery is still in progress";return kIOReturnBusy;}
+        reap();
+        const NativeAdrenoStatus *orphan=renderOrphan();
+        if(!orphan)return kIOReturnSuccess;
+        if(!orphan->suspends() || expired) {
+            orphanBusy=true;
+            why="render-server slot still holds an orphan";
+            return kIOReturnBusy;
+        }
+        expired=!sleep();
+    }
+}
 /* The share of the BO pool the render server keeps (pagani-gpu-pool / NativeAdrenoPoolRenderShare): every other client allocates from
  * the pool only while that much of it stays free, else from contiguous or scattered pages as when the pool is full
  * (NativeAdrenoUserClient::setReserve). */
@@ -722,6 +745,10 @@ int native_adreno_residency_line(unsigned slot,bool closed,char *line,size_t siz
 /* Connections opened and closed so far, and the published service (null before S9). */
 uint32_t native_adreno_publish_stats(uint32_t *closed);
 IOService *native_adreno_published_service(void);
+struct DisplayHoldSnapshot;
+struct DisplayHoldWaitResult;
+bool native_adreno_display_hold_snapshot(DisplayHoldSnapshot *out);
+IOReturn native_adreno_display_hold_wait(uint64_t watermark,uint32_t timeoutMs,DisplayHoldWaitResult *out);
 /* IOService::newUserClient of both services (provider = the service; limit = sheng-gpu-metal-opens, 0 = unlimited, connections ever
  * granted per process name). */
 IOReturn native_adreno_new_user_client(IOService *provider,task_t owningTask,void *securityID,uint32_t type,OSDictionary *properties,

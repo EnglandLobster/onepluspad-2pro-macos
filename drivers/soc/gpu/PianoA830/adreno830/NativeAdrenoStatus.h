@@ -37,12 +37,30 @@ struct NativeAdrenoStatusCounts {
 };
 class NativeAdrenoStatus final {
     uint64_t faults_=0,suspends_=0;
+    bool lost_=false;
 public:
     void noteFault() {__atomic_fetch_add(&faults_,1,__ATOMIC_RELAXED);}
+    /* A reset discarded this connection's work. Keep teardown and GetStatus available. */
+    void loseContext() {__atomic_store_n(&lost_,true,__ATOMIC_RELEASE);noteFault();}
+    bool contextLost() const {return __atomic_load_n(&lost_,__ATOMIC_ACQUIRE);}
     void noteSuspend() {__atomic_fetch_add(&suspends_,1,__ATOMIC_RELAXED);}
     uint64_t faults() const {return __atomic_load_n(&faults_,__ATOMIC_RELAXED);}
     uint64_t suspends() const {return __atomic_load_n(&suspends_,__ATOMIC_RELAXED);}
     NativeAdrenoStatusCounts counts() const {return {faults(),suspends()};}
+};
+
+/* Shared ABI flags. The caller owns the slot lock across reopen and the sweep, so a new
+ * mount cannot acquire the old window while releaseAll unmaps and frees its last BOs. */
+struct NativeAdrenoRecoveryGate {
+    uint32_t lost=0,recovering=0;
+    bool closed() const {return __atomic_load_n(&recovering,__ATOMIC_ACQUIRE)!=0;}
+    bool deviceLost() const {return __atomic_load_n(&lost,__ATOMIC_ACQUIRE)!=0;}
+    template<class ClearFence,class Reap>
+    unsigned reopen(ClearFence clearFence,Reap reap) {
+        if(__atomic_exchange_n(&lost,0u,__ATOMIC_ACQ_REL))clearFence();
+        __atomic_store_n(&recovering,0u,__ATOMIC_RELEASE);
+        return reap();
+    }
 };
 
 /* Device-level fault plumbing of the publish shell (NativeAdrenoPublish.cpp), for the GPU interrupt and SMMU bottom halves, the
@@ -91,7 +109,8 @@ void native_adreno_device_lost(uint32_t reason);
  *        connections are accepted again. end(false): the recovery failed or was the third in 60 s; the loss becomes permanent
  *        (native_adreno_device_lost semantics). */
 void native_adreno_recovery_begin(bool charge_culprit);
-void native_adreno_recovery_end(bool recovered);
+IOReturn native_adreno_recovery_discard(void);
+void native_adreno_recovery_end(bool recovered,uint8_t cause);
 /* UniXNU-piano (2026-11-22, private 20261122-render/ANALYSIS.md "ONE change"; Linux msm recover_worker is the behaviour reference): the
  * replaying recovery (A830RecoveryOps::plan/replay) in place of begin's faulting:
  * begin_replay: begin without faulting or charging anybody (the halt and the gate only).

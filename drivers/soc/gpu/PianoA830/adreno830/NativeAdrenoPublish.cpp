@@ -28,7 +28,9 @@
 #include <kern/sched_prim.h>
 #include "NativeAdrenoUserClient.h"
 #include "NativeAdrenoPublish.h"
+#include "DisplayHold.h"
 #ifdef ADRENO830_MACOS
+extern "C" bool erhai_gpu_diagnostics;
 #include "NativeAdrenoMapLines.h"   /* UniXNU-piano */
 #include "NativeAdrenoPagedLine.h"   /* UniXNU-piano: GPU-PAGED P1 */
 #include "NativeAdrenoPoolBypass.h"   /* UniXNU-piano: GPU-PAGED P0b */
@@ -45,6 +47,12 @@ struct NativeAdrenoSubmitRefusal {};
 #include "A830Fence.h"
 #include "A830PowerState.h"
 #include "A830Recovery.h"
+#if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
+#include "FrameTrace.h"   /* erhai: the frame timeline ring (PianoA830.cpp), off by default */
+extern "C" ErhaiTraceRing erhai_trace_gpu;
+extern "C" uint32_t adreno830_dcvs_idle(void);
+extern "C" void erhai_gpu_gmu_power_state(uint32_t *rpmh_state,uint32_t *gx_pwr_clk);
+#endif
 #ifdef ADRENO830_MACOS
 #include "PianoGpuIdle.h"   /* UniXNU-piano: the mailbox server's pace (board/PianoGpuIdle.h) */
 #endif
@@ -203,15 +211,20 @@ struct Published {
     CoreBox *kernel_orphan=nullptr;
     uint32_t input_bits=0,output_bits=0;
     uint32_t opened=0,closed=0;
-    uint32_t lost=0;          /* the A830Reason of a permanent device loss; 0 while serving */
-    uint32_t recovering=0;    /* between native_adreno_recovery_begin and _end */
+    NativeAdrenoRecoveryGate gate;   /* lost / recovering state under the shell's slot lock */
     uint32_t replaying=0;     /* UniXNU-piano: between native_adreno_recovery_begin_replay and _end (the replay released the jobs) */
     NativeAdrenoSlotLog slot_log{};   /* the slot refusal line's rate limit */
     char slot_line[NativeAdrenoSlotLineBytes]{};   /* that line: too long for a stack; under g.lock */
     bool past_4g_noted=false;  /* notePast4G wrote its line */
+    DisplayHoldTracker displayHold{};
+    uint32_t displayHoldWait=0;
+    uint64_t displayHoldTicketed=0;
+    uint64_t displayHoldSync=0;
 } g;
 IOBufferMemoryDescriptor *gMailbox=nullptr;
 volatile uint32_t *gMailboxWords=nullptr;
+IOBufferMemoryDescriptor *gFencePageDesc=nullptr;
+volatile NativeAdrenoAbiFencePage *gFencePage=nullptr;
 bool gPollerStarted=false,gMailboxMapped=false;
 uint32_t gMailboxDoorbell;   /* event only */
 #ifdef ADRENO830_MACOS
@@ -230,8 +243,26 @@ uint64_t nowUs()
     absolutetime_to_nanoseconds(mach_absolute_time(),&nanoseconds);
     return nanoseconds/1000;
 }
-bool lost() {return __atomic_load_n(&g.lost,__ATOMIC_ACQUIRE)!=0;}
-bool recovering() {return __atomic_load_n(&g.recovering,__ATOMIC_ACQUIRE)!=0;}
+bool lost() {return g.gate.deviceLost();}
+bool recovering() {return adreno830_recovery_report_pending() || g.gate.closed();}
+void syncFencePageState()
+{
+    if(A830Fence *fence=A830Fence::instance()) {
+        fence->syncFencePage();
+        return;
+    }
+    if(!gFencePage)return;
+    const uint32_t flags=(g.gate.deviceLost()?NativeAdrenoFenceFlagLost:0u)|
+                         NativeAdrenoFenceFlagPolling|
+                         (g.gate.closed()?NativeAdrenoFenceFlagRecovering:0u);
+    __atomic_store_n(&gFencePage->flags,flags,__ATOMIC_RELEASE);
+}
+void bumpFencePageEpoch()
+{
+    if(!gFencePage)return;
+    uint32_t next=__atomic_add_fetch(&gFencePage->epoch,1u,__ATOMIC_RELEASE);
+    if(next==0u)__atomic_add_fetch(&gFencePage->epoch,1u,__ATOMIC_RELEASE);
+}
 /* IOLockLock for the locks the calls queue on: the call meter sees who waited for which (NativeAdrenoMeter.h). */
 void lockMetered(IOLock *lock,unsigned which)
 {
@@ -288,6 +319,7 @@ static IOReturn runCore(AGXDeviceUserClient *,uint32_t method,const void *input,
  * the client object and the sandbox's filter resolver. They are run here for the caller too, only to record which one refuses it. */
 extern "C" int mac_iokit_check_open(void *cred,void *client,unsigned type);
 extern "C" void *kauth_cred_get(void);
+extern "C" uid_t kauth_getuid(void);
 extern const struct io_filter_callbacks *gIOUCFilterCallbacks;
 
 extern "C" {
@@ -349,7 +381,8 @@ class AGXDeviceUserClient : public IOUserClient {
     bool live_=false;
     bool handoffOnly_=false;
     bool kernel_=false;
-    bool closing_=false;
+    volatile uint32_t closing_=0;
+    bool closing() const {return __atomic_load_n(&closing_,__ATOMIC_ACQUIRE)!=0;}
     CoreBox *box_=nullptr;   /* own core and counters; deleted in free(), so a call that raced the close sees live_ false, never freed memory */
     IOLock *lock_=nullptr;   /* this connection's own lock (M10): the core, its views and live_ */
     unsigned slot_=NativeAdrenoMaxClients;
@@ -379,9 +412,11 @@ class AGXDeviceUserClient : public IOUserClient {
     /* refusal (optional, UniXNU-piano): why the core refused the last try (lastSubmitRefusal, copied under the connection lock). */
     IOReturn submit(const void *input,size_t input_size,void *output,size_t output_size,NativeAdrenoSubmitRefusal *refusal=nullptr);
     IOReturn importBo(const void *input,size_t input_size,void *output,size_t output_size,NativeAdrenoFailureSnapshot *failure=nullptr);
+    IOReturn displayHoldCall(const void *input,size_t input_size,void *output,size_t output_size);
+    static bool openWaitingLocked(bool render_server);
 public:
     void setHandoffOnly() {handoffOnly_=true;}
-    IOReturn mount(bool kernel);
+    IOReturn mount(bool kernel,unsigned limit,const char *&why);
     CoreBox *box() const {return box_;}
     /* This second's calls by class into classes, and their sum; the tick's only, under g.lock. */
     uint32_t takeCalls(uint32_t classes[Adreno830CallClasses])
@@ -421,22 +456,28 @@ bool anyOrphan()
  * core whose objects are all released frees its slot. Bounded work: the waits are zero-timeout checks. Run by every mount (not only one
  * that finds no free slot: the render server's own orphan in slot 0 sent its next connection to a 682 MiB window of the old slots 1-3
  * and kept the dead connection's BOs and imports for good), at the end of a recovery, and once a second by native_adreno_client_tick. */
-void reapOrphans()
+unsigned reapOrphans()
 {
     CoreBox **orphans[NativeAdrenoMaxClients+1];
     unsigned count=0;
     for(unsigned s=0;s<NativeAdrenoMaxClients;++s)if(g.slots[s].orphan)orphans[count++]=&g.slots[s].orphan;
     if(g.kernel_orphan)orphans[count++]=&g.kernel_orphan;
+    unsigned reaped=0;
+    bool wakeRenderOpener=false;
     for(unsigned i=0;i<count;++i) {
         CoreBox *box=*orphans[i];
         if(box->core.releaseAll(&g.clock,0)!=kIOReturnSuccess)continue;
 #ifdef ADRENO830_MACOS
         if(box->slot<NativeAdrenoMaxClients)g.slots[box->slot].last_closed=box->residency();
 #endif
+        if(orphans[i]==&g.slots[0].orphan && box->status.suspends())wakeRenderOpener=true;
         *orphans[i]=nullptr;
         delete box;
         ++g.closed;
+        ++reaped;
     }
+    if(wakeRenderOpener)IOLockWakeup(g.lock,&g.gate.recovering,false);
+    return reaped;
 }
 }
 
@@ -591,19 +632,25 @@ static void noteMountFailure(uint32_t why,IOReturn status,unsigned slot)
     native_adreno_mount_fail[0]=why;native_adreno_mount_fail[1]=uint32_t(status);native_adreno_mount_fail[2]=slot;
     native_adreno_mount_fail[3]=native_adreno_mount_fail[3]+1;
 }
-IOReturn AGXDeviceUserClient::mount(bool kernel)
+bool AGXDeviceUserClient::openWaitingLocked(bool render_server)
+{
+    const auto *owner=g.slots[0].connection;
+    return g.gate.closed() || (render_server && owner && owner->closing());
+}
+IOReturn AGXDeviceUserClient::mount(bool kernel,unsigned limit,const char *&why)
 {
     proc_selfname(name_,sizeof name_);
+    const bool render_server=!kernel && isRenderServer(name_,sizeof name_);
     CoreBox *box=new CoreBox;
     IOLock *lock=IOLockAlloc();
     if(!box || !lock) {
         if(box)delete box;
         if(lock)IOLockFree(lock);
         noteMountFailure(4,kIOReturnNoMemory,NativeAdrenoMaxClients);
+        why="no memory";
         return kIOReturnNoMemory;
     }
     strlcpy(box->name,name_,sizeof box->name);
-    const bool render_server=!kernel && isRenderServer(name_,sizeof name_);
     const bool large=!kernel && NativeAdrenoListNamesProcess(NativeAdrenoLargeClientList,name_,sizeof name_);
     const bool listed=!kernel && NativeAdrenoListNamesProcess(NativeAdrenoSandboxGrantList,name_,sizeof name_);
     bool decoder=false;
@@ -617,8 +664,32 @@ IOReturn AGXDeviceUserClient::mount(bool kernel)
     }
 #endif
     IOLockLock(g.lock);
-    /* An orphan whose jobs completed goes first: its slot (the render server's own slot 0 after a crash) and its memory. */
-    if(anyOrphan())reapOrphans();
+    AbsoluteTime deadline=0;
+    /* Wait at most 5 s for an in-flight recovery or render-server close (matches previous waitForRecoveryLocked bound). */
+    clock_interval_to_deadline(5,kSecondScale,&deadline);
+    auto sleep=[&] {
+        return IOLockSleepDeadline(g.lock,&g.gate.recovering,deadline,THREAD_UNINT)!=THREAD_TIMED_OUT;
+    };
+    auto refusal=[&] {
+        const bool deviceLost=lost();
+        const auto *record=kernel?nullptr:clientRecord(name_);
+        const unsigned hangs=record && !render_server?record->hangs:0;
+        IOReturn status=NativeAdrenoOpenRefusal(deviceLost,limit,record?openStreak(record):0,hangs);
+        if(status)why=deviceLost?"the GPU is lost":hangs>=NativeAdrenoClientHangLimit?"its jobs hung the GPU":
+            "piano-gpu-metal-opens reached";
+        return status;
+    };
+    bool orphanBusy=false;
+    IOReturn status=NativeAdrenoPrepareMount([&] {return openWaitingLocked(render_server);},refusal,
+        [] {if(anyOrphan())reapOrphans();},[&]() -> const NativeAdrenoStatus * {
+            return render_server && g.slots[0].orphan?&g.slots[0].orphan->status:nullptr;
+        },sleep,why,orphanBusy);
+    if(status) {
+        if(orphanBusy)noteMountFailure(1,kIOReturnBusy,0);
+        IOLockUnlock(g.lock);
+        delete box;IOLockFree(lock);
+        return status;
+    }
     /* Slot 0 (the render server's window) is the render server's alone; the large class (NativeAdrenoLargeClientList and a second
      * render-server connection) takes a free large slot, else a small one; a listed process (the grant list: the poster extensions) a
      * free small slot, else a free large one; any other process a small slot while enough are left for the listed ones
@@ -636,9 +707,12 @@ IOReturn AGXDeviceUserClient::mount(bool kernel)
     /* The render server's connections (in whatever slot) and the kernel's own client hold up to 16384 objects; every other connection
      * fewer and it leaves the render server its reserve of the shared VM tables and of the BO pool (NativeAdrenoClientTermsFor). */
     const NativeAdrenoClientTerms terms=NativeAdrenoClientTermsFor(kernel,render_server,large,slot);
-    IOReturn status=slot<NativeAdrenoMaxClients?box->core.open(NativeAdrenoAbiVersion,g.vm,g.submit,g.ring,g.input_bits,g.output_bits,
+    status=slot<NativeAdrenoMaxClients?box->core.open(NativeAdrenoAbiVersion,g.vm,g.submit,g.ring,g.input_bits,g.output_bits,
         terms.objects):kIOReturnBusy;
-    if(status)noteMountFailure(slot<NativeAdrenoMaxClients?2:1,status,slot);
+    if(status) {
+        noteMountFailure(slot<NativeAdrenoMaxClients?2:1,status,slot);
+        why=slot<NativeAdrenoMaxClients?"the core refused the open":"no free slot";
+    }
     if(slot>=NativeAdrenoMaxClients && !kernel) {
         native_adreno_slot_pressure[1]=native_adreno_slot_pressure[1]+1;
         noteSlotRefusal(name_,large,listed,taken);
@@ -647,6 +721,7 @@ IOReturn AGXDeviceUserClient::mount(bool kernel)
         if(g.timer)box->core.attachTimer(g.timer);
         if(g.info)box->core.attachDeviceInfo(g.info);
         box->core.attachStatus(&box->status);   /* counted per connection from here on (ARCHITECTURE 4.13.4) */
+        box->core.setAllocationCancel(&closing_);
         /* The queue meter's attribution (ARCHITECTURE 4.13.5): the render server's jobs, in whatever slot it got, against everyone's. */
         box->core.setRenderServer(render_server);
         if(terms.reserve)
@@ -726,19 +801,27 @@ void AGXDeviceUserClient::dropViews(uint32_t token)
 }
 IOReturn AGXDeviceUserClient::clientClose()
 {
+    /* Signal fence waiters and retry loops before waiting on core/connection locks. */
+    if(__atomic_exchange_n(&closing_,1u,__ATOMIC_ACQ_REL))return kIOReturnSuccess;
+    if(A830Fence *fence=A830Fence::instance())fence->wakeAll();
     dropViews(0);
     AGXDeviceUserClient *mailbox=nullptr;
     IOLockLock(g.lock);
     if(gMailboxOwner==this) {mailbox=gMailboxOwner;gMailboxOwner=nullptr;gMailboxMapped=false;}
+    if(g.displayHold.releaseOwner(this))IOLockWakeup(g.lock,&g.displayHoldWait,false);
     IOLockUnlock(g.lock);
     if(lock_) {
         IOLockLock(lock_);
-        closing_=true;
         if(live_) {
             const uint64_t peak=box_->core.windowPeak();
+            box_->core.setAllocationCancel(nullptr);
+            /* Match existing 2 s (2000000 us) client close wait before parking an orphan slot. */
             const IOReturn status=box_->core.releaseAll(&g.clock,2000000);
             live_=false;
             IOLockLock(g.lock);
+            /* Cancel the dead context's jobs so replay skips their IBs; storage stays pinned until retirement or reset. */
+            const bool cancelled=!kernel_ && status && box_->core.cancelJobs();
+            (void)cancelled;
             if(kernel_)g.kernel_client=nullptr;else if(slot_<NativeAdrenoMaxClients)g.slots[slot_].connection=nullptr;
             if(status) {
                 /* A teardown that cannot finish (jobs not retired, an object refused) leaves the objects live: the core becomes an orphan
@@ -751,6 +834,7 @@ IOReturn AGXDeviceUserClient::clientClose()
                 if(!kernel_ && slot_<NativeAdrenoMaxClients)g.slots[slot_].last_closed=box_->residency();
 #endif
             }
+            if(!kernel_ && !slot_)IOLockWakeup(g.lock,&g.gate.recovering,false);
             native_adreno_metal_diag.closes=native_adreno_metal_diag.closes+1;
             if(NativeAdrenoClientRecord *record=kernel_?nullptr:clientRecord(name_)) {
                 record->closes=record->closes+1;record->slot=0xff;
@@ -785,6 +869,7 @@ void AGXDeviceUserClient::handoffClosed()
 void AGXDeviceUserClient::free()
 {
     handoffClosed();   /* freed without a close (never expected) */
+    if(g.lock) {IOLockLock(g.lock);if(g.displayHold.releaseOwner(this))IOLockWakeup(g.lock,&g.displayHoldWait,false);IOLockUnlock(g.lock);}
     dropViews(0);
     if(views_) {IODelete(views_,View,max_views_);views_=nullptr;}
     if(box_ && live_ && g.lock) {
@@ -814,19 +899,13 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *opti
         *options=kIOMapAnywhere|kIOMapInhibitCache;   /* firmware framebuffer: device memory, never cached by the CPU */
         return kIOReturnSuccess;
     }
-    if(type==NativeAdrenoMailboxType) {
-        IOLockLock(g.lock);
-        if(live_ && gMailbox && gMailboxOwner==this) {
-            gMailbox->retain();
-            *memory=gMailbox;
-            *options=kIOMapAnywhere;   /* ordinary cached memory: both sides are CPUs, so it is coherent */
-            native_adreno_metal_diag.mb_maps=native_adreno_metal_diag.mb_maps+1;
-            gMailboxMapped=true;
-            IOLockWakeup(g.lock,&gMailboxDoorbell,false);
-            status=kIOReturnSuccess;
-        } else status=kIOReturnNotReady;
-        IOLockUnlock(g.lock);
-        return status;
+    if(type==NativeAdrenoMailboxType)return kIOReturnUnsupported;
+    if(type==NativeAdrenoFencePageType) {
+        if(!live_ || !gFencePageDesc)return kIOReturnNotReady;
+        gFencePageDesc->retain();
+        *memory=gFencePageDesc;
+        *options=kIOMapAnywhere|kIOMapReadOnly|kIOMapDefaultCache;
+        return kIOReturnSuccess;
     }
     if(!lock_)return kIOReturnNotReady;
     native_adreno_view_diag[0]=native_adreno_view_diag[0]+1;
@@ -954,24 +1033,36 @@ IOReturn AGXDeviceUserClient::waitFence(const void *input,size_t input_size,void
     const uint64_t began=nowUs();
     native_adreno_wait_outer[0]=native_adreno_wait_outer[0]+1;
     adreno830_status_add64(&adreno830_status.waits,1);
-    IOReturn status=locked(NativeAdrenoMethodWaitFence,&poll,sizeof(poll),nullptr,0);
+    auto pollClient=[&]() -> IOReturn {
+        if(lost())return NativeAdrenoReturnNotResponding;
+        if(recovering())return kIOReturnTimeout;
+        return locked(NativeAdrenoMethodWaitFence,&poll,sizeof(poll),nullptr,0);
+    };
+    IOReturn status=pollClient();
     const uint64_t limit_us=request.timeout_ns?(request.timeout_ns+999)/1000:0;
     while(status==kIOReturnTimeout) {
         if(lost()) {native_adreno_wait_outer[5]=native_adreno_wait_outer[5]+1;status=NativeAdrenoReturnNotResponding;break;}
-        if(closing_) {status=NativeAdrenoReturnAborted;break;}
+        if(closing()) {status=NativeAdrenoReturnAborted;break;}
+        if(recovering())break;
         const uint64_t waited=nowUs()-began;
         if(waited>=limit_us)break;
         const uint64_t left=limit_us-waited;
-        uint32_t observed=0;
+        const uint32_t slice=left>UINT32_MAX?UINT32_MAX:uint32_t(left);
         native_adreno_wait_outer[2]=native_adreno_wait_outer[2]+1;
-        const NativeAdrenoRingFence slept=g.ring->observeFence((uint32_t)request.fence,&g.clock,left>UINT32_MAX?UINT32_MAX:(uint32_t)left,
-            &observed);
-        status=locked(NativeAdrenoMethodWaitFence,&poll,sizeof(poll),nullptr,0);
-        if(status==kIOReturnNotReady && closing_) {status=NativeAdrenoReturnAborted;break;}   /* closed while asleep */
+        A830Fence *fence=A830Fence::instance();
+        IOReturn slept=kIOReturnTimeout;
+        if(fence)slept=fence->waitNs(uint32_t(request.fence),uint64_t(slice)*1000,nullptr,&closing_,&g.gate.recovering);
+        else {
+            const NativeAdrenoRingFence observed=g.ring->observeFence(uint32_t(request.fence),&g.clock,slice,nullptr);
+            if(observed==NativeAdrenoRingFenceComplete)slept=kIOReturnSuccess;
+            else if(observed==NativeAdrenoRingFenceLost)slept=NativeAdrenoReturnNotResponding;
+        }
+        status=pollClient();
+        if(closing()) {status=NativeAdrenoReturnAborted;break;}
+        if(lost() || slept==NativeAdrenoReturnNotResponding) {status=NativeAdrenoReturnNotResponding;break;}
         if(status!=kIOReturnTimeout)break;
-        if(slept==NativeAdrenoRingFenceLost) {status=NativeAdrenoReturnNotResponding;break;}
         /* Not yet complete after a sleep that ended: the deadline passed or a signal interrupted it (THREAD_ABORTSAFE): Timeout. */
-        if(slept!=NativeAdrenoRingFenceComplete)break;
+        if(slept!=kIOReturnSuccess)break;
     }
     const uint64_t waited=nowUs()-began;
     if(NativeAdrenoKoptOn(NativeAdrenoKoptMeter))NativeAdrenoMeterRaise(&native_adreno_meter_fence,waited);
@@ -1001,25 +1092,60 @@ IOReturn AGXDeviceUserClient::submit(const void *input,size_t input_size,void *o
             if(refusal)*refusal={};   /* only the last try's refusal is reported */
 #endif
             if(lost())return NativeAdrenoReturnNotResponding;
+            if(closing())return NativeAdrenoReturnAborted;
             if(!lock_)return kIOReturnNotReady;
+            if(recovering()) {*retry_fence=0;return NativeAdrenoSubmitRetry;}
             /* M13 (ARCHITECTURE 4.17): a submission holds the GPU awake; under P1/P2 acquire() wakes it from slumber, under
              * the default P0 it is two atomics. A transition or a recovery in progress is waited out like a full ring. */
             A830PowerState *power=adreno830_power_state();
+#if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
+            const bool traceSubmit=erhaiTraceOn(&erhai_trace_gpu);
+            const uint32_t phaseBefore=traceSubmit && power?uint32_t(power->phase()):0xFu;
+            const uint32_t wakesBefore=traceSubmit && power?power->stats().wakes:0u;
+            const uint32_t dcvsIdleBefore=traceSubmit?adreno830_dcvs_idle():0u;
+            const uint32_t wptrRetriesBefore=traceSubmit && g.ring?g.ring->wptrStats().retries:0u;
+            const uint64_t tAcquire0=traceSubmit?nowUs():0;
+#endif
             if(power && power->acquire()!=kIOReturnSuccess) {
                 if(lost())return NativeAdrenoReturnNotResponding;
                 *retry_fence=0;
                 native_adreno_submit_outer[0]=native_adreno_submit_outer[0]+1;
                 return NativeAdrenoSubmitRetry;
             }
+#if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
+            uint32_t rpmhState=0xFFu,gxPwrClk=0x3u,acquireUs=0,woke=0;
+            if(traceSubmit) {
+                const uint64_t dt=nowUs()-tAcquire0;
+                acquireUs=dt>0xFFFFFu?0xFFFFFu:uint32_t(dt);
+                woke=power && power->stats().wakes!=wakesBefore?1u:0u;
+                erhai_gpu_gmu_power_state(&rpmhState,&gxPwrClk);
+            }
+#endif
             lockMetered(lock_,Adreno830WaitConnection);
-            IOReturn result=live_ && !closing_?box_->core.dispatch(NativeAdrenoMethodSubmit,input,input_size,output,output_size,&g.clock):
+            IOReturn result=live_ && !closing()?box_->core.dispatch(NativeAdrenoMethodSubmit,input,input_size,output,output_size,&g.clock):
                 kIOReturnNotReady;
             if(result==NativeAdrenoSubmitRetry)*retry_fence=box_->core.retryFence();
 #ifdef ADRENO830_MACOS
             /* Call-owned, under the lock: another thread's Submit on this connection replaces the core's record. */
-            if(refusal)*refusal=result && live_ && !closing_?box_->core.lastSubmitRefusal():NativeAdrenoSubmitRefusal{};
+            if(refusal)*refusal=result && live_ && !closing()?box_->core.lastSubmitRefusal():NativeAdrenoSubmitRefusal{};
 #endif
             IOLockUnlock(lock_);
+#if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
+            if(traceSubmit && result==kIOReturnSuccess) {
+                uint32_t fenceOut=g.ring?g.ring->lastSubmitted():0;
+                if(output && output_size>=sizeof(NativeAdrenoAbiSubmitReply)) {
+                    NativeAdrenoAbiSubmitReply reply{};
+                    memcpy(&reply,output,sizeof(reply));
+                    fenceOut=uint32_t(reply.fence);
+                }
+                const uint32_t wptrDelta=g.ring?g.ring->wptrStats().retries-wptrRetriesBefore:0u;
+                const uint32_t b=(phaseBefore&0xFu)|((power && power->ifpcActive()?1u:0u)<<4)|
+                    ((dcvsIdleBefore&1u)<<5)|(woke<<6)|((rpmhState&0xFFu)<<8)|((gxPwrClk&0x3u)<<16)|
+                    (uint32_t(power?power->votedLevel():0u)<<24);
+                const uint32_t c=acquireUs|((wptrDelta>0xFFFu?0xFFFu:wptrDelta)<<20);
+                erhaiTraceSlow(&erhai_trace_gpu,kErhaiTraceGpuSubmitState,fenceOut,b,c);
+            }
+#endif
             if(power)power->release();
             if(result==kIOReturnSuccess) {
                 /* The fence watchdog learns of the work in flight even when nobody waits on it (ARCHITECTURE 4.13.3). */
@@ -1034,7 +1160,7 @@ IOReturn AGXDeviceUserClient::submit(const void *input,size_t input_size,void *o
         },
         [&](uint32_t fence,uint64_t deadline_us) {
             const uint64_t now=nowUs();
-            if(now>=deadline_us || closing_)return;
+            if(now>=deadline_us || closing())return;
             uint32_t observed=0;
             /* A halted ring (recovery) gives no fence: a short sleep, then the submission is tried again. */
             if(!fence || recovering() || g.ring->observeFence(fence,&g.clock,(uint32_t)(deadline_us-now),&observed)==NativeAdrenoRingFenceArgument)
@@ -1042,6 +1168,19 @@ IOReturn AGXDeviceUserClient::submit(const void *input,size_t input_size,void *o
         },
         []{return nowUs();});
     if(status==kIOReturnSuccess) {
+        uint64_t submittedFence=0;
+        if(output && output_size>=sizeof(NativeAdrenoAbiSubmitReply)) {
+            NativeAdrenoAbiSubmitReply reply{};
+            memcpy(&reply,output,sizeof(reply));
+            submittedFence=reply.fence;
+        } else if(g.ring) {
+            submittedFence=g.ring->lastSubmitted();
+        }
+        if(submittedFence && g.lock) {
+            IOLockLock(g.lock);
+            g.displayHold.noteSubmit(proc_selfpid(),0,submittedFence);
+            IOLockUnlock(g.lock);
+        }
         adreno830_status_add64(&adreno830_status.submits,1);
         adreno830_dcvs_submit();
         if(sample) {
@@ -1202,6 +1341,7 @@ IOReturn AGXDeviceUserClient::run(uint32_t method,const void *input,size_t input
         adreno830_status_frontend(&frontend);
         return kIOReturnSuccess;
     }
+    if(method==17u)return displayHoldCall(input,input_size,output,output_size);
     if(handoffOnly_)return kIOReturnUnsupported;   /* a hand-off connection mounts no GPU core */
 #ifndef ADRENO830_MACOS
     if(method==NativeAdrenoMethodBoImport)return importBo(input,input_size,output,output_size);
@@ -1241,6 +1381,73 @@ IOReturn AGXDeviceUserClient::run(uint32_t method,const void *input,size_t input
     return status;
 #endif
 }
+IOReturn AGXDeviceUserClient::displayHoldCall(const void *input,size_t input_size,void *output,size_t output_size)
+{
+    const uid_t uid=kauth_getuid();
+    if(uid!=0 && uid!=88)return kIOReturnNotPrivileged;
+    if(!input || input_size!=sizeof(NativeAdrenoAbiDisplayHold) || !output || output_size!=sizeof(NativeAdrenoAbiDisplayHoldReply))
+        return kIOReturnBadArgument;
+    NativeAdrenoAbiDisplayHold req{};
+    memcpy(&req,input,sizeof(req));
+    if(req.reserved)return kIOReturnBadArgument;
+    if(!g.lock)return kIOReturnNotReady;
+    NativeAdrenoAbiDisplayHoldReply reply{};
+    const int32_t pid=proc_selfpid();
+    if(req.op==kDisplayHoldOpTakeOrEnd && req.ticket==0) {
+        IOLockLock(g.lock);
+        const uint64_t ticket=g.displayHold.take(this,pid);
+        const uint32_t active=g.displayHold.slotCount;
+        IOLockUnlock(g.lock);
+        if(ticket) {
+            const uint64_t tc=__atomic_add_fetch(&g.displayHoldTicketed,1ull,__ATOMIC_RELAXED);
+#if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
+            ERHAI_TRACE(&erhai_trace_gpu,kErhaiTraceGpuDisplayHold,1u|(active<<16),uint32_t(pid),uint32_t(tc));
+#else
+            (void)tc;(void)active;
+#endif
+        } else {
+#if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
+            ERHAI_TRACE(&erhai_trace_gpu,kErhaiTraceGpuDisplayHold,2u|(active<<16),uint32_t(pid),0u);
+#endif
+        }
+        reply.ticket=ticket;
+    } else if(req.op==kDisplayHoldOpTakeOrEnd) {
+        uint64_t boundSeqno=0;
+        IOLockLock(g.lock);
+        const bool ended=g.displayHold.end(this,pid,req.ticket,&boundSeqno);
+        if(ended)IOLockWakeup(g.lock,&g.displayHoldWait,false);
+        IOLockUnlock(g.lock);
+        if(!ended)return kIOReturnNotFound;
+#if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
+        ERHAI_TRACE(&erhai_trace_gpu,kErhaiTraceGpuDisplayHold,3u,uint32_t(req.ticket),uint32_t(boundSeqno));
+#else
+        (void)boundSeqno;
+#endif
+        reply.ticket=req.ticket;
+    } else if(req.op==kDisplayHoldOpAbandon) {
+        IOLockLock(g.lock);
+        const bool abandoned=g.displayHold.abandon(this,req.ticket);
+        if(abandoned)IOLockWakeup(g.lock,&g.displayHoldWait,false);
+        IOLockUnlock(g.lock);
+        if(!abandoned)return kIOReturnNotFound;
+#if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
+        ERHAI_TRACE(&erhai_trace_gpu,kErhaiTraceGpuDisplayHold,4u,uint32_t(req.ticket),0u);
+#endif
+        reply.ticket=req.ticket;
+    } else if(req.op==kDisplayHoldOpNoteSync) {
+        const uint64_t sc=__atomic_add_fetch(&g.displayHoldSync,1ull,__ATOMIC_RELAXED);
+#if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
+        ERHAI_TRACE(&erhai_trace_gpu,kErhaiTraceGpuDisplayHold,5u,uint32_t(pid),uint32_t(sc));
+#else
+        (void)sc;
+#endif
+        reply.ticket=0;
+    } else {
+        return kIOReturnBadArgument;
+    }
+    memcpy(output,&reply,sizeof(reply));
+    return kIOReturnSuccess;
+}
 IOReturn AGXDeviceUserClient::action(OSObject *target,void *,IOExternalMethodArguments *arguments)
 {
     AGXDeviceUserClient *connection=OSDynamicCast(AGXDeviceUserClient,target);
@@ -1268,26 +1475,10 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodA
         {&action,0,sizeof(NativeAdrenoAbiBoCpuMap),0,sizeof(NativeAdrenoAbiBoCpuMapReply)},
         {&action,0,sizeof(NativeAdrenoAbiBoCpuUnmap),0,0},
         {&action,0,0,0,sizeof(NativeAdrenoAbiDeviceInfo)},
-        {&action,0,sizeof(NativeAdrenoAbiBoImport),0,sizeof(NativeAdrenoAbiBoAllocReply)}};
+        {&action,0,sizeof(NativeAdrenoAbiBoImport),0,sizeof(NativeAdrenoAbiBoAllocReply)},
+        {&action,0,sizeof(NativeAdrenoAbiDisplayHold),0,sizeof(NativeAdrenoAbiDisplayHoldReply)}};
     native_adreno_metal_diag.ext_entries=native_adreno_metal_diag.ext_entries+1;
     if(selector<256)native_adreno_metal_diag.sel_bits[selector>>5]|=1u<<(selector&31);
-    /* Tunnel. The sandbox resolves a filter policy for this class at open time and then admits only the selectors its profile lists,
-     * so which selector numbers reach this object is decided outside the driver. A tunnel call carries the real ABI method in its
-     * first eight bytes and may use ANY admitted selector: {magic, method, payload...} in, the method's exact output out. Method
-     * 0xffffffff is a probe that only proves the selector was admitted. */
-    if(arguments && arguments->structureInput && arguments->structureInputSize>=8 &&
-        static_cast<const uint32_t *>(arguments->structureInput)[0]==NativeAdrenoTunnelMagic) {
-        const uint32_t *header=static_cast<const uint32_t *>(arguments->structureInput);
-        if(header[1]==0xffffffffu) {
-            native_adreno_metal_diag.probes=native_adreno_metal_diag.probes+1;
-            return kIOReturnSuccess;
-        }
-        native_adreno_metal_diag.tunnel_calls=native_adreno_metal_diag.tunnel_calls+1;
-        const IOReturn tunneled=run(header[1],reinterpret_cast<const uint8_t *>(arguments->structureInput)+8,
-            arguments->structureInputSize-8,arguments->structureOutput,arguments->structureOutputSize);
-        native_adreno_metal_diag.ext_status=uint32_t(tunneled);
-        return tunneled;
-    }
     native_adreno_metal_diag.ext_selector=selector;
     native_adreno_metal_diag.ext_in=arguments?arguments->structureInputSize:0xffff;
     native_adreno_metal_diag.ext_out=arguments?arguments->structureOutputSize:0xffff;
@@ -1357,19 +1548,10 @@ static IOReturn noteMarker(uint32_t value)
     }
     return kIOReturnUnsupported;
 }
-/* A GPU connection while a recovery runs waits for its end (at most 5 s) instead of failing: a render server that restarted after a loss
- * must get its GPU back, not a CPU-only life. Under g.lock. */
-static void waitForRecoveryLocked()
-{
-    AbsoluteTime deadline=0;
-    clock_interval_to_deadline(5,kSecondScale,&deadline);
-    while(__atomic_load_n(&g.recovering,__ATOMIC_ACQUIRE) && !__atomic_load_n(&g.lost,__ATOMIC_ACQUIRE))
-        if(IOLockSleepDeadline(g.lock,&g.recovering,deadline,THREAD_UNINT)==THREAD_TIMED_OUT)break;
-}
 /* limit > 0 caps the connections ever granted to each process name (sheng-gpu-metal-opens): a plugin that crashes its host process on
  * every launch (the process respawns and loads it again) must not keep a system process in a crash loop. Concurrency is the other bound:
  * NativeAdrenoMaxClients connections at a time (ARCHITECTURE 6.2). */
-extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t owningTask,void *securityID,uint32_t type,
+static IOReturn openGpuClient(IOService *provider,task_t owningTask,void *securityID,uint32_t type,
     OSDictionary *properties,IOUserClient **handler,unsigned limit)
 {
     if(handler)*handler=nullptr;
@@ -1439,45 +1621,13 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
     const bool kernel=owningTask==kernel_task;
     char opener[20]={};
     proc_selfname(opener,sizeof opener);
-    if(!kernel && (macf || resolver!=uint32_t(kIOReturnSuccess))) {
-        connection->setProperty("NativeSandboxGrant",kOSBooleanTrue);
-        native_adreno_metal_diag.grants=native_adreno_metal_diag.grants+1;
-    }
-    IOLockLock(g.lock);
-    waitForRecoveryLocked();
-    /* A global device loss (hang class, no recovery left) refuses a GPU connection (ARCHITECTURE 4.13.4), a page fault never does; a name
-     * whose jobs hung the GPU NativeAdrenoClientHangLimit times is refused, never the render server. */
-    const bool render_server=!kernel && isRenderServer(opener,sizeof opener);
-    IOReturn refusal;
-#ifdef ADRENO830_MACOS
-    uint32_t hangs=0;
-#endif
-    {
-        const NativeAdrenoClientRecord *record=kernel?nullptr:clientRecord(opener);
-        refusal=NativeAdrenoOpenRefusal(lost(),limit,record?openStreak(record):0,record && !render_server?record->hangs:0);
-#ifdef ADRENO830_MACOS
-        hangs=record?record->hangs:0;
-#endif
-    }
-    IOLockUnlock(g.lock);
-#ifdef ADRENO830_MACOS
-    const bool policy=refusal!=kIOReturnSuccess;   /* refused by the open policy, not by mount() */
-#endif
-    if(!refusal)refusal=connection->mount(kernel);
+    const char *why="mount";
+    const IOReturn refusal=connection->mount(kernel,limit,why);
 #ifdef ADRENO830_MACOS
     /* UniXNU-piano: a refused GPU open on the console, with why: the process then has no Metal device (Core Image no Metal context). */
     if(refusal && !kernel)
         if(const uint32_t count=noteEvent(opener,EventOpen,uint32_t(refusal))) {
-            char why[64],tail[48],line[160];
-            if(policy)snprintf(why,sizeof why,"%s",lost()?"the GPU is lost":hangs>=NativeAdrenoClientHangLimit?"its jobs hung the GPU":
-                                                    "piano-gpu-metal-opens reached");
-            else {
-                const uint32_t reason=native_adreno_mount_fail[0];
-                unsigned live=0;
-                for(unsigned s=0;s<NativeAdrenoMaxClients;++s)if(g.slots[s].connection)++live;
-                if(reason==1)snprintf(why,sizeof why,"no free slot, %u connections live",live);
-                else snprintf(why,sizeof why,"%s",reason==2?"the core refused the open":reason==3?"its window":reason==4?"no memory":"mount");
-            }
+            char tail[48],line[160];
             eventTail(tail,sizeof tail,refusal,count);
             snprintf(line,sizeof line,"open refused: %s[%d] -> %#x%s: %s",opener,proc_selfpid(),unsigned(refusal),tail,why);
             boot_progress_gpu_event(line);
@@ -1502,6 +1652,17 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
     *handler=connection;
     return kIOReturnSuccess;
 }
+extern "C" IOReturn native_adreno_new_user_client(IOService *provider, task_t owningTask, void *securityID, uint32_t type,
+    OSDictionary *properties, IOUserClient **handler, unsigned limit)
+{
+    IOReturn status = openGpuClient(provider, owningTask, securityID, type, properties, handler, limit);
+    char name[32] = {};
+    proc_selfname(name, sizeof name);
+    IOLog("PianoA830: %s opens the accelerator, type %#x: %#x (pid %d, service %s)\n",
+          name, unsigned(type), unsigned(status), proc_selfpid(), provider->getName());
+    return status;
+}
+
 extern "C" void native_adreno_note_property_read(const char *key)
 {
     if(key && !strcmp(key,"MetalPluginName")) {
@@ -1560,6 +1721,22 @@ extern "C" bool native_adreno_note_page_fault(uint64_t far,uint32_t completed,ui
             native_adreno_fault_attribution[NativeAdrenoFaultAlike],native_adreno_fault_attribution[NativeAdrenoFaultApart],
             native_adreno_fault_attribution[NativeAdrenoFaultUndecided],native_adreno_fault_attribution[NativeAdrenoFaultPolled]);
         boot_progress_gpu_event(line);
+        /* An address outside every live window: is it a live mapping's address with its high word off by a multiple of 4 GiB (a word
+         * lost or wrong in a command stream or descriptor), and whose? One line per hit. */
+        if(!attributed && g.published && g.vm)
+            for(int k=-3;k<=3;++k) {
+                if(!k || (k<0 && far<uint64_t(-k)*NativeAdrenoVa4G))continue;
+                const uint64_t probe=k<0?far-uint64_t(-k)*NativeAdrenoVa4G:far+uint64_t(k)*NativeAdrenoVa4G;
+                const unsigned owner=NativeAdrenoClientSlotAt(g.windows,probe);
+                if(owner>=NativeAdrenoMaxClients || !g.vm->handleAt(probe))continue;
+                char who[20]="no connection";
+                IOLockLock(g.lock);
+                if(const CoreBox *box=slotBox(owner))strlcpy(who,box->name,sizeof who);
+                IOLockUnlock(g.lock);
+                snprintf(line,sizeof line,"page fault at %#llx: %+d x 4 GiB = %#llx is mapped in slot %u (%s)",(unsigned long long)far,k,
+                    (unsigned long long)probe,owner,who);
+                boot_progress_gpu_event(line);
+            }
     }
 #endif
     return attributed;
@@ -1575,7 +1752,9 @@ extern "C" void native_adreno_device_lost(uint32_t reason)
 {
     if(!reason)reason=A830ReasonHang;
     uint32_t expected=0;
-    if(!__atomic_compare_exchange_n(&g.lost,&expected,reason,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return;   /* already lost */
+    if(!__atomic_compare_exchange_n(&g.gate.lost,&expected,reason,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return;   /* already lost */
+    if(A830Fence *fence=A830Fence::instance())fence->markLost();
+    syncFencePageState();
     native_adreno_fault_stats[2]=native_adreno_fault_stats[2]+1;native_adreno_fault_stats[7]=reason;
     adreno830_status_add32(&adreno830_status.faults,1);
 #ifdef ADRENO830_MACOS
@@ -1589,15 +1768,26 @@ extern "C" void native_adreno_device_lost(uint32_t reason)
 #endif
     if(!g.published)return;
     IOLockLock(g.lock);
-    forEachBox([](unsigned,CoreBox *box) {box->status.noteFault();});
+    forEachBox([](unsigned,CoreBox *box) {
+        box->status.loseContext();
+        g.submit->cancelContext(box->core.context());
+    });
+    bumpFencePageEpoch();
+    syncFencePageState();
     /* Opens waiting for a recovery give up now. */
-    IOLockWakeup(g.lock,&g.recovering,false);
+    IOLockWakeup(g.lock,&g.gate.recovering,false);
     IOLockUnlock(g.lock);
+}
+static void beginRecoveryGate()
+{
+    __atomic_store_n(&g.gate.recovering,1u,__ATOMIC_RELEASE);
+    syncFencePageState();
+    if(A830Fence *fence=A830Fence::instance())fence->wakeAll();
+    native_adreno_fault_stats[3]=native_adreno_fault_stats[3]+1;
 }
 extern "C" void native_adreno_recovery_begin(bool charge_culprit)
 {
-    __atomic_store_n(&g.recovering,1u,__ATOMIC_RELEASE);
-    native_adreno_fault_stats[3]=native_adreno_fault_stats[3]+1;
+    beginRecoveryGate();
     if(!g.published)return;
     /* Halt first, under the ring lock: from here no submission reaches the ring, and the snapshot of the ranges with work in flight is
      * exact. Those connections lose their jobs: faults += 1 (Turnip sees the device lost for that process only), whatever the cause. */
@@ -1621,12 +1811,13 @@ extern "C" void native_adreno_recovery_begin(bool charge_culprit)
     }
     bool any=false;
     for(unsigned s=0;s<NativeAdrenoMaxClients;++s)
-        if(ranges&NativeAdrenoRangeBit(s))if(CoreBox *box=slotBox(s)) {box->status.noteFault();any=true;}
+        if(ranges&NativeAdrenoRangeBit(s))if(CoreBox *box=slotBox(s)) {box->status.loseContext();any=true;}
     if((ranges&1u) && !slotBox(0)) {
         /* range 0 without a user connection is the kernel client's */
-        if(g.kernel_client && g.kernel_client->box()) {g.kernel_client->box()->status.noteFault();any=true;}
-        else if(g.kernel_orphan) {g.kernel_orphan->status.noteFault();any=true;}
+        if(g.kernel_client && g.kernel_client->box()) {g.kernel_client->box()->status.loseContext();any=true;}
+        else if(g.kernel_orphan) {g.kernel_orphan->status.loseContext();any=true;}
     }
+    if(any)bumpFencePageEpoch();
 #ifdef ADRENO830_MACOS
     /* UniXNU-piano: who the recovery charges and whose jobs fail (those processes see their device lost); a recovery at most twice a
      * minute (A830Recovery), so no rate limit. */
@@ -1650,28 +1841,14 @@ extern "C" void native_adreno_recovery_begin(bool charge_culprit)
     boot_progress_gpu_event(line);
 #endif
 }
-/* UniXNU-piano (2026-11-22, the replay): the ranges' connections get faults += 1 (range 0 without a user connection is the kernel
- * client's), under g.lock; whether any connection was faulted. */
-static bool faultRangesLocked(NativeAdrenoRangeMask ranges)
-{
-    bool any=false;
-    for(unsigned s=0;s<NativeAdrenoMaxClients;++s)
-        if(ranges&NativeAdrenoRangeBit(s))if(CoreBox *box=slotBox(s)) {box->status.noteFault();any=true;}
-    if((ranges&1u) && !slotBox(0)) {
-        if(g.kernel_client && g.kernel_client->box()) {g.kernel_client->box()->status.noteFault();any=true;}
-        else if(g.kernel_orphan) {g.kernel_orphan->status.noteFault();any=true;}
-    }
-    return any;
-}
 /* The hang charge of a recovery's culprit (native_adreno_hang_culprits, the name's NativeAdrenoClientHangLimit count), under g.lock. */
-static void chargeCulpritLocked(bool charge_culprit,uint32_t culprit)
+static void chargeCulpritLocked(bool charge_culprit,uint32_t culprit,CoreBox *box)
 {
     if(!charge_culprit)native_adreno_hang_culprits[4]=native_adreno_hang_culprits[4]+1;
     else if(culprit>=NativeAdrenoMaxClients)native_adreno_hang_culprits[2]=native_adreno_hang_culprits[2]+1;
     else {
         native_adreno_hang_culprits[3]=culprit;
-        CoreBox *box=culprit?slotBox(culprit):nullptr;
-        if(box && !isRenderServer(box->name,sizeof box->name)) {
+        if(culprit && box && !isRenderServer(box->name,sizeof box->name)) {
             native_adreno_hang_culprits[0]=native_adreno_hang_culprits[0]+1;
             if(NativeAdrenoClientRecord *record=clientRecord(box->name))record->hangs=record->hangs+1;
         } else native_adreno_hang_culprits[1]=native_adreno_hang_culprits[1]+1;
@@ -1679,8 +1856,7 @@ static void chargeCulpritLocked(bool charge_culprit,uint32_t culprit)
 }
 extern "C" void native_adreno_recovery_begin_replay(void)
 {
-    __atomic_store_n(&g.recovering,1u,__ATOMIC_RELEASE);
-    native_adreno_fault_stats[3]=native_adreno_fault_stats[3]+1;
+    beginRecoveryGate();
     if(!g.published)return;
     /* Halt first, under the ring lock: from here no submission reaches the ring. Nobody is faulted yet: the plan, once the GPU
      * stopped, knows the job the CP stood in. */
@@ -1692,12 +1868,24 @@ extern "C" void native_adreno_recovery_begin_replay(void)
 extern "C" uint32_t native_adreno_recovery_plan(bool charge_culprit,uint32_t *restart)
 {
     if(!g.published || !__atomic_load_n(&g.replaying,__ATOMIC_ACQUIRE))return 0;
+    charge_culprit=charge_culprit && !lost();   /* a revive has no new fault to charge */
     NativeAdrenoSubmitPlan plan{};
-    if(g.submit->plan(charge_culprit,&plan)!=kIOReturnSuccess)return 0;
+    if(g.submit->plan(charge_culprit,&plan)!=kIOReturnSuccess)return A830RecoveryPlanUnavailable;
     if(restart)*restart=plan.restart;
     IOLockLock(g.lock);
-    chargeCulpritLocked(charge_culprit,plan.culprit_fence?plan.culprit_range:UINT32_MAX);
-    const bool any=faultRangesLocked(plan.fault_ranges);
+    CoreBox *culprit=nullptr;
+    if(plan.culprit_fence)forEachBox([&](unsigned,CoreBox *box) {
+        if(box->core.context()==plan.culprit_context)culprit=box;
+    });
+    chargeCulpritLocked(charge_culprit,plan.culprit_fence?plan.culprit_range:UINT32_MAX,culprit);
+    /* When innocent fences cannot be reconstructed, only loseLocked may publish a global failure.
+     * A revive can discard all old jobs because final loss already invalidated their owners. */
+    const bool unavailable=plan.mode==NativeAdrenoSubmitPlanFailAll && !lost();
+    const bool attributed=culprit && !unavailable;
+    if(attributed) {
+        culprit->status.loseContext();
+        bumpFencePageEpoch();
+    }
 #ifdef ADRENO830_MACOS
     /* UniXNU-piano: who the recovery charges, who is faulted (those processes see their device lost) and whose jobs are replayed (they
      * keep their device and their frames); at most two recoveries a minute (A830Recovery), so no rate limit. */
@@ -1732,7 +1920,8 @@ extern "C" uint32_t native_adreno_recovery_plan(bool charge_culprit,uint32_t *re
     }
 #endif
     IOLockUnlock(g.lock);
-    if(any)adreno830_status_add32(&adreno830_status.faults,1);
+    if(unavailable)return A830RecoveryPlanUnavailable;
+    if(attributed)adreno830_status_add32(&adreno830_status.faults,1);
 #ifdef ADRENO830_MACOS
     boot_progress_gpu_event(line);
 #endif
@@ -1776,25 +1965,28 @@ extern "C" unsigned native_adreno_fault_hold(int pid,char *name)
     return connections;
 }
 #endif
-extern "C" void native_adreno_recovery_end(bool recovered)
+extern "C" IOReturn native_adreno_recovery_discard(void)
 {
-    const bool replayed=__atomic_exchange_n(&g.replaying,0u,__ATOMIC_ACQ_REL)!=0;
+    return g.published?g.submit->recover(nullptr):kIOReturnSuccess;
+}
+extern "C" void native_adreno_recovery_end(bool recovered,uint8_t cause)
+{
+    __atomic_store_n(&g.replaying,0u,__ATOMIC_RELEASE);
     if(!g.published) {
-        if(!recovered)native_adreno_device_lost(A830ReasonHang);
-        __atomic_store_n(&g.recovering,0u,__ATOMIC_RELEASE);
+        if(!recovered)native_adreno_device_lost(A830Recovery::reasonOf(cause));
+        else if(__atomic_exchange_n(&g.gate.lost,0u,__ATOMIC_ACQ_REL)) {
+            if(A830Fence *fence=A830Fence::instance())fence->clearLost();
+        }
+        __atomic_store_n(&g.gate.recovering,0u,__ATOMIC_RELEASE);
+        syncFencePageState();
         return;
     }
-    if(recovered && !replayed) {
-        /* The GPU was power cycled and the ring restarted: nothing of the outstanding jobs runs any more, so their references go.
-         * (A replaying recovery's replay op released the culprit's job and put the others into the ring again.) */
-        NativeAdrenoRangeMask abandoned=0;
-        if(g.submit->recover(&abandoned)!=kIOReturnSuccess)recovered=false;
-    }
     if(!recovered) {
-        native_adreno_device_lost(A830ReasonHang);
+        native_adreno_device_lost(A830Recovery::reasonOf(cause));
         IOLockLock(g.lock);
-        __atomic_store_n(&g.recovering,0u,__ATOMIC_RELEASE);
-        IOLockWakeup(g.lock,&g.recovering,false);
+        __atomic_store_n(&g.gate.recovering,0u,__ATOMIC_RELEASE);
+        syncFencePageState();
+        IOLockWakeup(g.lock,&g.gate.recovering,false);
         IOLockUnlock(g.lock);
         return;
     }
@@ -1810,9 +2002,11 @@ extern "C" void native_adreno_recovery_end(bool recovered)
     IOLockLock(g.lock);
     forEachBox([](unsigned,CoreBox *box) {box->status.noteSuspend();});
     g.submit->resume();
-    __atomic_store_n(&g.recovering,0u,__ATOMIC_RELEASE);
-    IOLockWakeup(g.lock,&g.recovering,false);
-    reapOrphans();
+    (void)g.gate.reopen([] {
+        if(A830Fence *fence=A830Fence::instance())fence->clearLost();
+    },reapOrphans);
+    syncFencePageState();
+    IOLockWakeup(g.lock,&g.gate.recovering,false);
     IOLockUnlock(g.lock);
 }
 extern "C" void native_adreno_retire_completed(void)
@@ -1883,7 +2077,7 @@ extern "C" unsigned native_adreno_client_tick(Adreno830StatusClients *out)
     static ClientEntry entries[NativeAdrenoMaxClients];
     unsigned listed=0;
     uint32_t signature=2166136261u;
-    for(unsigned s=0;s<NativeAdrenoMaxClients;++s) {
+    for(unsigned s=0;erhai_gpu_diagnostics && s<NativeAdrenoMaxClients;++s) {
         AGXDeviceUserClient *connection=g.slots[s].connection;
         CoreBox *box=connection?connection->box():nullptr;
         if(!box)continue;
@@ -1903,7 +2097,7 @@ extern "C" unsigned native_adreno_client_tick(Adreno830StatusClients *out)
     {
         static uint32_t ticks,printedAt,printedSignature;
         ++ticks;
-        if(signature!=printedSignature && (!printedAt || ticks-printedAt>=10)) {
+        if(erhai_gpu_diagnostics && signature!=printedSignature && (!printedAt || ticks-printedAt>=10)) {
             printedAt=ticks;printedSignature=signature;
             char line[150];   /* the board's ring keeps 159 characters with its "gpu " */
             int at=snprintf(line,sizeof line,"clients %u (peak %u, refused for want of a slot %u):",listed,native_adreno_slot_pressure[0],
@@ -1978,7 +2172,8 @@ extern "C" unsigned native_adreno_client_tick(Adreno830StatusClients *out)
             NativeAdrenoVmPagedStats ps;
             g.vm->pagedStats(&ps);
             const uint64_t signature=NativeAdrenoPagedSignature(ps);
-            if(due || failed || (signature!=ptSignature && (!ptAt || ticks-ptAt>=30))) {
+            /* erhai: the periodic lines only with piano-gpu-diagnostics; a refused BoMap or a failed audit prints them anyway. */
+            if(due || failed || (erhai_gpu_diagnostics && signature!=ptSignature && (!ptAt || ticks-ptAt>=30))) {
                 ptAt=ticks;ptSignature=signature;
                 for(unsigned row=1;row<=3;++row) {
                     char line[NativeAdrenoMapLineBytes];
@@ -2040,6 +2235,31 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit 
     if(replayStore && submit->attachReplayStore(replayStore,NativeAdrenoSubmitReplayStoreWords)!=kIOReturnSuccess)replayStore=nullptr;
     /* An unmap waits only for the buffer's own last use (NativeAdrenoVm::noteUse): the VM reads the CP's completed fence. */
     if(ring->memptrs())vm->setFenceSource(ring->memptrs()+1);
+    if(!gFencePageDesc) {
+        gFencePageDesc=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,kIODirectionInOut,4096,4096);
+        if(gFencePageDesc) {
+            if(void *bytes=gFencePageDesc->getBytesNoCopy()) {
+                memset(bytes,0,4096);
+                gFencePage=static_cast<volatile NativeAdrenoAbiFencePage *>(bytes);
+            }
+        }
+    }
+    if(gFencePage) {
+        if(A830Fence *fence=A830Fence::instance()) {
+            fence->setFencePage(gFencePage,&g.gate.lost,&g.gate.recovering);
+        } else {
+            const uint32_t initial=ring->memptrs()?__atomic_load_n(&ring->memptrs()[1],__ATOMIC_ACQUIRE):0u;
+            const uint32_t flags=(g.gate.deviceLost()?NativeAdrenoFenceFlagLost:0u)|
+                                 NativeAdrenoFenceFlagPolling|
+                                 (g.gate.closed()?NativeAdrenoFenceFlagRecovering:0u);
+            __atomic_store_n(&gFencePage->version,NativeAdrenoFencePageVersion,__ATOMIC_RELAXED);
+            __atomic_store_n(&gFencePage->retired,initial,__ATOMIC_RELAXED);
+            __atomic_store_n(&gFencePage->flags,flags,__ATOMIC_RELAXED);
+            __atomic_store_n(&gFencePage->epoch,1u,__ATOMIC_RELAXED);
+            __atomic_store_n(&gFencePage->reserved,0u,__ATOMIC_RELAXED);
+            __atomic_store_n(&gFencePage->magic,NativeAdrenoFencePageMagic,__ATOMIC_RELEASE);
+        }
+    }
     NativeAdrenoGpuPublished *service=new NativeAdrenoGpuPublished;
     if(!service || !service->init() || !service->attach(IOService::getPlatform())) {
         if(service)service->release();
@@ -2163,6 +2383,37 @@ extern "C" bool native_adreno_fences(uint32_t *submitted,uint32_t *retired)
     *retired=int32_t(written-recorded)>=0?written:recorded;
     return true;
 }
+extern "C" bool native_adreno_display_hold_snapshot(DisplayHoldSnapshot *out)
+{
+    if(!out)return false;
+    *out=DisplayHoldSnapshot{};
+    if(!__atomic_load_n(&g.published,__ATOMIC_ACQUIRE) || !g.lock || lost())return false;
+    IOLockLock(g.lock);
+    *out=g.displayHold.snapshot();
+    IOLockUnlock(g.lock);
+    return true;
+}
+extern "C" IOReturn native_adreno_display_hold_wait(uint64_t watermark,uint32_t timeoutMs,DisplayHoldWaitResult *out)
+{
+    if(!out || !watermark)return kIOReturnBadArgument;
+    *out=DisplayHoldWaitResult{};
+    out->watermark=watermark;
+    if(!__atomic_load_n(&g.published,__ATOMIC_ACQUIRE) || !g.lock || lost()) {
+        out->timedOut=true;
+        return kIOReturnNotReady;
+    }
+    AbsoluteTime deadline=0;
+    clock_interval_to_deadline(timeoutMs,kMillisecondScale,&deadline);
+    IOLockLock(g.lock);
+    while(!g.displayHold.drained(watermark) && !lost()) {
+        if(IOLockSleepDeadline(g.lock,&g.displayHoldWait,deadline,THREAD_UNINT)==THREAD_TIMED_OUT)break;
+    }
+    const bool ok=g.displayHold.drained(watermark) && !lost();
+    out->timedOut=!ok;
+    g.displayHold.collectFences(watermark,out->fences,&out->fenceCount);
+    IOLockUnlock(g.lock);
+    return ok?kIOReturnSuccess:kIOReturnTimeout;
+}
 /* UniXNU-piano (macOS 27): the hang verdict's snapshot (A830Recovery::capture plus the orchestrator's CP pipe and SMMU registers) as
  * three console lines, what a hang after login has to be read from: the cause, the fences, the ring pointers, where BR's IB1/IB2 stood,
  * the pipes' fault and protect status and the GPU bank's last fault. Once per recovery or loss (A830Recovery: two recoveries a minute). */
@@ -2171,7 +2422,7 @@ extern "C" void native_adreno_note_hang_snapshot(const A830HangSnapshot *s)
     if(!s)return;
     static const char *const causes[]={"none","hang detect","CP HW error","watchdog: no progress","GMU fault","GMU watchdog",
                                        "WPTR fence","self-test","slumber","wake","HFI"};
-    char line[150];
+    char line[176];
     snprintf(line,sizeof line,"hang snapshot 1/3: %s (detail %#llx), fence %u of %u submitted, RBBM %08x/%08x INT0 %08x, CX %s GX %s",
         s->cause<sizeof causes/sizeof causes[0]?causes[s->cause]:"?",(unsigned long long)s->detail,s->fence,s->lastSubmitted,
         s->rbbmStatus,s->rbbmStatus1,s->int0Status,s->cxOn?"on":"off",s->gxOn?"on":"off");
@@ -2179,9 +2430,9 @@ extern "C" void native_adreno_note_hang_snapshot(const A830HangSnapshot *s)
     snprintf(line,sizeof line,"hang snapshot 2/3: RPTR %u WPTR %u, BR IB1 %#llx+%u IB2 %#llx+%u, RL error %08x %08x",s->cpRptr,s->cpWptr,
         (unsigned long long)s->ib1Base,s->ib1Rem,(unsigned long long)s->ib2Base,s->ib2Rem,s->cpRlError[0],s->cpRlError[1]);
     boot_progress_gpu_event(line);
-    snprintf(line,sizeof line,"hang snapshot 3/3: BR hw %08x int %08x pipe %08x prot %08x, BV hw %08x int %08x, GPU bank FSR %08x FAR %#llx",
-        s->pipeHwFault[0],s->pipeIntStatus[0],s->pipeStatus[0],s->pipeProtect[0],s->pipeHwFault[1],s->pipeIntStatus[1],s->smmuFsr[0],
-        (unsigned long long)s->smmuFar[0]);
+    snprintf(line,sizeof line,"hang snapshot 3/3: BR hw %08x int %08x pipe %08x prot %08x, BV hw %08x int %08x, GPU bank FSR %08x FAR %#llx"
+        " UCHE client %u",s->pipeHwFault[0],s->pipeIntStatus[0],s->pipeStatus[0],s->pipeProtect[0],s->pipeHwFault[1],s->pipeIntStatus[1],
+        s->smmuFsr[0],(unsigned long long)s->smmuFar[0],s->ucheClientPf);
     boot_progress_gpu_event(line);
     /* 2026-11-21 (WS-CRASH-WALLPAPER.md): whose windows the IB1, IB2 and FAR are in, and who holds a window now ("-": a window nobody
      * holds), so a fault in a window with no client names the reference's owner. */

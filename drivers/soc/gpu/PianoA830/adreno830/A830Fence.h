@@ -2,6 +2,7 @@
 #ifndef A830_FENCE_H
 #define A830_FENCE_H
 #include "A830Sched.h"
+#include "NativeAdrenoABI.h"
 #include <IOKit/IOTypes.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -53,8 +54,8 @@ enum : uint32_t {A830FenceQueueStamps=64,A830FenceQueueSlowUs=16000,A830FenceQue
 struct A830FenceConfig {
     volatile uint32_t *memptrs;   /* CPU view of the memptrs page: +0 BR RPTR shadow, +4 BR fence, +8 BV RPTR, +12 BV fence */
     A830Irq *irq;                 /* watchdog probe and escalation; retire kick while 332 is off; may be null (no watchdog MMIO) */
-    uint32_t watchdog_period_ms;  /* 0: 500 */
-    uint32_t hang_ms;             /* 0: 2000 */
+    uint32_t watchdog_period_ms;  /* 0: 250 (Linux msm DRM_MSM_HANGCHECK_DEFAULT_PERIOD / 2) */
+    uint32_t hang_ms;             /* 0: 500 (2 * watchdog_period_ms; max 1000 ms with 3 progress retries) */
     uint32_t slice_ms;            /* 0: 16 (A830_FENCE_WAIT_SLICE_US) */
 };
 /* How one wait went (optional output). */
@@ -81,11 +82,14 @@ class A830Fence final {
     uint32_t irq_seq_=0;         /* fence interrupts seen (the top half's fence_irq_seq) */
     uint32_t submitted_=0;       /* newest seqno handed to the CP */
     uint32_t retired_=0;         /* newest seqno the retire hook was given */
+    volatile NativeAdrenoAbiFencePage *fence_page_=nullptr;   /* optional shared read-only retired-fence page */
+    const uint32_t *ext_lost_=nullptr;         /* optional external device-lost gate (g.gate.lost) */
+    const uint32_t *ext_recovering_=nullptr;   /* optional external recovery gate (g.gate.recovering) */
     bool started_=false,lost_=false,watchdog_armed_=false,watchdog_stopped_=false,any_submitted_=false;
     /* watchdog progress signature */
     uint32_t wd_fence_=0,wd_rptr_shadow_=0,wd_rptr_=0,wd_ib1_rem_=0;
     uint64_t wd_ib1_base_=0;
-    uint32_t wd_stalled_ms_=0;
+    uint32_t wd_stalled_ms_=0,wd_progress_retries_=0;
     A830WatchdogStats wd_stats_{};
     uint32_t wd_lock_=0;
     /* queue meter (4.13.5) */
@@ -117,6 +121,9 @@ class A830Fence final {
     bool polling() const;      /* no fence interrupt can wake a waiter: no A830Irq, 332 not attached, off, or polled */
     uint64_t sliceAbs() const; /* the safety slice with 332 on; A830_FENCE_POLL_SLICE_US while polling() */
     void armWatchdog();
+    uint32_t fencePageFlags() const;
+    void publishFencePage(uint32_t seq,bool force=false) const;
+    void publishFenceFlags() const;
     /* One accounting pass (q_busy_ held): queueSkip's seqno first, then every seqno up to the completed fence, in order. */
     void queuePass(uint64_t now);
     /* The external service time ahead of a render-server job (stamped at stamped with depth), from the jobs accounted before it;
@@ -130,9 +137,11 @@ public:
     IOReturn start(const A830FenceConfig &config);
     /* ARCHITECTURE 4.13.3. deadline_abs is mach absolute time (0 or a past deadline: check once). closing (optional) is the
      * caller's connection state: non-zero makes the wait return kIOReturnAborted (wakeAll() wakes the sleepers to see it). */
-    IOReturn wait(uint32_t seq,uint64_t deadline_abs,A830WaitStats *stats=nullptr,const volatile uint32_t *closing=nullptr);
+    IOReturn wait(uint32_t seq,uint64_t deadline_abs,A830WaitStats *stats=nullptr,const volatile uint32_t *closing=nullptr,
+                  const volatile uint32_t *recovering=nullptr);
     /* The same with a relative timeout (WaitFence's timeout_ns; 0 = check once, UINT64_MAX = no deadline). */
-    IOReturn waitNs(uint32_t seq,uint64_t timeout_ns,A830WaitStats *stats=nullptr,const volatile uint32_t *closing=nullptr);
+    IOReturn waitNs(uint32_t seq,uint64_t timeout_ns,A830WaitStats *stats=nullptr,const volatile uint32_t *closing=nullptr,
+                    const volatile uint32_t *recovering=nullptr);
     /* NativeAdrenoRingWaiter::wait (NativeAdrenoRing.h): cookie = the fence; observed = the completed fence. */
     static IOReturn ringWaiter(void *cookie,uint32_t seq,uint32_t timeout_us,uint32_t *observed);
     /* Primary interrupt context (A830Irq on bit20): fence_irq_seq += 1, the queue meter's completions, thread_wakeup. */
@@ -182,6 +191,11 @@ public:
     void takeQueueAt(Adreno830StatusQueue *out,uint64_t now);
     uint32_t queueSeen() const {return __atomic_load_n(&q_seen_,__ATOMIC_ACQUIRE);}
     void *event() {return &event_;}
+    /* Attach an optional 4 KiB read-only user-mapped page mirroring retired seqno and lost/polling/recovering flags. */
+    void setFencePage(volatile NativeAdrenoAbiFencePage *page,const uint32_t *ext_lost=nullptr,
+                      const uint32_t *ext_recovering=nullptr);
+    /* Synchronize completed seqno and current lost/polling/recovering flags into the shared page. */
+    void syncFencePage() const;
     /* The device's fence (set by start(); null before): for the publish shell, the submit path and recovery. */
     static A830Fence *instance();
 };

@@ -7,7 +7,7 @@
 #include <kern/clock.h>
 #include <vm/memory_types.h>
 extern "C" vm_offset_t phystokv(uint64_t pa);
-extern "C" uint64_t gPhysBase,gPhysSize;   /* the physical range phystokv covers (the kernel's own DRAM); anything else panics in phystokv */
+extern "C" boolean_t pmap_valid_address(uint64_t physical);
 extern "C" void pmap_set_cache_attributes(ppnum_t pn,unsigned int cacheattr);
 extern "C" unsigned int pmap_cache_attributes(ppnum_t pn);
 /* Time and bytes of every CPU cache maintenance pass (the board page shows them per submission), and the pages user BOs made
@@ -91,11 +91,10 @@ IOReturn NativeAdrenoMaintainPhysicalPages(uint64_t physical,size_t bytes,Native
         if(line>4096) {enable_preemption();return kIOReturnUnsupported;}
         __asm__ volatile("dsb sy":::"memory");
         for(unsigned run=0;run<64 && offset<bytes;++run,offset+=4096) {
-            /* A page outside the kernel's DRAM is device memory (the firmware framebuffer the display hand-off imports): the CPU maps it
-             * uncached (kIOMapInhibitCache), no cache line of it exists to maintain, and phystokv would panic on it (int-080: illegal PA
-             * 0xb8000000). */
+            /* XNU tracks each adopted page, including low DRAM outside the main span.
+             * Device framebuffer pages are uncached and have no physical aperture alias. */
             const uint64_t page=physical+offset;
-            if(page<gPhysBase || page-gPhysBase>=gPhysSize)continue;
+            if(!pmap_valid_address(page))continue;
             const vm_offset_t alias=phystokv(page);
             if(!alias) {__asm__ volatile("dsb sy":::"memory");enable_preemption();return kIOReturnUnsupported;}
             for(uintptr_t address=alias,end=alias+4096;address<end;address+=line) {
@@ -110,6 +109,19 @@ IOReturn NativeAdrenoMaintainPhysicalPages(uint64_t physical,size_t bytes,Native
     noteMaintenance(began,bytes);
     return kIOReturnSuccess;
 }
+/* Check every span before changing any attribute. A physically contiguous span
+ * can cross a reserved hole even when its first and last addresses are DRAM. */
+static bool managedCacheSpans(const NativeAdrenoPhysicalSpan *spans,size_t count)
+{
+    if(!spans || !count)return false;
+    for(size_t i=0;i<count;++i) {
+        const NativeAdrenoPhysicalSpan &span=spans[i];
+        if(!span.bytes || ((span.physical|span.bytes)&4095) || span.physical>UINT64_MAX-span.bytes)return false;
+        for(uint64_t offset=0;offset<span.bytes;offset+=4096)
+            if(!pmap_valid_address(span.physical+offset))return false;
+    }
+    return true;
+}
 /* A user BO's pages become Normal non-cacheable (write-combined) for every CPU mapping the pmap tracks: the kernel's own mapping and each
  * client view. The views did not get the cache mode their mapping asked for (int-070: Turnip's write-combine view left IB words in a CPU
  * cache line), but they do take the page's own attribute. That is the Linux msm model for its WC BOs: CPU writes reach DRAM, the GPU's
@@ -118,29 +130,23 @@ IOReturn NativeAdrenoMaintainPhysicalPages(uint64_t physical,size_t bytes,Native
  * Before the pages go back to the VM they get the default attribute again. */
 IOReturn NativeAdrenoSetPagesCacheMode(const NativeAdrenoPhysicalSpan *spans,size_t count,bool write_combined)
 {
-    if(!spans || !count)return kIOReturnBadArgument;
+    if(!managedCacheSpans(spans,count))return kIOReturnBadArgument;
     uint64_t pages=0;
     for(size_t i=0;i<count;++i) {
-        const NativeAdrenoPhysicalSpan &span=spans[i];
-        if(!span.bytes || ((span.physical|span.bytes)&4095) || span.physical>UINT64_MAX-span.bytes ||
-            span.physical<gPhysBase || span.physical+span.bytes-gPhysBase>gPhysSize)return kIOReturnBadArgument;
-        pages+=span.bytes/4096;
-    }
-    for(size_t i=0;i<count;++i)
         for(uint64_t offset=0;offset<spans[i].bytes;offset+=4096)
             pmap_set_cache_attributes((ppnum_t)((spans[i].physical+offset)>>12),write_combined?VM_WIMG_WCOMB:VM_WIMG_USE_DEFAULT);
+        pages+=spans[i].bytes/4096;
+    }
     if(write_combined)__atomic_fetch_add(&native_adreno_cache_stats[4],pages,__ATOMIC_RELAXED);
     else __atomic_fetch_sub(&native_adreno_cache_stats[4],pages,__ATOMIC_RELAXED);
     return kIOReturnSuccess;
 }
 IOReturn NativeAdrenoReassertWriteCombined(const NativeAdrenoPhysicalSpan *spans,size_t count,uint32_t *reset)
 {
-    if(!spans || !count || !reset)return kIOReturnBadArgument;
+    if(!reset || !managedCacheSpans(spans,count))return kIOReturnBadArgument;
     const uint64_t began=mach_absolute_time();
     for(size_t i=0;i<count;++i) {
         const NativeAdrenoPhysicalSpan &span=spans[i];
-        if(!span.bytes || ((span.physical|span.bytes)&4095) || span.physical>UINT64_MAX-span.bytes ||
-            span.physical<gPhysBase || span.physical+span.bytes-gPhysBase>gPhysSize)return kIOReturnBadArgument;
         for(uint64_t offset=0;offset<span.bytes;offset+=4096) {
             const ppnum_t pn=(ppnum_t)((span.physical+offset)>>12);
             /* From the default attribute the pmap also cleans and invalidates the page (pmap_sync_wimg), so lines a cacheable view

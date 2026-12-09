@@ -3,6 +3,10 @@
 #include "A830Profile.h"
 #include "A830Regs.h"
 #include "Adreno830Status.h"
+#if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
+#include "FrameTrace.h"   /* erhai: the frame timeline ring (PianoA830.cpp), off by default */
+extern "C" ErhaiTraceRing erhai_trace_gpu;
+#endif
 
 extern "C" {
 /* PaganiInput's touch frame counter. A weak zero definition here keeps the archive linkable without the input driver
@@ -17,6 +21,7 @@ __attribute__((weak)) volatile uint32_t pagani_screen_state;
 namespace {
 constexpr uint64_t NsPerMs=1000000,NsPerS=1000000000;
 A830Dcvs *gDcvs;
+uint32_t gDeadlineBoostEnabled=1;
 #ifdef ADRENO830_MACOS
 uint32_t gExternalCeilingKhz;   /* UniXNU-piano: adreno830_dcvs_set_ceiling's kHz (any thread), read by init and the service tick */
 #endif
@@ -29,6 +34,7 @@ static_assert(ticksToNs(A830_XO_HZ)==NsPerS,"XO tick length");
 uint64_t ms(uint32_t value) {return uint64_t(value)*NsPerMs;}
 uint8_t max8(uint8_t a,uint8_t b) {return a>b?a:b;}
 uint8_t min8(uint8_t a,uint8_t b) {return a<b?a:b;}
+bool fencePassed(uint32_t retired,uint32_t fence) {return uint32_t(retired-fence)<0x80000000u;}
 
 void threadBody(void *argument) {static_cast<A830Dcvs *>(argument)->run();}
 }
@@ -79,6 +85,9 @@ IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,
     nextStatus_=nextWatchdog_=0;residencyStart_=statusStart_=lastAccount_=0;statusBusyNs_=statusNs_=0;
     for(auto &ns:residencyNs_)ns=0;
     underrunStreak_=0;underrunAt_=0;busMax_=floorRaised_=false;
+    for(auto &slot:deadlineInbox_)slot={};
+    for(auto &entry:deadlines_)entry={};
+    deadlineBoostEnabled_=1;deadlineBoostUntil_=0;deadlineBoostLevel_=0;deadlineBoostActive_=false;
 #ifdef ADRENO830_MACOS
     /* UniXNU-piano: a ceiling set before S10 holds from the first vote (pagani-gpu-dcvs=0's at start included). */
     {
@@ -96,18 +105,22 @@ IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,
 void A830Dcvs::setAcd(bool running)
 {
     config_.acd=running;
-    /* 4.16: 734 MHz while ACD is off, whatever pagani-gpu-dcvs-max says; with ACD on the knob, or the table top. */
-    uint32_t maxKhz=config_.maxGiven || !running?config_.maxMhz*1000u:table_.levels[table_.count-1].khz;
+    // The selected OPP table is the ceiling. User caps remain available for comparisons.
+    uint32_t maxKhz=config_.maxGiven?config_.maxMhz*1000u:table_.levels[table_.count-1].khz;
     if(config_.maxLevel) {
         /* pagani-gpu-maxlevel=n: GMU level n (beyond the table: its top) replaces the default maximum and the annibale
          * 342 MHz; an explicit pagani-gpu-dcvs-max still lowers it, the ACD-off ceiling below still applies. */
         const uint32_t levelKhz=table_.levels[min8(config_.maxLevel,table_.count)-1].khz;
         maxKhz=config_.maxGiven && config_.maxMhz*1000u<levelKhz?config_.maxMhz*1000u:levelKhz;
     }
-    if(!running && maxKhz>config_.acdOffMaxKhz)maxKhz=config_.acdOffMaxKhz;
-    /* annibale: 342 MHz in the first round; only an explicit pagani-gpu-dcvs-max or pagani-gpu-maxlevel lifts it (section 14
-     * row 38). */
-    if(annibale_ && !config_.maxGiven && !config_.maxLevel && maxKhz>config_.annibaleMaxKhz)maxKhz=config_.annibaleMaxKhz;
+    if(!running) {
+        // OPPs carrying an ACD setting require the AOSS and GMU handshake. If it
+        // fails, retain the fastest OPP without that dependency, not an arbitrary cap.
+        uint32_t withoutAcd=table_.levels[0].khz;
+        for(unsigned i=0;i<table_.count;++i)
+            if(!table_.levels[i].acd)withoutAcd=table_.levels[i].khz;
+        if(maxKhz>withoutAcd)maxKhz=withoutAcd;
+    }
     knobCeiling_=levelAtMost(maxKhz);
     if(floor_>knobCeiling_)floor_=knobCeiling_;
 }
@@ -122,6 +135,8 @@ IOReturn A830Dcvs::start()
     nextWatchdog_=now+(recovery_?ms(recovery_->config().watchdogPeriodMs):0);
     /* pagani-gpu-dcvs=0: one vote of pagani-gpu-perf now (S10, M7); the thread keeps it under the ceilings. */
     if(!config_.governor)vote(now,fixedLevel(),busOf(fixedLevel()),0);
+    if(!__atomic_load_n(&gDeadlineBoostEnabled,__ATOMIC_ACQUIRE))
+        __atomic_store_n(&deadlineBoostEnabled_,0u,__ATOMIC_RELEASE);
     __atomic_store_n(&gDcvs,this,__ATOMIC_RELEASE);
     started_=true;
     if(!env_.startThread)return kIOReturnSuccess;   /* host tests drive serviceTick() themselves */
@@ -235,6 +250,42 @@ void A830Dcvs::noteVsync()
 
 void A830Dcvs::noteLateFrame(uint32_t) {__atomic_fetch_add(&late_,1u,__ATOMIC_RELAXED);}
 
+void A830Dcvs::noteFenceDeadline(uint32_t fence,uint64_t deadlineNs)
+{
+    if(!initialized_ || !fence || !deadlineNs)return;
+    if(!__atomic_load_n(&deadlineBoostEnabled_,__ATOMIC_ACQUIRE))return;
+    if(fencePassed(power_->retiredSeqno(),fence))return;
+    const uint64_t lead=ms(config_.deadlineLeadMs);
+    const uint64_t triggerNs=deadlineNs>lead?deadlineNs-lead:0;
+    for(unsigned i=0;i<kDeadlineInboxSize;++i) {
+        uint32_t expected=0;
+        if(__atomic_compare_exchange_n(&deadlineInbox_[i].state,&expected,1u,false,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED)) {
+            deadlineInbox_[i].fence=fence;
+            deadlineInbox_[i].triggerNs=triggerNs;
+            __atomic_store_n(&deadlineInbox_[i].state,2u,__ATOMIC_RELEASE);
+#if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
+            if(erhaiTraceOn(&erhai_trace_gpu)) {
+                const uint64_t now=env_.nowNs(env_.context);
+                const uint64_t remDeadlineUs=deadlineNs>now?(deadlineNs-now)/1000u:0u;
+                const uint64_t remTriggerUs=triggerNs>now?(triggerNs-now)/1000u:0u;
+                const uint32_t b=remDeadlineUs>0xFFFFFFFFu?0xFFFFFFFFu:uint32_t(remDeadlineUs);
+                const uint32_t trigClamped=remTriggerUs>0xFFFFFFu?0xFFFFFFu:uint32_t(remTriggerUs);
+                erhaiTraceSlow(&erhai_trace_gpu,kErhaiTraceGpuDeadline,fence,b,trigClamped<<8);
+            }
+#endif
+            env_.wake(env_.context);
+            return;
+        }
+    }
+    env_.wake(env_.context);
+}
+
+void A830Dcvs::setDeadlineBoostEnabled(bool enabled)
+{
+    __atomic_store_n(&deadlineBoostEnabled_,enabled?1u:0u,__ATOMIC_RELEASE);
+    if(initialized_)env_.wake(env_.context);
+}
+
 uint32_t A830Dcvs::boostCap(uint64_t now) const
 {
     const uint32_t cap=__atomic_load_n(&boostCapKhz_,__ATOMIC_ACQUIRE);
@@ -343,20 +394,44 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
         const bool teMode=!config_.kgsl && __atomic_load_n(&vsyncs_,__ATOMIC_ACQUIRE) &&
                           now-__atomic_load_n(&lastVsyncNs_,__ATOMIC_ACQUIRE)<ms(config_.teTimeoutMs);
         const uint32_t vsyncs=__atomic_load_n(&vsyncs_,__ATOMIC_ACQUIRE);
-#ifdef ADRENO830_MACOS
-        /* UniXNU-piano: idle at the floor, the window stretches (A830DcvsConfig::idleWindowMs); the next submission wakes the thread
-         * and its steer applies at once. */
-        const uint32_t windowMs=__atomic_load_n(&idle_,__ATOMIC_ACQUIRE) && config_.idleWindowMs?config_.idleWindowMs:config_.windowMs;
+#if defined(ADRENO830_MACOS) || defined(ADRENO830_HOST_TEST)
+        /* Idle at the floor stretches the window to idleWindowMs; when a submission arrives after a full active window has
+         * elapsed, close the idle span before steer() clears idle_ so the first active window is not diluted by idle time
+         * and does not trigger a 1 ms catch-up wakeup. */
+        const bool wasIdle=__atomic_load_n(&idle_,__ATOMIC_ACQUIRE);
+        const bool waking=wasIdle && config_.idleWindowMs &&
+                          __atomic_load_n(&submits_,__ATOMIC_RELAXED)!=seenSubmits_ &&
+                          now>=lastWindow_ && now-lastWindow_>=ms(config_.windowMs);
+        const uint32_t windowMs=wasIdle && config_.idleWindowMs?config_.idleWindowMs:config_.windowMs;
         const bool due=teMode?vsyncs-windowVsyncs_>=2u || now-lastWindow_>=ms(config_.teTimeoutMs)
-                             :now-lastWindow_>=ms(windowMs);
+                             :now-lastWindow_>=ms(windowMs) || waking;
 #else
         const bool due=teMode?vsyncs-windowVsyncs_>=2u || now-lastWindow_>=ms(config_.teTimeoutMs)
                              :now-lastWindow_>=ms(config_.windowMs);
 #endif
+#if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
+        const bool traceIdleExit=wasIdle && __atomic_load_n(&submits_,__ATOMIC_RELAXED)!=seenSubmits_ &&
+                                 erhaiTraceOn(&erhai_trace_gpu);
+        const uint64_t idleSpanMs=traceIdleExit && now>=lastWindow_?(now-lastWindow_)/NsPerMs:0;
+        const uint8_t idleOldLevel=level_;
+#endif
         if(due || !haveSample_)window(now);
-        /* Boosts can start between windows (first submission after idle, a touch): apply them right away. */
+        uint64_t nextDeadlineTrigger=0;
+        checkDeadlineBoost(now,&nextDeadlineTrigger);
+        /* Boosts can start between windows (first submission after idle, a touch, a fence deadline): apply them right away. */
         steer(now);
-#ifdef ADRENO830_MACOS
+#if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
+        if(traceIdleExit && !__atomic_load_n(&idle_,__ATOMIC_ACQUIRE)) {
+            const uint64_t submitNs=__atomic_load_n(&lastSubmitNs_,__ATOMIC_ACQUIRE);
+            const uint64_t doneNs=env_.nowNs(env_.context);
+            const uint64_t exitUs=doneNs>submitNs?(doneNs-submitNs)/1000u:0u;
+            const uint32_t a=exitUs>0xFFFFFFFFu?0xFFFFFFFFu:uint32_t(exitUs);
+            const uint32_t b=idleSpanMs>0xFFFFFFFFu?0xFFFFFFFFu:uint32_t(idleSpanMs);
+            const uint32_t c=uint32_t(idleOldLevel)|uint32_t(level_)<<8|uint32_t(bus_)<<16|(waking?1u<<24:0u);
+            erhaiTraceSlow(&erhai_trace_gpu,kErhaiTraceGpuIdleExit,a,b,c);
+        }
+#endif
+#if defined(ADRENO830_MACOS) || defined(ADRENO830_HOST_TEST)
         /* After the window and the steer: the window may have begun the idle, a submission the steer saw ended it. */
         const uint32_t nextMs=__atomic_load_n(&idle_,__ATOMIC_ACQUIRE) && config_.idleWindowMs?config_.idleWindowMs:config_.windowMs;
         const uint64_t windowNext=lastWindow_+ms(teMode?config_.teTimeoutMs:nextMs);
@@ -364,6 +439,8 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
         const uint64_t windowNext=lastWindow_+ms(teMode?config_.teTimeoutMs:config_.windowMs);
 #endif
         if(windowNext<next)next=windowNext;
+        if(nextDeadlineTrigger && nextDeadlineTrigger<next)next=nextDeadlineTrigger;
+        if(deadlineBoostUntil_>now && deadlineBoostUntil_<next)next=deadlineBoostUntil_;
 #ifdef ADRENO830_MACOS
         /* gpu-boost342c: the input hold and a boost end on time, not at the stretched idle window (up to 250 ms later). */
         if(__atomic_load_n(&inputFloorKhz_,__ATOMIC_ACQUIRE)) {
@@ -379,6 +456,11 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
         haveSample_=false;
         account(now);
         policy_=floor_;down_=saturated_=0;raisedLast_=false;
+        deadlineBoostUntil_=0;deadlineBoostLevel_=0;deadlineBoostActive_=false;
+        for(unsigned i=0;i<kDeadlineInboxSize;++i)
+            if(__atomic_load_n(&deadlineInbox_[i].state,__ATOMIC_ACQUIRE)==2u)
+                __atomic_store_n(&deadlineInbox_[i].state,0u,__ATOMIC_RELEASE);
+        for(auto &entry:deadlines_)entry={};
         publishThermal(false);   /* no sensor read while asleep: the CPU governor sees no GPU limit */
         __atomic_store_n(&idle_,true,__ATOMIC_RELEASE);
         const uint8_t level=wanted(now);
@@ -552,6 +634,95 @@ uint8_t A830Dcvs::decide(uint64_t now,uint32_t busyPermille,bool active)
     return policy;
 }
 
+void A830Dcvs::checkDeadlineBoost(uint64_t now,uint64_t *nextTrigger)
+{
+    *nextTrigger=0;
+    const bool enabled=__atomic_load_n(&deadlineBoostEnabled_,__ATOMIC_ACQUIRE)!=0;
+    if(!enabled) {
+        for(unsigned i=0;i<kDeadlineInboxSize;++i)
+            if(__atomic_load_n(&deadlineInbox_[i].state,__ATOMIC_ACQUIRE)==2u)
+                __atomic_store_n(&deadlineInbox_[i].state,0u,__ATOMIC_RELEASE);
+        for(auto &entry:deadlines_)entry={};
+        deadlineBoostUntil_=0;deadlineBoostLevel_=0;deadlineBoostActive_=false;
+        return;
+    }
+    if(deadlineBoostActive_ && now>=deadlineBoostUntil_) {
+        const uint8_t expiredFrom=deadlineBoostLevel_;
+        deadlineBoostActive_=false;
+        deadlineBoostLevel_=0;
+        deadlineBoostUntil_=0;
+#if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
+        if(erhaiTraceOn(&erhai_trace_gpu)) {
+            const uint8_t nextLevel=wanted(now);
+            erhaiTraceSlow(&erhai_trace_gpu,kErhaiTraceGpuDeadline,0,khz(nextLevel)/1000,
+                           2u|uint32_t(expiredFrom)<<8|uint32_t(nextLevel)<<16);
+        }
+#else
+        (void)expiredFrom;
+#endif
+    }
+    const uint32_t retired=power_->retiredSeqno();
+    for(unsigned i=0;i<kDeadlineInboxSize;++i) {
+        if(__atomic_load_n(&deadlineInbox_[i].state,__ATOMIC_ACQUIRE)!=2u)continue;
+        const uint32_t fence=deadlineInbox_[i].fence;
+        const uint64_t triggerNs=deadlineInbox_[i].triggerNs;
+        __atomic_store_n(&deadlineInbox_[i].state,0u,__ATOMIC_RELEASE);
+        if(fencePassed(retired,fence))continue;
+        int match=-1,freeSlot=-1,latestSlot=-1;
+        for(unsigned j=0;j<kDeadlinePendingMax;++j) {
+            if(deadlines_[j].active && fencePassed(retired,deadlines_[j].fence))deadlines_[j].active=false;
+            if(deadlines_[j].active) {
+                if(deadlines_[j].fence==fence) {match=int(j);break;}
+                if(latestSlot<0 || deadlines_[j].triggerNs>deadlines_[latestSlot].triggerNs)latestSlot=int(j);
+            } else if(freeSlot<0) {
+                freeSlot=int(j);
+            }
+        }
+        if(match>=0) {
+            if(triggerNs<deadlines_[match].triggerNs)deadlines_[match].triggerNs=triggerNs;
+        } else if(freeSlot>=0) {
+            deadlines_[freeSlot]={fence,triggerNs,true};
+        } else if(latestSlot>=0 && triggerNs<deadlines_[latestSlot].triggerNs) {
+            deadlines_[latestSlot]={fence,triggerNs,true};
+        }
+    }
+    bool triggered=false;
+    uint32_t triggerFence=0;
+    uint64_t earliest=0;
+    for(unsigned j=0;j<kDeadlinePendingMax;++j) {
+        if(!deadlines_[j].active)continue;
+        if(fencePassed(retired,deadlines_[j].fence)) {deadlines_[j].active=false;continue;}
+        if(now>=deadlines_[j].triggerNs) {
+            triggerFence=deadlines_[j].fence;
+            deadlines_[j].active=false;
+            triggered=true;
+        } else if(!earliest || deadlines_[j].triggerNs<earliest) {
+            earliest=deadlines_[j].triggerNs;
+        }
+    }
+    if(triggered && config_.governor) {
+        const uint8_t baseLevel=max8(level_,wanted(now));
+        const uint64_t doubledKhz=uint64_t(khz(baseLevel))*2u;
+        const uint32_t targetKhz=doubledKhz>0xFFFFFFFFull?0xFFFFFFFFu:uint32_t(doubledKhz);
+        const uint8_t boost=min8(levelAtLeast(targetKhz),ceiling());
+        deadlineBoostLevel_=max8(deadlineBoostActive_?deadlineBoostLevel_:uint8_t(0),boost);
+        deadlineBoostUntil_=now+ms(config_.deadlineBoostHoldMs);
+        deadlineBoostActive_=true;
+        ++stats_.deadlineBoosts;
+#if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
+        if(erhaiTraceOn(&erhai_trace_gpu)) {
+            const uint8_t boostBus=deadlineBoostLevel_>=1 && deadlineBoostLevel_<=table_.count
+                ?table_.levels[deadlineBoostLevel_-1].bus_max:0;
+            erhaiTraceSlow(&erhai_trace_gpu,kErhaiTraceGpuDeadline,triggerFence,khz(deadlineBoostLevel_)/1000,
+                           1u|uint32_t(level_)<<8|uint32_t(deadlineBoostLevel_)<<16|uint32_t(boostBus)<<24);
+        }
+#else
+        (void)triggerFence;
+#endif
+    }
+    *nextTrigger=earliest;
+}
+
 void A830Dcvs::steer(uint64_t now)
 {
     /* Wake boost: the first submission after idle -> >= 525 MHz for 50 ms. */
@@ -565,7 +736,8 @@ void A830Dcvs::steer(uint64_t now)
         }
     }
     const uint8_t level=wanted(now);
-    vote(now,level,busOf(level),lastBusyPermille_);
+    const uint8_t bus=deadlineBoostActive(now) && level>=1 && level<=table_.count?table_.levels[level-1].bus_max:busOf(level);
+    vote(now,level,bus,lastBusyPermille_);
 }
 
 uint8_t A830Dcvs::wanted(uint64_t now) const
@@ -575,6 +747,7 @@ uint8_t A830Dcvs::wanted(uint64_t now) const
     if(now<wakeUntil_)level=max8(level,levelAtLeast(config_.wakeBoostKhz));
     if(now<touchUntil_)level=max8(level,levelAtLeast(config_.touchBoostKhz));
     if(now<lateUntil_)level=max8(level,lateLevel_);
+    if(deadlineBoostActive(now))level=max8(level,deadlineBoostLevel_);
     if(now<__atomic_load_n(&boostUntilNs_,__ATOMIC_ACQUIRE))level=max8(level,levelAtLeast(__atomic_load_n(&boostKhz_,__ATOMIC_ACQUIRE)));
     const uint32_t input=__atomic_load_n(&inputFloorKhz_,__ATOMIC_ACQUIRE);
     if(input && now-__atomic_load_n(&lastSubmitNs_,__ATOMIC_ACQUIRE)<ms(config_.inputHoldMs))level=max8(level,levelAtLeast(input));
@@ -652,6 +825,9 @@ void A830Dcvs::vote(uint64_t now,uint8_t level,uint8_t bus,uint32_t busyPermille
     }
     account(now);
     level_=level;bus_=bus;
+#if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
+    erhaiTrace(&erhai_trace_gpu,kErhaiTraceGpuFreq,khz(level)/1000,0,uint32_t(level)|uint32_t(bus)<<8|1u<<16);
+#endif
     ++stats_.votes;
     adreno830_status_add32(&adreno830_status.votes,1);
 }
@@ -841,6 +1017,9 @@ void A830Dcvs::periodic(uint64_t now)
     }
     adreno830_status_dcvs(khz(level_)/1000,stats_.busyPermille,level_,bus_,khz(floor_)/1000,khz(ceiling())/1000,1,table_.count,
                           residency);
+#if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
+    erhaiTrace(&erhai_trace_gpu,kErhaiTraceGpuFreq,khz(level_)/1000,stats_.busyPermille,uint32_t(level_)|uint32_t(bus_)<<8);
+#endif
 }
 
 /* ---- C hooks ------------------------------------------------------------------------------------------------------ */
@@ -853,6 +1032,30 @@ extern "C" void adreno830_dcvs_vsync(void)
 extern "C" void adreno830_dcvs_late_frame(uint32_t late_us)
 {
     if(A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE))dcvs->noteLateFrame(late_us);
+}
+
+extern "C" void adreno830_dcvs_fence_deadline(uint32_t fence,uint64_t deadline_ns)
+{
+    if(A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE))dcvs->noteFenceDeadline(fence,deadline_ns);
+}
+
+extern "C" void adreno830_dcvs_set_deadline_boost(uint32_t enabled)
+{
+    const uint32_t on=enabled?1u:0u;
+    __atomic_store_n(&gDeadlineBoostEnabled,on,__ATOMIC_RELEASE);
+    if(A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE))dcvs->setDeadlineBoostEnabled(on!=0);
+}
+
+extern "C" uint32_t adreno830_dcvs_deadline_boost_enabled(void)
+{
+    if(A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE))return dcvs->deadlineBoostEnabled()?1u:0u;
+    return __atomic_load_n(&gDeadlineBoostEnabled,__ATOMIC_ACQUIRE);
+}
+
+extern "C" uint32_t adreno830_dcvs_idle(void)
+{
+    A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE);
+    return dcvs && dcvs->isIdle()?1u:0u;
 }
 
 extern "C" int adreno830_dcvs_set_input_floor(uint32_t mhz)
@@ -927,6 +1130,16 @@ extern "C" void adreno830_dcvs_park(void)
 }
 
 #ifdef ADRENO830_MACOS
+extern "C" void adreno830_dcvs_park_if_above(uint32_t requiredKhz)
+{
+    if(A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE)) {
+        // A cleared external ceiling permits the top OPP; all slots share DCVS rounding.
+        const uint32_t khz=__atomic_load_n(&gExternalCeilingKhz,__ATOMIC_ACQUIRE);
+        const uint8_t level=dcvs->levelAtMost(khz?khz:UINT32_MAX);
+        if(dcvs->khz(level)>requiredKhz)dcvs->park();
+    }
+}
+
 /* UniXNU-piano (A830Dcvs.h): stored for the service tick, which this wakes once the DCVS runs. */
 extern "C" void adreno830_dcvs_set_ceiling(uint32_t khz)
 {

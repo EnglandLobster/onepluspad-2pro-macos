@@ -886,14 +886,14 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         # (b) Editing one driver's patch list in drivers.py ONLY changes that driver group's version.
         drivers_py = repo / 'tools/build-support/drivers.py'
         orig_drivers_py = drivers_py.read_text()
-        self.assertIn("'slumber-zero-vote',", orig_drivers_py)
-        drivers_py.write_text(orig_drivers_py.replace("'slumber-zero-vote',", "'slumber-zero-vote', 'test-extra-gpu-patch',"))
-        after_gpu_spec = build_mod['driver_versions']()
-        self.assertNotEqual(after_gpu_spec['gpu'], base_versions['gpu'])
+        self.assertIn("'policy-hardening.patch',", orig_drivers_py)
+        drivers_py.write_text(orig_drivers_py.replace("'policy-hardening.patch',", "'policy-hardening.patch', 'test-extra-policy-patch',"))
+        after_policy_spec = build_mod['driver_versions']()
+        self.assertNotEqual(after_policy_spec['policy'], base_versions['policy'])
         self.assertEqual(build_mod['display_abi_version'](), base_display_abi)
         for grp, ver in base_versions.items():
-            if grp != 'gpu':
-                self.assertEqual(after_gpu_spec[grp], ver, f'{grp} changed when only gpu spec in drivers.py changed')
+            if grp != 'policy':
+                self.assertEqual(after_policy_spec[grp], ver, f'{grp} changed when only policy spec in drivers.py changed')
 
         # Changing shared compile_driver() in drivers.py still invalidates all driver groups deterministically.
         drivers_py.write_text(orig_drivers_py.replace('PIANO_KEXT_NAME=', 'PIANO_KEXT_TAG='))

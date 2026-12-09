@@ -211,6 +211,7 @@ class A830Irq final {
     uint32_t lost_kind_=0;        /* a global loss raised from the top half (AHB fence), handled by lostWork */
     uint32_t self_lock_=0;        /* aperture serialization without a hook */
     bool started_=false,gx_on_=true,ifpc_=false,fatal_masked_=false,loss_active_=false;
+    bool user_polled_=false;      /* runtime control, independent of the storm/self-test fallback */
     bool polled_=false;           /* fallBack(): 332 stays off for the boot, restore() leaves it off */
     uint32_t recoveryUsers_=0;
     bool recoveryQuiesced_=false;
@@ -230,6 +231,7 @@ class A830Irq final {
     static void maskCx(void *context);
     uint32_t gpuRead(uint32_t dword);
     void gpuWrite(uint32_t dword,uint32_t value);
+    void syncFenceFlags();
     void lockMmio();
     void unlockMmio();
     bool keepAlive(bool on);      /* IFPC: KEEPALIVE and the AHB fence poll; false when the fence stayed closed */
@@ -254,7 +256,7 @@ public:
      * not woken by it): 332 off for the rest of the boot (device-side mask 0, SPI disabled, irq_off bit 0), so waiters poll
      * their 16 ms slice and the DCVS thread retires, as in the first round. restore() leaves it off. Thread context. */
     void fallBack();
-    bool polled() const {return __atomic_load_n(&polled_,__ATOMIC_ACQUIRE);}
+    bool polled() const {return __atomic_load_n(&polled_,__ATOMIC_ACQUIRE) || __atomic_load_n(&user_polled_,__ATOMIC_ACQUIRE);}
     /* The top half (ARCHITECTURE 4.12.3); handler context = this. */
     void primary();
     static void primary(void *context) {static_cast<A830Irq *>(context)->primary();}
@@ -286,6 +288,8 @@ public:
     IOReturn quiesceForRecovery(); // host IRQs only, safe even when GX is unreachable
     bool recoveryUsersDrained() const {return !__atomic_load_n(&recoveryUsers_,__ATOMIC_SEQ_CST);}
     IOReturn restore();
+    // Caller holds power access; applies a user request without clearing a hardware fallback.
+    IOReturn setUserEnabled(bool enabled,uint32_t intid);
     /* IFPC (P2, M13): the top half and the snapshot keep GX alive (GMU KEEPALIVE, AHB fence poll 100 x 1 us). */
     void setIfpc(bool on) {__atomic_store_n(&ifpc_,on,__ATOMIC_RELEASE);}
     bool ifpc() const {return __atomic_load_n(&ifpc_,__ATOMIC_ACQUIRE);}

@@ -523,6 +523,23 @@ void ownMaskAndFallBack()
     ++ownMaskCases;
 }
 
+void runtimeControl()
+{
+    Rig *r=fresh(true,nullptr,false,false,A830_INT_MASK_FENCE_ONLY);
+    EXPECT(r->irq.setUserEnabled(true,kGpuIntid)==kIOReturnSuccess);
+    EXPECT(gGic.enabled(kGpuIntid) && !r->irq.polled());
+    EXPECT(r->irq.setUserEnabled(false,kGpuIntid)==kIOReturnSuccess);
+    EXPECT(!gGic.enabled(kGpuIntid) && r->gpu.maskNow()==0 && r->irq.polled());
+    EXPECT(r->irq.quiesce(true)==kIOReturnSuccess);
+    EXPECT(r->irq.restore()==kIOReturnSuccess);
+    EXPECT(!gGic.enabled(kGpuIntid) && r->irq.polled());
+    EXPECT(r->irq.setUserEnabled(true,kGpuIntid)==kIOReturnSuccess);
+    EXPECT(gGic.enabled(kGpuIntid) && r->gpu.maskNow()==A830_INT_MASK_FENCE_ONLY && !r->irq.polled());
+    r->irq.fallBack();
+    EXPECT(r->irq.setUserEnabled(true,kGpuIntid)==kIOReturnNotReady);
+    EXPECT(!gGic.enabled(kGpuIntid) && r->irq.polled());
+}
+
 void mmioDirect()
 {
     uint32_t window[4]={1,2,3,4};
@@ -536,6 +553,7 @@ void mmioDirect()
 int main()
 {
     a830HostManualCalls(true);
+    runtimeControl();
     mmioDirect();
     attachClearsAndWires();
     attachFailures();

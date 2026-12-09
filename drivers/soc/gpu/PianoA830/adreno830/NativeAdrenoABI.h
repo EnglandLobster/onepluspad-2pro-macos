@@ -146,7 +146,33 @@ struct NativeAdrenoAbiDeviceInfo {
     uint32_t flags;
     uint32_t reserved;            /* zero */
 };
+/* Read-only shared retired-fence page mapped through clientMemoryForType(NativeAdrenoFencePageType)
+ * with kIOMapReadOnly. Userspace checks magic/version at connect time and falls back to WaitFence
+ * whenever the page is absent, flags is non-zero (lost, IRQ polling, or recovery in progress),
+ * epoch changed since the connection last verified liveness through WaitFence, or a blocking wait
+ * is needed. */
+#ifndef NATIVE_ADRENO_FENCE_PAGE_ABI
+#define NATIVE_ADRENO_FENCE_PAGE_ABI 1
+enum {
+    NativeAdrenoFencePageType = 0x464Eu,  /* 'FN' clientMemoryForType selector */
+    NativeAdrenoFencePageMagic = (uint32_t)('F') << 24 | (uint32_t)('N') << 16 |
+                                 (uint32_t)('C') << 8 | (uint32_t)('1'),
+    NativeAdrenoFencePageVersion = 2u,
+    NativeAdrenoFenceFlagLost = 1u << 0,       /* A830Fence::markLost / NativeAdrenoPublish device_lost */
+    NativeAdrenoFenceFlagPolling = 1u << 1,    /* A830Fence::polling(): IRQ off/polled, fall back to WaitFence */
+    NativeAdrenoFenceFlagRecovering = 1u << 2  /* recovery gate closed (g.gate.recovering): fall back to WaitFence */
+};
+struct NativeAdrenoAbiFencePage {
+    uint32_t magic;       /* NativeAdrenoFencePageMagic, stored last with release semantics */
+    uint32_t version;     /* NativeAdrenoFencePageVersion */
+    uint32_t retired;     /* latest retired 32-bit CP fence seqno (release-published) */
+    uint32_t flags;       /* NativeAdrenoFenceFlag* (release-published) */
+    uint32_t epoch;       /* monotonic non-zero generation bumped on per-context loss / recovery */
+    uint32_t reserved;    /* zero */
+};
+#endif
 #if defined(__cplusplus)
+static_assert(sizeof(NativeAdrenoAbiFencePage) == 24, "ABI fence page layout");
 static_assert(sizeof(NativeAdrenoAbiDeviceInfo) == 64, "ABI device info layout");
 static_assert(sizeof(NativeAdrenoAbiParams) == 24, "ABI params layout");
 static_assert(sizeof(NativeAdrenoAbiBoAlloc) == 16, "ABI alloc layout");

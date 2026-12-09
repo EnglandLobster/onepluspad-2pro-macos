@@ -310,7 +310,7 @@ IOReturn NativeAdrenoUserClient::setObjectLimit(uint64_t bytes)
 #endif
 bool NativeAdrenoUserClient::ownRangeOutstanding() const
 {
-    return (scoped_ || used_) && submit_->rangeOutstanding(queue_base_,NativeAdrenoAbiMaxQueues);
+    return used_ && submit_->rangeOutstanding(queue_base_,NativeAdrenoAbiMaxQueues,context_);
 }
 IOReturn NativeAdrenoUserClient::close()
 {
@@ -328,7 +328,7 @@ IOReturn NativeAdrenoUserClient::releaseAll(const NativeAdrenoRingClock *clock,u
 {
     if(!open_)return kIOReturnNotReady;
     if(!clock)return kIOReturnBadArgument;
-    IOReturn status=(scoped_ || used_)?submit_->waitRange(queue_base_,NativeAdrenoAbiMaxQueues,clock,timeout_us):kIOReturnSuccess;
+    IOReturn status=used_?submit_->waitRange(queue_base_,NativeAdrenoAbiMaxQueues,clock,timeout_us,context_):kIOReturnSuccess;
     if(status)return status;
     /* Every object that can go goes; the first refusal is the answer. Objects never handed out (unreleasable, handle 0) and objects
      * whose release failed before stay, so the connection stays an orphan, but it no longer keeps everything after them. */
@@ -420,6 +420,7 @@ IOReturn NativeAdrenoUserClient::allocBoInner(const NativeAdrenoAbiBoAlloc *requ
     alloc_refusal_={};   /* UniXNU-piano: this call's refusal only */
 #endif
     if(!open_)return ALLOC_REFUSE(NotOpen,BoAlloc,kIOReturnNotReady,0,0,0);
+    if(allocation_cancel_ && __atomic_load_n(allocation_cancel_,__ATOMIC_ACQUIRE))return kIOReturnAborted;
     const uint64_t limit=maxObjectBytes();
     const bool gpuPrivate=request->contiguous==NativeAdrenoBoAllocGpuPrivate;
     const bool contiguous=request->contiguous==1;
@@ -476,7 +477,9 @@ IOReturn NativeAdrenoUserClient::allocBoInner(const NativeAdrenoAbiBoAlloc *requ
         if(status) {
             if(pageable && !contiguous) {
                 p0b_path=NativeAdrenoPathUser;
+                entry->memory.setCancel(allocation_cancel_);
                 status=entry->memory.allocateUser((size_t)request->bytes,output_bits_,(size_t)request->bytes,native_adreno_wc_enabled);
+                entry->memory.setCancel(nullptr);
             } else {
                 p0b_path=NativeAdrenoPathMapped;
                 status=entry->memory.allocate((size_t)request->bytes,output_bits_,contiguous,(size_t)request->bytes);
@@ -493,6 +496,7 @@ IOReturn NativeAdrenoUserClient::allocBoInner(const NativeAdrenoAbiBoAlloc *requ
     const bool backed=!status;   /* UniXNU-piano: a failure from here on is the write-combined attribute's */
 #endif
     if(!status && native_adreno_wc_enabled)status=entry->memory.makeWriteCombined();
+    if(!status && allocation_cancel_ && __atomic_load_n(allocation_cancel_,__ATOMIC_ACQUIRE))status=kIOReturnAborted;
     if(status) {
         NativeAdrenoP0bAdd(&native_adreno_p0b_alloc[p0b_path][2],1);
         NativeAdrenoP0bAdd(&native_adreno_p0b_alloc[p0b_path][3],request->bytes);
@@ -556,6 +560,7 @@ IOReturn NativeAdrenoUserClient::importBo(const NativeAdrenoAbiBoImport *request
     alloc_refusal_={};   /* UniXNU-piano: this call's refusal only */
 #endif
     if(!open_)return ALLOC_REFUSE(NotOpen,BoImport,kIOReturnNotReady,0,0,0);
+    if(allocation_cancel_ && __atomic_load_n(allocation_cancel_,__ATOMIC_ACQUIRE))return kIOReturnAborted;
     native_adreno_import_diag[0]=native_adreno_import_diag[0]+1;
     const uint64_t limit=maxObjectBytes();
     if(!task || !request->address || ((request->address|request->bytes)&4095) || !request->bytes || request->bytes>limit) {
@@ -586,6 +591,7 @@ IOReturn NativeAdrenoUserClient::importBo(const NativeAdrenoAbiBoImport *request
         /* The stage is shared by all connections: copy it before dropping the Memory lock, and before cleanup. */
         if(status) {failure=entry->memory.lastFailure();import_stage=scanout?5u:native_adreno_import_stage;}
 #endif
+        if(!status && allocation_cancel_ && __atomic_load_n(allocation_cancel_,__ATOMIC_ACQUIRE))status=kIOReturnAborted;
         if(status)releaseEntry(*entry);
     }
     if(status) {
@@ -751,7 +757,7 @@ IOReturn NativeAdrenoUserClient::submit(const NativeAdrenoAbiSubmit *request,
 #ifdef ADRENO830_MACOS
         ,&refused
 #endif
-        );
+        ,status_);
     if(status==NativeAdrenoSubmitRetry)retry_fence_=retry;
 #ifdef ADRENO830_MACOS
     if(status) {
@@ -1083,5 +1089,5 @@ IOReturn NativeAdrenoUserClient::waitFence(const NativeAdrenoAbiWaitFence *reque
     const uint32_t timeout_us=request->timeout_ns==0?0:
         (request->timeout_ns>UINT64_C(0xffffffff)*1000u?0xffffffffu:
         (uint32_t)(request->timeout_ns/1000));
-    return submit_->wait((uint32_t)request->fence,clock,timeout_us);
+    return submit_->wait((uint32_t)request->fence,clock,timeout_us,status_);
 }

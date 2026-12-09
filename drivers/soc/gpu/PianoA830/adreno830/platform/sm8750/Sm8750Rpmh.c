@@ -5,7 +5,16 @@
 /* The DRV-2 lock word (ARCHITECTURE 4.3.4). Every DRV-2 user defines it weak with this exact
  * name and type; the static kernel link coalesces the definitions into one word. */
 extern volatile uint32_t sm8750_rpmh_drv2_owner;
+#ifndef ADRENO830_MACOS
 __attribute__((weak)) volatile uint32_t sm8750_rpmh_drv2_owner;
+#else
+struct piano_rpmh_cmd {
+    uint32_t addr;
+    uint32_t data;
+    uint32_t wait;
+};
+int piano_rpmh_write_batch(uint32_t state, const struct piano_rpmh_cmd *cmds, unsigned count);
+#endif
 
 /* DRV-2 registers outside the TCSes */
 enum {
@@ -168,6 +177,75 @@ int Sm8750CmdDbVrm(const Sm8750CmdDb *db, const char *name, uint32_t *addr)
         return Sm8750RpmhCorrupt;
     *addr = e.addr;
     return Sm8750RpmhOk;
+}
+
+static void write_cstr(char *out, size_t cap, const char *s)
+{
+    size_t i = 0;
+    if (!out || !cap)
+        return;
+    while (s && s[i] && i + 1 < cap) {
+        out[i] = s[i];
+        i++;
+    }
+    out[i] = '\0';
+}
+
+int Sm8750CmdDbDecodeAddr(const Sm8750CmdDb *db, uint32_t addr, char *out, size_t out_len)
+{
+    if (!out || !out_len)
+        return Sm8750RpmhArgument;
+    write_cstr(out, out_len, "?");
+    if (!db || db->bytes != Sm8750CmdDbBytes || le32(db->snapshot + 4) != (uint32_t)Sm8750CmdDbMagic)
+        return Sm8750RpmhNotFound;
+
+    const uint8_t *vrm_match = NULL;
+    uint32_t vrm_off = 0;
+    for (unsigned i = 0; i < Sm8750CmdDbSlaves; i++) {
+        const uint8_t *h = db->snapshot + 8 + 16 * i;
+        uint32_t id = le16(h), table = Sm8750CmdDbDataOffset + le16(h + 2);
+        uint32_t count = le16(h + 6);
+        if (!id)
+            break;
+        if (table > db->bytes || count > (db->bytes - table) / Sm8750CmdDbEntryBytes)
+            return Sm8750RpmhCorrupt;
+        for (uint32_t n = 0; n < count; n++) {
+            const uint8_t *e = db->snapshot + table + Sm8750CmdDbEntryBytes * n;
+            uint32_t e_addr = le32(e + 16);
+            if (e_addr == addr) {
+                char name[9];
+                unsigned k = 0;
+                while (k < 8 && e[k]) {
+                    name[k] = (char)e[k];
+                    k++;
+                }
+                name[k] = '\0';
+                write_cstr(out, out_len, name);
+                return Sm8750RpmhOk;
+            }
+            if (id == Sm8750CmdDbSlaveVrm && !vrm_match && addr >= e_addr && (addr - e_addr) < 0x10u) {
+                vrm_match = e;
+                vrm_off = addr - e_addr;
+            }
+        }
+    }
+    if (vrm_match) {
+        static const char hex[] = "0123456789abcdef";
+        char buf[16];
+        unsigned k = 0;
+        while (k < 8 && vrm_match[k]) {
+            buf[k] = (char)vrm_match[k];
+            k++;
+        }
+        buf[k++] = '+';
+        buf[k++] = '0';
+        buf[k++] = 'x';
+        buf[k++] = hex[vrm_off & 0xfu];
+        buf[k] = '\0';
+        write_cstr(out, out_len, buf);
+        return Sm8750RpmhOk;
+    }
+    return Sm8750RpmhNotFound;
 }
 
 static int parse_arc(const Sm8750CmdDb *db, const char *name, Sm8750RpmhArc *arc)
@@ -441,6 +519,18 @@ static int command_ok(const Sm8750RpmhCmd *cmd)
     }
 }
 
+/* The other IRQ bits belong to other TCSes. Preserve their current state on every exit. */
+static int restore_irq(Ctx *c, uint32_t bit, uint32_t original, int rc)
+{
+    const uint32_t current = rd(c, RscIrqEnable);
+    if ((current & bit) != (original & bit) &&
+        wr_checked(c, RscIrqEnable, (current & ~bit) | (original & bit))) {
+        c->result->step = Sm8750RpmhStepCleanup;
+        return Sm8750RpmhIoError;
+    }
+    return rc;
+}
+
 static int transact(Ctx *c, const Sm8750RpmhCmd *cmds, unsigned n, uint32_t wait_mask, uint32_t *response)
 {
     Sm8750RpmhResult *r = c->result;
@@ -473,9 +563,12 @@ static int transact(Ctx *c, const Sm8750RpmhCmd *cmds, unsigned n, uint32_t wait
 
     r->step = Sm8750RpmhStepIrqMask;
     const uint32_t irq = r->irq_enable = rd(c, RscIrqEnable);
-    int rc = wr_checked(c, RscIrqEnable, irq & ~bit);
+    int rc = wr_checked(c, RscIrqEnable, irq | bit);
     if (rc)
-        return rc;
+        return restore_irq(c, bit, irq, rc);
+    /* A pending bit before our trigger belongs to an earlier request. */
+    if (rd(c, RscIrqStatus) & bit)
+        return restore_irq(c, bit, irq, Sm8750RpmhBusy);
 
     r->step = Sm8750RpmhStepProgram;
     for (unsigned i = 0; !rc && i < n; i++) {
@@ -500,23 +593,18 @@ static int transact(Ctx *c, const Sm8750RpmhCmd *cmds, unsigned n, uint32_t wait
         for (uint32_t p = 0; p < Sm8750RpmhPolls; p++) {
             c->io->delay(c->io->context, Sm8750RpmhPollUs);
             r->polls = p + 1;
-            r->status = rd(c, base + l.status);
-            int done = r->status == 1;
-            for (unsigned i = 0; i < n; i++) {
-                uint32_t v = rd(c, base + l.msgid + 12 + i * l.stride);
-                r->command[i] = v;
-                done &= v != 0xffffffffu && (v & Sm8750RpmhCmdComplete) == Sm8750RpmhCmdComplete;
-            }
-            if (done) {
+            r->irq_status = rd(c, RscIrqStatus);
+            if (r->irq_status != UINT32_MAX && (r->irq_status & bit)) {
                 rc = Sm8750RpmhOk;
                 break;
             }
         }
-        /* A TCS still owned by the hardware stays triggered with its IRQ masked; resetting or
-         * reusing it would need hardware qualification first. */
+        r->status = rd(c, base + l.status);
+        for (unsigned i = 0; i < n; i++)
+            r->command[i] = rd(c, base + l.msgid + 12 + i * l.stride);
+        /* A timeout leaves CONTROL, CMD_ENABLE, WAIT and pending IRQs untouched. */
         if (rc)
-            return rc;
-        r->irq_status = rd(c, RscIrqStatus);
+            return restore_irq(c, bit, irq, rc);
     }
 
     /* CMD_RESP_DATA follows CMD_STATUS for both RSC layouts. Copy it while
@@ -528,12 +616,14 @@ static int transact(Ctx *c, const Sm8750RpmhCmd *cmds, unsigned n, uint32_t wait
     r->step = Sm8750RpmhStepCleanup;
     if (wr_checked(c, base + l.control, Sm8750RpmhAmcEnable) || wr_checked(c, base + l.control, 0) ||
         wr_checked(c, base + l.enable, 0) || wr_checked(c, base + l.wait, 0))
-        return Sm8750RpmhIoError;
-    wr(c, RscIrqClear, bit);
-    uint32_t current = rd(c, RscIrqEnable);
-    if (wr_checked(c, RscIrqEnable, (current & ~bit) | (irq & bit)))
-        return Sm8750RpmhIoError;
+        return restore_irq(c, bit, irq, Sm8750RpmhIoError);
+    if (!rc) {
+        wr(c, RscIrqClear, bit);
+        if (rd(c, RscIrqStatus) & bit)
+            return restore_irq(c, bit, irq, Sm8750RpmhIoError);
+    }
     r->step = rc ? failed_step : (uint32_t)Sm8750RpmhStepDone;
+    rc = restore_irq(c, bit, irq, rc);
     if (!rc && response)
         *response = reply;
     return rc;
@@ -553,6 +643,27 @@ static int run_active(const Sm8750RpmhIo *drv2, const Sm8750RpmhCmd *cmds, unsig
     for (unsigned i = 0; i < n; i++)
         if (!command_ok(&cmds[i]))
             return Sm8750RpmhArgument;
+#ifdef ADRENO830_MACOS
+    if (!response) {
+        struct piano_rpmh_cmd batch[Sm8750RpmhMaxCommands];
+        for (unsigned i = 0; i < n; i++) {
+            batch[i].addr = cmds[i].addr;
+            batch[i].data = cmds[i].data;
+            batch[i].wait = (wait_mask >> i) & 1u;
+        }
+        result->step = Sm8750RpmhStepProgram;
+        const int kr = piano_rpmh_write_batch(0u, batch, n);
+        if (kr == 0) {
+            result->step = Sm8750RpmhStepDone;
+            return Sm8750RpmhOk;
+        }
+        if (kr == 49)
+            return Sm8750RpmhTimeout;
+        if (kr == 6)
+            return Sm8750RpmhBusy;
+        return Sm8750RpmhIoError;
+    }
+#endif
     result->step = Sm8750RpmhStepLock;
     int rc = Sm8750RpmhDrv2Acquire(drv2, Sm8750RpmhLockOwnerGpu, &result->lock_waits);
     if (rc)

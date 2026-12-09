@@ -282,6 +282,7 @@ typedef struct {
     long complete_ms;                       /* completion this long after the trigger; < 0 never */
     long status_lag_ms;                     /* STATUS turns idle this long after every CMD_STATUS completed */
     uint64_t idle_at;
+    int suppress_irq;                       /* idle and command status without a new completion IRQ */
     int partial;                            /* last command never gets COMPL */
     int garbage;                            /* CMD_STATUS reads 0xffffffff after completion */
     uint32_t read_response;
@@ -334,7 +335,7 @@ static void rsc_write(void *context, uint32_t reg, uint32_t value)
         if (reg != b + m->control || !(value & Sm8750RpmhAmcTrigger))
             continue;
         CHECK(s < Sm8750RpmhActiveTcs && value == (Sm8750RpmhAmcEnable | Sm8750RpmhAmcTrigger));
-        CHECK(!(m->regs[Sm8750RpmhTcsBase / 4] & (1u << s)));      /* its IRQ is masked while it runs */
+        CHECK(m->regs[Sm8750RpmhTcsBase / 4] & (1u << s));         /* completion IRQ armed before triggering */
         CHECK(m->nsent < 32);
         m->triggered = 1;
         Sent *t = &m->sent[m->nsent++];
@@ -388,7 +389,8 @@ static void rsc_delay(void *context, unsigned microseconds)
     if (m->now < m->idle_at)
         return;
     m->regs[(b + m->status) / 4] = 1;
-    m->regs[(Sm8750RpmhTcsBase + 4) / 4] |= 1u << m->pending;
+    if (!m->suppress_irq && (m->regs[Sm8750RpmhTcsBase / 4] & (1u << m->pending)))
+        m->regs[(Sm8750RpmhTcsBase + 4) / 4] |= 1u << m->pending;
     m->pending = ~0u;
     m->idle_at = 0;
 }
@@ -845,13 +847,13 @@ static void test_tcs_sequence(unsigned major)
     const struct {
         uint32_t reg, value;
     } want[] = {
-        {0xd00, 0x86},
+        {0xd00, 0x87},
         {c0, 0x10108}, {c0 + 4, 0x30010}, {c0 + 8, 3},
         {c1, 0x10108}, {c1 + 4, 0x30000}, {c1 + 8, 4},
         {b + m->wait, 3}, {b + m->enable, 3},
         {b + m->control, 0x10000}, {b + m->control, 0x01010000},
         {b + m->control, 0x10000}, {b + m->control, 0}, {b + m->enable, 0}, {b + m->wait, 0},
-        {0xd08, 1}, {0xd00, 0x87},
+        {0xd08, 1},
     };
     CHECK(m->nlog == sizeof(want) / sizeof(want[0]));
     for (unsigned i = 0; i < m->nlog; i++)
@@ -985,7 +987,8 @@ static void test_tcs_lost_write(void)
     m->ignored = 0;
     CHECK(Sm8750RpmhWriteActive(&io, cmds, 2, 3, &r) == Sm8750RpmhOk && r.tcs == 0);  /* cleaned TCS is reused */
 
-    m->ignored = 0xd00;                                     /* IRQ_ENABLE mask does not stick: nothing else is written */
+    m->regs[0xd00 / 4] &= ~1u;
+    m->ignored = 0xd00;                                     /* IRQ enable does not stick: nothing else is written */
     m->nlog = 0;
     CHECK(Sm8750RpmhWriteActive(&io, cmds, 2, 3, &r) == Sm8750RpmhIoError && r.step == Sm8750RpmhStepIrqMask);
     CHECK(m->nlog == 1 && m->nsent == 1);
@@ -1001,6 +1004,7 @@ static void test_tcs_cleanup(void)
 
     Rsc *m = rsc_new(3, 16);
     Sm8750RpmhIo io = rsc_io(m);
+    m->regs[0xd00 / 4] = 0x86;                              /* restore the original bit even on cleanup failure */
     m->lost_after_trigger = tcs(0) + m->control;            /* CONTROL keeps 0x01010000 */
     CHECK(Sm8750RpmhWriteActive(&io, cmds, 2, 3, &r) == Sm8750RpmhIoError && r.tcs == 0 && m->nsent == 1);
     CHECK(r.step == Sm8750RpmhStepCleanup && r.status == 1 && r.command[1] == 0x10100);
@@ -1032,13 +1036,14 @@ static void test_tcs_cleanup(void)
 
     m = rsc_new(3, 16);
     io = rsc_io(m);
+    m->regs[0xd00 / 4] = 0x86;
     m->lost_after_trigger = 0xd00;                          /* the IRQ_ENABLE bit cannot be put back */
     CHECK(Sm8750RpmhWriteActive(&io, cmds, 2, 3, &r) == Sm8750RpmhIoError && r.step == Sm8750RpmhStepCleanup);
-    CHECK(r.reg == 0xd00 && r.value == 0x86 && r.expect == 0x87 && r.tcs == 0);
+    CHECK(r.reg == 0xd00 && r.value == 0x87 && r.expect == 0x86 && r.tcs == 0);
     CHECK(!reg_of(m, tcs(0) + m->control) && !reg_of(m, tcs(0) + m->enable) && !(reg_of(m, 0xd04) & 1));
-    m->lost_after_trigger = 0;                              /* the TCS itself is idle again; its IRQ stays off */
-    CHECK(Sm8750RpmhWriteActive(&io, cmds, 2, 3, &r) == Sm8750RpmhOk && r.tcs == 0 && r.irq_enable == 0x86);
-    CHECK(reg_of(m, 0xd00) == 0x86);
+    m->lost_after_trigger = 0;                              /* the TCS itself is idle again; its IRQ stays on */
+    CHECK(Sm8750RpmhWriteActive(&io, cmds, 2, 3, &r) == Sm8750RpmhOk && r.tcs == 0 && r.irq_enable == 0x87);
+    CHECK(reg_of(m, 0xd00) == 0x87);
     free(m);
 
     /* Never triggered, and the cleanup fails too: the cleanup failure is the one reported, and the
@@ -1054,7 +1059,7 @@ static void test_tcs_cleanup(void)
     free(m);
 }
 
-/* Both completion conditions count: every CMD_STATUS completed and the TCS idle again. */
+/* CMD_STATUS completes before this request's completion IRQ. */
 static void test_tcs_status_lag(void)
 {
     Rsc *m = rsc_new(3, 16);
@@ -1073,6 +1078,7 @@ static void test_tcs_timeout(void)
     Sm8750RpmhIo io = rsc_io(m);
     Sm8750RpmhResult r;
     const Sm8750RpmhCmd ddr[3] = {{0x50008, 0x642c50b1}, {0x50004, 0x22160858}, {0x50000, 0x60000000}};
+    m->regs[0xd00 / 4] = 0x86;                              /* disabled before the timed-out request */
     m->complete_ms = -1;
     CHECK(Sm8750RpmhWriteActive(&io, ddr, 3, 5, &r) == Sm8750RpmhTimeout);
     CHECK(r.tcs == 0 && r.polls == 2000 && r.step == Sm8750RpmhStepPoll && m->now == 2000000);
@@ -1084,15 +1090,15 @@ static void test_tcs_timeout(void)
     CHECK(Sm8750RpmhWriteActive(&io, ddr, 3, 5, &r) == Sm8750RpmhOk && r.tcs == 1 && r.busy == 1 && r.polls == 3);
     CHECK(reg_of(m, 0xd00) == 0x86 && reg_of(m, tcs(0) + m->control) == 0x01010000);
 
-    m->partial = 1;                                         /* STATUS idle but one command not completed */
+    m->suppress_irq = 1;                                    /* idle and stale completed commands do not identify this request */
+    m->regs[0xd04 / 4] = 0x80;                             /* another slot has a real IRQ */
     CHECK(Sm8750RpmhWriteActive(&io, ddr, 3, 5, &r) == Sm8750RpmhTimeout && r.tcs == 1);
-    CHECK(r.status == 1 && r.command[0] == 0x10100 && r.command[2] == 0x100);
-    m->partial = 0;
-    m->garbage = 1;                                         /* all-ones reads are not a completion */
-    CHECK(Sm8750RpmhWriteActive(&io, ddr, 3, 5, &r) == Sm8750RpmhTimeout && r.tcs == 2);
-    CHECK(r.command[0] == 0xffffffffu);
-    m->garbage = 0;
-    CHECK(Sm8750RpmhWriteActive(&io, ddr, 3, 5, &r) == Sm8750RpmhBusy && r.busy == 7);
+    CHECK(r.status == 1 && r.command[0] == 0x10100 && r.command[2] == 0x10100);
+    CHECK(reg_of(m, tcs(1) + m->control) == 0x01010000 && reg_of(m, 0xd04) == 0x80);
+    m->suppress_irq = 0;
+    m->partial = 1;                                         /* the new IRQ identifies our WRITE despite an old CMD_STATUS */
+    CHECK(Sm8750RpmhWriteActive(&io, ddr, 3, 5, &r) == Sm8750RpmhOk && r.tcs == 2);
+    CHECK(r.command[2] == 0x100 && reg_of(m, 0xd04) == 0x80 && reg_of(m, 0xd00) == 0x86);
     free(m);
 }
 
