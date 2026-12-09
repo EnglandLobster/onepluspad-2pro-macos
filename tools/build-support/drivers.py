@@ -47,6 +47,7 @@ def run(*args, **kwargs):
 def stage_common_headers():
     INCLUDE.mkdir(parents=True, exist_ok=True)
     for src in (DRIVERS / 'common/smmu/Sm8750SmmuLock.h', DRIVERS / 'common/smmu/DramStage1.h',
+                DRIVERS / 'common/log/LogLine.h',
                 DRIVERS / 'soc/frametrace/FrameTrace.h', DRIVERS / 'soc/gpu/DisplayHold.h'):
         dst = INCLUDE / src.name
         if not dst.is_file() or dst.read_bytes() != src.read_bytes():

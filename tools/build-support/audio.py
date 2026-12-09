@@ -114,6 +114,7 @@ def compiler_inputs(group=None):
         PROJECT / 'tools/build-support/openstep_parser-2.0.3-py3-none-any.whl',
         PROJECT / 'tools/xnu-tree',
         *sorted((PROJECT / 'drivers/common/smmu').glob('*.h')),
+        *sorted((PROJECT / 'drivers/common/log').glob('*.h')),
         PROJECT / 'drivers/common/network/include',
     ]
     pc = runpy.run_path(str(PROJECT / 'tools/build-support/product_cache.py'))
