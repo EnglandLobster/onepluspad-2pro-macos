@@ -179,8 +179,9 @@ Native build inputs
   The GPU kernel driver is the exception: package/PianoA830 and the
   package/include headers it uses come from UniXNU-xiaomipad8pro
   5ba8df86d8957842d5f6e7a26b22b492b1e2746e (pins/gpu.lock.toml; adreno830/
-  and kits/ MIT, board/ BSD-2-Clause-Patent), and drivers/soc/gpu/*.patch
-  adapt it to this board (error-contract.patch ports fence rollover, wire
+  and kits/ MIT, board/ BSD-2-Clause-Patent). drivers/soc/gpu holds both
+  unchanged without the package/ prefix (drivers/soc/gpu/ORIGIN.toml), and
+  drivers/soc/gpu/*.patch adapt it to this board (error-contract.patch ports fence rollover, wire
   cancellation and GBIF SCACHE readback verification from UniXNU-xiaomipad8pro
   e6b679160c2bb81d7886ca931bb0d906323fd80b).
   drivers/common/network/include holds the twelve headers of
