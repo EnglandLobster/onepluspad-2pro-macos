@@ -615,6 +615,15 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertEqual(v1, v2)
         self.assertRegex(v1, r'built=\d{4}-\d{2}-\d{2}\n$')
 
+    def test_project_identity_drops_files_of_an_earlier_stage(self):
+        identity = runpy.run_path(str(REPO / 'tools/project_identity.py'))
+        root = self.root / 'identity'
+        stale = identity['stage'](root) / 'components/drivers/removed/LICENSE'
+        stale.parent.mkdir(parents=True)
+        stale.write_text('a licence of a tree since removed\n')
+        identity['stage'](root)
+        self.assertFalse(stale.exists())
+
     def test_storage_key_tracks_platform_keystore(self):
         repo = cloned_repo(self.root, ['tools', 'drivers', 'pins'])
         build_mod = runpy.run_path(str(repo / 'tools/build'))
