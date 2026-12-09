@@ -26,10 +26,14 @@ NVRAM = '7E0056A9-C6BC-4A77-BDBA-D5535F1C827B'
 ESP_NAME = 'macos_esp'
 NVRAM_NAME = 'macos_nvram'
 LINUX_ROOTFS_NAME = 'linux_rootfs'
+MACOS_NAME = 'macos'
 LAYOUT_SYSTEMS = runpy.run_path(str(REPO / 'boot/menu/config.py'))['LAYOUTS']
 LAYOUTS = tuple(LAYOUT_SYSTEMS)
 TYPES = {'userdata': ANDROID, LINUX_ROOTFS_NAME: LINUX, 'linux_data': LINUX,
-         ESP_NAME: EFI, NVRAM_NAME: NVRAM, 'macos_root': APFS, 'macos_data': APFS}
+         ESP_NAME: EFI, NVRAM_NAME: NVRAM, MACOS_NAME: APFS}
+# The layouts before the system disk: a separate system volume and Data overlay. They are recognized only to say that this
+# version installs anew.
+OLD_MACOS = ['macos_root', 'macos_data']
 
 
 def need(condition, message):
@@ -121,11 +125,11 @@ def validate(table):
     if not tail:
         need(data.last == table.last, 'Unrecognized stock userdata length')
         return 'stock'
+    need(names[-2:] != OLD_MACOS, 'macOS is installed with a separate system volume (macos_root) and Data (macos_data); '
+         'this version keeps both in one macos partition and installs anew: back up your files, then install with this bundle')
     need(names in (['linux_rootfs', 'linux_data'],
-                   ['macos_esp', 'macos_root', 'macos_data'],
-                   ['macos_esp', NVRAM_NAME, 'macos_root', 'macos_data'],
-                   ['linux_rootfs', 'linux_data', 'macos_esp', 'macos_root', 'macos_data'],
-                   ['linux_rootfs', 'linux_data', 'macos_esp', NVRAM_NAME, 'macos_root', 'macos_data']),
+                   ['macos_esp', NVRAM_NAME, MACOS_NAME],
+                   ['linux_rootfs', 'linux_data', 'macos_esp', NVRAM_NAME, MACOS_NAME]),
          'Unrecognized partition layout')
     need(data.size % GIB == 0 and CFG['android_gib'] * GIB <= data.size,
          'Unrecognized Android allocation')
@@ -140,26 +144,25 @@ def validate(table):
         need(tail[0].size == CFG['linux_root_gib'] * GIB, 'Unexpected Linux root size')
     if 'macos_esp' in names:
         need(table.part('macos_esp').size == GIB, 'Unexpected ESP size')
-        if NVRAM_NAME in names:
-            need(table.part(NVRAM_NAME).size == CFG['macos_nvram_mib'] * MIB, 'Unexpected NVRAM size')
-        need(table.part('macos_root').size % (ALIGN * SECTOR) == 0, 'Unexpected macOS root size')
+        need(table.part(NVRAM_NAME).size == CFG['macos_nvram_mib'] * MIB, 'Unexpected NVRAM size')
+        need(table.part(MACOS_NAME).size >= CFG['macos_gib'] * GIB, 'Unexpected macOS size')
     if names == ['linux_rootfs', 'linux_data']:
         return 'linux'
-    if names in (['linux_rootfs', 'linux_data', 'macos_esp', 'macos_root', 'macos_data'],
-                 ['linux_rootfs', 'linux_data', 'macos_esp', NVRAM_NAME, 'macos_root', 'macos_data']):
-        legacy = (NVRAM_NAME not in names and data.size == 200 * GIB and
-                  table.part('linux_data').size == 100 * GIB and table.part('macos_root').size == 48 * GIB)
-        current = (tail[0].size == CFG['linux_root_gib'] * GIB and
-                   table.part('linux_data').size >= ALIGN * SECTOR)
-        need(legacy or current, 'Unrecognized three-system allocation')
+    if names[0] == 'linux_rootfs':
+        need(table.part('linux_data').size >= ALIGN * SECTOR, 'Unrecognized three-system allocation')
         return 'linux-macos'
     return 'macos'
 
 
-def plan(table, layout, root_bytes, data_bytes, *, android_gib=None, linux_gib=None):
-    validate(table)
+def plan(table, layout, disk_bytes, *, android_gib=None, linux_gib=None):
+    """DISK_BYTES: the system disk the macos partition stores (0 to size the partition only)."""
+    try:
+        validate(table)
+    except ValueError as error:
+        # The tablet's current layout may be the old one: this installation replaces it.
+        if 'installs anew' not in str(error):
+            raise
     need(layout in LAYOUT_SYSTEMS, 'Unknown requested layout')
-    need(root_bytes > 0 and root_bytes % SECTOR == 0, 'Invalid root logical length')
     nvram_bytes = CFG['macos_nvram_mib'] * MIB
     need(nvram_bytes > 0 and nvram_bytes % (ALIGN * SECTOR) == 0, 'Invalid NVRAM size')
     android_gib = CFG['android_gib'] if android_gib is None else android_gib
@@ -189,11 +192,11 @@ def plan(table, layout, root_bytes, data_bytes, *, android_gib=None, linux_gib=N
         need(linux_gib is None, '--linux-gib applies only to layouts with Linux')
     add('macos_esp', GIB // SECTOR)
     add(NVRAM_NAME, nvram_bytes // SECTOR)
-    add('macos_root', max(align(root_bytes // SECTOR), CFG['macos_root_gib'] * GIB // SECTOR))
-    add('macos_data', table.last + 1 - cursor)
-    blocks = (data_bytes + SECTOR - 1) // SECTOR
+    add(MACOS_NAME, table.last + 1 - cursor)
+    need(parts[-1].size >= CFG['macos_gib'] * GIB, f'The macos partition needs at least {CFG["macos_gib"]} GiB')
+    blocks = (disk_bytes + SECTOR - 1) // SECTOR
     required = SECTOR * (1 + (blocks + 32767) // 32768 + blocks)
-    need(parts[-1].size >= required, f'Data overlay needs {required} bytes; partition has {parts[-1].size}')
+    need(parts[-1].size >= required, f'The system disk store needs {required} bytes; partition has {parts[-1].size}')
     return Table(table.sectors, table.last, table.guid, parts)
 
 
@@ -217,21 +220,17 @@ def show(table):
         print(f'{p.number:6}  {p.first:13}  {p.last:13}  {p.size:14}  {p.name}')
 
 
-def data_capacity_mib(layout, root_bytes, *, disk_sectors=None, last_usable_lba=None,
-                      android_gib=None, linux_gib=None):
-    """Largest whole-MiB logical Data volume after overlay metadata."""
+def macos_bytes(layout, *, disk_sectors=None, last_usable_lba=None, android_gib=None, linux_gib=None):
+    """The size of the macos partition an install layout gives a disk of DISK_SECTORS, in bytes."""
     sectors = CFG['disk_sectors'] if disk_sectors is None else disk_sectors
     last = (CFG['last_usable_lba'] if disk_sectors is None else sectors - 6) if last_usable_lba is None else last_usable_lba
     parts = [Partition(p['number'], p['first'], p['last'], p['name'], p['type'], '')
              for p in CFG['protected']]
     parts.append(Partition(15, CFG['userdata_first_lba'], last, 'userdata', ANDROID, ''))
     table = Table(sectors, last, '', parts)
-    capacity = plan(table, layout, root_bytes, 0, android_gib=android_gib, linux_gib=linux_gib).part('macos_data').size // SECTOR
-    low, high = 0, capacity
-    while low < high:
-        n = (low + high + 1) // 2
-        if 1 + (n + 32767) // 32768 + n <= capacity:
-            low = n
-        else:
-            high = n - 1
-    return low * SECTOR // (1024 ** 2)
+    return plan(table, layout, 0, android_gib=android_gib, linux_gib=linux_gib).part(MACOS_NAME).size
+
+
+def disk_capacity_mib(layout, **sizes):
+    """The size of the system disk whose store fills the macos partition of an install layout, in MiB."""
+    return runpy.run_path(str(REPO / 'image/system_disk.py'))['store_pages'](macos_bytes(layout, **sizes)) * SECTOR // MIB

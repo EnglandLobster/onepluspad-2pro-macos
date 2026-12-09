@@ -26,6 +26,7 @@ from layout import (
     GIB,
     LAYOUT_SYSTEMS,
     LAYOUTS,
+    MACOS_NAME,
     SECTOR,
     TYPES,
     Partition,
@@ -39,7 +40,7 @@ from layout import (
 )
 import identity
 import sensors
-from sparse import empty_overlay, encode, logical_size, zero_image
+from sparse import encode, logical_size, zero_image
 from transport import Fastboot, Serial, preflight, quote
 
 REPO = Path(__file__).resolve().parents[2]
@@ -268,8 +269,8 @@ class Installer:
     def validate_bundle(self):
         need(self.manifest and self.manifest.get('format') == 2, 'Expected installer bundle format 2')
         need(self.manifest.get('layout') in LAYOUTS, 'Bundle layout is missing or unsupported')
-        need(self.manifest['data_bytes'] > 0, 'Invalid logical Data size')
-        need(logical_size(self.file('root')) == self.manifest['root_bytes'], 'Root logical size differs')
+        need(self.manifest['disk_bytes'] > 0, 'Invalid system disk size')
+        need(logical_size(self.file('disk')) == self.manifest['store_bytes'], 'System disk store size differs')
         need(self.file('esp').stat().st_size == GIB, 'Expected a 1 GiB ESP')
         for role in ('stage0', 'uefi_esp', 'uni_xnu_efi', 'unixnu_toml'):
             need(role in self.manifest['files'], f'Bundle is missing {role}')
@@ -309,9 +310,13 @@ class Installer:
         self.check_memory()
         need(self.manifest.get('layout') == self.args.layout, 'Bundle was built for a different layout')
         self.validate_next_boot()
-        new = plan(self.table, self.args.layout, self.manifest['root_bytes'], self.manifest['data_bytes'],
+        new = plan(self.table, self.args.layout, self.manifest['disk_bytes'],
                    android_gib=getattr(self.args, 'android_gib', None),
                    linux_gib=getattr(self.args, 'linux_gib', None))
+        # The store holds the system disk for one partition size, the one BOOT.BIN's disk is sized for.
+        need(new.part(MACOS_NAME).size == self.manifest['store_bytes'],
+             f'This bundle is for a {self.manifest["store_bytes"]}-byte macos partition; the plan gives '
+             f'{new.part(MACOS_NAME).size} (build the bundle for this tablet\'s layout and allocation)')
         systems = LAYOUT_SYSTEMS[self.args.layout]
         print('Proposed layout (all Android, Linux and macOS user data will be lost):')
         show(new)
@@ -353,8 +358,7 @@ class Installer:
             self.preview(shlex.join([*self.fb.base, 'erase', name]))
         for name, file in [('macos_esp', self.work / 'esp.sparse'),
                            ('macos_nvram', self.work / 'nvram-init.sparse'),
-                           ('macos_root', self.file('root')),
-                           ('macos_data', self.work / 'data-init.sparse')]:
+                           (MACOS_NAME, self.file('disk'))]:
             self.preview(shlex.join([*self.fb.base, '-S', '256M', 'flash', name, str(file)]))
         self.preview_device_files(new)
         self.preview(shlex.join([*self.fb.base, 'boot', str(self.work / 'boot-target.img')]) +
@@ -368,13 +372,12 @@ class Installer:
         if not self.apply:
             print('Read-only plan. Add --erase-android to execute this destructive installation.')
             return
-        self.verify_files(['root', 'esp', 'stage0', 'uefi_esp', 'uni_xnu_efi', 'unixnu_toml'] +
+        self.verify_files(['disk', 'esp', 'stage0', 'uefi_esp', 'uni_xnu_efi', 'unixnu_toml'] +
                           (['ext4_dxe'] if 'ext4_dxe' in self.manifest['files'] else []))
         live_sizes = self.boot_info()
         self.work.mkdir(parents=True, exist_ok=True)
         encode(self.file('esp'), self.work / 'esp.sparse', first_lba=new.part('macos_esp').first)
         zero_image(self.work / 'nvram-init.sparse', new.part('macos_nvram').size)
-        empty_overlay(self.work / 'data-init.sparse', new.part('macos_data').size, self.manifest['data_bytes'])
         self.sensor_pack()
         self.identity_file()
         backup_dir = self.backup(live_sizes)
@@ -474,11 +477,10 @@ class Installer:
         if not self.apply:
             print('Read-only resume plan. Add --erase-android to finish installation.')
             return
-        self.verify_files(['root', 'esp', 'stage0', 'uefi_esp', 'uni_xnu_efi', 'unixnu_toml'] +
+        self.verify_files(['disk', 'esp', 'stage0', 'uefi_esp', 'uni_xnu_efi', 'unixnu_toml'] +
                           (['ext4_dxe'] if 'ext4_dxe' in self.manifest['files'] else []))
         encode(self.file('esp'), self.work / 'esp.sparse', first_lba=new.part('macos_esp').first)
         zero_image(self.work / 'nvram-init.sparse', new.part('macos_nvram').size)
-        empty_overlay(self.work / 'data-init.sparse', new.part('macos_data').size, self.manifest['data_bytes'])
         self.compose_boot_target(self.state['boot_bytes'])
         if 'device-files:macos_esp' not in self.state['completed'] and not (self.work / 'sensors/erhai-sensors.pack').is_file():
             self.sensor_pack()
@@ -688,7 +690,7 @@ class Installer:
         actions = [('erase', name, None) for name in ('userdata', 'metadata')]
         actions += [('flash', name, file) for name, file in [
             ('macos_esp', self.work / 'esp.sparse'), ('macos_nvram', self.work / 'nvram-init.sparse'),
-            ('macos_root', self.file('root')), ('macos_data', self.work / 'data-init.sparse')]]
+            (MACOS_NAME, self.file('disk'))]]
         # The identity always, the sensor pack when it was built: one RAM session for both.
         actions.append(('device-files', 'macos_esp', None))
         actions.append(('verify-boot', 'boot_a', boot_target))
@@ -724,7 +726,7 @@ class Installer:
 
     def installed_version(self):
         need(all(any(p.name == name and p.kind == TYPES[name] for p in self.table.parts)
-                 for name in ('macos_esp', 'macos_root', 'macos_data')), 'Missing typed macOS partitions')
+                 for name in ('macos_esp', MACOS_NAME)), 'Missing typed macOS partitions')
         text = self.channel.run('installer-device version')
         print('Installed VERSION: ' + text)
         print('Candidate VERSION: ' + self.manifest['version'])
@@ -777,23 +779,18 @@ class Installer:
                      f'trial-boot with "{TRIAL_BOOT_ARGS}", verify PMIC SDAM2 guard counters clear, '
                      'then flash boot_a and readback; otherwise reboot via fastboot (boot_a untouched)')
         if not self.apply:
-            print('Read-only update plan. Add --execute to apply updates; Android and macOS Data/Root partitions are untouched.')
+            print('Read-only update plan. Add --execute to apply updates; the Android and macos partitions are untouched.')
             return
 
         need(isinstance(installed, dict), 'The ESP has no readable VERSION; a boot-only update cannot check compatibility')
-        if 'root_code_sha256' in installed and 'root_code_sha256' in self.manifest:
-            need(installed['root_code_sha256'] == self.manifest['root_code_sha256'],
-                 'The programs on the installed system volume differ from this bundle\'s (root_code_sha256); '
-                 'reinstall the system volume')
-            if 'root_inputs_sha256' in installed and 'root_inputs_sha256' in self.manifest:
-                need(installed['root_inputs_sha256'] == self.manifest['root_inputs_sha256'],
-                     'The installed system volume was built from other inputs than this bundle\'s (root_inputs_sha256: '
-                     'the Apple images, its files or the scripts that assemble it); reinstall the system volume')
-        else:
-            need(installed.get('root_sha256') == self.manifest['root_sha256'],
-                 'The installed system volume image differs from this bundle\'s (root_sha256; installed before code '
-                 'identities were recorded); reinstall the system volume')
-        need(installed['data_bytes'] == self.manifest['data_bytes'], 'The logical Data size differs from this bundle\'s')
+        need(installed.get('disk_bytes') == self.manifest['disk_bytes'],
+             'The installed system disk has another size than this bundle\'s (or is the older two-partition layout); '
+             'install anew')
+        need(installed['root_code_sha256'] == self.manifest['root_code_sha256'],
+             'The programs on the installed system volume differ from this bundle\'s (root_code_sha256); install anew')
+        need(installed['root_inputs_sha256'] == self.manifest['root_inputs_sha256'],
+             'The installed system was built from other inputs than this bundle\'s (root_inputs_sha256: the Apple '
+             'images, where the OS cryptex goes or the scripts that lay out the disk); install anew')
         self.verify_files([role for role, _, _ in managed] + ['stage0', 'uefi_esp'])
 
         hook_mod = runpy.run_path(str(HOOK_TOOL))
@@ -1077,8 +1074,8 @@ def cli(argv=None):
     os.umask(0o077)
     app = Installer(args)
     if app.apply and app.manifest and args.action in ('install', 'resume', 'update'):
-        # Hash the bundle (the root image alone is tens of GB) before the RAM installer's session timer starts.
-        app.verify_files([role for role in ('root', 'esp', 'payload', 'version', 'stage0', 'uefi_esp',
+        # Hash the bundle (the system disk store alone is tens of GB) before the RAM installer's session timer starts.
+        app.verify_files([role for role in ('disk', 'esp', 'payload', 'version', 'stage0', 'uefi_esp',
                                             'uni_xnu_efi', 'ext4_dxe', 'unixnu_toml')
                           if role in app.manifest['files']])
     try:

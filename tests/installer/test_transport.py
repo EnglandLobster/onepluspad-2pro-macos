@@ -176,10 +176,10 @@ class TransportTest(unittest.TestCase):
             fb = Fastboot('FIXTURE', str(fake))
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(fb.variable('current-slot'), 'a')
-                fb.flash('macos_root', root / 'root image.sparse')
+                fb.flash('macos', root / 'disk image.sparse')
             commands = [json.loads(line) for line in log.read_text().splitlines()]
             self.assertEqual(commands, [['-s', 'FIXTURE', 'getvar', 'current-slot'],
-                              ['-s', 'FIXTURE', '-S', '256M', 'flash', 'macos_root', str(root / 'root image.sparse')]])
+                              ['-s', 'FIXTURE', '-S', '256M', 'flash', 'macos', str(root / 'disk image.sparse')]])
 
 
 if __name__ == '__main__':

@@ -28,6 +28,7 @@ BUNDLE = 'NativeAdrenoMetal.bundle'
 # sealed system's are listed. The Data volume itself holds the user's data and settings only.
 PROJECT_MOUNTS = (
     'Library/Application Support/onepluspad-2pro-macos',
+    'Library/Firmware/Adreno830',
     'Library/Firmware/Sm8750Video',
     'Library/Firmware/WCN7860',
     'Library/Firmware/novatek',
@@ -112,7 +113,7 @@ def firmware_entries():
         digest = bytes(int(v, 0) for v in values.split(','))
         if src.stat().st_size != int(length) or hashlib.sha256(src.read_bytes()).digest() != digest:
             raise ValueError(f'GPU firmware differs from the board pin: {src}')
-        yield src, 'System/Library/Firmware/Adreno830/' + name
+        yield src, 'Library/Firmware/Adreno830/' + name
 
 
 def touch_firmware():
@@ -187,7 +188,7 @@ def desktop_recipe(output, recipe, work, development=False):
     for file, mode in runpy.run_path(str(SUPPORT / 'utilities.py'))['install_entries'](utilities, development=development):
         add(file, str(file.relative_to(utilities)), mode=mode)
     for src, target in firmware_entries():
-        add(src, target, 'SystemOS')
+        add(src, target)
     add(*touch_firmware())
     add(*video_firmware())
     for src in sorted(path for path in bundle.rglob('*') if path.is_file()):
@@ -244,7 +245,7 @@ def _inventory_tools_key():
 
 def _write_root_inventory_from(inventory, dest):
     import trust_gate
-    root_records = [r for r in inventory['records'] if not r['path'].startswith(('/image/Data/', '/image/Project/'))]
+    root_records = [r for r in inventory['records'] if not r['path'].startswith('/image/Project/')]
     trust_gate.write_inventory(dest, dict(root_stat=inventory['root_stat'], root_platform=inventory.get('root_platform', 'linux'),
                                          root_sha256=inventory.get('root_sha256'), records=root_records))
 
@@ -259,10 +260,10 @@ def final_trustcache(work, inputs):
 def _final_trustcache(work, inputs, cache_stage):
     # Sign/stamp before volume assembly. Inventory the final APFS contents,
     # including recipe overlays, instead of guessing a list of staging binaries.
-    # The system volume is most of the scan and rarely changes: an inventory of the same root image file
-    # (device, inode, size, mtime) is reused, whole when the seeds are the same too.
+    # The system disk is most of the scan: an inventory of the same disk file (device, inode, size, mtime) is reused,
+    # whole when the seed and the project image are the same too.
     import trust_gate
-    root, data, project = work / 'root.img', work / 'scratch-data.img', work / 'scratch-project.img'
+    root, data, project = work / 'disk.img', work / 'scratch-disk.img', work / 'scratch-project.img'
     binding = trust_gate.root_binding(root)
     seed_sha = trust_gate.file_sha256(data)
     proj_sha = trust_gate.file_sha256(project)
@@ -276,13 +277,11 @@ def _final_trustcache(work, inputs, cache_stage):
     else:
         pc = runpy.run_path(str(SUPPORT / 'product_cache.py'))
         cache_root = pc['resolve'](inputs)
-        root_sha = json.loads((work / 'root.json').read_text())['image_sha256'] if (work / 'root.json').is_file() else None
-        if sys.platform == 'darwin' and root_sha != binding['root_sha256']:
-            raise ValueError(f'{root} does not match root.json; rebuild the desktop volumes')
+        recorded = root_inputs.recorded(work / root_inputs.STAMP)
+        root_sha = (hashlib.sha256(json.dumps([recorded, (work / 'disk.json').read_text()]).encode()).hexdigest()
+                    if recorded and recorded.get('disk_stat') == root_inputs.disk_stat(root) else None)
 
         def bind_cached(cached, path):
-            if sys.platform == 'darwin' and cached.get('root_sha256') != root_sha:
-                return False
             cached.update(binding)
             trust_gate.write_inventory(path, cached)
             return True
@@ -352,9 +351,9 @@ def _final_trustcache(work, inputs, cache_stage):
 def _recipe_volume_digests(profile_path):
     cfg = tomllib.loads(profile_path.read_text())
     hashes = {}
-    for vol in ('Data', 'SystemOS', 'Project'):
+    for vol in ('Data', 'Project'):
         h = hashlib.sha256()
-        if sys.platform == 'darwin' and vol != 'SystemOS':
+        if sys.platform == 'darwin':
             h.update((PROJECT / 'image/apfs_macos.py').read_bytes())
             h.update((PROJECT / 'image/system-macos.toml').read_bytes())
         if vol == 'Project':
@@ -379,34 +378,36 @@ def _recipe_volume_digests(profile_path):
 
 
 def drop_stale(directory, digests, root_identity):
-    """Remove the volumes whose inputs changed since they were built; the volume build makes them again. The
-    system volume follows root_inputs, the same identity the install bundle carries."""
+    """Remove the volumes whose inputs changed since they were built; the volume build makes them again. The system disk
+    follows root_inputs (the same identity the install bundle carries) and what fills its Data volume."""
     work = directory / 'volumes'
     if not work.is_dir():
         return
-    for volume, names in (('Data', ('data.img', 'scratch-data.img')), ('Project', ('project.img', 'scratch-project.img'))):
+    disk = ('disk.img', 'disk.json', 'scratch-disk.img', root_inputs.STAMP)
+    for volume, names in (('Data', disk), ('Project', ('project.img', 'scratch-project.img'))):
         stamp = directory / f'{volume.lower()}-recipe.sha256'
         if not stamp.is_file() or stamp.read_text() != digests[volume]:
             for stale in names:
                 (work / stale).unlink(missing_ok=True)
     if (root_inputs.recorded(work / root_inputs.STAMP) or {}).get('root_inputs_sha256') != root_identity:
-        for stale in ('systemos.img', 'root.img', 'root.json', root_inputs.STAMP):
+        for stale in disk:
             (work / stale).unlink(missing_ok=True)
 
 
-def build(output, inputs, recipe, size, development=False):
+def build(output, inputs, recipe, size, development=False, cryptex_in_system=False):
     directory = output / 'desktop'
     directory.mkdir(exist_ok=True)
     profile = desktop_recipe(output, recipe, directory, development=development)
     digests = _recipe_volume_digests(profile)
-    root_identity = root_inputs.identity(digests['SystemOS'])
+    root_identity = root_inputs.identity(cryptex_in_system)
     drop_stale(directory, digests, root_identity)
     work = directory / 'volumes'
     volumes = runpy.run_path(str(SUPPORT / 'volumes.py'))
-    volumes['build'](directory, inputs, profile, size, digests=digests, root_identity=root_identity)
+    volumes['build'](directory, inputs, profile, size, digests=digests, root_identity=root_identity,
+                     cryptex_in_system=cryptex_in_system)
     (directory / 'data-recipe.sha256').write_text(digests['Data'])
     (directory / 'project-recipe.sha256').write_text(digests['Project'])
-    # root.img now holds what these inputs make: kept only when they had not changed, built from them otherwise.
+    # disk.img now holds what these inputs make: kept only when they had not changed, built from them otherwise.
     root_inputs.record(work, root_identity)
     final_trustcache(work, inputs)
     return work

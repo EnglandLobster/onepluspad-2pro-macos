@@ -15,7 +15,8 @@ compatible = "K114cAP"
 [adt.chosen.string]
 osenvironment = "main"
 crypto-hash-method = "sha2-384"
-owner-systemos-uuid = "8846FE78-2910-4297-AF97-D59BB6F8FC16"
+# The Preboot volume of the system disk, which the kernel mounts before launchd starts (image/build_volumes.py).
+owner-preboot-uuid = "0BAB6062-B9B4-4F63-BA6D-B774C1509568"
 
 [adt.chosen.u32]
 board-id = 4
@@ -594,9 +595,9 @@ linux_root_gib = 60
 # Dedicated macOS NVRAM partition after macos_esp; sized to alignment_bytes (8 MiB),
 # the minimum aligned GPT allocation on this layout.
 macos_nvram_mib = 8
-# macos_root is at least this large, so a later, larger system volume can be flashed in place
-# without repartitioning and erasing Data.
-macos_root_gib = 48
+# The macos partition holds the whole system disk (Apple's system and the Data volume in one container) and is at
+# least this large: the system with its cryptexes takes about 30 GiB.
+macos_gib = 64
 project_id = "24926"
 usb_vendor = "0x1d6b"
 usb_product = "0x0104"

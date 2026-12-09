@@ -395,6 +395,8 @@ class BuildBoundariesTest(unittest.TestCase):
             latest = current.resolve(strict=True)
             self.assertEqual([(latest / name).read_bytes() for name in (filename, 'BOOT.BIN')], [b'new'] * 2)
 
+    @unittest.skip('macOS hosts do not build or scan the single-container system disk yet: a Mac scans only with a root inventory made there, '
+                   'which only the earlier separate volumes had')
     def test_darwin_scan_rejects_root_changed_during_scan(self):
         import apfs_macos
         import trust_gate
@@ -418,6 +420,19 @@ class BuildBoundariesTest(unittest.TestCase):
                  self.assertRaisesRegex(ValueError, 'image changed while building its trust inventory'):
                 trust_gate.scan(root, seed, work, None)
             self.assertFalse((work / 'inventory.json').exists())
+
+    def test_darwin_refuses_to_scan_the_system_disk(self):
+        import trust_gate
+        with tempfile.TemporaryDirectory() as folder:
+            work = Path(folder)
+            root, seed = work / 'disk.img', work / 'seed.img'
+            root.write_bytes(b'disk')
+            seed.write_bytes(b'seed')
+            with mock.patch.object(sys, 'platform', 'darwin'), \
+                 self.assertRaisesRegex(ValueError, 'macOS hosts do not support the single-container system disk yet'):
+                trust_gate.scan(root, seed, work, None)
+            self.assertFalse((work / 'inventory.json').exists())
+            self.assertFalse((work / 'root-inventory.json').exists())
 
     def test_failed_boot_rename_restores_published_payload(self):
         publish = runpy.run_path(str(REPO / 'tools/build'))['publish_boot']

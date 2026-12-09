@@ -1176,19 +1176,6 @@ def wifi_country(output):
     return seed_settings.localization(settings)[1].rsplit('_', 1)[-1]
 
 
-def volatile_data_mib(memory_map):
-    """RAM budget for a volatile Data volume: a quarter of the granted memory, at most 1536 MiB.
-
-    A desktop session writes 1.5-1.8 GiB to Data in its first ten minutes (first-boot caches, the user
-    home, the Spotlight index); a 1 GiB budget filled within 50 s and every later write failed. The
-    volatile pool holds its pages in kernel-mapped chunks from kmem's data range, about 2.6 GiB with
-    the 13 GiB window: past about 2 GiB held, other kernel mappings failed (decmpfs ubc_upl_map
-    KERN_NO_SPACE, so compressed system files could not be read; 2026-11-29). 1536 MiB keeps the
-    chunks below that; a RAM session of about 15 minutes fits."""
-    granted = json.loads(memory_map.read_text())['granted']
-    return min(sum(end - start for start, end in granted) // 4 // 2**20, 1536)
-
-
 def publish_boot(stage, output, filename, esp):
     if not esp:
         (stage / filename).replace(output / filename)
@@ -1275,7 +1262,7 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
         for name, path in [('data-seed', data), ('trust-cache', trust)]:
             if not path or not path.is_file():
                 sys.exit(f'Missing local {name}: {path}')
-        root_image = root_image or output / 'desktop/volumes/root.img'
+        root_image = root_image or output / 'desktop/volumes/disk.img'
         sys.path.insert(0, str(REPO / 'image'))
         import trust_gate
         inventory_dir = output / 'desktop/volumes'
@@ -1307,7 +1294,7 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
         for name, path in [('data-seed', data), ('trust-cache', trust), *([('project-image', project)] if project else [])]:
             mounts += ['-v', f'{path.resolve()}:/{name}:ro']
             command += ['--' + name, '/' + name]
-        # Boot the desktop with the RAM Data seed. The firmware keeps the panel state.
+        # Boot the desktop from the system disk on the macos partition. The firmware keeps the panel state.
         # User GPU buffers use wired VM backing, avoiding a lifetime kernel mapping
         # for each desktop texture and render buffer.
         config = firmware_lock['erhai']
@@ -1315,7 +1302,7 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
         args = (f'sheng-smp=1 pstore-console={console:#x} pstore-console-size={config["console_size"]:#x} '
                 'vm_compression_limit=1572864 vm_compressor=2 '
                 'piano-usb=2 piano-usb-net=1 piano-usb-net-txflow=1 droidvm-timebase-hz=24000000 native-ufs-root=1 offline-apfs-load=1 '
-                'rootauth=0 union-hide-lower=1 piano-gpu=2 piano-gpu-user-vm=1 '
+                'rootauth=0 piano-gpu=2 piano-gpu-user-vm=1 '
                 'k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/watchdogd,/usr/libexec/PerfPowerServices '
                 'panic_on_crash_disabled=1')
         # There is no Secure Enclave. acm_fastsim=1 makes AppleCredentialManager (in the collection's keep list) run
@@ -1324,8 +1311,9 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
         args += ' acm_fastsim=1'
         args += ' piano-wifi=8 piano-wifi-l8status=0 piano-wifi-iova=1 piano-wifi-apple80211=1 piano-wifi-native-boot=1 piano-wifi-phy=3 piano-wifi-sheng=0x7b'
         args += f' piano-wifi-country={wifi_country(output)}'
-        args += (' data-persist=2 data-store-flatten=1' if persistent
-                 else f' data-persist=0 data-volatile-mib={volatile_data_mib(memory_map)} data-volatile-reserve-mib=512')
+        # The system disk lives in its store on the macos partition, read and written there.
+        # stdio-log: launchd's mount phases (apfs_boot_util) print what they find and why they stop, and how they ended.
+        args += ' data-persist=2 stdio-log=apfs_boot_util'
         board = tomllib.loads((REPO / 'boards/erhai/board.toml').read_text())
         gpu = board['gpu']
         args += (f' piano-gpu-mem={gpu["memory"]} piano-gpu-mem-cap-mib={gpu["mapped_cap_mib"]}'
@@ -1624,16 +1612,14 @@ def stage0(output, inputs):
     print(target)
 
 
-def data_capacity(layout, disk_sectors=None, android_gib=None, linux_gib=None):
-    """The Data capacity in MiB that fills the macOS share of an install layout, as a function of root.img."""
-    mod = runpy.run_path(str(REPO / 'tools/installer/layout.py'))
-    capacity = mod['data_capacity_mib']
-    return lambda root: capacity(layout, root.stat().st_size,
-                                 disk_sectors=disk_sectors, android_gib=android_gib, linux_gib=linux_gib)
+def disk_capacity(layout, disk_sectors=None, android_gib=None, linux_gib=None):
+    """The size in MiB of the system disk whose store fills the macos partition of an install layout."""
+    return runpy.run_path(str(REPO / 'tools/installer/layout.py'))['disk_capacity_mib'](
+        layout, disk_sectors=disk_sectors, android_gib=android_gib, linux_gib=linux_gib)
 
 
 def bundle(output, inputs, layout, memory_map, serial=None, recipe=None, esp_files=None, dry_run=False, development=False,
-           disk_gib=512, disk_sectors=None, android_gib=None, linux_gib=None):
+           disk_gib=512, disk_sectors=None, android_gib=None, linux_gib=None, cryptex_in_system=False):
     """Build everything tools/install takes for one layout. The desktop step reuses the products the
     output directory already holds; the steps after it take minutes and are always redone."""
     work = output / 'bundle-work'
@@ -1683,17 +1669,16 @@ def bundle(output, inputs, layout, memory_map, serial=None, recipe=None, esp_fil
     size_args = (['--disk-sectors', str(sectors)] +
                  (['--android-gib', str(android_gib)] if android_gib is not None else []) +
                  (['--linux-gib', str(linux_gib)] if linux_gib is not None else []))
-    step(f'Desktop with Data sized for the {layout} layout; up-to-date products are reused',
+    step(f'Desktop with the system disk sized for the {layout} layout; up-to-date products are reused',
          python, __file__, 'desktop', '--inputs', inputs, '--output', output, '--esp', '--persistent-data',
          '--reset-after', 0, '--layout', layout, '--memory-map', memory_map, *size_args,
-         *(['--recipe', recipe] if recipe else []), *(['--development'] if development else []))
-    root = volumes / 'root.img'
-    size = data_capacity(layout, disk_sectors=sectors, android_gib=android_gib, linux_gib=linux_gib)(root) if root.is_file() else 'MIB'
-    if dry_run and root.is_file():
-        data = volumes / 'data.img'
-        seed = data.stat().st_size >> 20 if data.is_file() else None
-        print(f'    Data {size} MiB for this root; the current seed is {seed} MiB: ' +
-              ('reused' if seed == size else 'rebuilt'), flush=True)
+         *(['--recipe', recipe] if recipe else []), *(['--development'] if development else []),
+         *(['--cryptex-in-system'] if cryptex_in_system else []))
+    disk = volumes / 'disk.img'
+    size = disk_capacity(layout, disk_sectors=sectors, android_gib=android_gib, linux_gib=linux_gib)
+    if dry_run:
+        built = disk.stat().st_size >> 20 if disk.is_file() else None
+        print(f'    System disk {size} MiB; the current one is {built} MiB: ' + ('reused' if built == size else 'rebuilt'), flush=True)
     step('Stage 0 boot selector', python, __file__, 'stage0', '--inputs', inputs, '--output', output)
     esp_stage = work / 'esp'
     has_linux = 'linux' in _layout_names()['LAYOUT_SYSTEMS'][layout]
@@ -1710,8 +1695,8 @@ def bundle(output, inputs, layout, memory_map, serial=None, recipe=None, esp_fil
             generation = generation.resolve(strict=True)
         loader, payload = generation / loader.name, generation / payload.name
     step('Install bundle', python, REPO / 'tools/installer-pack', '--inputs', inputs,
-         '--installer-image', installer / 'installer.img', '--root', root, '--payload', payload,
-         '--stage0', output / 'stage0.bin', '--uefi-esp', loader, '--layout', layout, '--data-size-mib', size,
+         '--installer-image', installer / 'installer.img', '--disk', disk, '--payload', payload,
+         '--stage0', output / 'stage0.bin', '--uefi-esp', loader, '--layout', layout,
          *size_args,
          '--memory-map', memory_map,
          '--version', (REPO / 'VERSION').read_text().strip(), '--esp-files', esp_stage,
@@ -1741,15 +1726,18 @@ def main():
                         help='development boot or desktop: add a kernel boot argument, or replace the default of the same name '
                              '(repeatable)')
     parser.add_argument('--esp', action='store_true', help='load the separate BOOT.BIN from the ESP at boot')
-    parser.add_argument('--persistent-data', action='store_true', help='enable persistent APFS Data on the dedicated partition')
-    parser.add_argument('--data-seed', type=Path, help='packed desktop RAM Data image for boot')
+    parser.add_argument('--persistent-data', action='store_true',
+                        help='read and write the system disk on the macos partition (desktop and boot require it)')
+    parser.add_argument('--cryptex-in-system', action='store_true',
+                        help='desktop, volumes: lay the OS cryptex over Apple\'s System volume instead of into Preboot (changes that volume)')
+    parser.add_argument('--data-seed', type=Path, help='the system disk\'s packed seed for boot (scratch-disk.img)')
     parser.add_argument('--project-image', type=Path, help='packed project image for boot; supply the one built with the trust cache')
-    parser.add_argument('--root-image', type=Path, help='assembled root image for final Mach-O trust coverage')
+    parser.add_argument('--root-image', type=Path, help='the system disk (disk.img) for final Mach-O trust coverage')
     parser.add_argument('--trust-cache', type=Path, help='matching desktop trust cache for boot')
     parser.add_argument('--recipe', type=Path, help='private account/overlay TOML for volumes')
-    parser.add_argument('--data-size-mib', type=int, help='APFS Data capacity in MiB (default: 51200)')
+    parser.add_argument('--disk-size-mib', type=int, help='the system disk\'s size in MiB (default: 102400)')
     parser.add_argument('--layout', choices=layouts,
-                        help='size Data to fill the macOS share of this install layout (desktop, volumes); bundle for it')
+                        help='size the system disk to fill the macos partition of this install layout (desktop, volumes); bundle for it')
     parser.add_argument('--disk-gib', type=int, choices=presets, default=512,
                         help='target UFS SKU in GB for layout Data sizing (256 or 512, default: 512)')
     parser.add_argument('--disk-sectors', type=int,
@@ -1763,6 +1751,9 @@ def main():
     parser.add_argument('--esp-files', type=Path, help='bundle: extra shared ESP file tree')
     parser.add_argument('--dry-run', action='store_true', help='bundle: print the steps without running them')
     args = parser.parse_args()
+    if sys.platform == 'darwin' and args.target in ('volumes', 'desktop', 'bundle'):
+        # The macOS host backend (image/apfs_macos.py) builds the earlier separate volumes, not the system disk.
+        parser.error('macOS hosts do not support the single-container system disk yet; build volumes, desktop and bundle on Linux')
     if args.persistent_data and (args.target not in ('boot', 'desktop', 'collection', 'wifi', 'rotate') or
                                  (args.target == 'boot' and not args.data_seed)):
         parser.error('--persistent-data requires desktop, collection, wifi, or boot with a matching seed and trust cache')
@@ -1792,13 +1783,17 @@ def main():
         parser.error('--layout requires desktop, volumes or bundle')
     if args.target == 'bundle' and not args.layout:
         parser.error('bundle requires --layout (' + ', '.join(layouts) + ')')
-    if args.layout and args.data_size_mib:
-        parser.error('--layout sizes Data from the root image; omit --data-size-mib')
+    if args.layout and args.disk_size_mib:
+        parser.error('--layout sizes the system disk; omit --disk-size-mib')
+    if (args.target == 'desktop' or (args.target == 'boot' and args.data_seed)) and not args.persistent_data:
+        parser.error('desktop and boot with a seed require --persistent-data: the system disk is read from the macos partition')
+    if args.cryptex_in_system and args.target not in ('desktop', 'volumes', 'bundle'):
+        parser.error('--cryptex-in-system requires desktop, volumes or bundle')
     if args.target != 'bundle' and (args.serial or args.esp_files or args.dry_run):
         parser.error('--serial, --esp-files and --dry-run require bundle')
     sectors = args.disk_sectors or layout_mod['DISK_PRESETS'][args.disk_gib]
-    data_size = (data_capacity(args.layout, disk_sectors=sectors, android_gib=args.android_gib,
-                               linux_gib=args.linux_gib) if args.layout else args.data_size_mib or 51200)
+    data_size = (disk_capacity(args.layout, disk_sectors=sectors, android_gib=args.android_gib,
+                               linux_gib=args.linux_gib) if args.layout else args.disk_size_mib or 102400)
     output = args.output.resolve()
     if output.is_relative_to(REPO):
         parser.error('Build outside the source repository to keep Apple and stock files local')
@@ -1819,7 +1814,7 @@ def _dispatch(args, output, inputs, mode, data_size, memory_map):
         bundle(output, inputs, args.layout, memory_map.resolve(), args.serial, args.recipe and args.recipe.resolve(),
                args.esp_files and args.esp_files.resolve(), args.dry_run, args.development,
                disk_gib=args.disk_gib, disk_sectors=args.disk_sectors,
-               android_gib=args.android_gib, linux_gib=args.linux_gib)
+               android_gib=args.android_gib, linux_gib=args.linux_gib, cryptex_in_system=args.cryptex_in_system)
         return
     kernel = output / 'builder/out/k27/kernel.macho'
     if args.target == 'kernel-update':
@@ -1868,11 +1863,12 @@ def _dispatch(args, output, inputs, mode, data_size, memory_map):
     if args.target == 'desktop':
         graphics(output, inputs)
         module = runpy.run_path(str(REPO / 'tools/build-support/desktop.py'))
-        work = module['build'](output, inputs, args.recipe, data_size, development=args.development)
+        work = module['build'](output, inputs, args.recipe, data_size, development=args.development,
+                               cryptex_in_system=args.cryptex_in_system)
         run(sys.executable, __file__, 'boot', '--inputs', inputs, '--output', output, *mode,
             *(['--esp'] if args.esp else []), *(['--development'] if args.development else []), '--reset-after', args.reset_after,
             *[a for token in args.boot_arg for a in ('--boot-arg', token)],
-            '--memory-map', memory_map, '--data-seed', work / 'scratch-data.img', '--trust-cache', work / 'graphics.trustcache',
+            '--memory-map', memory_map, '--data-seed', work / 'scratch-disk.img', '--trust-cache', work / 'graphics.trustcache',
             '--project-image', work / 'scratch-project.img')
         return
     if args.target == 'graphics':
@@ -1889,7 +1885,7 @@ def _dispatch(args, output, inputs, mode, data_size, memory_map):
         return
     if args.target == 'volumes':
         builder = runpy.run_path(str(REPO / 'tools/build-support/volumes.py'))
-        builder['build'](output, inputs, args.recipe, data_size)
+        builder['build'](output, inputs, args.recipe, data_size, cryptex_in_system=args.cryptex_in_system)
         return
     if args.target == 'firmware':
         firmware(output, inputs, args.esp, memory_map=memory_map)

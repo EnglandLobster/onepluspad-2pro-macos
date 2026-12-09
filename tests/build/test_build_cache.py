@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Host tests for the shared product cache, scoped board keys, userland stamps and root.sparse reuse."""
+"""Host tests for the shared product cache, scoped board keys, userland stamps and the system disk's store image."""
 import fcntl
 import hashlib
 import io
@@ -25,7 +25,7 @@ sys.path.insert(0, str(REPO / 'tools/build-support'))
 sys.path.insert(0, str(REPO / 'image'))
 import product_cache
 import root_inputs
-import sparse
+import system_disk
 
 
 def cloned_repo(base, copy_dirs):
@@ -180,63 +180,75 @@ class ProductCacheTest(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in (cache / 'drivers/thermal').iterdir()), [k2, k3])
 
 
-class RootSparseReuseTest(unittest.TestCase):
+class SystemDiskStoreTest(unittest.TestCase):
+    """The Android sparse image a bundle installs on the macos partition: the system disk's store, written in one pass."""
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
-        self.pack = runpy.run_path(str(REPO / 'tools/installer-pack'))
 
-    def test_single_pass_sparse_digest_matches_file_digest(self):
-        raw = self.root / 'root.img'
-        with raw.open('wb') as stream:
-            stream.write(b'\xaa' * 4096 + bytes(4 * 1024 * 1024 - 4096))  # non-zero 4 MiB chunk
-            stream.write(bytes(4 * 1024 * 1024))                         # all-zero 4 MiB FILL chunk
-            stream.write(b'\x55' * 8192)                                 # partial tail chunk
-        out1 = self.root / 'a.sparse'
-        out2 = self.root / 'b.sparse'
-        root_sha_1 = sparse.encode(raw, out1)
-        root_sha_2, sparse_sha_2 = sparse.encode(raw, out2, return_sparse_sha256=True)
-        self.assertEqual(root_sha_1, root_sha_2)
-        self.assertEqual(out1.read_bytes(), out2.read_bytes())
-        self.assertEqual(sparse_sha_2, hashlib.sha256(out2.read_bytes()).hexdigest())
-        self.assertEqual(sparse.logical_size(out2), raw.stat().st_size)
+    def decode(self, image):
+        """(total blocks, {block: bytes} of the RAW chunks, chunk types) of an Android sparse image."""
+        data = image.read_bytes()
+        magic, _, _, _, _, page, total, chunks, _ = struct.unpack_from('<IHHHHIIII', data)
+        self.assertEqual((magic, page), (system_disk.SPARSE_MAGIC, 4096))
+        blocks, kinds, at, block = {}, [], 28, 0
+        for _ in range(chunks):
+            kind, _, count, size = struct.unpack_from('<HHII', data, at)
+            kinds.append(kind)
+            if kind == system_disk.RAW:
+                for i in range(count):
+                    blocks[block + i] = data[at + 12 + i * 4096:at + 12 + (i + 1) * 4096]
+            at += size
+            block += count
+        self.assertEqual((at, block), (len(data), total))
+        return total, blocks, kinds
 
-    def test_root_sparse_reused_by_content_verifies_digest_and_evicts_corrupt(self):
-        cache = self.root / 'products'
-        vol = self.root / 'volumes'
-        vol.mkdir()
-        raw = vol / 'root.img'
-        raw.write_bytes(b'\x11' * 4096 + bytes(4096))
-        root_sha = hashlib.sha256(raw.read_bytes()).hexdigest()
-        stamp = vol / 'root-inputs.json'
-        stamp.write_text(json.dumps({'root_inputs_sha256': '1' * 64, 'root_sha256': root_sha}) + '\n')
+    def test_store_holds_the_header_bitmap_and_the_pages_with_data(self):
+        disk = self.root / 'disk.img'
+        pages = {0: b'\x11' * 4096, 2: b'\x22' * 4096, 700: b'\x33' * 4096}
+        with disk.open('wb') as stream:
+            stream.truncate(3 << 20)
+            for page, data in pages.items():
+                stream.seek(page * 4096)
+                stream.write(data)
+            stream.write(bytes(4096))   # a written page of zeros: read as zeros, so not stored
+        partition = 4 << 20
+        count, present, digest = system_disk.store_image(disk, self.root / 'disk.sparse', partition)
+        self.assertEqual((count, present), (768, 3))
+        total, blocks, kinds = self.decode(self.root / 'disk.sparse')
+        self.assertEqual(total, partition // 4096)
+        self.assertEqual(blocks[0], system_disk.store_header(768, 3))
+        bitmap = blocks[1]
+        self.assertEqual([i for i in range(768) if bitmap[i >> 3] >> (i & 7) & 1], sorted(pages))
+        self.assertEqual(digest, hashlib.sha256(blocks[0] + bitmap).hexdigest())
+        # Page i at block 1 + bitmap blocks + i; nothing else is written, and no chunk fills zeros over the partition.
+        self.assertEqual({b - 2: data for b, data in blocks.items() if b >= 2}, pages)
+        self.assertEqual(set(kinds), {system_disk.RAW, system_disk.DONT_CARE})
+        with self.assertRaises(FileExistsError):
+            system_disk.store_image(disk, self.root / 'disk.sparse', partition)
 
-        first = self.root / 'bundle1/root.sparse'
-        first.parent.mkdir()
-        self.assertIsNone(self.pack['reuse_root_sparse'](cache, raw, stamp, first))
-        enc_root_sha, enc_sparse_sha = sparse.encode(raw, first, return_sparse_sha256=True)
-        self.assertEqual(enc_root_sha, root_sha)
-        self.pack['store_root_sparse'](cache, raw, first, enc_root_sha, enc_sparse_sha)
-        # No .verified sidecar is written beside root.img.
-        self.assertFalse(raw.with_name('root.img.verified').exists())
+    def test_store_refuses_a_disk_that_does_not_fit(self):
+        disk = self.root / 'disk.img'
+        with disk.open('wb') as stream:
+            stream.truncate(3 << 20)
+        # 768 pages need the header, a bitmap block and 768 blocks.
+        system_disk.store_image(disk, self.root / 'fits.sparse', 770 * 4096)
+        with self.assertRaisesRegex(ValueError, 'does not fit a store'):
+            system_disk.store_image(disk, self.root / 'short.sparse', 769 * 4096)
+        with disk.open('r+b') as stream:
+            stream.truncate((3 << 20) + 4096)
+        with self.assertRaisesRegex(ValueError, 'does not fit a store'):
+            system_disk.store_image(disk, self.root / 'partial.sparse', 4 << 20)
+        self.assertFalse((self.root / 'short.sparse').exists() or (self.root / 'partial.sparse').exists())
 
-        second = self.root / 'bundle2/root.sparse'
-        second.parent.mkdir()
-        reused = self.pack['reuse_root_sparse'](cache, raw, stamp, second)
-        self.assertEqual(reused, (root_sha, enc_sparse_sha))
-        self.assertEqual(second.stat().st_ino, first.stat().st_ino)
-        self.assertEqual(hashlib.sha256(second.read_bytes()).hexdigest(), enc_sparse_sha)
-
-        # Replacing root.img content is ALWAYS caught even if root-inputs.json still claims the old digest.
-        raw.write_bytes(b'\x22' * 4096 + bytes(4096))
-        new_sha = hashlib.sha256(raw.read_bytes()).hexdigest()
-        third = self.root / 'bundle3/root.sparse'
-        third.parent.mkdir()
-        self.assertIsNone(self.pack['reuse_root_sparse'](cache, raw, stamp, third))
-        # Updated root-inputs.json for new content -> miss (new content key not cached yet).
-        stamp.write_text(json.dumps({'root_inputs_sha256': '2' * 64, 'root_sha256': new_sha}) + '\n')
-        self.assertIsNone(self.pack['reuse_root_sparse'](cache, raw, stamp, third))
+    def test_store_pages_is_the_largest_whole_mib_disk_that_fits(self):
+        for partition in (237271756800, 106255253504, 70 << 30):
+            with self.subTest(partition=partition):
+                blocks, pages = partition // 4096, system_disk.store_pages(partition)
+                self.assertEqual(pages % 256, 0)
+                self.assertLessEqual(1 + -(-pages // 32768) + pages, blocks)
+                self.assertGreater(1 + -(-(pages + 256) // 32768) + pages + 256, blocks)
 
 
 class ScopedKeysAndInputVerificationTest(unittest.TestCase):
@@ -393,21 +405,24 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         for k in ('turnip', 'metal', 'graphics', 'torch', 'dp', 'camera', 'thermal', 'touch'):
             self.assertEqual(s[k], base[k], f'{k} unexpectedly changed on [display.hidpi] edit')
 
-    def test_root_cache_key_hashes_whole_build_volumes_without_changing_root_identity(self):
-        repo = cloned_repo(self.root, ['image', 'tools', 'pins'])
+    def test_disk_cache_key_hashes_whole_build_volumes_without_changing_root_identity(self):
+        repo = cloned_repo(self.root, ['image', 'tools', 'pins', 'boards'])
         vol_mod = runpy.run_path(str(repo / 'tools/build-support/volumes.py'))
         tools = tomllib.loads((repo / 'pins/image-tools.lock.toml').read_text())
         with patch.object(root_inputs, 'REPO', repo):
-            id0 = root_inputs.identity('s' * 64)
-            key0 = vol_mod['root_cache_key'](id0, tools)
+            id0 = root_inputs.identity(False)
+            key0 = vol_mod['disk_cache_key'](id0, 'd' * 64, 102400, tools)
             bv = repo / 'image/build_volumes.py'
-            bv.write_text(bv.read_text().replace('default_mib = 16384', 'default_mib = 17408'))
-            id1 = root_inputs.identity('s' * 64)
-            key1 = vol_mod['root_cache_key'](id1, tools)
-        # root_identity stays untouched (upgrade compatibility), while root_cache_key changes!
+            bv.write_text(bv.read_text().replace('return max(64, (content * 4 // 3 >> 20) + 32)',
+                                                 'return max(64, (content * 4 // 3 >> 20) + 33)'))
+            id1 = root_inputs.identity(False)
+            key1 = vol_mod['disk_cache_key'](id1, 'd' * 64, 102400, tools)
+        # root_identity stays untouched (upgrade compatibility), while the disk's cache key changes.
         self.assertEqual(id0, id1)
         self.assertNotEqual(key0, key1)
+        self.assertNotEqual(key0, vol_mod['disk_cache_key'](id0, 'd' * 64, 204800, tools))
 
+    @unittest.skip('macOS hosts do not build or scan the single-container system disk yet: the native helper no longer stages the system volume')
     def test_native_data_helper_does_not_change_root_inputs(self):
         repo = cloned_repo(self.root, ['image', 'tools'])
         desktop = runpy.run_path(str(repo / 'tools/build-support/desktop.py'))

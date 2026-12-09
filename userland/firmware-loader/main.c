@@ -17,7 +17,7 @@ static int send_firmware(io_service_t gpu)
     if (!files) return 1;
     for (unsigned i = 0; i < 4; ++i) {
         char path[128];
-        snprintf(path, sizeof(path), "/System/Library/Firmware/Adreno830/%s", names[i]);
+        snprintf(path, sizeof(path), "/Library/Firmware/Adreno830/%s", names[i]);
         FILE *fp = fopen(path, "rb");
         if (!fp) { perror(path); CFRelease(files); return 1; }
         long size = fseek(fp, 0, SEEK_END) == 0 ? ftell(fp) : -1;

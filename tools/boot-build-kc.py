@@ -154,7 +154,6 @@ def main():
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--board-config", type=Path, default=BOARD / "board.toml")
     parser.add_argument("--root-volume-uuid")
-    parser.add_argument("--systemos-uuid")
     parser.add_argument("--abl-splash-region", action="store_true",
                         help="Restore the stock splash reservation in the ABL DTB")
     parser.add_argument("--esp-bundle", type=Path,
@@ -182,12 +181,10 @@ def main():
     _, _, dts = board_memory(board, layout)
     if args.root_volume_uuid is None:
         args.root_volume_uuid = board["payload"]["adt"]["root_match_volume_uuid"]
-    if args.systemos_uuid is None:
-        args.systemos_uuid = board["adt"]["chosen"]["string"]["owner-systemos-uuid"]
     if args.boot_args is None:
         if args.data_seed and args.trust_cache:
             args.boot_args = (BASE_ARGS + " sheng-smp=1 piano-reset-after=300 piano-fbdump=1 droidvm-timebase-hz=24000000 native-ufs-root=1"
-                              " offline-apfs-load=1 data-persist=0 rootauth=0 union-hide-lower=1")
+                              " offline-apfs-load=1 data-persist=2 rootauth=0 stdio-log=apfs_boot_util")
         else:
             args.boot_args = BASE_ARGS + " piano-reset-after=60"
     if args.project_image and "project-image=1" not in args.boot_args.split():
@@ -221,7 +218,7 @@ def main():
         (common / "dts").symlink_to(ADT / "dts")
         tree = work / "erhai.adt"
         subprocess.run([sys.executable, generator, tree, "--identity", identity_path,
-                        "--root-volume-uuid", args.root_volume_uuid, "--systemos-uuid", args.systemos_uuid,
+                        "--root-volume-uuid", args.root_volume_uuid,
                         "--unique-chip-id", args.unique_chip_id, "--no-bt-address",
                         *(["--data"] if args.data_seed else []), *(["--trust"] if args.trust_cache else [])],
                        check=True, env=dict(os.environ, UNIXNU_RESEARCH=str(work), PYTHONDONTWRITEBYTECODE="1"))
