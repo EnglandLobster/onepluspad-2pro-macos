@@ -568,6 +568,11 @@ paths = ["drivers/soc/usb/host/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/usb/host/PianoUsbHost drivers/soc/usb/host/tests/lifecycle.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
+name = "usb-host-trace"
+paths = ["drivers/soc/usb/host/"]
+run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/usb/host/PianoUsbHost drivers/soc/usb/host/tests/host_trace.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
 name = "usb-host-nub-interrupt"
 paths = ["drivers/soc/usb/host/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/usb/host/PianoUsbHost drivers/soc/usb/host/tests/nub_interrupt.cpp -o $OUT/t && $OUT/t"

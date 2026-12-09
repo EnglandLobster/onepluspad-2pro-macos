@@ -46,6 +46,7 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
+#include <LogLine.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <libkern/libkern.h>
@@ -55,6 +56,7 @@
 #include <libkern/c++/OSNumber.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
+#include <kern/thread_call.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
@@ -66,6 +68,7 @@
 #include "SmmuIdentity.h"
 #include <Sm8750SmmuLock.h>
 #include "AppleDmaReadback.h"
+#include "HostTrace.h"
 #include "NubInterrupt.h"
 #include "SmmuStream.h"
 #include "ChargerPmic.h"
@@ -84,6 +87,9 @@ using pianopower::Window;
 extern "C" {
 // Post-mortem breadcrumb (also in the console log): the last stage reached, negative when it failed there.
 volatile int32_t piano_usbhost_stage = 0;
+// The kernel's serialized PMIC SDAM access (the boot stages and the sleep forensics use it too).
+int piano_sdam_read8(uint16_t ppid, uint8_t reg, uint8_t *val);
+int piano_sdam_write8(uint16_t ppid, uint8_t reg, uint8_t val);
 }
 
 namespace {
@@ -151,15 +157,14 @@ void readArgs()
 // on our nub); anything else runs as 2.
 uint32_t runLevel(uint32_t level) { return level >= 1 && level <= 6 ? level : 2; }
 
+// One log line, through the shared splitter (LogLine.h): a line longer than the console keeps goes out in pieces.
 void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void note(const char *fmt, ...)
 {
-  char line[400];
   va_list ap;
   va_start(ap, fmt);
-  vsnprintf(line, sizeof line, fmt, ap);
+  erhai_log::vlogf("PianoUsbHost: ", fmt, ap);
   va_end(ap);
-  IOLog("PianoUsbHost: %s\n", line);
 }
 
 void stage(int32_t value, const char *what)
@@ -1066,6 +1071,118 @@ unsigned usbDevices(uint32_t *vidPid)
   return count;
 }
 
+// ---- the hand-off's trace across a reset (HostTrace.h): PMIC SDAM2, the PMIC's PON log, the next boot's report
+constexpr const char *kPanicAction = "IOPlatformPanicAction", *kHaltRestartAction = "IOPlatformHaltRestartAction";
+struct TraceStore {
+  void operator()(unsigned off, uint8_t v) const
+  {
+    (void)piano_sdam_write8(erhaiusb::traceSdamPpid, uint8_t(erhaiusb::traceSdamOffset + off), v);
+  }
+};
+trace::Writer<TraceStore> gTrace;
+uint8_t gPonPos = 0xff;   // the PON log's push position at this boot's start
+thread_call_t gTraceTick;
+uint64_t gTraceFastUntil;   // root ports sampled every 20 ms until a device enumerated or this time
+
+void traceArm()
+{
+  uint64_t deadline = 0;
+  clock_interval_to_deadline(trace::kTickMs, kMillisecondScale, &deadline);
+  thread_call_enter_delayed(gTraceTick, deadline);
+}
+// The time byte every 500 ms while the hand-off runs, from a thread call: it keeps counting while the loan's thread is stuck.
+void traceTick(thread_call_param_t, thread_call_param_t)
+{
+  const uint64_t now = nowMs();
+  gTrace.tick(now);
+  if (gTrace.running() && (gTrace.step & trace::kStepMask) < trace::kDevice && now - gTrace.beginMs < 25500) traceArm();
+}
+void traceBegin(int vbus, bool diagnostic)
+{
+  gTrace.begin(nowMs(), vbus, diagnostic, gPonPos);
+  gTraceFastUntil = 0;
+  if (gTraceTick) traceArm();
+}
+void traceStep(trace::Step s) { gTrace.advance(s, nowMs()); }
+// What Apple's driver does with the attached device, from our side: the root ports' state and the enumerated devices (reads only).
+void traceSample(const Xhci &x)
+{
+  using namespace trace;
+  const uint64_t now = nowMs();
+  for (unsigned i = 1; i <= x.maxPorts && i <= 16; ++i) {
+    const uint32_t v = gHal.rd(portscAt(x, i));
+    if (v & kPortCcs) gTrace.advance((v & kPortPr) ? kPortReset : (v & kPortPed) ? kPortEnabled : kPortConnect, now);
+  }
+  uint32_t vidPid = 0;
+  if ((gTrace.step & kStepMask) >= kPortEnabled && usbDevices(&vidPid)) gTrace.advance(kDevice, now);
+}
+
+// The PON log's push position now and the first bytes pushed after the previous boot's loan began, which begin with the reset that
+// ended it (read only, SPMI observer).
+void ponRead(trace::Previous &p, uint8_t *pushed, unsigned capacity)
+{
+  using namespace pianopower;
+  using namespace trace;
+  if (!mapRegion(gCore, kSpmiCore, kSpmiCoreBytes) || !mapRegion(gCnfg, kSpmiCnfg, kSpmiCnfgBytes) ||
+      !mapRegion(gObsv, kSpmiObsv, kSpmiObsvBytes))
+    return;
+  const Arbiter a = spmiArbiter(gIo);
+  int apid[kPonMaxBlocks] = {-1, -1};
+  unsigned mapped = 0;
+  while (a.v7 && mapped < kPonMaxBlocks && mapped < sizeof erhaiusb::ponLogPpids / sizeof erhaiusb::ponLogPpids[0] &&
+         (apid[mapped] = spmiFindApid(gIo, a, erhaiusb::ponLogPpids[mapped]).apid) >= 0)
+    ++mapped;
+  uint8_t header[3];
+  if (!mapped || spmiReadStable(gIo, apid[0], kPonCount, header, sizeof header) != ReadResult::ok) return;
+  p.ponNow = ponPosition(header, mapped);
+  p.ponBlocks = header[0] + 1u;
+  const unsigned size = p.ponBlocks * kPonBlockBytes;
+  if (p.ponNow < 0 || !p.outstanding() || p.bytes[2] >= size) return;
+  const unsigned all = ponPushed(p.bytes[2], unsigned(p.ponNow), p.ponBlocks), n = all < capacity ? all : capacity;
+  for (unsigned i = 0; i < n; ++i) {
+    unsigned block = 0;
+    uint8_t reg = 0;
+    ponAt((p.bytes[2] + i) % size, block, reg);
+    if (spmiRead(gIo, apid[block], reg, &pushed[i], 1) != ReadResult::ok) return;
+  }
+  p.ponRecords = pushed;
+  p.ponRecordBytes = n;
+}
+
+// At the start of the boot: the previous boot's trace reported (and published while it names a reset during a loan), then cleared.
+void traceBoot(IOService *self)
+{
+  using namespace trace;
+  Previous p;
+  bool read = true;
+  for (unsigned i = 0; i < kBytes && read; ++i)
+    read = !piano_sdam_read8(erhaiusb::traceSdamPpid, uint8_t(erhaiusb::traceSdamOffset + i), &p.bytes[i]);
+  uint8_t pushed[kPonReportBytes];
+  ponRead(p, pushed, sizeof pushed);
+  gPonPos = p.ponNow < 0 ? 0xff : uint8_t(p.ponNow);
+  if (!read) {
+    note("trace: SDAM2 %#x..%#x does not read: no trace this boot", erhaiusb::traceSdamOffset, erhaiusb::traceSdamOffset + kBytes - 1);
+    return;
+  }
+  char line[kLineMax + 1];
+  reportLine(line, sizeof line, p);
+  note("%s", line);
+  if (ponLine(line, sizeof line, p)) note("%s", line);
+  if (p.outstanding()) {
+    char text[2 * kLineMax];
+    const size_t n = describe(text, sizeof text, p);
+    if (n + 2 < sizeof text) {
+      text[n] = ';';
+      text[n + 1] = ' ';
+      describePon(text + n + 2, sizeof text - n - 2, p);
+    }
+    self->setProperty("piano-usbhost-last-reset", text);
+    self->setProperty("piano-usbhost-last-step", p.bytes[0], 8);
+  }
+  for (unsigned i = 0; i < kBytes; ++i) (void)piano_sdam_write8(erhaiusb::traceSdamPpid, uint8_t(erhaiusb::traceSdamOffset + i), 0);
+  gTraceTick = thread_call_allocate(traceTick, nullptr);
+}
+
 // The controller class level 6 attaches to the nub: Apple's own (path A1) or our three-override subclass (path A2,
 // piano-usbhost-a2=1; docs/drivers/usb-host.md §5.4), each with the kext that defines it.
 const char *controllerClass() { return gArgs.a2 ? "PianoXhciHost" : "AppleUSBXHCI"; }
@@ -1259,8 +1376,9 @@ void appleStartThread(void *, wait_result_t)
   const bool ok = appleUp();
   __atomic_store_n(&gAppleStarted, ok ? 1u : 2u, __ATOMIC_RELEASE);
 }
-// Returns -1 while a start is still executing: caller must retain the controller.
-int appleUpBounded(uint64_t deadline)
+// Returns -1 while a start is still executing: caller must retain the controller. The root ports are traced meanwhile: Apple's
+// driver resets and enumerates an attached device as soon as it runs.
+int appleUpBounded(uint64_t deadline, const Xhci &x)
 {
   __atomic_store_n(&gAppleStarted, 0u, __ATOMIC_RELEASE);
   thread_t t = nullptr;
@@ -1268,7 +1386,10 @@ int appleUpBounded(uint64_t deadline)
   thread_deallocate(t);
   const uint64_t local = nowMs() + 25000;
   const uint64_t end = deadline < local ? deadline : local;
-  while (!__atomic_load_n(&gAppleStarted, __ATOMIC_ACQUIRE) && nowMs() < end) IOSleep(10);
+  while (!__atomic_load_n(&gAppleStarted, __ATOMIC_ACQUIRE) && nowMs() < end) {
+    IOSleep(10);
+    traceSample(x);
+  }
   const uint32_t result = __atomic_load_n(&gAppleStarted, __ATOMIC_ACQUIRE);
   return result == 1 ? 1 : result == 2 ? 0 : -1;
 }
@@ -1575,6 +1696,7 @@ bool liveUp(LiveHost &h)
   note("hand-off: host session %u: %s", h.sessions, gArgs.handoff == 6 ? "the switch, then Apple's xHCI on the nub" : "the switch, then our xHCI probe");
   // Bound setup only; a normal connected session has no expiry.
   gHostDeadline = gLoan.deadline ? gLoan.deadline : nowMs() + 25000;
+  traceStep(trace::kSwitch);
   if (!hostSwitchLogged(h.sw)) {
     loanFailure("dwc3-role-switch");
     if (h.sw.stores) gReturnSafe = hostEnd(nullptr, h.sw, true);
@@ -1591,12 +1713,14 @@ bool liveUp(LiveHost &h)
     protocolLines(h.x);
     if (gArgs.probe) {
       Probe pr;
+      traceStep(trace::kProbe);
       bool ok = xhciProbe(pr);
       if (pr.running) {
         const StopResult st = xhciStop(gHal, pr.x);
         note("xHCI stop before Apple's driver: halted and reset: USBSTS %08x: %s", st.usbsts, st.ok ? "ok" : st.why);
         if (!st.ok) { loanFailure("h5-stop"); gReturnSafe = false; return false; }
         pr.running = false;
+        traceStep(trace::kProbeStopped);
       }
       if (!ok) {
         loanFailure("h5-probe");
@@ -1604,7 +1728,8 @@ bool liveUp(LiveHost &h)
         return false;
       }
     }
-    const int started = nowMs() >= gHostDeadline ? 0 : appleUpBounded(gHostDeadline);
+    traceStep(trace::kApple);
+    const int started = nowMs() >= gHostDeadline ? 0 : appleUpBounded(gHostDeadline, h.x);
     if (started != 1) {
       loanFailure(started < 0 ? "apple-start-unconfirmed" : "apple-start");
       if (started < 0) { gReturnSafe = false; note("usb-a2b Apple start unconfirmed; held for boot guard"); }
@@ -1638,6 +1763,8 @@ bool liveUp(LiveHost &h)
       gReturnSafe = appleDown(h.x) && hostEnd(nullptr, h.sw, true);
       return false;
     }
+    traceStep(trace::kAppleUp);
+    gTraceFastUntil = nowMs() + 10000;
     appleWatchBegin(h.x, h.apple);
   } else {
     h.pr = Probe();
@@ -1700,6 +1827,7 @@ bool liveDown(LiveHost &h)
 {
   if (!h.active) return true;
   h.active = false;
+  traceStep(trace::kReturn);
   note("hand-off: host session %u ends after %llu s (%u port changes): back to device mode", h.sessions,
        (unsigned long long)((nowMs() - h.start) / 1000), h.changes);
   if (gArgs.handoff == 6) {
@@ -1860,6 +1988,8 @@ void portManager(IOService *self)
       } else if (gLoan.begin(nowMs(), gArgs.diagnosticSeconds <= 3600 ? gArgs.diagnosticSeconds * 1000 : 0, diagnostic)) {
         note("usb-a2b loan BEGIN budget-s %u diagnostic %u VBUS-witness %d", diagnostic ? gArgs.diagnosticSeconds : 0, diagnostic, v.vbus);
         __atomic_store_n(&gLoanRequest, 2u, __ATOMIC_RELEASE);
+        traceBegin(v.vbus, diagnostic);
+        traceStep(trace::kRelease);
         uint32_t st = dwc3Ask(pianousb::kAskRelease, 2000);
         // Not done in time: cancelled. A release the USB thread already took is waited out, and a released controller is lent
         // (or reclaimed below when the start fails), never left parked.
@@ -1868,6 +1998,7 @@ void portManager(IOService *self)
         note("hand-off: release: %s", pianousb::handoffStateName(st));
         gLoanFailure = "none";
         if (!free) loanFailure("gadget-release");
+        else traceStep(trace::kReleased);
         const bool ok = free && liveUp(gLive);
         if (!ok) {
           gLoan.returning();
@@ -1875,6 +2006,7 @@ void portManager(IOService *self)
           if ((free && gReturnSafe) || st == pianousb::kHoUnsafe)
             reclaimed = dwc3Ask(pianousb::kAskReclaim, 5000) == pianousb::kHoDevice;
           gLoan.returned(gReturnSafe, gReturnSafe, reclaimed);
+          if (gLoan.phase == LoanPhase::device) gTrace.end();
           note("usb-a2b loan FAILED return %s step=%s", gLoan.phase == LoanPhase::device ? "device" : "HELD for boot guard", gLoanFailure);
         }
         rs.done(a, ok);
@@ -1883,6 +2015,7 @@ void portManager(IOService *self)
       const bool stopped = liveDown(gLive);
       const bool reclaimed = stopped && dwc3Ask(pianousb::kAskReclaim, 5000) == pianousb::kHoDevice;
       gLoan.returned(stopped, stopped, reclaimed);
+      if (reclaimed) gTrace.end();
       rs.done(a, reclaimed);
       rs.failedThisConnection = true; // no re-entry on the same cable after expiry
       note("usb-a2b loan RETURN %s domain-pinned %u", reclaimed ? "device" : "FAILED held for boot guard", sharedDomain(false));
@@ -1891,11 +2024,14 @@ void portManager(IOService *self)
       livePoll(gLive);
       gLive.nextPoll = nowMs() + gArgs.period;
     }
+    const bool fast = gLive.active && nowMs() < gTraceFastUntil && (gTrace.step & trace::kStepMask) < trace::kDevice;
+    if (fast) traceSample(gLive.x);
     // Sleep until woken or the next deadline (none: no timer at all).
     uint64_t deadline = 0;
     const auto earliest = [&deadline](uint64_t t) { if (t && (!deadline || t < deadline)) deadline = t; };
     earliest(rs.deadline());
     if (gLive.active) { earliest(gLive.nextPoll); earliest(gLoan.deadline); }
+    if (fast) earliest(nowMs() + 20);
     if (diagnostic && gLoan.phase == LoanPhase::idle) {
       const uint64_t at = __atomic_load_n(&gLoanRequestAt, __ATOMIC_ACQUIRE);
       earliest(at > nowMs() ? at : nowMs() + 2000);
@@ -1915,9 +2051,30 @@ class PianoUsbHost : public IOService {
  public:
   IOService *probe(IOService *provider, SInt32 *score) override;
   bool start(IOService *provider) override;
+  IOReturn callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2, void *param3,
+                                void *param4) override;
 };
 
 OSDefineMetaClassAndStructors(PianoUsbHost, IOService)
+
+// The platform's halt/restart and panic actions (IOPlatformActions.cpp; the property's number is the priority): an orderly halt or
+// restart, or a panic, during a loan is marked in the trace before the reset, so the next boot tells them from a reset of its own.
+// macOS runs the halt/restart actions at the shutdown's paging-off stage and again at the restart (IOPMrootDomain.cpp,
+// handlePlatformHaltRestart); the panic actions only from the panic flow (IOPlatformExpert.cpp, PEHaltRestartInternal's panic
+// types), and a restart that a panic began skips the halt actions, so both bits set is a panic after an orderly restart began.
+IOReturn PianoUsbHost::callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2,
+                                            void *param3, void *param4)
+{
+  if (functionName && functionName->isEqualTo(kPanicAction)) {
+    gTrace.mark(trace::kPanicked);
+    return kIOReturnSuccess;
+  }
+  if (functionName && functionName->isEqualTo(kHaltRestartAction)) {
+    gTrace.mark(trace::kHalted);
+    return kIOReturnSuccess;
+  }
+  return IOService::callPlatformFunction(functionName, waitForFunction, param1, param2, param3, param4);
+}
 
 IOService *PianoUsbHost::probe(IOService *provider, SInt32 *score)
 {
@@ -1985,6 +2142,11 @@ bool PianoUsbHost::start(IOService *provider)
   }
   if (gArgs.smmu == 2) smmudram::collectXnu(gDram);
   setProperty("piano-usbhost", gArgs.level, 32);
+  if (gArgs.level == 3 || gArgs.level == 4) {
+    setProperty(kPanicAction, 1000, 32);
+    setProperty(kHaltRestartAction, 1000, 32);
+    registerService();   // installs the two actions; the status item finds the published trace by matching
+  }
   thread_t t = nullptr;
   if (kernel_thread_start(&PianoUsbHost::thread, this, &t) != KERN_SUCCESS) {
     stage(-1, "no thread");
@@ -2006,6 +2168,7 @@ void PianoUsbHost::run()
     note("waiting %u s", gArgs.delay);
     IOSleep(gArgs.delay * 1000);
   }
+  if (gArgs.level == 3 || gArgs.level == 4) traceBoot(this);
   stage(1, "Type-C: the PMIC's Type-C block and the eUSB2 repeater over SPMI (read only)");
   if (gArgs.spmi) gSpmi.up = spmiUp();
   else note("spmi: skipped (piano-usbhost-spmi=0%s)", bootArg("piano-power", 0) ? ", the default with piano-power set" : "");

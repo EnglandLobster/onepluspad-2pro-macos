@@ -63,6 +63,12 @@ tuning = [[0x51, 0x0b], [0x53, 0x07], [0x54, 0x04], [0x57, 0x03]]
 sbu_mux = "qcom,wcd9395-usbss"
 sbu_i2c_bus = 3
 sbu_i2c_address = 0x0e
+# PMIC SDAM2 ([boot.stage0] sdam_ppid): the host hand-off's 4-byte trace across a reset (PianoUsbHost HostTrace.h).
+# 0x72..0x75: inside Linux's nvmem window 0x40..0x7f, after the boot-stage marker and before the stock alarm_log at 0x76.
+trace_sdam_offset = 0x72
+# pmk8550 SDAM5 and SDAM6 (0x7400, 0x7500): the PMIC's PON log FIFO, read only (OnePlus sun-pmic-overlay.dtsi and
+# drivers/soc/qcom/pmic-pon-log.c; Gen3 PON has no reason registers, qpnp-power-on.c).
+pon_log_ppids = [0x074, 0x075]
 
 [display.panel]
 model = "CSOT XN242"
@@ -442,7 +448,7 @@ hall_active_low = true
 # Off until the open reading is confirmed on the device; then on by default.
 lid_enabled = true
 kbd_gpio = 96
-# pmk8550_sdam_2 nvmem 0x40..0x7f (pmk8550.dtsi): 0x48 reboot_reason, 0x50..0x57 boot mailbox ([boot.stage0]), 0x68..0x6f s2idle elapsed_s+poll_count.
+# pmk8550_sdam_2 nvmem 0x40..0x7f (pmk8550.dtsi): 0x48 reboot_reason, 0x50..0x57 boot mailbox ([boot.stage0]), 0x68..0x6f s2idle elapsed_s+poll_count, 0x72..0x75 USB host trace ([usb.host]).
 sdam_poll_offset = 0x68
 
 [video]
@@ -687,7 +693,7 @@ mailbox_base = 0x9cb00000
 # and boot-guard attempt counters (+2..+7), 8 bytes total inside Linux nvmem range 0x40..0x7f.
 # Placed at 0x50..0x57 (all-zero on hardware); avoids 0x40..0x44 (header), 0x48 (restart_reason),
 # 0x49/0x4e (non-zero), 0x58 (wr_thermal_flag), 0x5a..0x5f & 0x67 (rewritten across boots),
-# 0x68..0x6f (sleep telemetry), 0x76..0x7b (alarm_log), and 0x7c (non-zero).
+# 0x68..0x6f (sleep telemetry), 0x72..0x75 (USB host trace), 0x76..0x7b (alarm_log), and 0x7c (non-zero).
 sdam_ppid = 0x071
 sdam_offset = 0x50
 # 2-byte PMIC SDAM2 boot-stage marker (+0 current, +1 previous boot: 0xB1 Stage 0, 0xB2 UEFI, 0xB3 DarwinBoot, 0xB4 XNU); all-zero across boots and outside stock DT / firmware cells.
