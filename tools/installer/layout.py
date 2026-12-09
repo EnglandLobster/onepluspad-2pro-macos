@@ -29,11 +29,11 @@ LINUX_ROOTFS_NAME = 'linux_rootfs'
 MACOS_NAME = 'macos'
 LAYOUT_SYSTEMS = runpy.run_path(str(REPO / 'boot/menu/config.py'))['LAYOUTS']
 LAYOUTS = tuple(LAYOUT_SYSTEMS)
-TYPES = {'userdata': ANDROID, LINUX_ROOTFS_NAME: LINUX, 'linux_data': LINUX,
-         ESP_NAME: EFI, NVRAM_NAME: NVRAM, MACOS_NAME: APFS}
-# The layouts before the system disk: a separate system volume and Data overlay. They are recognized only to say that this
-# version installs anew.
+# The layouts before the system disk keep macOS in a system volume partition and a Data overlay partition. They are recognized
+# so that an installation replaces them and an update says to install anew.
 OLD_MACOS = ['macos_root', 'macos_data']
+TYPES = {'userdata': ANDROID, LINUX_ROOTFS_NAME: LINUX, 'linux_data': LINUX,
+         ESP_NAME: EFI, NVRAM_NAME: NVRAM, MACOS_NAME: APFS, **{name: APFS for name in OLD_MACOS}}
 
 
 def need(condition, message):
@@ -125,11 +125,8 @@ def validate(table):
     if not tail:
         need(data.last == table.last, 'Unrecognized stock userdata length')
         return 'stock'
-    need(names[-2:] != OLD_MACOS, 'macOS is installed with a separate system volume (macos_root) and Data (macos_data); '
-         'this version keeps both in one macos partition and installs anew: back up your files, then install with this bundle')
-    need(names in (['linux_rootfs', 'linux_data'],
-                   ['macos_esp', NVRAM_NAME, MACOS_NAME],
-                   ['linux_rootfs', 'linux_data', 'macos_esp', NVRAM_NAME, MACOS_NAME]),
+    macos = [[ESP_NAME, NVRAM_NAME, MACOS_NAME], [ESP_NAME, *OLD_MACOS], [ESP_NAME, NVRAM_NAME, *OLD_MACOS]]
+    need(names in [['linux_rootfs', 'linux_data'], *macos, *(['linux_rootfs', 'linux_data', *m] for m in macos)],
          'Unrecognized partition layout')
     need(data.size % GIB == 0 and CFG['android_gib'] * GIB <= data.size,
          'Unrecognized Android allocation')
@@ -144,8 +141,10 @@ def validate(table):
         need(tail[0].size == CFG['linux_root_gib'] * GIB, 'Unexpected Linux root size')
     if 'macos_esp' in names:
         need(table.part('macos_esp').size == GIB, 'Unexpected ESP size')
-        need(table.part(NVRAM_NAME).size == CFG['macos_nvram_mib'] * MIB, 'Unexpected NVRAM size')
-        need(table.part(MACOS_NAME).size >= CFG['macos_gib'] * GIB, 'Unexpected macOS size')
+        if NVRAM_NAME in names:
+            need(table.part(NVRAM_NAME).size == CFG['macos_nvram_mib'] * MIB, 'Unexpected NVRAM size')
+        if MACOS_NAME in names:
+            need(table.part(MACOS_NAME).size >= CFG['macos_gib'] * GIB, 'Unexpected macOS size')
     if names == ['linux_rootfs', 'linux_data']:
         return 'linux'
     if names[0] == 'linux_rootfs':
@@ -154,14 +153,14 @@ def validate(table):
     return 'macos'
 
 
+def earlier_macos(table):
+    """macOS is installed in the layout before the system disk (macos_root and macos_data)."""
+    return [p.name for p in table.parts[-2:]] == OLD_MACOS
+
+
 def plan(table, layout, disk_bytes, *, android_gib=None, linux_gib=None):
     """DISK_BYTES: the system disk the macos partition stores (0 to size the partition only)."""
-    try:
-        validate(table)
-    except ValueError as error:
-        # The tablet's current layout may be the old one: this installation replaces it.
-        if 'installs anew' not in str(error):
-            raise
+    validate(table)
     need(layout in LAYOUT_SYSTEMS, 'Unknown requested layout')
     nvram_bytes = CFG['macos_nvram_mib'] * MIB
     need(nvram_bytes > 0 and nvram_bytes % (ALIGN * SECTOR) == 0, 'Invalid NVRAM size')

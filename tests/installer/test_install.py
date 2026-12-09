@@ -42,6 +42,7 @@ from layout import (  # noqa: E402
     Partition,
     Table,
     disk_capacity_mib,
+    earlier_macos,
     macos_bytes,
     parse,
     plan,
@@ -87,6 +88,18 @@ def original_table():
                                 (20, 98254848, 124196858, MACOS_NAME)]:
         parts.append(Partition(n, first, last, name, TYPES[name], GUID))
     return Table(CFG['disk_sectors'], CFG['last_usable_lba'], GUID, parts)
+
+
+def tablet_with_earlier_macos():
+    """A three-system tablet installed by an earlier version: the macOS NVRAM, then the system volume (macos_root) and Data
+    (macos_data) where this version has its one macos partition."""
+    table = plan(original_table(), 'android-linux-macos', 0)
+    macos = table.part(MACOS_NAME)
+    split = macos.first + 48 * GIB // 4096
+    parts = [replace(p, guid=p.guid or GUID) for p in table.parts[:-1]]
+    parts += [Partition(macos.number, macos.first, split - 1, 'macos_root', TYPES[MACOS_NAME], GUID),
+              Partition(macos.number + 1, split, macos.last, 'macos_data', TYPES[MACOS_NAME], GUID)]
+    return replace(table, parts=parts)
 
 
 def old_table():
@@ -683,8 +696,8 @@ class Acceptance(unittest.TestCase):
 
     def test_the_older_layout_installs_anew_into_one_macos_partition(self):
         old = old_table()
-        with self.assertRaisesRegex(ValueError, 'installs anew'):
-            validate(old)
+        self.assertEqual(validate(old), 'linux-macos')
+        self.assertTrue(earlier_macos(old) and earlier_macos(tablet_with_earlier_macos()))
         for layout in LAYOUTS:
             planned = plan(old, layout, 50 * GIB)
             names = [p.name for p in planned.parts[14:]]
@@ -707,6 +720,32 @@ class Acceptance(unittest.TestCase):
         with patch.dict(CFG, macos_gib=planned.part(MACOS_NAME).size // GIB + 1):
             with self.assertRaisesRegex(ValueError, 'Unexpected macOS size'):
                 validate(planned)
+
+    def test_a_tablet_of_the_earlier_layout_is_read_and_installed_anew(self):
+        earlier = tablet_with_earlier_macos()
+        self.assertEqual(validate(earlier), 'linux-macos')
+        self.assertFalse(earlier_macos(plan(earlier, 'android-linux-macos', 0)))
+        # Connecting and inspecting read it, and say that this version installs anew.
+        app = self.app(action='inspect', table=earlier)
+        self.run_app(app)
+        self.assertEqual(app.existing, 'linux-macos')
+        self.assertIn('installs anew', self.log.getvalue())
+        self.assertFalse(self.writes(app))
+        # An update refuses it before writing anything.
+        app = self.app(action='update', apply=True, table=earlier)
+        with self.assertRaisesRegex(ValueError, 'macos_root.*installs anew'):
+            self.run_app(app)
+        self.assertFalse(self.writes(app))
+        # An installation replaces it: one macos partition over the two, the store flashed there, header last.
+        app = self.app(apply=True, layout='android-linux-macos', table=earlier)
+        app.args.work = app.work = self.root / 'earlier-install'
+        self.run_app(app)
+        names = [p.name for p in app.channel.table.parts]
+        self.assertEqual(names[-3:], ['macos_esp', 'macos_nvram', MACOS_NAME])
+        self.assertNotIn('macos_root', names)
+        self.assertEqual(app.channel.table.part(MACOS_NAME).last, earlier.parts[-1].last)
+        self.assertEqual([c[-2] for c in app.fb.commands if 'flash' in c],
+                         ['boot_a', 'macos_esp', 'macos_nvram', MACOS_NAME, MACOS_NAME, 'boot_a'])
 
     def test_system_disk_capacity(self):
         for layout in LAYOUTS:

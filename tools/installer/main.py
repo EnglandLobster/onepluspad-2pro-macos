@@ -32,6 +32,7 @@ from layout import (
     Partition,
     Table,
     commands,
+    earlier_macos,
     need,
     parse,
     plan,
@@ -107,6 +108,10 @@ def memory_identity(record):
     return hashlib.sha256(json.dumps(fields, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 
+EARLIER_MACOS = ('macOS here is the earlier layout, a system volume (macos_root) and Data (macos_data); this version keeps '
+                 'both in one macos partition and installs anew: back up your files, then install with this bundle')
+
+
 class Installer:
     def __init__(self, args, fastboot=None, serial=None, board_toml=BOARD_TOML, gop_toml=GOP_TOML):
         self.args = args
@@ -165,6 +170,8 @@ class Installer:
         self.table = parse(raw)
         self.existing = validate(self.table)
         show(self.table)
+        if earlier_macos(self.table):
+            print(EARLIER_MACOS)
 
     def inspect(self):
         if self.args.memory_output:
@@ -730,6 +737,7 @@ class Installer:
             print('  ' + shlex.join([*self.fb.base, '-S', '256M', 'flash', name, f'/path/to/{name}.img']))
 
     def installed_version(self):
+        need(not earlier_macos(self.table), EARLIER_MACOS)
         need(all(any(p.name == name and p.kind == TYPES[name] for p in self.table.parts)
                  for name in ('macos_esp', MACOS_NAME)), 'Missing typed macOS partitions')
         text = self.channel.run('installer-device version')
