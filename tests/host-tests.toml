@@ -939,52 +939,44 @@ c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanit
 
 [[test]]
 name = "metal-cache-dir"
-paths = ["userland/metal/patches/metal-device-startup.patch", "tests/metal/test_cache_dir.cpp"]
+paths = ["userland/metal/macOS-DroidVM/", "tests/metal/test_cache_dir.cpp"]
 run = '''
-git init -q "$OUT/builder"
-git -C "$OUT/builder" apply --include=overlay/metal/MetalCacheDir.h "$PWD/userland/metal/patches/metal-device-startup.patch"
-! grep -q 'access(.*W_OK' "$PWD/userland/metal/patches/metal-device-startup.patch"
-c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT/builder/overlay/metal" tests/metal/test_cache_dir.cpp -o "$OUT/t"
+! grep -q 'access(.*W_OK' userland/metal/macOS-DroidVM/overlay/metal/*
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Iuserland/metal/macOS-DroidVM/overlay/metal tests/metal/test_cache_dir.cpp -o "$OUT/t"
 "$OUT/t"
 '''
 
 [[test]]
 name = "metal-oop-compiler"
-paths = ["userland/metal/patches/metal-oop-compiler-xpc.patch", "tests/metal/test_oop_compiler.cpp", "tools/build-support/metal.py"]
+paths = ["userland/metal/NativeMetal/OopCompilerHelpers.h", "userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm", "tests/metal/test_oop_compiler.cpp"]
 run = '''
-git init -q "$OUT/metal"
-git -C "$OUT/metal" apply --include=OopCompilerHelpers.h "$PWD/userland/metal/patches/metal-oop-compiler-xpc.patch"
-grep -q 'com.apple.MTLCompilerService' "$PWD/userland/metal/patches/metal-oop-compiler-xpc.patch"
-! grep -qE 'NATIVE_METAL_INPROC_COMPILER|codeGenRequestInProc' "$PWD/userland/metal/patches/metal-oop-compiler-xpc.patch"
-c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT/metal" tests/metal/test_oop_compiler.cpp -o "$OUT/t"
+grep -q 'com.apple.MTLCompilerService' userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm
+! grep -qE 'NATIVE_METAL_INPROC_COMPILER|codeGenRequestInProc' userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm userland/metal/NativeMetal/OopCompilerHelpers.h
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Iuserland/metal/NativeMetal tests/metal/test_oop_compiler.cpp -o "$OUT/t"
 "$OUT/t"
 '''
 
 [[test]]
 name = "metal-app-compat"
-paths = ["userland/metal/patches/metal-app-compat.patch", "tests/metal/test_app_compat.cpp", "tools/build-support/metal.py"]
+paths = ["userland/metal/NativeMetal/AppCompatHelpers.h", "userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm", "tests/metal/test_app_compat.cpp"]
 run = '''
-git init -q "$OUT/metal"
-git -C "$OUT/metal" apply --include=AppCompatHelpers.h "$PWD/userland/metal/patches/metal-app-compat.patch"
-! grep -qE 'NMB_APP_MAC2|no-app-mac2|NMB_SYSTEM_IMAGE_ROOT' "$PWD/userland/metal/patches/metal-app-compat.patch"
-c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT/metal" tests/metal/test_app_compat.cpp -o "$OUT/t"
+! grep -qE 'NMB_APP_MAC2|no-app-mac2|NMB_SYSTEM_IMAGE_ROOT' userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm userland/metal/NativeMetal/AppCompatHelpers.h
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Iuserland/metal/NativeMetal tests/metal/test_app_compat.cpp -o "$OUT/t"
 "$OUT/t"
 '''
 
 [[test]]
 name = "metal-render-state-cache"
 paths = [
-  "userland/metal/patches/metal-render-state-dedup.patch",
+  "userland/metal/NativeMetal/RenderStateCache.h",
+  "userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm",
   "tests/metal/test_render_state_cache.cpp",
-  "tools/build-support/metal.py",
 ]
 run = '''
-git init -q "$OUT/metal"
-git -C "$OUT/metal" apply --include=RenderStateCache.h "$PWD/userland/metal/patches/metal-render-state-dedup.patch"
-! grep -qE '^\+.*objc_(get|set)AssociatedObject' "$PWD/userland/metal/patches/metal-render-state-dedup.patch"
-grep -q '_cachedPipeline=' "$PWD/userland/metal/patches/metal-render-state-dedup.patch"
-grep -q '_cachedDepthStencil=' "$PWD/userland/metal/patches/metal-render-state-dedup.patch"
-c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT/metal" tests/metal/test_render_state_cache.cpp -o "$OUT/t"
+! grep -qE 'objc_(get|set)AssociatedObject' userland/metal/NativeMetal/RenderStateCache.h
+grep -q '_cachedPipeline=' userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm
+grep -q '_cachedDepthStencil=' userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm
+c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Iuserland/metal/NativeMetal tests/metal/test_render_state_cache.cpp -o "$OUT/t"
 "$OUT/t"
 '''
 
@@ -992,18 +984,15 @@ c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanit
 name = "metal-failed-cb-contract"
 paths = [
   "userland/metal/patches/metal-failed-cb-runtime.patch",
-  "userland/metal/patches/metal-failed-cb-frontend.patch",
+  "userland/metal/NativeMetal/CommandBufferContract.h",
+  "userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm",
   "tests/metal/test_failed_cb_contract.cpp",
-  "tools/build-support/metal.py",
 ]
 run = '''
-git init -q "$OUT/metal"
-git -C "$OUT/metal" apply --include=CommandBufferContract.h "$PWD/userland/metal/patches/metal-failed-cb-frontend.patch"
-grep -q 'nmb_event_signal_failed_command' "$PWD/userland/metal/patches/metal-failed-cb-frontend.patch"
-grep -q 'signal_after_command_failure' "$PWD/userland/metal/patches/metal-failed-cb-runtime.patch"
-! grep -q '@synchronized(self)' "$PWD/userland/metal/patches/metal-failed-cb-frontend.patch"
-! grep -qE 'ELECTRON|ANGLE|NMB_.*SWITCH|a830fbcoherent' "$PWD/userland/metal/patches/metal-failed-cb-runtime.patch" "$PWD/userland/metal/patches/metal-failed-cb-frontend.patch"
-c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT/metal" tests/metal/test_failed_cb_contract.cpp -o "$OUT/t"
+grep -q 'nmb_event_signal_failed_command' userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm
+grep -q 'signal_after_command_failure' userland/metal/patches/metal-failed-cb-runtime.patch
+! grep -qE 'ELECTRON|ANGLE|NMB_.*SWITCH|a830fbcoherent' userland/metal/patches/metal-failed-cb-runtime.patch userland/metal/NativeMetal/CommandBufferContract.h
+c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Iuserland/metal/NativeMetal tests/metal/test_failed_cb_contract.cpp -o "$OUT/t"
 "$OUT/t"
 '''
 
@@ -1013,7 +1002,6 @@ paths = [
   "userland/metal/patches/metal-submit-batch-bookkeeping.patch",
   "tests/metal/submit_expressions.py",
   "tests/metal/test_submit_bookkeeping.rs",
-  "tools/build-support/metal.py",
 ]
 run = '''
 python3 tests/metal/submit_expressions.py userland/metal/patches/metal-submit-batch-bookkeeping.patch > "$OUT/expressions.rs"
@@ -1024,16 +1012,15 @@ SUBMIT_EXPRESSIONS="$OUT/expressions.rs" rustc --edition 2021 --test tests/metal
 [[test]]
 name = "metal-purgeable-placement-arc"
 paths = [
-  "userland/metal/patches/metal-purgeable-placement-arc.patch",
+  "userland/metal/NativeMetal/bridge/NativeMetalPurge.rs",
   "tests/metal/test_purgeable_placement_arc.rs",
-  "tools/build-support/metal.py",
 ]
 run = '''
-PATCH="$PWD/userland/metal/patches/metal-purgeable-placement-arc.patch"
-grep -q "object: Option<Arc<T>>" "$PATCH"
-grep -q "Placed(Arc<T>)" "$PATCH"
-grep -q "slot.object.as_ref()" "$PATCH"
-grep -q "pub trait Kind: Sized + Send + Sync" "$PATCH"
+PURGE=userland/metal/NativeMetal/bridge/NativeMetalPurge.rs
+grep -q "object: Option<Arc<T>>" "$PURGE"
+grep -q "Placed(Arc<T>)" "$PURGE"
+grep -q "slot.object.as_ref()" "$PURGE"
+grep -q "pub trait Kind: Sized + Send + Sync" "$PURGE"
 rustc --edition 2021 --test tests/metal/test_purgeable_placement_arc.rs -o "$OUT/t"
 "$OUT/t"
 '''
@@ -1183,26 +1170,21 @@ c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanit
 
 [[test]]
 name = "metal-surface-import-cache"
-paths = ["userland/metal/patches/metal-surface-import-cache.patch", "tests/metal/test_surface_import_cache.cpp", "tools/build-support/metal.py"]
+paths = ["userland/metal/NativeMetal/SurfaceImportCache.h", "tests/metal/test_surface_import_cache.cpp"]
 run = '''
-git init -q "$OUT/metal"
-git -C "$OUT/metal" apply --include=SurfaceImportCache.h "$PWD/userland/metal/patches/metal-surface-import-cache.patch"
-c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT/metal" tests/metal/test_surface_import_cache.cpp -o "$OUT/t"
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Iuserland/metal/NativeMetal tests/metal/test_surface_import_cache.cpp -o "$OUT/t"
 "$OUT/t"
 '''
 
 [[test]]
 name = "metal-sandbox-shader-cache"
 paths = [
-  "userland/metal/patches/metal-sandbox-shader-cache.patch",
+  "userland/metal/NativeMetal/SandboxShaderCache.h",
   "tests/metal/test_sandbox_shader_cache.cpp",
-  "tools/build-support/metal.py",
 ]
 run = '''
-git init -q "$OUT/metal"
-git -C "$OUT/metal" apply --include=SandboxShaderCache.h "$PWD/userland/metal/patches/metal-sandbox-shader-cache.patch"
-grep -q 'com.apple.metal' "$PWD/userland/metal/patches/metal-sandbox-shader-cache.patch"
-c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT/metal" tests/metal/test_sandbox_shader_cache.cpp -o "$OUT/t"
+grep -q 'com.apple.metal' userland/metal/NativeMetal/SandboxShaderCache.h
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Iuserland/metal/NativeMetal tests/metal/test_sandbox_shader_cache.cpp -o "$OUT/t"
 "$OUT/t"
 '''
 
@@ -1493,10 +1475,9 @@ c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanit
 
 [[test]]
 name = "metal-submit-frontend"
-paths = ["userland/metal/patches/", "tools/build-support/metal.py", "tests/metal/submit_frontend.py", "tests/metal/test_submit_frontend.cpp"]
-needs = ["BUILD"]
+paths = ["userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm", "tests/metal/submit_frontend.py", "tests/metal/test_submit_frontend.cpp"]
 run = '''
-PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/submit_frontend.py "$BUILD" "$OUT"
+PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/submit_frontend.py "$OUT"
 c++ -std=c++17 -O1 -pthread -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
   -I"$OUT" tests/metal/test_submit_frontend.cpp -o "$OUT/t"
 unset SHENG_DIAG TEST_RENDER_SERVER TEST_DUMP_ARMED NATIVE_METAL_DUMP_CB
@@ -1507,40 +1488,40 @@ SHENG_DIAG=1 TEST_RENDER_SERVER=1 TEST_DUMP_ARMED=1 "$OUT/t"
 
 [[test]]
 name = "metal-device-query-abi"
-paths = ["userland/metal/patches/metal-device-query-abi.patch", "tests/metal/test_device_query_abi"]
-needs = ["BUILD", "METAL_SDK"]
+paths = ["userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm", "userland/metal/NativeMetal/bridge/NativeMetalObjects.h", "userland/metal/NativeMetal/bridge/NativeMetalObjects.rs", "tests/metal/test_device_query_abi"]
+needs = ["METAL_SDK"]
 run = '''
-PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/test_device_query_abi.py "$BUILD" "$OUT" "$METAL_SDK"
+PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/test_device_query_abi.py "$OUT" "$METAL_SDK"
 '''
 
 [[test]]
 name = "metal-function-attribute-classes"
-paths = ["userland/metal/patches/metal-function-attribute-classes.patch", "tests/metal/test_function_attribute_classes.py"]
-needs = ["BUILD", "METAL_SDK"]
+paths = ["userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm", "tests/metal/test_function_attribute_classes.py"]
+needs = ["METAL_SDK"]
 run = '''
-PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/test_function_attribute_classes.py "$BUILD" "$OUT" "$METAL_SDK"
+PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/test_function_attribute_classes.py "$OUT" "$METAL_SDK"
 '''
 
 [[test]]
 name = "metal-texture-hazard-mode"
-paths = ["userland/metal/patches/metal-texture-hazard-mode.patch", "tests/metal/test_texture_hazard_mode.py"]
-needs = ["BUILD", "METAL_SDK"]
+paths = ["userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm", "tests/metal/test_texture_hazard_mode.py"]
+needs = ["METAL_SDK"]
 run = '''
-PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/test_texture_hazard_mode.py "$BUILD" "$OUT" "$METAL_SDK"
+PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/test_texture_hazard_mode.py "$OUT" "$METAL_SDK"
 '''
 
 [[test]]
 name = "metal-texture-layout-protocol"
-paths = ["userland/metal/patches/metal-texture-layout-protocol.patch", "tests/metal/test_texture_layout_protocol.py"]
-needs = ["BUILD", "METAL_SDK"]
+paths = ["userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm", "tests/metal/test_texture_layout_protocol.py"]
+needs = ["METAL_SDK"]
 run = '''
-PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/test_texture_layout_protocol.py "$BUILD" "$OUT" "$METAL_SDK"
+PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/test_texture_layout_protocol.py "$OUT" "$METAL_SDK"
 '''
 
 [[test]]
 name = "metal-resource-group-membership"
-paths = ["userland/metal/patches/metal-resource-group-membership.patch", "tests/metal/test_resource_group_membership.py"]
-needs = ["BUILD", "METAL_SDK"]
+paths = ["userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm", "tests/metal/test_resource_group_membership.py"]
+needs = ["METAL_SDK"]
 run = '''
-PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/test_resource_group_membership.py "$BUILD" "$OUT" "$METAL_SDK"
+PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/test_resource_group_membership.py "$OUT" "$METAL_SDK"
 '''

@@ -633,6 +633,18 @@ fn flow_bits() -> u32 {
 /// `loader` and `cache` are C strings.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nmb_device_open(loader: *const c_char, cache: *const c_char) -> *mut NmbDevice {
+    // SAFETY: unchanged loader/cache contract, with default worker scheduling.
+    unsafe { nmb_device_open_with_worker_start(loader, cache, None) }
+}
+
+/// # Safety
+/// `loader` and `cache` are C strings; `worker_start` is a process-lifetime, thread-safe callback.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nmb_device_open_with_worker_start(
+    loader: *const c_char,
+    cache: *const c_char,
+    worker_start: Option<extern "C" fn()>,
+) -> *mut NmbDevice {
     guard(std::ptr::null_mut(), || {
         if loader.is_null() || cache.is_null() {
             return Err("loader and cache are required".into());
@@ -641,7 +653,12 @@ pub unsafe extern "C" fn nmb_device_open(loader: *const c_char, cache: *const c_
         let (loader, cache) = unsafe { (CStr::from_ptr(loader), CStr::from_ptr(cache)) };
         let mut options = DeviceOptions::default();
         options.loader = Some(PathBuf::from(loader.to_string_lossy().into_owned()));
-        options.shader_cache = metal2vulkan_runtime::ShaderCacheOptions::in_directory(cache.to_string_lossy().into_owned());
+        options.worker_start = worker_start.map(|start| {
+            std::sync::Arc::new(move || start()) as std::sync::Arc<dyn Fn() + Send + Sync>
+        });
+        if !cache.to_bytes().is_empty() {
+            options.shader_cache = metal2vulkan_runtime::ShaderCacheOptions::in_directory(cache.to_string_lossy().into_owned());
+        }
         options.messages = Some(MessageSink::new(observe_message));
         // Render imported surfaces and padded buffers directly under the board policy.
         options.policy.host_page_textures = metal2vulkan::device::HostPageTexturePolicy::InPlaceWrites;
@@ -652,15 +669,25 @@ pub unsafe extern "C" fn nmb_device_open(loader: *const c_char, cache: *const c_
         if flow_bits() & 1 != 0 {
             options.policy.render_lowering = metal2vulkan::device::RenderLoweringPolicy::Worker;
         }
-        let records = (flow_bits() & 4 != 0).then(|| PipelineRecords::open(cache.to_string_lossy().as_ref())).flatten();
+        let records = (!cache.to_bytes().is_empty() && flow_bits() & 4 != 0).then(|| PipelineRecords::open(cache.to_string_lossy().as_ref())).flatten();
         if let Some(records) = records.clone() {
             options.pipeline_records = Some(std::sync::Arc::new(move |record| records.keep(&record)));
         }
         // Every texture given a shadow image is announced with why no image aliases its bytes (`shadow.log`).
         options.announce_each.insert(metal2vulkan_runtime::Degradation::ShadowedTexture);
-        let _ = SHADOW_LOG.set(PathBuf::from(cache.to_string_lossy().into_owned()).join("shadow.log"));
-        open_runtime_diagnostics(cache.to_string_lossy().as_ref());
-        let device = Device::system_default_with(&options).map_err(e("device"))?;
+        if !cache.to_bytes().is_empty() {
+            let _ = SHADOW_LOG.set(PathBuf::from(cache.to_string_lossy().into_owned()).join("shadow.log"));
+            open_runtime_diagnostics(cache.to_string_lossy().as_ref());
+        }
+        let device = match Device::system_default_with(&options) {
+            Err(metal2vulkan_runtime::Error::ShaderCache(_)) if options.shader_cache.directory.is_some()
+                && std::env::var_os("NATIVE_METAL_PRIMER").is_none() => {
+                // CacheSetup precedes Vulkan enumeration. The runtime's default can keep its cache in memory.
+                options.shader_cache = Default::default();
+                Device::system_default_with(&options)
+            }
+            outcome => outcome,
+        }.map_err(e("device"))?;
         if std::env::var("NATIVE_METAL_TILING_CHECK").as_deref() == Ok("1") {
             let settled = device.settle_tiling_cost_check(std::time::Duration::from_secs(3));
             eprintln!("native-metal tiling-check settled={settled}: {}", device.tiling_cost_check_report());
@@ -1275,6 +1302,11 @@ pub extern "C" fn nmb_device_scheduler_counts(device: *const NmbDevice, out: *mu
     })
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_device_scheduled_behind_host_steps(device: *const NmbDevice) -> u64 {
+    guard(0, || Ok(get(device)?.0.work_counts().scheduled_behind_host_steps))
+}
+
 /// While `on`, the runtime keeps no memory for later placements -- no room ahead, no empty pooled block, no spare (the board's
 /// patches/metal2vulkan/0020): the frontend turns it on as the system reports memory pressure and off as the level is normal again,
 /// since the notification comes as the level changes and a one-time trim came back with the next frame's room. How many blocks
@@ -1387,9 +1419,9 @@ const PUBLIC_ANSWERS: &[(&str, u32)] = &[
     ("supportsTextureSampleCount:", 3),
     ("supportsVertexAmplificationCount:", 3),
     ("supportsRasterizationRateMapWithLayerCount:", 3),
-    ("supportsFamily:", 3),
+    ("supportsFamily:", 4),
     ("supportsPrimitiveType:", 3),
-    ("supportsTextureWriteRoundingMode:", 3),
+    ("supportsTextureWriteRoundingMode:", 4),
 ];
 
 /// Every selector `nmb_device_answer` takes, with its kind, as C strings.
@@ -3444,6 +3476,14 @@ pub extern "C" fn nmb_command_buffer_wait_scheduled(command_buffer: *mut NmbComm
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn nmb_command_buffer_set_scheduled_on_submit(command_buffer: *mut NmbCommandBuffer, enabled: bool) -> bool {
+    guard(false, || {
+        get(command_buffer)?.0.set_scheduled_on_submit(enabled).map_err(e("set scheduled on submit"))?;
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn nmb_command_buffer_commit(command_buffer: *mut NmbCommandBuffer) -> bool {
     let began = TIMING_LOG.get().map(|_| std::time::Instant::now());
     let result = guard(false, || {
@@ -3619,6 +3659,14 @@ pub extern "C" fn nmb_command_buffer_signal_event(command_buffer: *mut NmbComman
 pub extern "C" fn nmb_command_buffer_wait_event(command_buffer: *mut NmbCommandBuffer, event: *mut NmbEvent, value: u64) -> bool {
     guard(false, || {
         get(command_buffer)?.0.encode_wait_for_event(get(event)?.as_ref(), value).map_err(e("wait for event"))?;
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_event_signal_failed_command(event: *mut NmbEvent, value: u64) -> bool {
+    guard(false, || {
+        get(event)?.as_ref().signal_after_command_failure(value);
         Ok(true)
     })
 }
@@ -4849,8 +4897,11 @@ pub extern "C" fn nmb_render_set_viewports(encoder: *mut NmbEncoder, values: *co
     guard(false, || {
         if count == 0 || count > 16 || values.is_null() { return Err("invalid viewport array".into()); }
         let v = unsafe { std::slice::from_raw_parts(values, count * 6) };
-        let viewports: Vec<_> = v.chunks_exact(6).map(|v| Viewport { origin_x:v[0], origin_y:v[1], width:v[2], height:v[3], znear:v[4], zfar:v[5] }).collect();
-        render(encoder)?.set_viewports(&viewports).map_err(e("viewports"))?;
+        let mut viewports = [Viewport::new(0.0, 0.0, 0.0, 0.0, 0.0, 1.0); 16];
+        for (dst, chunk) in viewports[..count].iter_mut().zip(v.chunks_exact(6)) {
+            *dst = Viewport::new(chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5]);
+        }
+        render(encoder)?.set_viewports(&viewports[..count]).map_err(e("viewports"))?;
         Ok(true)
     })
 }
@@ -4859,8 +4910,11 @@ pub extern "C" fn nmb_render_set_scissors(encoder: *mut NmbEncoder, values: *con
     guard(false, || {
         if count == 0 || count > 16 || values.is_null() { return Err("invalid scissor array".into()); }
         let v = unsafe { std::slice::from_raw_parts(values, count * 4) };
-        let rects: Vec<_> = v.chunks_exact(4).map(|v| ScissorRect::new(v[0],v[1],v[2],v[3])).collect();
-        render(encoder)?.set_scissor_rects(&rects).map_err(e("scissor rectangles"))?;
+        let mut rects = [ScissorRect::new(0, 0, 0, 0); 16];
+        for (dst, chunk) in rects[..count].iter_mut().zip(v.chunks_exact(4)) {
+            *dst = ScissorRect::new(chunk[0], chunk[1], chunk[2], chunk[3]);
+        }
+        render(encoder)?.set_scissor_rects(&rects[..count]).map_err(e("scissor rectangles"))?;
         Ok(true)
     })
 }

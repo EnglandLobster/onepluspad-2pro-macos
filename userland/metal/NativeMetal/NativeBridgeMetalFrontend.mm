@@ -47,10 +47,19 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/file.h>
 #include <sys/stat.h>
+#include <xpc/xpc.h>
+#include "OopCompilerHelpers.h"
+#include "AppCompatHelpers.h"
+#include "CommandBufferContract.h"
+#include <notify.h>
+#include "SurfaceImportCache.h"
 #include "bridge/NativeMetalObjects.h"
 #include "SharedShaderCache.h"
+#include "SandboxShaderCache.h"
 #include "QueuePriority.h"
+#include "RenderWorkerScheduling.h"
 #include "NativeBridgeMetalFrontend.h"
 #include "NativeGpuTrace.h"
 #include "NativeGpuLatency.h"
@@ -232,6 +241,9 @@ static uint32_t threadCpuUs() {
 }
 static uint32_t threadIdLow() {uint64_t id=0;pthread_threadid_np(NULL,&id);return (uint32_t)id;}
 static bool traceWanted() {static const bool on=diagOn() && nativeIsRenderServer();return on;}
+static void traceCommandThread(uint32_t &cpu,uint32_t &tid) {
+ if(traceWanted()){cpu=threadCpuUs();tid=threadIdLow();}
+}
 static void tracePush(const TraceRec &rec) {
  if(!traceWanted())return;
  if(rec.type==12 && (rec.a>=40 || !native_gpu_latency_stage(rec.a)))return;
@@ -259,21 +271,22 @@ static void traceThread(uint32_t role) {
  }
 }
 // Types 14/15 persist CPU-side phases beside runtime stages in frames.trace.
-static void frontStage(uint64_t command,uint64_t commit,uint32_t phase,uint64_t bytes=0,uint32_t surfaces=0) {
- if(!diagOn())return;
+// Gate at the call site: the commit index and surface count are Objective-C messages.
+#define FRONT_STAGE(...) do { if(traceWanted())recordFrontStage(__VA_ARGS__); } while(0)
+static void recordFrontStage(uint64_t command,uint64_t commit,uint32_t phase,uint64_t bytes=0,uint32_t surfaces=0) {
  uint64_t tid=0;pthread_threadid_np(nullptr,&tid);
  TraceRec rec={};rec.type=15;rec.t0=nowUs();rec.t1=command;rec.t2=commit;rec.t3=tEncodeBatchId;
  rec.a=phase;rec.b=(uint32_t)tid;rec.c=surfaces;rec.d=(uint32_t)(bytes>>10);tracePush(rec);
 }
 // d: at a batch's end (phase 3), the CPU time the encoding thread spent in it, in us (the rest of its run was waiting).
 static void batchStage(uint64_t batch,uint32_t phase,uint64_t queuedUs,uint32_t tasks,uint32_t depth,uint32_t cpuUs=0) {
- if(!diagOn())return;
+ if(!traceWanted())return;
  TraceRec rec={};rec.type=14;rec.t0=nowUs();rec.t1=batch;rec.t2=queuedUs;rec.a=phase;rec.b=tasks;rec.c=depth;rec.d=cpuUs;rec.tid=threadIdLow();tracePush(rec);
 }
 static thread_local uint64_t tDetailCommand;
 static std::atomic<uint64_t> gDetailSequence{0};
 static uint64_t blockInvoke(id block) {
- if(!block)return 0;
+ if(!traceWanted() || !block)return 0;
  uintptr_t function=0;memcpy(&function,(const char *)(__bridge const void *)block+16,sizeof function);return function;
 }
 static void detailDefinition(uint64_t key,const char *label) {
@@ -311,7 +324,7 @@ struct DetailCommandScope {
 struct DetailSpan {
  uint64_t id=0,began=0,command=0,object=0,function=0,parent=0;uint32_t kind=0;bool announced=false;
  DetailSpan(uint32_t k,uint64_t o,uint64_t f=0,bool announce=false):object(o),function(f),kind(k),announced(announce) {
-  if(!diagOn())return;
+  if(!traceWanted())return;
   id=++gDetailSequence;began=nowUs();command=tDetailCommand;
   if(announce){detailPoint(id,kind,1,command,object,function,0,parent,0);began=nowUs();}
  }
@@ -574,9 +587,14 @@ static bool logGpuOn() {static const bool on=getenv("SHENG_LOG_GPU")!=nullptr;re
  os_log(OS_LOG_DEFAULT,"%{public}s",glogText.UTF8String?:"?");}}while(0)
 // NBLOG lines (refusals and other problems, rare) stay in the unified log whatever log-gpu says, and public: NSLog(@"%@") stored
 // every line as <private>, so a refusal's reason was unreadable in a log archive.
+// UniXNU-piano (tooling/metal/turnip-a830/frontend): on stderr, which the kernel's stderr-log=1 puts on the console, each call site
+// writes its first 8 lines and then its 16th, 32nd, 64th, ... with the count: a refusal a client repeats every frame (a feature it
+// uses and this device has not got) stays visible without flooding the console. The unified log and the problem notes get every one.
 #define NBLOG(...) do{NSString *nbText=[NSString stringWithFormat:__VA_ARGS__];os_log(OS_LOG_DEFAULT,"%{public}s",nbText.UTF8String?:"?");\
  noteProblem(nbText);\
- if(logToStderr())fprintf(stderr,"%s: %.140s\n",getprogname(),nbText.UTF8String?:"?");}while(0)
+ if(logToStderr()){static std::atomic<uint32_t> nbSiteLines{0};const uint32_t nbLine=++nbSiteLines;\
+  if(nbLine<=8)fprintf(stderr,"%s: %.140s\n",getprogname(),nbText.UTF8String?:"?");\
+  else if(!(nbLine&(nbLine-1)))fprintf(stderr,"%s: [#%u] %.130s\n",getprogname(),nbLine,nbText.UTF8String?:"?");}}while(0)
 // The render server does not get past the loss of its GPU context: CoreAnimation keeps submitting to the dead context and
 // the display shows the surfaces it composed last until backboardd restarts (the hang's evidence is in the host's KGSL log
 // and the context's loss mask, not here). End it once its completed handlers have seen the error; launchd starts it
@@ -838,31 +856,15 @@ static void noteFormat(uint32_t format,bool made) {
  if(gFormatCount<8)gFormats[gFormatCount++]=format;
 }
 // The system's own front end (MTLCompiler.framework, which MTLCompilerService runs for Apple's newLibraryWithSource: and stitched
-// libraries) answers a request here, in the client, with a metallib of AIR, which is then loaded as any library from data. The reply,
-// to a block called before the request returns, is a header whose u32s at 8 and 12 are its own size and that of the warnings after it,
-// then the metallib. One service per process, one request at a time.
-typedef void (^NBCodeGenReply)(int32_t status,const void *reply,size_t length,const char *message);
-// The compiler was written for MTLCompilerService's threads and recurses deeply; here it runs on whatever thread asked, and a dispatch
-// worker's 512 KiB stack was too small for it (Aztec Ruins' shaders: a stack-protector abort inside libGPUCompilerImplLazy). A request
-// runs on a thread of its own with a 16 MiB stack, the caller waiting.
-static void *runBlock(void *block) {@autoreleasepool {((__bridge void (^)(void))block)();}return nullptr;}
-static void onLargeStack(void (^body)(void)) {
- pthread_attr_t attr;pthread_t thread;
- if(pthread_attr_init(&attr)){body();return;}
- const bool made=!pthread_attr_setstacksize(&attr,16u<<20) && !pthread_create(&thread,&attr,runBlock,(__bridge void *)body);
- pthread_attr_destroy(&attr);
- if(made)pthread_join(thread,nullptr);else body();
-}
+// libraries) answers a request over raw OS_xpc to com.apple.MTLCompilerService, keeping Apple's LLVM (1824 weak-def template symbols
+// that dyld coalesces with an app's own LLVM such as Blender's liboslexec) out of the client process.
 // A request's reply depends only on its bytes and the compiler, so writable same-user caches share it
-// (native-metal-shaders/SHA256.reply, SHA-256 of MTLCompiler's LC_UUID, the request type and its bytes): an
-// app that compiles its shaders from source at every launch (GFXBench spends minutes of Clang and LLVM loading a test)
-// compiles each one once. A file is the magic, the warning and metallib lengths and the SHA-256 of both, then both; it is
-// written to a temporary name and renamed, and one that does not check out is compiled again. Failures are not kept.
-// NATIVE_METAL_NO_SHADER_CACHE=1 turns it off.
+// (native-metal-shaders/SHA256.reply, SHA-256 of the compiler version identity, the request type and its bytes): an
+// app that compiles its shaders from source at every launch compiles each one once. A file is the magic, the warning and metallib
+// lengths and the SHA-256 of both, then both; it is written to a temporary name and renamed, and one that does not check out is
+// compiled again. Failures are not kept. NATIVE_METAL_NO_SHADER_CACHE=1 turns it off.
 // The directory is the same-user shared one, else the directory the device's pipeline cache opened in (gCacheRoot), which the
-// plugin has found writable under the process's sandbox, else the user's Caches directory. macOS's iconservicesagent may write
-// its Metal cache directory but not Library/Caches: with the replies only there it kept none, and each of its launches compiled
-// every request again.
+// plugin has found writable under the process's sandbox, else the user's Caches directory.
 static std::string gCacheRoot;   // the pipeline cache directory the device opened with (native_bridge_metal_open)
 // The system shader cache as this process uses it (native_bridge_metal_system_cache): 0 not named, 1 read as a layer, 2 filled by
 // this process, 3 refused; its directory or the refusal's reason; and the compiler replies the layer answered.
@@ -881,26 +883,22 @@ static NSString *shaderCacheName(const unsigned char uuid[16],uint32_t type,cons
  strlcat(name,".reply",sizeof name);
  return @(name);
 }
-static NSString *shaderCachePath(NSString *name) {
- static NSString *directory;
+static const std::vector<SandboxShaderCacheDir> &shaderCacheDirectories() {
+ static std::vector<SandboxShaderCacheDir> *directories;
  static dispatch_once_t once;
  dispatch_once(&once,^{
+  directories=new std::vector<SandboxShaderCacheDir>();
   if(getenv("NATIVE_METAL_NO_SHADER_CACHE"))return;
-  const std::string shared=sharedShaderCacheDirectory();
-  NSMutableArray<NSString *> *roots=[NSMutableArray array];
-  // The process that fills the system cache keeps its replies there, where every process reads them.
-  if(gSystemCacheState==2 && !gCacheRoot.empty())[roots addObject:@(gCacheRoot.c_str())];
-  if(!shared.empty())[roots addObject:@(shared.c_str())];
-  if(!gCacheRoot.empty())[roots addObject:@(gCacheRoot.c_str())];
-  if(NSString *caches=NSSearchPathForDirectoriesInDomains(NSCachesDirectory,NSUserDomainMask,YES).firstObject)[roots addObject:caches];
-  for(NSString *root in roots) {
-   NSString *path=[root stringByAppendingPathComponent:@"native-metal-shaders"];
-   if([[NSFileManager defaultManager] createDirectoryAtPath:path withIntermediateDirectories:YES attributes:nil error:nil] &&
-      access(path.fileSystemRepresentation,W_OK)==0){directory=path;break;}
-  }
+  char user[PATH_MAX]={};
+  const size_t length=confstr(_CS_DARWIN_USER_CACHE_DIR,user,sizeof user);
+  const std::string darwinUser=(length && length<=sizeof user && user[0]=='/')?std::string(user):std::string();
+  NSString *ownerId=NSBundle.mainBundle.bundleIdentifier;
+  std::string owner=ownerId.length?std::string(ownerId.UTF8String):(getprogname()?std::string(getprogname()):std::string());
+  NSString *caches=NSSearchPathForDirectoriesInDomains(NSCachesDirectory,NSUserDomainMask,YES).firstObject;
+  const std::string legacy=caches.isAbsolutePath?std::string(caches.UTF8String):std::string();
+  *directories=sandboxShaderCacheDirectories(gSystemCacheState,gCacheRoot,sharedShaderCacheDirectory(),darwinUser,owner,legacy);
  });
- if(!directory)return nil;
- return [directory stringByAppendingPathComponent:name];
+ return *directories;
 }
 static bool shaderCacheDecode(NSData *file,NSData **metallib,NSString **warnings) {
  NBShaderCacheHeader header;
@@ -915,11 +913,18 @@ static bool shaderCacheDecode(NSData *file,NSData **metallib,NSString **warnings
  *metallib=[NSData dataWithBytes:payload+header.warningBytes length:(NSUInteger)header.metallibBytes];
  return true;
 }
-// The reply at `path` in this process's directory, else the one of that name the system layer holds (the render server's, read by
-// the layer's owner and mode rules), checked the same way: a reply the layer holds is one this process does not compile.
-static bool shaderCacheRead(NSString *path,NSString *name,NSData **metallib,NSString **warnings) {
- NSData *file=path?[NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:nil]:nil;
- if(shaderCacheDecode(file,metallib,warnings))return true;
+// Check each permitted cache directory in priority order (Apple-shaped decimal names in per-owner com.apple.metal and
+// legacy SHA256.reply in fallback directories), then the read-only system cache layer when enabled.
+static bool shaderCacheRead(NSString *name,NSData **metallib,NSString **warnings) {
+ if(!name)return false;
+ const std::string key(name.UTF8String);
+ for(const auto &dir : shaderCacheDirectories()) {
+  const std::string fileName=sandboxShaderCacheFilename(key,dir.useMetalName);
+  if(fileName.empty())continue;
+  NSString *path=@((dir.path+"/"+fileName).c_str());
+  NSData *file=[NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:nil];
+  if(shaderCacheDecode(file,metallib,warnings))return true;
+ }
  if(gSystemCacheState!=1 || getenv("NATIVE_METAL_NO_SHADER_CACHE"))return false;
  size_t length=0;
  uint8_t *bytes=nmb_system_cache_read([@"native-metal-shaders/" stringByAppendingString:name].UTF8String,256u<<20,&length);
@@ -929,8 +934,10 @@ static bool shaderCacheRead(NSString *path,NSString *name,NSData **metallib,NSSt
  if(good)gCompileSystem++;
  return good;
 }
-static void shaderCacheWrite(NSString *path,NSData *metallib,NSString *warnings) {
- if(!path || !metallib.length)return;
+static void shaderCacheWrite(NSString *name,NSData *metallib,NSString *warnings) {
+ if(!name || !metallib.length)return;
+ const auto &dirs=shaderCacheDirectories();
+ if(dirs.empty())return;
  NSData *warned=[warnings dataUsingEncoding:NSUTF8StringEncoding];
  NBShaderCacheHeader header={kNBShaderCacheMagic,(uint32_t)warned.length,metallib.length,{}};
  NSMutableData *file=[NSMutableData dataWithCapacity:sizeof header+warned.length+metallib.length];
@@ -939,107 +946,143 @@ static void shaderCacheWrite(NSString *path,NSData *metallib,NSString *warnings)
  [file appendData:metallib];
  uint8_t *bytes=(uint8_t *)file.mutableBytes;
  CC_SHA256(bytes+sizeof header,(CC_LONG)(warned.length+metallib.length),((NBShaderCacheHeader *)bytes)->digest);
- NSString *temporary=[path stringByAppendingFormat:@".%d.%u.tmp",getpid(),pthread_mach_thread_np(pthread_self())];
- if(![file writeToFile:temporary atomically:NO] || rename(temporary.fileSystemRepresentation,path.fileSystemRepresentation))
-  unlink(temporary.fileSystemRepresentation);
+ const std::string key(name.UTF8String);
+ for(const auto &dir : dirs) {
+  NSDictionary *attrs=dir.worldReadable?nil:@{NSFilePosixPermissions:@0700};
+  if(![[NSFileManager defaultManager] createDirectoryAtPath:@(dir.path.c_str()) withIntermediateDirectories:YES
+      attributes:attrs error:nil])continue;
+  const std::string fileName=sandboxShaderCacheFilename(key,dir.useMetalName);
+  if(fileName.empty())continue;
+  if(sandboxShaderCacheWriteAtomic(dir.path+"/"+fileName,dir.useMetalName,dir.worldReadable,file.bytes,file.length))return;
+ }
 }
-// For refusal texts: the compiler version loaded ("top", "Current", the version directory's number, "none") and stitched libraries made
-// and refused.
+// For refusal texts: the compiler version directory ("32023", ...) and stitched libraries made and refused.
 static char gCompilerLoaded[16]="untried";
 static std::atomic<uint32_t> gStitchMade,gStitchFailed;
+static const uint64_t kDefaultLLVMVersion=0x7d17;   // 32023, the stock macOS compiler version directory
+static dispatch_queue_t gXpcQueue;
+// The XPC event handler runs under XPC's event barrier and takes no lock, so synchronous send never deadlocks.
+static std::mutex gXpcLock;                          // guards gXpcConn/gXpcConnGen/gXpcDead; never held across the send
+static std::mutex gXpcExchangeLock;                  // serializes one request at a time; never taken in the event handler
+static xpc_connection_t gXpcConn;
+static std::atomic<uint64_t> gXpcConnGen{0};
+static std::shared_ptr<std::atomic<bool>> gXpcDead;
+static char gCompilerVersion[16];
+static unsigned char gCompilerUuid[16];
+
+static bool xpcCodeGen(uint32_t type,const std::vector<uint8_t> &request,NSData **metallib,NSString **warnings,NSString **failure) {
+ *metallib=nil;*warnings=nil;*failure=nil;
+ std::lock_guard<std::mutex> exchange(gXpcExchangeLock);
+ NSString *transport=nil;
+ for(unsigned attempt=0;attempt<2;attempt++) {
+  xpc_connection_t conn=nullptr;uint64_t connGen=0;std::shared_ptr<std::atomic<bool>> dead;
+  {
+   std::lock_guard<std::mutex> hold(gXpcLock);
+   if(gXpcConn) {
+    conn=gXpcConn;connGen=gXpcConnGen.load(std::memory_order_relaxed);dead=gXpcDead;
+   } else {
+    conn=xpc_connection_create("com.apple.MTLCompilerService",gXpcQueue);
+    if(!conn){transport=@"xpc_connection_create failed";break;}
+    connGen=gXpcConnGen.fetch_add(1,std::memory_order_relaxed)+1;
+    dead=std::make_shared<std::atomic<bool>>(false);
+    gXpcConn=conn;gXpcConnGen.store(connGen,std::memory_order_relaxed);gXpcDead=dead;
+    xpc_connection_set_event_handler(conn,^(xpc_object_t event) {
+     if(xpc_get_type(event)==XPC_TYPE_ERROR)dead->store(true,std::memory_order_release);
+    });
+    xpc_connection_set_target_queue(conn,gXpcQueue);
+    xpc_connection_resume(conn);
+   }
+  }
+  xpc_object_t message=xpc_dictionary_create(nullptr,nullptr,0);
+  xpc_dictionary_set_uint64(message,"requestType",type);
+  xpc_object_t data=xpc_data_create(request.data(),request.size());
+  xpc_dictionary_set_value(message,"data",data);
+  xpc_dictionary_set_uint64(message,"llvmVersion",strtoul(gCompilerVersion,nullptr,10)?:kDefaultLLVMVersion);
+  xpc_dictionary_set_uint64(message,"connectionId",nbCompilerConnectionId(getpid(),connGen));
+  const char *prog=getprogname();
+  xpc_dictionary_set_string(message,"client_name",prog?prog:"native-metal");
+  xpc_object_t reply=xpc_connection_send_message_with_reply_sync(conn,message);
+  if(reply && xpc_get_type(reply)!=XPC_TYPE_ERROR) {
+   uint64_t status=xpc_dictionary_get_uint64(reply,"error");
+   const char *why=xpc_dictionary_get_string(reply,"errorMessage");
+   size_t length=0;const void *bytes=nullptr;
+   xpc_object_t answer=xpc_dictionary_get_value(reply,"reply");
+   if(answer && xpc_get_type(answer)==XPC_TYPE_DATA){bytes=xpc_data_get_bytes_ptr(answer);length=xpc_data_get_length(answer);}
+   uint32_t header=0,warning=0;
+   if(status || !nbParseCompilerReply((const uint8_t *)bytes,length,&header,&warning)) {
+    if(!status && bytes && length>=16)*failure=@"the Metal compiler service's reply is malformed";
+    else *failure=why && *why?@(why):[NSString stringWithFormat:@"the Metal compiler service failed (status %llu)",status];
+   } else {
+    if(warning)*warnings=[[NSString alloc] initWithBytes:(const uint8_t *)bytes+header length:warning encoding:NSUTF8StringEncoding];
+    *metallib=[NSData dataWithBytes:(const uint8_t *)bytes+header+warning length:length-header-warning];
+   }
+   return true;
+  }
+  const bool interrupted=reply && xpc_equal(reply,XPC_ERROR_CONNECTION_INTERRUPTED);
+  const bool invalid=reply && xpc_equal(reply,XPC_ERROR_CONNECTION_INVALID);
+  transport=invalid?@"the connection is invalid (launchd may know no such mach service here)"
+          :interrupted?@"the connection was interrupted (the service exited)"
+          :dead && dead->load(std::memory_order_acquire)?@"the connection died"
+          :@"the service did not answer";
+  {
+   std::lock_guard<std::mutex> hold(gXpcLock);
+   if(gXpcConn==conn && gXpcConnGen.load(std::memory_order_relaxed)==connGen) {
+    xpc_connection_cancel(conn);
+    gXpcConn=nullptr;gXpcDead=nullptr;
+   }
+  }
+  if(!invalid && interrupted && attempt==0)continue;
+  break;
+ }
+ static std::atomic<uint32_t> transportLogged;
+ if(transportLogged.fetch_add(1)<4)
+  NBLOG(@"native-metal: the Metal compiler service transport failed (%@); refusing",transport);
+ *failure=[NSString stringWithFormat:@"the Metal compiler service transport failed (%@)",transport];
+ return false;
+}
 static NSData *codeGenRequest(uint32_t type,const std::vector<uint8_t> &request,NSString **warnings,NSString **failure) {
- static void *service;
- static void (*build)(void *,void *,uint32_t,const void *,size_t,NBCodeGenReply);
- static unsigned char compilerUuid[16];
  static dispatch_once_t once;
- static std::mutex lock;
  dispatch_once(&once,^{
-  static const char kFramework[]="/System/Library/PrivateFrameworks/MTLCompiler.framework";
-  // The top-level path, then the version the framework's own Current link names (macOS), then the highest version directory: iOS 27
-  // ships the framework with no top-level link and no Current (Versions/32023 and 32024 in the shared cache, each directory holding only
-  // its Info.plist on disk), and every version's library exports the same codegen service. Without one, every stitched library (Core
-  // Image's create_metal_dag, RenderBox's custom_blend) and every source compile was refused.
-  std::string path=std::string(kFramework)+"/MTLCompiler";
-  void *library=dlopen(path.c_str(),RTLD_NOW);
-  // The version Apple's Metal.framework itself loads: the compiler path recorded among its C strings (24A446: Versions/32023). Read from
-  // the loaded image, so a sandbox that refuses to list the framework's directory does not matter.
-  if(!library) {
-   static const char kPrefix[]="/System/Library/PrivateFrameworks/MTLCompiler.framework/Versions/";
-   for(uint32_t i=0,n=_dyld_image_count();i<n && !library;i++) {
-    const char *name=_dyld_get_image_name(i);
-    if(!name || !strstr(name,"/Metal.framework/") || strcmp(strrchr(name,'/'),"/Metal"))continue;
-    unsigned long size=0;
-    const char *strings=(const char *)getsectiondata((const struct mach_header_64 *)_dyld_get_image_header(i),"__TEXT","__cstring",&size);
-    for(unsigned long at=0;strings && at+sizeof kPrefix<size;) {
-     const char *text=strings+at;const size_t length=strnlen(text,size-at);
-     if(!strncmp(text,kPrefix,sizeof kPrefix-1) && length>sizeof kPrefix && !strcmp(text+length-12,"/MTLCompiler")) {
-      path.assign(text,length);library=dlopen(path.c_str(),RTLD_NOW);break;
-     }
-     at+=length+1;
-    }
+  gXpcQueue=dispatch_queue_create("org.unixnu.metal-compiler",nullptr);
+  // Read the compiler version directory from Metal.framework's __cstring without mapping MTLCompiler.framework.
+  static const char kFrameworkVersions[]="/System/Library/PrivateFrameworks/MTLCompiler.framework/Versions";
+  unsigned long version=0;
+  for(uint32_t i=0,n=_dyld_image_count();i<n && !version;i++) {
+   const char *name=_dyld_get_image_name(i);
+   if(!name || !strstr(name,"/Metal.framework/") || strcmp(strrchr(name,'/'),"/Metal"))continue;
+   unsigned long size=0;
+   const char *strings=(const char *)getsectiondata((const struct mach_header_64 *)_dyld_get_image_header(i),"__TEXT","__cstring",&size);
+   version=nbExtractCompilerVersionFromCString(strings,size);
+  }
+  if(!version) {
+   for(NSString *entry in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:@(kFrameworkVersions) error:nil]) {
+    const unsigned long got=strtoul(entry.UTF8String,nullptr,10);
+    if(got>version && [entry isEqualToString:[NSString stringWithFormat:@"%lu",got]])version=got;
    }
   }
-  if(!library && !access((std::string(kFramework)+"/Versions/Current/MTLCompiler").c_str(),R_OK)) {
-   path=std::string(kFramework)+"/Versions/Current/MTLCompiler";
-   library=dlopen(path.c_str(),RTLD_NOW);
-  }
-  if(!library) {
-   unsigned long highest=0;
-   for(NSString *entry in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:[@(kFramework) stringByAppendingString:@"/Versions"] error:nil]) {
-    const unsigned long version=strtoul(entry.UTF8String,nullptr,10);
-    if(version>highest && [entry isEqualToString:[NSString stringWithFormat:@"%lu",version]])highest=version;
-   }
-   if(highest) {
-    path=std::string(kFramework)+"/Versions/"+std::to_string(highest)+"/MTLCompiler";
-    library=dlopen(path.c_str(),RTLD_NOW);
-   }
-  }
-  if(library && path!=std::string(kFramework)+"/MTLCompiler")GLOG(@"native-metal: Metal compiler loaded from %s",path.c_str());
-  const size_t versions=path.find("/Versions/");
-  strlcpy(gCompilerLoaded,!library?"none":versions==std::string::npos?"top":path.substr(versions+10,path.rfind('/')-versions-10).c_str(),
-          sizeof gCompilerLoaded);
-  void *(*create)(const char *)=library?(void *(*)(const char *))dlsym(library,"MTLCodeGenServiceCreate"):nullptr;
-  build=library?(void (*)(void *,void *,uint32_t,const void *,size_t,NBCodeGenReply))dlsym(library,"MTLCodeGenServiceBuildRequest"):nullptr;
-  service=create && build?create("native-metal"):nullptr;
-  Dl_info info;
-  if(build && dladdr((const void *)build,&info) && info.dli_fbase) {
-   const mach_header_64 *header=(const mach_header_64 *)info.dli_fbase;
-   const uint8_t *command=(const uint8_t *)(header+1);
-   for(uint32_t i=0;i<header->ncmds;i++,command+=((const load_command *)command)->cmdsize)
-    if(((const load_command *)command)->cmd==LC_UUID){memcpy(compilerUuid,((const uuid_command *)command)->uuid,16);break;}
-  }
+  if(!version)version=kDefaultLLVMVersion;
+  snprintf(gCompilerVersion,sizeof gCompilerVersion,"%lu",version);
+  strlcpy(gCompilerLoaded,gCompilerVersion,sizeof gCompilerLoaded);
+  GLOG(@"native-metal: Metal compiler service version %s (the request's llvmVersion)",gCompilerVersion);
+  CC_SHA256_CTX context;CC_SHA256_Init(&context);
+  CC_SHA256_Update(&context,gCompilerVersion,(CC_LONG)strlen(gCompilerVersion));
+  CC_SHA256_Update(&context,"/MTLCompiler",12);
+  unsigned char digest[CC_SHA256_DIGEST_LENGTH];CC_SHA256_Final(digest,&context);
+  memcpy(gCompilerUuid,digest,16);
  });
- if(!service){*failure=@"the system's Metal compiler (MTLCompiler.framework) is not available";return nil;}
- NSString *cachedName=shaderCacheName(compilerUuid,type,request);
- NSString *cached=shaderCachePath(cachedName);
+ NSString *cachedName=shaderCacheName(gCompilerUuid,type,request);
  NSData *kept=nil;NSString *keptWarnings=nil;
- if(shaderCacheRead(cached,cachedName,&kept,&keptWarnings)) {
+ if(shaderCacheRead(cachedName,&kept,&keptWarnings)) {
   gCompileCached++;
   *warnings=keptWarnings;*failure=nil;
   return kept;
  }
- __block NSData *metallib=nil;
- __block NSString *warned=nil,*message=nil;
- __block bool called=false;
- {
-  std::lock_guard<std::mutex> guard(lock);
-  const uint64_t compileBegan=nowUs();
-  onLargeStack(^{build(service,nullptr,type,request.data(),request.size(),^(int32_t status,const void *reply,size_t length,const char *why) {
-   called=true;
-   uint32_t header=0,warning=0;
-   if(reply && length>=16){memcpy(&header,(const uint8_t *)reply+8,4);memcpy(&warning,(const uint8_t *)reply+12,4);}
-   if(status || !reply || length<16 || (uint64_t)header+warning>length) {
-    message=why && *why?@(why):[NSString stringWithFormat:@"the Metal compiler failed (status %d)",status];
-    return;
-   }
-   if(warning)warned=[[NSString alloc] initWithBytes:(const uint8_t *)reply+header length:warning encoding:NSUTF8StringEncoding];
-   metallib=[NSData dataWithBytes:(const uint8_t *)reply+header+warning length:length-header-warning];
-  });});
-  gTimeCompile.add(compileBegan);
- }
- if(!called)message=@"the Metal compiler did not answer";
+ NSData *metallib=nil;NSString *warned=nil,*message=nil;
+ const uint64_t compileBegan=nowUs();
+ (void)xpcCodeGen(type,request,&metallib,&warned,&message);
+ gTimeCompile.add(compileBegan);
  *warnings=warned;*failure=message;
- if(!message)shaderCacheWrite(cached,metallib,warned);
+ if(!message)shaderCacheWrite(cachedName,metallib,warned);
  return message?nil:metallib;
 }
 // Metal source, request 13: two little-endian u64 lengths, the source NUL-padded to a multiple of 4 bytes and the arguments
@@ -1052,7 +1095,9 @@ static NSData *compileMetalSource(NSString *source,NSString *arguments,NSString 
  if(gDumpTessellation && [source containsString:@"[[patch"])
   dumpText([NSString stringWithFormat:@"\n=== native-metal tessellation source (options %@) ===\n%@\n=== end ===\n",arguments,source]);
  NSData *text=[source dataUsingEncoding:NSUTF8StringEncoding];
- const char *options=arguments.UTF8String;
+ // The sandboxed compiler service (com.apple.mtlcompilerservice.sb) cannot touch the client's temp dir, so strip -fmodules-cache-path=.
+ const std::string sent=nbStripModulesCachePath(arguments.UTF8String?:"");
+ const char *options=sent.c_str();
  const uint64_t sourceBytes=(text.length+1+3)&~uint64_t(3),optionBytes=strlen(options)+1;
  std::vector<uint8_t> request(16+sourceBytes+optionBytes,0);
  memcpy(request.data(),&sourceBytes,8);memcpy(request.data()+8,&optionBytes,8);
@@ -1098,6 +1143,18 @@ static NSString *compileArguments(MTLCompileOptions *options) {
   [arguments addObject:compileArgument([NSString stringWithFormat:@"-D%@=%@",name,value])];
  }];
  [arguments addObject:compileArgument([@"-fmodules-cache-path=" stringByAppendingString:[NSTemporaryDirectory() stringByAppendingPathComponent:@"m2v-msl"]])];
+ // The caller's additional compiler arguments (MTLCompileOptions additionalCompilerArguments), already in compiler syntax rather than
+ // one argument to quote: Core Image's runtime header needs its own macro definitions when it emits MSL.
+ SEL extraSelector=sel_registerName("additionalCompilerArguments");
+ if([options respondsToSelector:extraSelector]) {
+  id extra=((id (*)(id,SEL))objc_msgSend)(options,extraSelector);
+  if([extra isKindOfClass:[NSString class]] && [extra length]) {
+   [arguments addObject:extra];
+   static std::atomic_flag noted=ATOMIC_FLAG_INIT;
+   if(!noted.test_and_set(std::memory_order_relaxed))
+    os_log(OS_LOG_DEFAULT,"native-metal: compiler-extra-args-v1 forwarded");
+  }
+ }
  return [arguments componentsJoinedByString:@" "];
 }
 static NSError *nbError(NSString *why) {
@@ -1350,34 +1407,31 @@ NB_RESOURCE_SPI
 // caller-owned no-copy buffers do not enter this cache.
 static NSMapTable<NSValue *,NBBuffer *> *gSurfaceImports;
 static std::mutex &gSurfaceImportLock=*new std::mutex;   // never destroyed (see gAskedLock)
-// Core Animation makes a texture of each window surface at every frame and drops it when the frame completes, so the weak table
-// lost the import between frames and each frame imported every surface again (allocate, map, free). As Metal keeps a surface's GPU
-// mapping for as long as the surface lives, an import stays held while anything else in this process still retains its surface (the
-// import's own retain is the only one left once the surface is gone), and everything held goes back when the system reports memory
-// pressure. No count or age limit: held imports whose surface is gone are let go at the next import, at every command buffer's
-// completion and on memory pressure (native_bridge_metal_trim_surface_imports).
-#include <map>
-#include <tuple>
-struct HeldImport {NBBuffer *buffer;IOSurfaceRef surface;};
+// Core Animation makes a texture of each window surface at every frame and drops it when the frame completes; in the render server
+// (WindowServer), external client swapchains (Electron, Flutter, Metal apps) cycle 2-3 IOSurfaces whose retainCount drops to 1
+// between flips. Keep orphaned render-server imports across watchIdleMemory()'s 2 s idle window and prune them off ws_main_thread
+// (at command-buffer completion and on watchIdleMemory()'s 2 s utility timer), while dropping all imports immediately on memory
+// pressure, suspending grace while WARN/CRITICAL pressure stays raised, and keeping zero-grace immediate trim for clients and
+// explicit native_bridge_metal_trim_surface_imports().
 // Under gSurfaceImportLock. Never destroyed: a completion thread may still trim it while the process exits.
-static auto &gHeldImports=*new std::map<std::tuple<uint64_t,uint64_t,uint64_t>,HeldImport>;
+static auto &gHeldImports=*new SurfaceImportCache<NBBuffer *,IOSurfaceRef>;
 static NSUInteger gSurfaceImportsPruned=64;     // the table size at which dead associations are next pruned
-// Drops (into `gone`, released by the caller outside the lock) every held import whose surface only the import still retains, or every
-// one when `all`. A held import's surface is the one its import retains (NBBuffer.importedSurface), never a caller's: the same surface
-// (identity, address, size) reaches a hit through another IOSurfaceRef object, which its owner may release while the import is still
-// held, and its retain count was then read from freed memory (backboardd faulted in this loop on a completion thread).
-static void pruneHeldImports(bool all,std::vector<NBBuffer *> &gone) {
- for(auto it=gHeldImports.begin();it!=gHeldImports.end();) {
-  if(all || CFGetRetainCount(it->second.surface)<=1){gone.push_back(it->second.buffer);it=gHeldImports.erase(it);}
-  else ++it;
- }
+static std::atomic<bool> gImportPressureRaised{false};
+static uint64_t surfaceImportGraceUs() {
+ return (isRenderServer() && !gImportPressureRaised.load(std::memory_order_relaxed))?kSurfaceImportGraceUs:0;
 }
-static void trimHeldImports(bool all) {
+// Drops (into `gone`, released by the caller outside the lock) held imports whose surface only the import still retains (immediately
+// when graceUs == 0, or once orphaned for at least graceUs), or every one when `all`. Each entry retains NBBuffer.importedSurface.
+static void pruneHeldImports(bool all,uint64_t graceUs,std::vector<NBBuffer *> &gone) {
+ gHeldImports.prune(nowUs(),graceUs,all,[](IOSurfaceRef s){return (int64_t)CFGetRetainCount(s);},gone);
+}
+static void trimHeldImports(bool all,uint64_t graceUs) {
  std::vector<NBBuffer *> gone;
- {std::lock_guard<std::mutex> lock(gSurfaceImportLock);pruneHeldImports(all,gone);}
+ {std::lock_guard<std::mutex> lock(gSurfaceImportLock);pruneHeldImports(all,graceUs,gone);}
  gone.clear();   // the imports' last frontend references go here, outside the lock
 }
-extern "C" void native_bridge_metal_trim_surface_imports(void) {trimHeldImports(false);}
+static void trimHeldImports(bool all) {trimHeldImports(all,surfaceImportGraceUs());}
+extern "C" void native_bridge_metal_trim_surface_imports(void) {trimHeldImports(false,0);}
 // The system's memory pressure events this process got, for the telemetry's PE row: [0] warnings, [1] critical ones, [2] the blocks
 // the runtime gave back at them.
 static std::atomic<uint64_t> gPressureEvents[3];
@@ -1432,7 +1486,10 @@ static void watchImportPressure() {
  // The source lives as long as the process: a source whose last reference goes is taken off its event queue, and this file's
  // objects are reference counted by the compiler, so one held only by a local of the block below never delivered an event.
  static dispatch_source_t source;
+ static int reclaimToken=0;
  dispatch_once(&once,^{
+  (void)notify_register_dispatch("org.unixnu.piano.gpu-reclaim",&reclaimToken,dispatch_get_global_queue(QOS_CLASS_UTILITY,0),
+   ^(int){if(isRenderServer())trimHeldImports(false,0);});
   source=dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE,0,
    DISPATCH_MEMORYPRESSURE_NORMAL|DISPATCH_MEMORYPRESSURE_WARN|DISPATCH_MEMORYPRESSURE_CRITICAL,dispatch_get_global_queue(QOS_CLASS_UTILITY,0));
   if(!source)return;
@@ -1442,6 +1499,7 @@ static void watchImportPressure() {
   dispatch_source_set_event_handler(source,^{
    const uintptr_t level=dispatch_source_get_data(source);
    const bool raised=(level&(DISPATCH_MEMORYPRESSURE_WARN|DISPATCH_MEMORYPRESSURE_CRITICAL))!=0;
+   gImportPressureRaised.store(raised,std::memory_order_relaxed);
    if(gDevice)(void)nmb_device_hold_back_memory(gDevice,raised);
    if(!raised)return;
    gPressureEvents[level&DISPATCH_MEMORYPRESSURE_CRITICAL?1:0]++;
@@ -1464,7 +1522,10 @@ static void watchIdleMemory() {
   timer=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,0,dispatch_get_global_queue(QOS_CLASS_UTILITY,0));
   if(!timer)return;
   dispatch_source_set_timer(timer,dispatch_time(DISPATCH_TIME_NOW,2*NSEC_PER_SEC),2*NSEC_PER_SEC,250*NSEC_PER_MSEC);
-  dispatch_source_set_event_handler(timer,^{if(gDevice)gTrimmedBlocks+=nmb_device_trim_memory(gDevice,2000);});
+  dispatch_source_set_event_handler(timer,^{
+   if(gDevice)gTrimmedBlocks+=nmb_device_trim_memory(gDevice,2000);
+   if(isRenderServer())trimHeldImports(false);
+  });
   dispatch_activate(timer);
  });
 }
@@ -1472,34 +1533,44 @@ static void watchIdleMemory() {
 // surface, which nothing here retains, and a later prune read its retain count after the caller freed it (backboardd died on the isa
 // authentication inside CFGetRetainCount, called from pruneHeldImports at a command buffer's completion).
 static void holdImport(uint64_t identity,uint64_t address,uint64_t bytes,NBBuffer *buffer,std::vector<NBBuffer *> &gone) {
- pruneHeldImports(false,gone);
- gHeldImports[{identity,address,bytes}]={buffer,buffer.importedSurface};
+ if(!isRenderServer())pruneHeldImports(false,0,gone);
+ gHeldImports.touch({identity,address,bytes},buffer,buffer.importedSurface,gone);
 }
 static NBBuffer *surfaceBuffer(IOSurfaceRef surface,void *base,size_t bytes) {
  struct Key {uint64_t identity,address,bytes;};
  const Key value={IOSurfaceGetID(surface),(uintptr_t)base,bytes};
  NSValue *key=value.identity?[NSValue valueWithBytes:&value objCType:@encode(Key)]:nil;
  watchImportPressure();
- std::vector<NBBuffer *> gone;   // declared before the lock: released after it
- std::lock_guard<std::mutex> lock(gSurfaceImportLock);
- if(!gSurfaceImports)gSurfaceImports=[NSMapTable strongToWeakObjectsMapTable];
- NBBuffer *buffer=key?[gSurfaceImports objectForKey:key]:nil;
- if(buffer){if(key)holdImport(value.identity,value.address,value.bytes,buffer,gone);return buffer;}
- // The surface keeps its CPU mapping (the imported pages) until the import is freed.
- NmbBuffer *handle=nmb_buffer_new_no_copy_releasing(gDevice,base,bytes,MTLResourceStorageModeShared,releaseSurface,(void *)CFRetain(surface));
- if(!handle){CFRelease(surface);NBLOG(@"native-metal: surface import refused: %@",lastError());return nil;}
- gSurfaceImportsMade++;buffer=[NBBuffer new];buffer.handle=handle;buffer.options=MTLResourceStorageModeShared;buffer.importedSurface=surface;
- if(key) {
-  // Associations whose import is gone are pruned whenever the table has doubled since the last pruning; a live one is never evicted.
-  if(gSurfaceImports.count>=gSurfaceImportsPruned) {
-   for(NSValue *old in gSurfaceImports.keyEnumerator.allObjects)
-    if(![gSurfaceImports objectForKey:old])[gSurfaceImports removeObjectForKey:old];
-   gSurfaceImportsPruned=MAX(gSurfaceImports.count*2,(NSUInteger)64);
+ for(int attempt=0;attempt<2;++attempt) {
+  std::vector<NBBuffer *> gone;   // declared before the lock: released after it
+  {
+   std::lock_guard<std::mutex> lock(gSurfaceImportLock);
+   if(!gSurfaceImports)gSurfaceImports=[NSMapTable strongToWeakObjectsMapTable];
+   NBBuffer *buffer=key?[gSurfaceImports objectForKey:key]:nil;
+   if(buffer){if(key)holdImport(value.identity,value.address,value.bytes,buffer,gone);return buffer;}
+   // The surface keeps its CPU mapping (the imported pages) until the import is freed.
+   NmbBuffer *handle=nmb_buffer_new_no_copy_releasing(gDevice,base,bytes,MTLResourceStorageModeShared,releaseSurface,(void *)CFRetain(surface));
+   if(handle) {
+    gSurfaceImportsMade++;buffer=[NBBuffer new];buffer.handle=handle;buffer.options=MTLResourceStorageModeShared;buffer.importedSurface=surface;
+    if(key) {
+     // Associations whose import is gone are pruned whenever the table has doubled since the last pruning; a live one is never evicted.
+     if(gSurfaceImports.count>=gSurfaceImportsPruned) {
+      for(NSValue *old in gSurfaceImports.keyEnumerator.allObjects)
+       if(![gSurfaceImports objectForKey:old])[gSurfaceImports removeObjectForKey:old];
+      gSurfaceImportsPruned=MAX(gSurfaceImports.count*2,(NSUInteger)64);
+     }
+     [gSurfaceImports setObject:buffer forKey:key];
+     holdImport(value.identity,value.address,value.bytes,buffer,gone);
+    }
+    return buffer;
+   }
+   CFRelease(surface);
+   if(attempt==0 && isRenderServer())pruneHeldImports(false,0,gone);
+   else{NBLOG(@"native-metal: surface import refused: %@",lastError());return nil;}
   }
-  [gSurfaceImports setObject:buffer forKey:key];
-  holdImport(value.identity,value.address,value.bytes,buffer,gone);
+  gone.clear();   // release reclaimed orphaned imports outside gSurfaceImportLock before retrying once
  }
- return buffer;
+ return nil;
 }
 // PVRTC (PowerVR's compressed formats, MTLPixelFormatPVRTC_* 160-167) has no Vulkan format on Adreno, and metal2vulkan keeps such a
 // texture's blocks for copies only: every command that samples it is refused (GFXBench's T-Rex drew nothing, half its command
@@ -1647,6 +1718,7 @@ static bool textureDescriptor(MTLTextureDescriptor *d,NmbTextureDescriptor *out)
 - (NSUInteger)arrayLength {return _descriptor.array_length;}
 - (MTLTextureUsage)usage {return (MTLTextureUsage)_descriptor.usage;}
 - (MTLResourceOptions)resourceOptions {return (MTLResourceOptions)_descriptor.options;}
+- (MTLHazardTrackingMode)hazardTrackingMode {return (MTLHazardTrackingMode)((_descriptor.options&MTLResourceHazardTrackingModeMask)>>MTLResourceHazardTrackingModeShift);}
 - (MTLStorageMode)storageMode {return (MTLStorageMode)((_descriptor.options&MTLResourceStorageModeMask)>>MTLResourceStorageModeShift);}
 - (MTLCPUCacheMode)cpuCacheMode {return (MTLCPUCacheMode)((_descriptor.options&MTLResourceCPUCacheModeMask)>>MTLResourceCPUCacheModeShift);}
 - (BOOL)isFramebufferOnly {return _descriptor.framebuffer_only!=0;}
@@ -1779,22 +1851,26 @@ static bool b3a8Planes(IOSurfaceRef surface,size_t allocation,size_t planes[4]) 
  gSurfaceB3a8++;
  return true;
 }
-// A texture over a two-plane surface: the runtime reads plane 1 from the surface's own layout (two-plane RGB and YCbCr formats).
-static NBTexture *textureOnSurface(NBBuffer *buffer,MTLTextureDescriptor *d,IOSurfaceRef surface,NSUInteger plane,NSUInteger offset,NSUInteger row) {
+// Each explicitly described plane uses planar layout, including plane 0 of a one-plane BGRA surface.
+static NBTexture *textureOnSurface(NBBuffer *buffer,MTLTextureDescriptor *d,IOSurfaceRef surface,NSUInteger planes,NSUInteger plane,NSUInteger offset,NSUInteger row) {
  NmbTextureDescriptor descriptor;if(!buffer || !textureDescriptor(d,&descriptor))return nil;
  // macOS: the runtime converts a two-plane YCbCr texture on the CPU at every encoder that uses it (planes to staging, then a dispatch):
  // WindowServer's 4096x2160 wallpaper frames took the guest into jetsam. Above 1 Mpx such a texture is refused here unless it is read
  // in place; the 8-bit formats were converted once per surface contents before this (convertedYCbCrTexture).
- if(kMacOS && d.pixelFormat>=500 && d.pixelFormat<600 && (uint64_t)d.width*d.height>1024*1024 &&
+ if(planes>=2 && kMacOS && d.pixelFormat>=500 && d.pixelFormat<600 && (uint64_t)d.width*d.height>1024*1024 &&
     !(ycbcrPlanesInPlace() && plane==0 && (d.pixelFormat==500 || d.pixelFormat==505 ||
     d.pixelFormat==540 || d.pixelFormat==543))){
   static std::atomic<unsigned> refusals;   // the server asks again at every frame
   if(refusals++<4)NBLOG(@"native-metal: surface texture refused: %lux%lu YCbCr format %lu converts on the CPU",(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.pixelFormat);
   return nil;}
- const uint64_t base=(uintptr_t)IOSurfaceGetBaseAddress(surface),chroma=(uintptr_t)IOSurfaceGetBaseAddressOfPlane(surface,1);
- uint64_t chromaOffset=chroma>=base?chroma-base:0,chromaRow=IOSurfaceGetBytesPerRowOfPlane(surface,1);
- size_t computed[4];   // myron: a 'b3a8' surface without plane rows
- if(!chromaRow && b3a8Planes(surface,IOSurfaceGetAllocSize(surface),computed)){chromaOffset=computed[2];chromaRow=computed[3];}
+ uint64_t chromaOffset=0,chromaRow=0;
+ if(planes>=2) {
+  const uint64_t base=(uintptr_t)IOSurfaceGetBaseAddress(surface),chroma=(uintptr_t)IOSurfaceGetBaseAddressOfPlane(surface,1);
+  chromaOffset=chroma>=base?chroma-base:0;
+  chromaRow=IOSurfaceGetBytesPerRowOfPlane(surface,1);
+  size_t computed[4];   // myron: a 'b3a8' surface without plane rows
+  if(!chromaRow && b3a8Planes(surface,IOSurfaceGetAllocSize(surface),computed)){chromaOffset=computed[2];chromaRow=computed[3];}
+ }
  NmbTexture *handle=nmb_texture_new_on_surface(buffer.handle,&descriptor,offset,row,IOSurfaceGetPixelFormat(surface),plane,
   IOSurfaceGetWidth(surface),IOSurfaceGetHeight(surface),chromaOffset,chromaRow);
  if(!handle){NBLOG(@"native-metal: texture over surface refused: %@",lastError());return nil;}
@@ -1860,6 +1936,9 @@ static id<MTLArgumentEncoder> argumentEncoder(NmbArgumentEncoder *handle,const c
 @property(nonatomic,strong) NSData *bitCodeHashData;
 @property(nonatomic,strong) MTLFunctionConstantValues *constantValues;   // specialized with (nil: none), for the zero-rest rebuild of a refused pipeline
 @property(nonatomic,strong) NSDictionary *constantsDictionary;
+@property(nonatomic,strong) id nbReturnType;          // its reflection (function reflection below): made once, the same objects after
+@property(nonatomic,strong) NSArray *nbArguments;
+@property(nonatomic) BOOL nbReflected;
 @end
 static NSDictionary *reflectionJSON(NmbReflection *reflection,const char *what,bool release=true);
 @interface NBFunctionConstant : MTLFunctionConstant
@@ -1897,7 +1976,7 @@ static NSDictionary *functionConstantsDictionary(NmbFunction *handle) {
 }
 - (BOOL)serializeToURL:(NSURL *)url error:(NSError **)error {if(error)*error=nbError(@"serializing a dynamic library is not implemented");return NO;}
 @end
-@interface NBFunctionAttribute : NSObject
+@protocol NBAttributeFields <NSObject>
 @property(nonatomic,copy) NSString *name;
 @property(nonatomic) NSUInteger attributeIndex;
 @property(nonatomic) MTLDataType attributeType;
@@ -1905,7 +1984,15 @@ static NSDictionary *functionConstantsDictionary(NmbFunction *handle) {
 @property(nonatomic,getter=isPatchData) BOOL patchData;
 @property(nonatomic,getter=isPatchControlPointData) BOOL patchControlPointData;
 @end
+@interface NBFunctionAttribute : MTLAttribute <NBAttributeFields>
+@end
+@interface NBVertexAttribute : MTLVertexAttribute <NBAttributeFields>
+@end
 @implementation NBFunctionAttribute
+@synthesize name,attributeIndex,attributeType,active,patchData,patchControlPointData;
+@end
+@implementation NBVertexAttribute
+@synthesize name,attributeIndex,attributeType,active,patchData,patchControlPointData;
 @end
 static void libraryAirBytes(NBLibrary *library,const void *bytes,size_t length) {
  const uint8_t *file=(const uint8_t *)bytes;
@@ -1922,8 +2009,334 @@ static void libraryAirBytes(NBLibrary *library,const void *bytes,size_t length) 
   library.bytes=file+offset;library.length=size;return;
  }
 }
+// ---- function reflection (UniXNU-piano tooling/metal/turnip-a830/frontend 0010, 2026-11-22, MIT as the file) ----
+// _MTLFunction's returnType and arguments for a visible (stitchable) function: Core Image's modern CIKL path reflects every kernel of a
+// library it compiled from source (reflect(CIKernelLibrary): returnType's dataType, each argument's type, name and dataTypeDescription,
+// a struct's typeName and members) and without the answers its kernels could not be made. The answers are the
+// function's own: the signature the compiler wrote into its AIR (AirSignature.h reads it from the function's bitcode in its library's
+// metallib), turned into objects as Apple's Metal answers the same compiled function (qualified field by field against Apple's Metal
+// on a Mac). A function whose AIR says nothing of the kind, or holds a type outside that
+// qualified set, answers nil with one line in the log, never a guessed signature.
+#include "AirSignature.h"
+static NSData *functionBitcode(NBFunction *function);
+// A selector these lack is answered nil/0 and noted once, as NBObject's (they derive from Metal's own classes: Core Image tells a
+// struct type from a plain one by its class).
+#define NB_REFLECTION_ANSWERS_MISSING \
+ - (NSMethodSignature *)methodSignatureForSelector:(SEL)selector { \
+  NSMethodSignature *signature=[super methodSignatureForSelector:selector];return signature?signature:missingSignature(self,selector); \
+ } \
+ - (void)forwardInvocation:(NSInvocation *)invocation {answerMissing(invocation);}
+@interface NBFunctionType : MTLType
+@property(nonatomic) MTLDataType nbDataType;
+@end
+@implementation NBFunctionType
+NB_REFLECTION_ANSWERS_MISSING
+- (MTLDataType)dataType {return _nbDataType;}
+- (NSString *)description {return [NSString stringWithFormat:@"<NBFunctionType %lu>",(unsigned long)_nbDataType];}
+@end
+@interface NBFunctionStructType : MTLStructType
+@property(nonatomic,copy) NSString *nbTypeName;
+@property(nonatomic,copy) NSArray *nbMembers;
+@end
+@implementation NBFunctionStructType
+NB_REFLECTION_ANSWERS_MISSING
+- (MTLDataType)dataType {return MTLDataTypeStruct;}
+- (NSString *)typeName {return _nbTypeName;}
+- (NSArray<MTLStructMember *> *)members {return _nbMembers;}
+- (BOOL)isIndirectArgumentBuffer {return NO;}
+- (MTLStructMember *)memberByName:(NSString *)name {
+ for(MTLStructMember *member in _nbMembers)if([member.name isEqualToString:name])return member;
+ return nil;
+}
+- (NSString *)description {return [NSString stringWithFormat:@"<NBFunctionStructType %@ %lu members>",_nbTypeName,(unsigned long)_nbMembers.count];}
+@end
+@interface NBFunctionTextureType : MTLTextureReferenceType
+@property(nonatomic) MTLDataType nbTexelType;
+@property(nonatomic) MTLTextureType nbTextureType;
+@property(nonatomic) MTLBindingAccess nbAccess;
+@property(nonatomic) BOOL nbDepth;
+@end
+@implementation NBFunctionTextureType
+NB_REFLECTION_ANSWERS_MISSING
+- (MTLDataType)dataType {return MTLDataTypeTexture;}
+- (MTLDataType)textureDataType {return _nbTexelType;}
+- (MTLTextureType)textureType {return _nbTextureType;}
+- (MTLBindingAccess)access {return _nbAccess;}
+- (BOOL)isDepthTexture {return _nbDepth;}
+@end
+@interface NBFunctionPointerType : MTLPointerType
+@property(nonatomic) MTLDataType nbElementType;
+@property(nonatomic) NSUInteger nbAlignment,nbDataSize;
+@property(nonatomic,strong) NBFunctionType *nbElementDescription;
+@end
+@implementation NBFunctionPointerType
+NB_REFLECTION_ANSWERS_MISSING
+- (MTLDataType)dataType {return MTLDataTypePointer;}
+- (MTLDataType)elementType {return _nbElementType;}
+- (MTLBindingAccess)access {return MTLBindingAccessReadOnly;}
+- (NSUInteger)alignment {return _nbAlignment;}
+- (NSUInteger)dataSize {return _nbDataSize;}
+- (BOOL)elementIsArgumentBuffer {return NO;}
+- (BOOL)elementIsIndirectArgumentBuffer {return NO;}
+- (BOOL)isConstantBuffer {return NO;}
+- (id)elementTypeDescription {return _nbElementDescription;}
+- (MTLStructType *)elementStructType {return nil;}
+- (MTLArrayType *)elementArrayType {return nil;}
+- (id)structType {return nil;}
+@end
+@interface NBFunctionArrayType : MTLArrayType
+@property(nonatomic) MTLDataType nbElementType;
+@property(nonatomic) NSUInteger nbLength,nbStride;
+@property(nonatomic,strong) NBFunctionType *nbElementDescription;
+@end
+@implementation NBFunctionArrayType
+NB_REFLECTION_ANSWERS_MISSING
+- (MTLDataType)dataType {return MTLDataTypeArray;}
+- (MTLDataType)elementType {return _nbElementType;}
+- (NSUInteger)arrayLength {return _nbLength;}
+- (NSUInteger)stride {return _nbStride;}
+- (id)elementTypeDescription {return _nbElementDescription;}
+- (NSUInteger)aluType {return 0;}
+- (NSUInteger)argumentIndexStride {return 0;}
+- (NSUInteger)indirectArgumentIndexStride {return 0;}
+- (BOOL)isIndirectArgumentBuffer {return NO;}
+- (NSUInteger)pixelFormat {return 0;}
+- (MTLStructType *)elementStructType {return nil;}
+- (MTLArrayType *)elementArrayType {return nil;}
+- (MTLPointerType *)elementPointerType {return nil;}
+- (MTLTextureReferenceType *)elementTextureReferenceType {return nil;}
+- (id)elementTensorReferenceType {return nil;}
+@end
+@interface NBFunctionStructMember : MTLStructMember
+@property(nonatomic,copy) NSString *nbName;
+@property(nonatomic) NSUInteger nbOffset;
+@property(nonatomic) MTLDataType nbDataType;
+@property(nonatomic,strong) id nbDescription;   // a struct, array, pointer or texture member's type (nil for a value or a sampler)
+@end
+@implementation NBFunctionStructMember
+NB_REFLECTION_ANSWERS_MISSING
+- (NSString *)name {return _nbName;}
+- (NSUInteger)offset {return _nbOffset;}
+- (MTLDataType)dataType {return _nbDataType;}
+- (id)dataTypeDescription {return _nbDescription;}
+- (MTLStructType *)structType {return [_nbDescription isKindOfClass:[NBFunctionStructType class]]?_nbDescription:nil;}
+- (MTLArrayType *)arrayType {return [_nbDescription isKindOfClass:[NBFunctionArrayType class]]?_nbDescription:nil;}
+- (MTLPointerType *)pointerType {return [_nbDescription isKindOfClass:[NBFunctionPointerType class]]?_nbDescription:nil;}
+- (MTLTextureReferenceType *)textureReferenceType {return [_nbDescription isKindOfClass:[NBFunctionTextureType class]]?_nbDescription:nil;}
+- (id)tensorReferenceType {return nil;}
+- (id)indirectArgumentType {return nil;}
+- (NSUInteger)argumentIndex {return 0;}
+- (NSUInteger)indirectArgumentIndex {return 0;}
+- (NSUInteger)aluType {return 0;}
+- (NSUInteger)pixelFormat {return 0;}
+- (NSUInteger)raster_order_group {return 0;}
+- (NSUInteger)render_target {return 0xffffffffu;}
+- (NSUInteger)renderTargetIndex {return 0xffffffffu;}
+@end
+// One argument as MTLBindingInternal answers it for a visible function: its name, its kind (`type`) and its type (dataTypeDescription);
+// everything a pipeline binding has (index, usage, buffer and threadgroup layouts) is zero, as there.
+@interface NBFunctionArgument : MTLArgument
+@property(nonatomic,copy) NSString *nbName;
+@property(nonatomic) NSInteger nbType;
+@property(nonatomic,strong) id nbDescription;
+@property(nonatomic) MTLDataType nbTextureDataType;
+@property(nonatomic) MTLTextureType nbTextureType;
+@property(nonatomic) BOOL nbDepth;
+@end
+@implementation NBFunctionArgument
+NB_REFLECTION_ANSWERS_MISSING
+- (NSString *)name {return _nbName;}
+- (MTLArgumentType)type {return (MTLArgumentType)_nbType;}
+- (id)dataTypeDescription {return _nbDescription;}
+- (MTLBindingAccess)access {return MTLBindingAccessReadOnly;}
+- (BOOL)aliasImplicitImageBlock {return NO;}
+- (NSUInteger)aliasImplicitImageBlockRenderTarget {return 0;}
+- (NSUInteger)arrayLength {return 0;}
+- (MTLPointerType *)bufferPointerType {return nil;}
+- (NSUInteger)builtInDataType {return 0;}
+- (NSUInteger)builtInType {return 0;}
+- (NSUInteger)imageBlockDataSize {return 0;}
+- (NSUInteger)imageBlockKind {return 0;}
+- (id)imageBlockMasterStructMembers {return nil;}
+- (NSUInteger)index {return 0;}
+- (BOOL)isActive {return NO;}
+- (BOOL)isArgument {return NO;}
+- (BOOL)isUsed {return NO;}
+- (BOOL)isVertexDescriptorBuffer {return NO;}
+- (id)structType {return nil;}
+- (MTLDataType)textureDataType {return _nbTextureDataType;}
+- (MTLTextureType)textureType {return _nbTextureType;}
+- (BOOL)isDepthTexture {return _nbDepth;}
+- (MTLDataType)threadgroupMemoryDataType {return MTLDataTypeNone;}
+- (MTLStructType *)threadgroupMemoryStructType {return nil;}
+- (NSString *)description {return [NSString stringWithFormat:@"<NBFunctionArgument %@ kind %ld>",_nbName,(long)_nbType];}
+@end
+// Apple's Metal for the qualified set (Metal 4.0 visible functions on macOS 27.2.1, QUAL.md): a value argument is binding kind 18 with
+// its MTLType, a struct 29, a texture 2 (its texel type and texture type on the binding too), a sampler 3 with no type, a pointer or
+// reference 28 with an MTLPointerType; a void result is data type 61. Members: a value or a sampler has no type object; a struct
+// member's struct has an empty typeName (the argument's struct names its own); a pointer member's element type object is data type 0
+// (an argument's is the element's).
+static MTLDataType reflectedScalar(const std::string &s) {
+ static const std::pair<const char *,MTLDataType> table[]={{"float",MTLDataTypeFloat},{"half",MTLDataTypeHalf},{"int",MTLDataTypeInt},
+  {"uint",MTLDataTypeUInt},{"short",MTLDataTypeShort},{"ushort",MTLDataTypeUShort},{"char",MTLDataTypeChar},{"uchar",MTLDataTypeUChar},
+  {"bool",MTLDataTypeBool},{"long",MTLDataTypeLong},{"ulong",MTLDataTypeULong}};
+ for(auto &entry:table)if(s==entry.first)return entry.second;
+ return MTLDataTypeNone;
+}
+// The data type of a scalar, vector or matrix (MTLDataTypeNone for anything else): a vector is its scalar's type plus lanes - 1, a
+// float or half matrix of C columns and R rows the 2x2 type plus 3 (C - 2) + (R - 2).
+static MTLDataType reflectedValueType(const air_signature::Type &t) {
+ using K=air_signature::Type;
+ if(t.kind==K::Scalar)return reflectedScalar(t.scalar);
+ if(t.kind==K::Vector && t.element) {
+  const MTLDataType base=reflectedScalar(t.element->scalar);
+  return base==MTLDataTypeNone?MTLDataTypeNone:(MTLDataType)(base+t.count-1);
+ }
+ if(t.kind==K::Matrix && t.element) {
+  const MTLDataType base=t.element->scalar=="float"?MTLDataTypeFloat2x2:t.element->scalar=="half"?MTLDataTypeHalf2x2:MTLDataTypeNone;
+  return base==MTLDataTypeNone?MTLDataTypeNone:(MTLDataType)(base+3*(t.columns-2)+(t.rows-2));
+ }
+ return MTLDataTypeNone;
+}
+static NBFunctionType *reflectedPlainType(MTLDataType type) {NBFunctionType *t=[NBFunctionType new];t.nbDataType=type;return t;}
+static NBFunctionTextureType *reflectedTexture(const air_signature::Type &t,std::string &why) {
+ static const std::pair<const char *,MTLTextureType> kinds[]={{"texture_1d",MTLTextureType1D},{"texture_2d",MTLTextureType2D},
+  {"texture_2d_array",MTLTextureType2DArray},{"texture_2d_ms",MTLTextureType2DMultisample},{"texture_cube",MTLTextureTypeCube},
+  {"texture_3d",MTLTextureType3D},{"depth_2d",MTLTextureType2D}};
+ static const std::pair<const char *,MTLBindingAccess> accesses[]={{"sample",MTLBindingAccessReadOnly},{"read",MTLBindingAccessReadOnly},
+  {"write",MTLBindingAccessWriteOnly},{"read_write",MTLBindingAccessReadWrite}};
+ NBFunctionTextureType *texture=[NBFunctionTextureType new];
+ bool kind=false,access=false;
+ for(auto &k:kinds)if(t.texture==k.first){texture.nbTextureType=k.second;kind=true;}
+ for(auto &a:accesses)if(t.access==a.first){texture.nbAccess=a.second;access=true;}
+ const MTLDataType texel=t.element?reflectedScalar(t.element->scalar):MTLDataTypeNone;
+ if(!kind || !access || texel==MTLDataTypeNone){why="a texture outside the qualified set: "+t.texture+"/"+t.access;return nil;}
+ texture.nbTexelType=texel;texture.nbDepth=!t.texture.compare(0,6,"depth_");
+ return texture;
+}
+static NBFunctionPointerType *reflectedPointer(const air_signature::Type &t,bool member,std::string &why) {
+ const MTLDataType element=t.element?reflectedValueType(*t.element):MTLDataTypeNone;
+ if(element==MTLDataTypeNone || t.element->addressSpace<0 || t.element->addressSpace>2) {
+  why="a pointer or reference outside the qualified set (a value in the thread, device or constant space)";return nil;
+ }
+ NBFunctionPointerType *pointer=[NBFunctionPointerType new];
+ pointer.nbElementType=element;pointer.nbAlignment=(NSUInteger)t.element->align;pointer.nbDataSize=(NSUInteger)t.element->size;
+ pointer.nbElementDescription=reflectedPlainType(member?MTLDataTypeNone:element);
+ return pointer;
+}
+static NBFunctionStructType *reflectedStruct(const air_signature::Type &t,bool member,std::string &why,int depth=0);
+static NBFunctionStructMember *reflectedMember(const air_signature::Field &f,std::string &why,int depth) {
+ using K=air_signature::Type;
+ const air_signature::Type &t=*f.type;
+ NBFunctionStructMember *m=[NBFunctionStructMember new];m.nbName=@(f.name.c_str());m.nbOffset=(NSUInteger)f.offset;
+ if(!m.nbName){why="a member name that is not UTF-8";return nil;}
+ switch(t.kind) {
+  case K::Scalar:case K::Vector:case K::Matrix:
+   m.nbDataType=reflectedValueType(t);
+   if(m.nbDataType==MTLDataTypeNone){why="a member value type outside the qualified set";return nil;}
+   return m;
+  case K::Sampler:m.nbDataType=MTLDataTypeSampler;return m;
+  case K::Texture:m.nbDataType=MTLDataTypeTexture;m.nbDescription=reflectedTexture(t,why);return m.nbDescription?m:nil;
+  case K::Pointer:case K::Reference:m.nbDataType=MTLDataTypePointer;m.nbDescription=reflectedPointer(t,true,why);return m.nbDescription?m:nil;
+  case K::Struct:m.nbDataType=MTLDataTypeStruct;m.nbDescription=reflectedStruct(t,true,why,depth+1);return m.nbDescription?m:nil;
+  case K::Array: {
+   if(!t.element || t.element->kind!=K::Scalar || !t.count){why="an array member outside the qualified set (of scalars)";return nil;}
+   NBFunctionArrayType *array=[NBFunctionArrayType new];
+   array.nbElementType=reflectedScalar(t.element->scalar);array.nbLength=(NSUInteger)t.count;array.nbStride=(NSUInteger)(t.size/t.count);
+   array.nbElementDescription=reflectedPlainType(array.nbElementType);
+   if(array.nbElementType==MTLDataTypeNone){why="an array of an unknown scalar";return nil;}
+   m.nbDataType=MTLDataTypeArray;m.nbDescription=array;return m;
+  }
+  default:why="a member of an unqualified kind";return nil;
+ }
+}
+static NBFunctionStructType *reflectedStruct(const air_signature::Type &t,bool member,std::string &why,int depth) {
+ if(depth>8){why="structs nested too deep";return nil;}
+ NBFunctionStructType *type=[NBFunctionStructType new];
+ type.nbTypeName=member?@"":@(t.name.c_str());
+ if(!type.nbTypeName){why="a struct name that is not UTF-8";return nil;}
+ NSMutableArray *members=[NSMutableArray array];
+ for(const air_signature::Field &f:t.fields) {
+  NBFunctionStructMember *m=reflectedMember(f,why,depth);
+  if(!m)return nil;
+  [members addObject:m];
+ }
+ type.nbMembers=members;
+ return type;
+}
+static id reflectedResult(const air_signature::Type &t,std::string &why) {
+ using K=air_signature::Type;
+ if(t.kind==K::Void)return reflectedPlainType((MTLDataType)61);
+ if(t.kind==K::Struct)return reflectedStruct(t,false,why);
+ const MTLDataType type=reflectedValueType(t);
+ if(type==MTLDataTypeNone){why="a result type outside the qualified set";return nil;}
+ return reflectedPlainType(type);
+}
+static NBFunctionArgument *reflectedArgument(const air_signature::Argument &a,std::string &why) {
+ using K=air_signature::Type;
+ const air_signature::Type &t=*a.type;
+ NBFunctionArgument *argument=[NBFunctionArgument new];argument.nbName=@(a.name.c_str());
+ if(!argument.nbName){why="an argument name that is not UTF-8";return nil;}
+ switch(t.kind) {
+  case K::Scalar:case K::Vector:case K::Matrix: {
+   const MTLDataType type=reflectedValueType(t);
+   if(type==MTLDataTypeNone){why="an argument value type outside the qualified set";return nil;}
+   argument.nbType=18;argument.nbDescription=reflectedPlainType(type);return argument;
+  }
+  case K::Struct:argument.nbType=29;argument.nbDescription=reflectedStruct(t,false,why);return argument.nbDescription?argument:nil;
+  case K::Sampler:argument.nbType=MTLBindingTypeSampler;return argument;
+  case K::Texture: {
+   if(t.access!="sample" && t.access!="read"){why="a texture argument written by the function (not qualified)";return nil;}
+   NBFunctionTextureType *texture=reflectedTexture(t,why);
+   if(!texture)return nil;
+   argument.nbType=MTLBindingTypeTexture;argument.nbDescription=texture;
+   argument.nbTextureDataType=texture.nbTexelType;argument.nbTextureType=texture.nbTextureType;argument.nbDepth=texture.nbDepth;
+   return argument;
+  }
+  case K::Pointer:case K::Reference:
+   argument.nbType=28;argument.nbDescription=reflectedPointer(t,false,why);return argument.nbDescription?argument:nil;
+  default:why="an argument of an unqualified kind";return nil;
+ }
+}
+// The signature of `function` (its own bitcode in its library's metallib) as Metal's objects, or false with the reason.
+static bool reflectFunction(NBFunction *function,id *result,NSArray **arguments,std::string &why) {
+ NSData *bitcode=function.library?functionBitcode(function):nil;
+ if(!bitcode){why=function.library?"its library has no bitcode under its name":"no library of its own (made without one)";return false;}
+ air_signature::Signature signature;
+ if(!air_signature::read((const uint8_t *)bitcode.bytes,bitcode.length,(function.sourceName?:function.name).UTF8String?:"",signature,
+                         why))return false;
+ id made=reflectedResult(*signature.result,why);
+ if(!made)return false;
+ NSMutableArray *list=[NSMutableArray array];
+ for(const air_signature::Argument &a:signature.arguments) {
+  NBFunctionArgument *argument=reflectedArgument(a,why);
+  if(!argument)return false;
+  [list addObject:argument];
+ }
+ *result=made;*arguments=list;
+ return true;
+}
 @implementation NBFunction
-- (NSArray *)stageInputAttributes {
+// _MTLFunction's returnType and arguments (function reflection above): read once from the function's AIR; nil with one log line
+// when it states no visible signature or one outside the qualified set.
+- (void)nb_reflect {
+ @synchronized(self) {
+  if(_nbReflected)return;
+  _nbReflected=YES;
+  id result=nil;NSArray *arguments=nil;std::string why;
+  if(reflectFunction(self,&result,&arguments,why)){_nbReturnType=result;_nbArguments=arguments;return;}
+  static std::atomic<int> told{0};
+  if(told.fetch_add(1)<64)NBLOG(@"native-metal: function reflection: %@: %s (returnType and arguments answered nil)",_name?:@"?",why.c_str());
+ }
+}
+- (id)returnType {[self nb_reflect];return _nbReturnType;}
+- (NSArray *)arguments {[self nb_reflect];return _nbArguments;}
+- (NSString *)formattedDescription:(NSUInteger)indent {
+ NSString *padding=[@"" stringByPaddingToLength:MIN(indent,(NSUInteger)128) withString:@" " startingAtIndex:0];
+ return [NSString stringWithFormat:@"%@<NBFunction: %@>",padding,_name ?: @"unnamed"];
+}
+- (NSString *)description {return [self formattedDescription:0];}
+- (NSArray *)attributesOfClass:(Class)cls {
  if(!_handle)return nil;
  int32_t count=nmb_function_attribute_count(_handle);if(count<=0)return nil;
  NSMutableArray *attributes=[NSMutableArray arrayWithCapacity:count];
@@ -1931,12 +2344,13 @@ static void libraryAirBytes(NBLibrary *library,const void *bytes,size_t length) 
   char name[1024];uint64_t facts[5]={};
   size_t length=nmb_function_attribute_at(_handle,(uint32_t)i,name,sizeof name,facts);
   if(!length || length>sizeof name)return nil;
-  NBFunctionAttribute *a=[NBFunctionAttribute new];a.name=@(name);a.attributeIndex=facts[0];a.attributeType=(MTLDataType)facts[1];
+  id<NBAttributeFields> a=[cls new];a.name=@(name);a.attributeIndex=facts[0];a.attributeType=(MTLDataType)facts[1];
   a.active=facts[2];a.patchData=facts[3];a.patchControlPointData=facts[4];[attributes addObject:a];
  }
  return attributes;
 }
-- (NSArray *)vertexAttributes {return self.functionType==MTLFunctionTypeVertex?[self stageInputAttributes]:nil;}
+- (NSArray *)stageInputAttributes {return [self attributesOfClass:NBFunctionAttribute.class];}
+- (NSArray *)vertexAttributes {return self.functionType==MTLFunctionTypeVertex?[self attributesOfClass:NBVertexAttribute.class]:nil;}
 - (void)dealloc {DetailSpan timing(8,(uintptr_t)_handle);if(_handle)nmb_function_release(_handle);}
 - (NSDictionary<NSString *,MTLFunctionConstant *> *)functionConstantsDictionary {
  @synchronized(self) {
@@ -2075,6 +2489,27 @@ static NSError *functionLookupError(NBLibrary *library, NSString *name, NSString
   const uint64_t bytes=constantBytes(v.dataType);
   if(!bytes || !v.data){if(error)*error=nbError([NSString stringWithFormat:@"constant type %lu is not qualified",(unsigned long)v.dataType]);return nil;}
   constants.push_back({v.dataType,group?0:v.index,group?v.name.UTF8String:nullptr,v.data,bytes});
+ }
+ // QuartzCore's generic vertex functions take the actual texcoord counts from buffer 0.
+ // Without both optional FCs, the AIR static initializer loses its generic texture/chroma
+ // matrix predicates. Give the bridge defined operands without changing the runtime counts.
+ if([name isEqualToString:@"fixed_vert_lph_gen"] || [name isEqualToString:@"fixed_vert_lpf_gen"]) {
+  static const char *const countNames[]={"fc_texcoord_count0","fc_texcoord_count1"};
+  bool generic=false, hasCount[2]={};
+  for(const NmbConstant &c:constants) {
+   if(c.type==MTLDataTypeBool && (c.name?strcmp(c.name,"fc_generic")==0:c.index==0))
+    generic=*(const uint8_t *)c.bytes==1;
+   for(unsigned i=0;i<2;i++)
+    if(c.name?strcmp(c.name,countNames[i])==0:c.index==53+i)hasCount[i]=true;
+  }
+  if(generic && (!hasCount[0] || !hasCount[1])) {
+   static const uint8_t zero=0;
+   for(unsigned i=0;i<2;i++)
+    if(!hasCount[i])constants.push_back({MTLDataTypeUChar,0,countNames[i],&zero,sizeof zero});
+   static std::atomic_flag noted=ATOMIC_FLAG_INIT;
+   if(!noted.test_and_set(std::memory_order_relaxed))
+    NBLOG(@"native-metal: QuartzCore generic vertex texcoord matrices enabled (%@)",name);
+  }
  }
  std::string text;
  for(const NmbConstant &c:constants) {
@@ -2625,6 +3060,12 @@ static void dumpSurfacesOnce(NSSet *textures,NSSet *owners) {
  if(manifest)fclose(manifest);
 }
 @interface NBCommandBuffer : NBObject {
+@private
+ // Consumers may hold @synchronized(commandBuffer) across a completion wait.
+ // Scheduling, completion and surface retirement must not acquire that monitor.
+ std::mutex _callbackLock;
+ std::mutex _surfaceUseLock;
+ std::atomic<bool> _schedulingDelivered;
 @public
  EncodedWork encodedWork;   // the command buffer's single encoder thread, not global counter deltas
  uint64_t createdUs;
@@ -2640,12 +3081,14 @@ static void dumpSurfacesOnce(NSSet *textures,NSSet *owners) {
 @property(nonatomic,strong) NBQueue *queue;
 @property(atomic,copy) NSString *encodeFailure;
 @property(atomic) BOOL committed,failedLocally;
+@property(atomic) BOOL scheduledOnSubmit;
 @property(atomic) BOOL submitted;   // the runtime has been given the commit (the encoding thread's half of it, -submit)
 @property(nonatomic) uint64_t committedUs;
 @property(nonatomic) uint32_t commitIndex;
 @property(nonatomic,strong) NSMutableArray *scheduledHandlers,*completedHandlers;
+@property(nonatomic,strong) NSMutableArray *encodedSignals;
 @property(nonatomic,strong) NSMutableArray *completionWaiters;
-@property(nonatomic) BOOL completionDelivered;   // protected with completionWaiters by @synchronized(self)
+@property(nonatomic) BOOL completionDelivered;   // protected with completionWaiters by _callbackLock
 @property(nonatomic,strong) NSMutableSet *surfaces;
 @property(nonatomic,strong) NSMutableArray *surfacesInUse;   // counted in use from commit to completion (macOS compositor, in-place video)
 // Of those, the textures it may write (attachments, blits, shader-writable textures and resources used for writing): surfacesync.
@@ -2661,7 +3104,6 @@ static void dumpSurfacesOnce(NSSet *textures,NSSet *owners) {
 - (void)watchTexture:(NBTexture *)texture;
 @property(nonatomic,strong) dispatch_group_t handlers;
 @property(nonatomic,strong) dispatch_group_t schedulingHandlers;
-@property(nonatomic) BOOL schedulingDelivered;
 // NATIVE_METAL_DUMP_CB: the textures this command buffer wrote, met while it was encoded (dumpTargets), the render pass's attachments
 // waiting for their encoder (dumpPending), how many passes and kernels it encoded so far, and whether it is the plugin's own readback.
 @property(nonatomic,strong) NSMutableArray *dumpTargets,*dumpPending;
@@ -2893,12 +3335,17 @@ public:
   at=0;count=0;
  }
 };
+// The thread signals `idle` only while a drain waits and is woken through `work` only while it sleeps (both under `lock`, so no
+// wake-up is lost): in WindowServer a broadcast after every batch and a signal for every hand-over were 20 of the thread's 89 busy
+// samples (psynch_cvbroad, cvsignal, mutexdrop), and each broadcast to the waiting compositor thread preempted this one.
 struct EncodeThread {
  std::mutex lock;
  std::condition_variable work,idle;
  std::deque<EncodeBatch *> batches;
  std::vector<EncodeBatch *> spare;
  uint64_t queued=0,done=0;
+ unsigned drains=0;      // threads in encodeDrain's wait
+ bool sleeping=false;    // the thread is in its wait for work
 };
 static thread_local bool tOnEncodeThread;
 static thread_local EncodeBatch *tBatch;
@@ -2915,28 +3362,79 @@ static std::atomic<pthread_t> gEncodeReference{nullptr};
 // through pthread scheduling (copying the first caller's policy gave 31), so the reference above most likely leaves it as it is. As an app
 // opened, those main threads took the CPU and the encode thread sat runnable a quarter of the time (11-06). Same boot, alternating A/B,
 // 3 pairs of six transitions, the switch in every process: intervals over 33 ms per 100 frames 21/5/24/26/14 -> 7/2/3/7/5, but the app
-// switcher 3.6 -> 10.8, apps' encode threads above their own main threads -- so by default only the render server's, and on macOS
-// only with the file (WindowServer takes its render thread's policy as above). /private/var/ngpu/debug/no-encode-priority keeps the
-// QoS and the reference everywhere. Decided as the thread is made (the first batch), after the host has said whether this is the
-// render server.
+// switcher 3.6 -> 10.8, apps' encode threads above their own main threads -- so by default only the render server's.
+// macOS: WindowServer's compositor thread (ws_main_thread, priority 79) waits in commitAndWaitUntilSubmitted -> encodeDrain for every
+// batch (there is no display hold natively), while this thread ran at the user-interactive QoS's 37-63: the reference above leaves it
+// as it is. So WindowServer's runs at 79 without a file.
+// /private/var/ngpu/debug/no-encode-priority keeps the QoS and the reference everywhere. Decided as the thread is made (the first
+// batch), after the host has said whether this is the render server.
 static bool encodePriorityWanted() {
  if(access("/private/var/ngpu/debug/no-encode-priority",F_OK)==0)return false;
  if(access("/private/var/ngpu/debug/encode-priority",F_OK)==0)return true;
-#if TARGET_OS_OSX
- return false;
-#else
  return isRenderServer();
-#endif
 }
 static bool gEncodePriority;
 static int gEncodePolicy=SCHED_RR;static sched_param gEncodeParam={};
 static std::atomic<int> gEncodePriorityStatus{-1};
+struct RenderSchedulingHost {
+ using Thread=thread_t;
+ struct Policy {
+  bool realtime=false;
+  thread_time_constraint_policy_data_t time{};
+  thread_extended_policy_data_t extended{};
+  thread_precedence_policy_data_t precedence{};
+ };
+ static Thread current(){return mach_thread_self();}
+ static void release(Thread thread){mach_port_deallocate(mach_task_self(),thread);}
+ static bool alive(Thread thread){mach_port_type_t type=0;return mach_port_type(mach_task_self(),thread,&type)==KERN_SUCCESS && (type&MACH_PORT_TYPE_SEND);}
+ static bool capture(pthread_t reference,Policy &p) {
+  const thread_t thread=pthread_mach_thread_np(reference);
+  if(thread==MACH_PORT_NULL)return false;
+  boolean_t def=FALSE;mach_msg_type_number_t count=THREAD_TIME_CONSTRAINT_POLICY_COUNT;
+  if(thread_policy_get(thread,THREAD_TIME_CONSTRAINT_POLICY,(thread_policy_t)&p.time,&count,&def)==KERN_SUCCESS && !def && p.time.period && p.time.computation){p.realtime=true;return true;}
+  int scheduling=SCHED_OTHER;sched_param param{};
+  if(pthread_getschedparam(reference,&scheduling,&param) || scheduling==SCHED_OTHER)return false;
+  count=THREAD_EXTENDED_POLICY_COUNT;def=FALSE;
+  if(thread_policy_get(thread,THREAD_EXTENDED_POLICY,(thread_policy_t)&p.extended,&count,&def)!=KERN_SUCCESS)return false;
+  count=THREAD_PRECEDENCE_POLICY_COUNT;def=FALSE;
+  return thread_policy_get(thread,THREAD_PRECEDENCE_POLICY,(thread_policy_t)&p.precedence,&count,&def)==KERN_SUCCESS;
+ }
+ static bool apply(Thread thread,const Policy &p) {
+  if(p.realtime)return thread_policy_set(thread,THREAD_TIME_CONSTRAINT_POLICY,(thread_policy_t)&p.time,THREAD_TIME_CONSTRAINT_POLICY_COUNT)==KERN_SUCCESS;
+  thread_extended_policy_data_t oldExtended{};thread_precedence_policy_data_t oldPrecedence{};
+  mach_msg_type_number_t count=THREAD_EXTENDED_POLICY_COUNT;boolean_t def=FALSE;
+  if(thread_policy_get(thread,THREAD_EXTENDED_POLICY,(thread_policy_t)&oldExtended,&count,&def)!=KERN_SUCCESS)return false;
+  count=THREAD_PRECEDENCE_POLICY_COUNT;def=FALSE;
+  if(thread_policy_get(thread,THREAD_PRECEDENCE_POLICY,(thread_policy_t)&oldPrecedence,&count,&def)!=KERN_SUCCESS)return false;
+  if(thread_policy_set(thread,THREAD_EXTENDED_POLICY,(thread_policy_t)&p.extended,THREAD_EXTENDED_POLICY_COUNT)!=KERN_SUCCESS)return false;
+  if(thread_policy_set(thread,THREAD_PRECEDENCE_POLICY,(thread_policy_t)&p.precedence,THREAD_PRECEDENCE_POLICY_COUNT)==KERN_SUCCESS)return true;
+  (void)thread_policy_set(thread,THREAD_EXTENDED_POLICY,(thread_policy_t)&oldExtended,THREAD_EXTENDED_POLICY_COUNT);
+  (void)thread_policy_set(thread,THREAD_PRECEDENCE_POLICY,(thread_policy_t)&oldPrecedence,THREAD_PRECEDENCE_POLICY_COUNT);
+  return false;
+ }
+};
+static render_scheduling::Workers<RenderSchedulingHost> &renderWorkers() {
+ static auto *workers=new render_scheduling::Workers<RenderSchedulingHost>;
+ return *workers;
+}
 static void encodeAdoptReference() {
  static bool adopted=false;
  if(adopted)return;
  const pthread_t reference=gEncodeReference.load(std::memory_order_acquire);
  if(!reference)return;
  adopted=true;
+ const thread_t refMach=pthread_mach_thread_np(reference);
+ if(refMach!=MACH_PORT_NULL) {
+  thread_time_constraint_policy_data_t tc{};
+  mach_msg_type_number_t count=THREAD_TIME_CONSTRAINT_POLICY_COUNT;
+  boolean_t getDefault=FALSE;
+  if(thread_policy_get(refMach,THREAD_TIME_CONSTRAINT_POLICY,(thread_policy_t)&tc,&count,&getDefault)==KERN_SUCCESS &&
+     !getDefault && tc.period>0 && tc.computation>0) {
+   if(thread_policy_set(mach_thread_self(),THREAD_TIME_CONSTRAINT_POLICY,(thread_policy_t)&tc,
+                        THREAD_TIME_CONSTRAINT_POLICY_COUNT)==KERN_SUCCESS)
+    return;
+  }
+ }
  int policy=SCHED_OTHER;sched_param param{};
  if(pthread_getschedparam(reference,&policy,&param) || policy==SCHED_OTHER)return;
  (void)pthread_setschedparam(pthread_self(),policy,&param);
@@ -2947,7 +3445,7 @@ static EncodeThread &encodeThread() {
   pthread_t id;pthread_attr_t attr;pthread_attr_init(&attr);
   gEncodePriority=encodePriorityWanted();
   if(gEncodePriority) {
-   gEncodeParam.sched_priority=54;
+   gEncodeParam.sched_priority=kMacOS && isRenderServer()?79:54;
    if(FILE *f=fopen("/private/var/ngpu/debug/encode-priority","r")){int p=0;if(fscanf(f,"%d",&p)==1 && p>0 && p<128)gEncodeParam.sched_priority=p;fclose(f);}
   } else pthread_attr_set_qos_class_np(&attr,QOS_CLASS_USER_INTERACTIVE,0);
   pthread_create(&id,&attr,[](void *arg)->void * {
@@ -2956,17 +3454,18 @@ static EncodeThread &encodeThread() {
    if(gEncodePriority)gEncodePriorityStatus=pthread_setschedparam(pthread_self(),gEncodePolicy,&gEncodeParam);
    std::unique_lock<std::mutex> lock(t.lock);
    for(;;) {
-    t.work.wait(lock,[&]{return !t.batches.empty();});
+    t.sleeping=true;t.work.wait(lock,[&]{return !t.batches.empty();});t.sleeping=false;
     EncodeBatch *batch=t.batches.front();t.batches.pop_front();
     const uint32_t depth=(uint32_t)t.batches.size(),tasks=(uint32_t)batch->count;
     lock.unlock();tEncodeBatchId=batch->serial;
     if(gEncodePriority){static bool said;if(!said){said=true;NBLOG(@"native-metal: encode thread policy %d priority %d: %d",gEncodePolicy,gEncodeParam.sched_priority,gEncodePriorityStatus.load());}}
     else encodeAdoptReference();
+    renderWorkers().adopt(pthread_self());
     batchStage(batch->serial,2,batch->enqueuedUs,tasks,depth);
-    const uint64_t cpuBefore=diagOn()?threadCpuUs():0;
+    const uint64_t cpuBefore=traceWanted()?threadCpuUs():0;
     @autoreleasepool {batch->run();}
-    batchStage(batch->serial,3,batch->enqueuedUs,tasks,depth,diagOn()?(uint32_t)(threadCpuUs()-cpuBefore):0);tEncodeBatchId=0;
-    lock.lock();t.spare.push_back(batch);t.done++;t.idle.notify_all();
+    batchStage(batch->serial,3,batch->enqueuedUs,tasks,depth,traceWanted()?(uint32_t)(threadCpuUs()-cpuBefore):0);tEncodeBatchId=0;
+    lock.lock();t.spare.push_back(batch);t.done++;if(t.drains)t.idle.notify_all();
    }
    return nullptr;
   },t);
@@ -2979,14 +3478,14 @@ static bool onEncodeQueue() {return tOnEncodeThread;}
 static void encodeFlush() {
  if(!tBatch || !tBatch->count)return;
  EncodeThread &t=encodeThread();
- uint64_t serial,queuedUs;uint32_t tasks,depth;
+ uint64_t serial,queuedUs;uint32_t tasks,depth;bool wake;
  {std::lock_guard<std::mutex> lock(t.lock);
-  tBatch->serial=serial=++t.queued;tBatch->enqueuedUs=queuedUs=nowUs();
+  tBatch->serial=serial=++t.queued;tBatch->enqueuedUs=queuedUs=traceWanted()?nowUs():0;
   tasks=(uint32_t)tBatch->count;depth=(uint32_t)t.batches.size();
-  t.batches.push_back(tBatch);tBatch=nullptr;
+  t.batches.push_back(tBatch);tBatch=nullptr;wake=t.sleeping;
  }
  batchStage(serial,1,queuedUs,tasks,depth);
- t.work.notify_one();
+ if(wake)t.work.notify_one();
 }
 // A closure takes what it uses by value (C arrays as std::array) or strongly (the objects whose handles it passes), as the call made it.
 template<class F> static void encodeLaterRaw(F &&work) {
@@ -3005,7 +3504,7 @@ static void encodeDrain() {
  EncodeThread &t=encodeThread();
  std::unique_lock<std::mutex> lock(t.lock);
  const uint64_t target=t.queued;
- t.idle.wait(lock,[&]{return t.done>=target;});
+ t.drains++;t.idle.wait(lock,[&]{return t.done>=target;});t.drains--;
 }
 template<class F> struct TracedEncodeCall {
  std::optional<F> work;const char *label;uint32_t line;uint64_t id,command,parent,queued;
@@ -3022,12 +3521,13 @@ template<class F> struct TracedEncodeCall {
  }
 };
 template<class F> static void encodeLater(F &&work,const char *label,uint32_t line,uint64_t command) {
- if(!diagOn()){encodeLaterRaw(std::forward<F>(work));return;}
+ if(!traceWanted()){encodeLaterRaw(std::forward<F>(work));return;}
  using Closure=std::decay_t<F>;
  encodeLaterRaw(TracedEncodeCall<Closure>{std::optional<Closure>(std::forward<F>(work)),label,line,
                 ++gDetailSequence,command,0,nowUs()});
 }
-#define ENCODE(...) encodeLater([=]{__VA_ARGS__;},__func__,__LINE__,diagOn()?encodeCommandOf(self):0)
+#define ENCODE_CALL(...) encodeLater(__VA_ARGS__,__func__,__LINE__,traceWanted()?encodeCommandOf(self):0)
+#define ENCODE(...) ENCODE_CALL([=]{__VA_ARGS__;})
 // The display hold of the DroidVM board's virtio GPU (its DroidVMVirtioGpu3D.cpp hold(), an op past DroidVMVirtgpuABI.h's through
 // NativeAdreno's tunnel). CoreAnimation's commitAndWaitUntilSubmitted waits until the work is submitted, which with the encoding
 // thread means until the thread has translated the frame's last calls: a page swipe at 2048x2732 held the render server's display
@@ -3037,49 +3537,59 @@ template<class F> static void encodeLater(F &&work,const char *label,uint32_t li
 // swaps the board's display shows; /private/var/ngpu/debug/no-display-hold turns it off (read when the process starts).
 namespace displayhold {
 using CallFn=int (*)(unsigned,uint32_t,const void *,size_t,void *,size_t *);
+static constexpr uint32_t kSelector=17;
+struct AbiIn {uint64_t ticket;uint32_t op,reserved;};
+struct AbiOut {uint64_t ticket;};
 static CallFn gCall;
-static unsigned gConnection,gSelector=256;
-// 0: take a hold, answering its ticket (0 when refused); else end that ticket.
-static uint64_t call(uint64_t ticket) {
- uint32_t in[4]={0x4e544e4cu,0x7200+10};   // the tunnel's magic and the method (DROIDVM_VIRTGPU_METHOD + the hold op)
- memcpy(in+2,&ticket,sizeof ticket);
- uint64_t out=0;size_t size=sizeof out;
- return gCall(gConnection,gSelector,in,sizeof in,&out,&size)==0?out:0;
+static unsigned gConnection;
+static std::atomic<uint64_t> gTicketed{0},gSync{0};
+// op: 0 take (ticket==0) or end (ticket!=0), 1 abandon, 2 noteSync.
+static uint64_t call(uint64_t ticket,uint32_t op=0) {
+ if(!gCall || !gConnection)return 0;
+ const AbiIn in{ticket,op,0};
+ AbiOut out{};size_t size=sizeof out;
+ return gCall(gConnection,kSelector,&in,sizeof in,&out,&size)==0?out.ticket:0;
 }
 static bool available() {
  static const bool ok=[]{
-  if(!encodeThreadOn() || !isRenderServer() || access("/private/var/ngpu/debug/no-display-hold",F_OK)==0)return false;
+  if(!encodeThreadOn() || !isRenderServer())return false;
   void *iokit=dlopen("/System/Library/Frameworks/IOKit.framework/IOKit",RTLD_NOW|RTLD_LOCAL);if(!iokit)return false;
   auto matching=(CFMutableDictionaryRef (*)(const char *))dlsym(iokit,"IOServiceMatching");
   auto service=(unsigned (*)(unsigned,CFDictionaryRef))dlsym(iokit,"IOServiceGetMatchingService");
   auto open=(int (*)(unsigned,unsigned,uint32_t,unsigned *))dlsym(iokit,"IOServiceOpen");
+  auto close=(int (*)(unsigned))dlsym(iokit,"IOServiceClose");
   auto release=(int (*)(unsigned))dlsym(iokit,"IOObjectRelease");
   gCall=(CallFn)dlsym(iokit,"IOConnectCallStructMethod");
-  if(!matching || !service || !open || !release || !gCall)return false;
-  // A connection of its own, as Turnip's (open type 0x4149, virtgpu only); the tunnel's selector is whichever one is admitted.
-  const unsigned accelerator=service(0,matching("IOAcceleratorES"));if(!accelerator)return false;
-  const int status=open(accelerator,mach_task_self(),0x4149,&gConnection);release(accelerator);
+  if(!matching || !service || !open || !close || !release || !gCall)return false;
+  const unsigned accelerator=service(0,matching("AGXAccelerator"));if(!accelerator)return false;
+  const int status=open(accelerator,mach_task_self(),0x4148u,&gConnection);release(accelerator);
   if(status)return false;
-  const uint32_t probe[2]={0x4e544e4cu,0xffffffffu};
-  for(gSelector=0;gSelector<256;gSelector++)if(gCall(gConnection,gSelector,probe,sizeof probe,nullptr,nullptr)==0)break;
-  if(gSelector==256)return false;
-  const uint64_t ticket=call(0);   // a kernel without holds refuses the op
-  if(!ticket)return false;
-  call(ticket);
-  NSLog(@"native-metal: commits return before submission (display holds)");
+  const uint64_t ticket=call(0,0);
+  if(!ticket){close(gConnection);gConnection=0;return false;}
+  call(ticket,1);
+  NSLog(@"native-metal: commits return before submission (display holds, selector %u)",kSelector);
   return true;
  }();
  return ok;
 }
-// Only a display thread's commits (com.apple.coreanimation.display.*: the frame its swap shows next); the render server's other
-// work waits as Metal says.
+// Only a display thread's commits (iPadOS com.apple.coreanimation.display.*, macOS WindowServer ws_main_thread / main thread);
+// the render server's other work waits as Metal says.
 static bool displayThread() {
  static thread_local int answer=-1;
- if(answer<0){char name[64]={};pthread_getname_np(pthread_self(),name,sizeof name);answer=!strncmp(name,"com.apple.coreanimation.display.",32);}
+ if(answer<0){
+  char name[64]={};pthread_getname_np(pthread_self(),name,sizeof name);
+  answer=!strncmp(name,"com.apple.coreanimation.display.",32) ||
+         (kMacOS && (!strncmp(name,"ws_main_thread",14) || pthread_main_np()!=0));
+ }
  return answer;
 }
-static uint64_t take() {return displayThread() && available()?call(0):0;}
-static void end(std::atomic<uint64_t> &ticket) {if(const uint64_t t=ticket.exchange(0))call(t);}
+static uint64_t take() {return displayThread() && available()?call(0,0):0;}
+static void end(std::atomic<uint64_t> &ticket) {if(const uint64_t t=ticket.exchange(0))call(t,0);}
+static void abandon(std::atomic<uint64_t> &ticket) {if(const uint64_t t=ticket.exchange(0))call(t,1);}
+static void noteSync() {
+ gSync.fetch_add(1,std::memory_order_relaxed);
+ if(available())call(0,2);
+}
 // The last commit that returned before its submission. The next one waits for it to be submitted: a frame's runtime work overlaps
 // the next frame's CoreAnimation work, and no more (without it the display thread went on a frame each refresh while the encoding
 // thread fell further behind).
@@ -3107,29 +3617,7 @@ static uint64_t call(uint64_t ticket,const Record *records,uint32_t count,uint32
  uint64_t out=0;size_t size=sizeof out;
  return gCall(gConnection,gSelector,&in,sizeof in-sizeof in.records+count*sizeof(Record),&out,&size)==0?out:0;
 }
-static bool available() {
- static const bool ok=[]{
-  if(access("/private/var/ngpu/debug/no-surface-sync",F_OK)==0)return false;
-  void *iokit=dlopen("/System/Library/Frameworks/IOKit.framework/IOKit",RTLD_NOW|RTLD_LOCAL);if(!iokit)return false;
-  auto matching=(CFMutableDictionaryRef (*)(const char *))dlsym(iokit,"IOServiceMatching");
-  auto service=(unsigned (*)(unsigned,CFDictionaryRef))dlsym(iokit,"IOServiceGetMatchingService");
-  auto open=(int (*)(unsigned,unsigned,uint32_t,unsigned *))dlsym(iokit,"IOServiceOpen");
-  auto release=(int (*)(unsigned))dlsym(iokit,"IOObjectRelease");
-  gCall=(displayhold::CallFn)dlsym(iokit,"IOConnectCallStructMethod");
-  if(!matching || !service || !open || !release || !gCall)return false;
-  const unsigned accelerator=service(0,matching("IOAcceleratorES"));if(!accelerator)return false;
-  const int status=open(accelerator,mach_task_self(),0x4149,&gConnection);release(accelerator);
-  if(status)return false;
-  const uint32_t probe[2]={0x4e544e4cu,0xffffffffu};
-  for(gSelector=0;gSelector<256;gSelector++)if(gCall(gConnection,gSelector,probe,sizeof probe,nullptr,nullptr)==0)break;
-  if(gSelector==256)return false;
-  const uint64_t ticket=call(0,nullptr,0);   // a kernel without the op refuses it
-  if(!ticket)return false;
-  call(ticket,nullptr,0);
-  return true;
- }();
- return ok;
-}
+static bool available() { return false; }
 // The IOSurfaces of `surfaces` (textures), each marked written when a texture of it is in `written`.
 static uint64_t begin(NSSet *surfaces,NSSet *written) {
  if(!surfaces.count || !available())return 0;
@@ -3417,8 +3905,11 @@ static uint64_t encodeCommandOf(id object) {
  if(dumpMaybe(_commandBuffer))[self dumpBind:[NSData dataWithBytes:bytes length:length] index:index stage:stage];
  if(gDrawStats)[self noteState:kDSBytes key:stage<<8|(uint32_t)index object:nullptr value:hashBytes(bytes,length)];
  if(!encodeThreadOn()){[self check:nmb_encoder_set_bytes(_handle,stage,bytes,length,(uint32_t)index) what:"setBytes"];return;}
- const std::vector<uint8_t> copy((const uint8_t *)bytes,(const uint8_t *)bytes+(bytes?length:0));   // the caller's bytes are its own again
- ENCODE([self check:nmb_encoder_set_bytes(self->_handle,stage,copy.empty()?nullptr:copy.data(),length,(uint32_t)index) what:"setBytes"]);
+ std::vector<uint8_t> copy;
+ if(bytes && length)copy.assign((const uint8_t *)bytes,(const uint8_t *)bytes+length);
+ ENCODE_CALL([=,copy=std::move(copy)] {
+  [self check:nmb_encoder_set_bytes(self->_handle,stage,copy.empty()?nullptr:copy.data(),length,(uint32_t)index) what:"setBytes"];
+ });
 }
 - (void)fence:(id<MTLFence>)fence stages:(uint64_t)stages update:(bool)update {
  if(![(id)fence isKindOfClass:[NBFence class]]){[_commandBuffer refuse:@"foreign fence"];return;}
@@ -3495,12 +3986,16 @@ static uint64_t encodeCommandOf(id object) {
 }
 @end
 
+#include "RenderStateCache.h"
 @interface NBRenderEncoder : NBEncoder {
  @public
  // The pass's target size, its current scissor (x0, y0, x1, y1; the whole target until set) and the bounding box of the scissors its
  // draws ran under (empty until a draw), for the SA row.
  uint32_t _targetW,_targetH,_scissor[4],_drawn[4];
  uint32_t _tileW,_tileH;   // the pass's tile size (tileWidth, tileHeight)
+ RenderStateCache _stateCache;
+ NBRenderPipeline *_cachedPipeline;
+ NBDepthStencil *_cachedDepthStencil;
 }
 @property(nonatomic) uint64_t passKey;   // colour 0 format | load << 16 | surface << 18 | big << 19
 @end
@@ -3529,14 +4024,18 @@ static uint64_t encodeCommandOf(id object) {
   if(!drawn)gBigPassesEmpty++;else if(drawn*10>=target*9)gBigPassesWhole++;
   _targetW=0;
  }
+ _cachedPipeline=nil;
+ _cachedDepthStencil=nil;
  [super endEncoding];
  if(dumpAtPassEnd() && dumpMaybe(self.commandBuffer))dumpPassSnapshot(self.commandBuffer,self.dumpEntries);
 }
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)state {
  if(![(id)state isKindOfClass:[NBRenderPipeline class]]){[self.commandBuffer refuse:@"foreign render pipeline"];return;}
  if(dumpDescribes())self.dumpPipeline=state;
- noteFormats(self.passKey|((uint64_t)((NBRenderPipeline *)state).stateFormat<<32));
  if(gDrawStats)[self noteState:kDSPipeline key:0 object:(__bridge const void *)state value:0];
+ if(!_stateCache.updatePipeline((__bridge const void *)state))return;
+ _cachedPipeline=(NBRenderPipeline *)state;
+ noteFormats(self.passKey|((uint64_t)((NBRenderPipeline *)state).stateFormat<<32));
  ENCODE([self check:nmb_render_set_pipeline(self.handle,[(NBRenderPipeline *)state handle]) what:"setRenderPipelineState"]);
 }
 - (void)setVertexBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {[self buffer:b offset:o index:i stage:1];}
@@ -3576,6 +4075,8 @@ static uint64_t encodeCommandOf(id object) {
  if(state && ![(id)state isKindOfClass:[NBDepthStencil class]]){[self.commandBuffer refuse:@"foreign depth/stencil state"];return;}
  if(dumpDescribes())self.dumpDepth=state;
  if(gDrawStats)[self noteState:kDSDepth key:0 object:(__bridge const void *)state value:0];
+ if(!_stateCache.updateDepthStencil((__bridge const void *)state))return;
+ _cachedDepthStencil=(NBDepthStencil *)state;
  ENCODE([self check:nmb_render_set_depth_stencil(self.handle,state?[(NBDepthStencil *)state handle]:nullptr) what:"setDepthStencilState"]);
 }
 - (void)setViewport:(MTLViewport)v {
@@ -3583,41 +4084,67 @@ static uint64_t encodeCommandOf(id object) {
  if(dumpMaybe(self.commandBuffer) && dumpShown(self.dumpDraws+1))dumpLine(self.commandBuffer,[NSString stringWithFormat:@"pass %u viewport %g,%g %gx%g depth %g..%g",self.commandBuffer.dumpPasses,
                                                  v.originX,v.originY,v.width,v.height,v.znear,v.zfar]);
  if(gDrawStats)[self noteState:kDSViewport key:0 object:nullptr value:hashBytes(values.data(),sizeof values)];
+ if(!_stateCache.updateViewport(values.data()))return;
  ENCODE([self check:nmb_render_set_viewport(self.handle,values.data()) what:"setViewport"]);
 }
 - (void)setViewports:(const MTLViewport *)v count:(NSUInteger)count {
  if(!v || !count || count>16){[self.commandBuffer refuse:@"invalid viewport array"];return;}
- std::vector<double> values;values.reserve(count*6);
- for(NSUInteger i=0;i<count;i++)values.insert(values.end(),{v[i].originX,v[i].originY,v[i].width,v[i].height,v[i].znear,v[i].zfar});
+ if(count==1){[self setViewport:v[0]];return;}
+ _stateCache.invalidateViewport();
+ std::array<double,16*6> values{};
+ for(NSUInteger i=0;i<count;i++) {
+  double *dst=values.data()+i*6;
+  dst[0]=v[i].originX;dst[1]=v[i].originY;dst[2]=v[i].width;dst[3]=v[i].height;dst[4]=v[i].znear;dst[5]=v[i].zfar;
+ }
  ENCODE([self check:nmb_render_set_viewports(self.handle,values.data(),count) what:"setViewports"]);
 }
 - (void)setScissorRects:(const MTLScissorRect *)r count:(NSUInteger)count {
  if(!r || !count || count>16){[self.commandBuffer refuse:@"invalid scissor array"];return;}
+ if(count==1){[self setScissorRect:r[0]];return;}
+ _stateCache.invalidateScissor();
  [self noteScissor:r count:count];
- std::vector<uint64_t> values;values.reserve(count*4);
- for(NSUInteger i=0;i<count;i++)values.insert(values.end(),{r[i].x,r[i].y,r[i].width,r[i].height});
+ std::array<uint64_t,16*4> values{};
+ for(NSUInteger i=0;i<count;i++) {
+  uint64_t *dst=values.data()+i*4;
+  dst[0]=r[i].x;dst[1]=r[i].y;dst[2]=r[i].width;dst[3]=r[i].height;
+ }
  ENCODE([self check:nmb_render_set_scissors(self.handle,values.data(),count) what:"setScissorRects"]);
 }
 - (void)setScissorRect:(MTLScissorRect)r {
  const std::array<uint64_t,4> values={r.x,r.y,r.width,r.height};
- [self noteScissor:&r count:1];
  if(dumpMaybe(self.commandBuffer) && dumpShown(self.dumpDraws+1))dumpLine(self.commandBuffer,[NSString stringWithFormat:@"pass %u scissor %lu,%lu %lux%lu",self.commandBuffer.dumpPasses,
                                                  (unsigned long)r.x,(unsigned long)r.y,(unsigned long)r.width,(unsigned long)r.height]);
  if(gDrawStats)[self noteState:kDSViewport key:1 object:nullptr value:hashBytes(values.data(),sizeof values)];
+ if(!_stateCache.updateScissor(values.data()))return;
+ [self noteScissor:&r count:1];
  ENCODE([self check:nmb_render_set_scissor(self.handle,values.data()) what:"setScissorRect"]);
 }
-// The runtime takes cull mode, winding and fill mode together; this encoder keeps Metal's defaults until each is set.
-- (void)raster {
- NSNumber *cull=objc_getAssociatedObject(self,"cull"),*winding=objc_getAssociatedObject(self,"winding"),*fill=objc_getAssociatedObject(self,"fill");
+// The runtime takes cull mode, winding and fill mode together; RenderStateCache starts at Metal's defaults.
+- (void)rasterCull:(uint64_t)cull winding:(uint64_t)winding fill:(uint64_t)fill {
  if(dumpMaybe(self.commandBuffer) && dumpShown(self.dumpDraws+1))dumpLine(self.commandBuffer,[NSString stringWithFormat:@"pass %u cull %llu winding %llu fill %llu",self.commandBuffer.dumpPasses,
-                                                 cull.unsignedLongLongValue,winding.unsignedLongLongValue,fill.unsignedLongLongValue]);
- if(gDrawStats)[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];ENCODE([self check:nmb_render_set_raster(self.handle,cull.unsignedLongLongValue,winding.unsignedLongLongValue,fill.unsignedLongLongValue) what:"raster state"]);
+                                                 cull,winding,fill]);
+ if(gDrawStats)[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];
+ ENCODE([self check:nmb_render_set_raster(self.handle,cull,winding,fill) what:"raster state"]);
 }
-- (void)setCullMode:(MTLCullMode)m {objc_setAssociatedObject(self,"cull",@(m),OBJC_ASSOCIATION_RETAIN);[self raster];}
-- (void)setFrontFacingWinding:(MTLWinding)w {objc_setAssociatedObject(self,"winding",@(w),OBJC_ASSOCIATION_RETAIN);[self raster];}
-- (void)setTriangleFillMode:(MTLTriangleFillMode)f {objc_setAssociatedObject(self,"fill",@(f),OBJC_ASSOCIATION_RETAIN);[self raster];}
+- (void)setCullMode:(MTLCullMode)m {
+ const uint64_t v=(uint64_t)m;
+ if(!_stateCache.updateCullMode(v) && !gDrawStats && !dumpMaybe(self.commandBuffer))return;
+ [self rasterCull:v winding:_stateCache.frontFacingWinding fill:_stateCache.triangleFillMode];
+}
+- (void)setFrontFacingWinding:(MTLWinding)w {
+ const uint64_t v=(uint64_t)w;
+ if(!_stateCache.updateWinding(v) && !gDrawStats && !dumpMaybe(self.commandBuffer))return;
+ [self rasterCull:_stateCache.cullMode winding:v fill:_stateCache.triangleFillMode];
+}
+- (void)setTriangleFillMode:(MTLTriangleFillMode)f {
+ const uint64_t v=(uint64_t)f;
+ if(!_stateCache.updateFillMode(v) && !gDrawStats && !dumpMaybe(self.commandBuffer))return;
+ [self rasterCull:_stateCache.cullMode winding:_stateCache.frontFacingWinding fill:v];
+}
 - (void)setDepthBias:(float)bias slopeScale:(float)slope clamp:(float)clamp {
- if(gDrawStats)[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];ENCODE([self check:nmb_render_set_depth_bias(self.handle,bias,slope,clamp) what:"setDepthBias"]);
+ if(gDrawStats)[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];
+ if(!_stateCache.updateDepthBias(bias,slope,clamp))return;
+ ENCODE([self check:nmb_render_set_depth_bias(self.handle,bias,slope,clamp) what:"setDepthBias"]);
 }
 - (void)setLineWidth:(float)width {ENCODE([self check:nmb_render_set_line_width(self.handle,width) what:"setLineWidth"]);}
 - (void)setDepthClipMode:(MTLDepthClipMode)mode {
@@ -3663,12 +4190,21 @@ static uint64_t encodeCommandOf(id object) {
  const uint64_t words[6]={region.origin.x,region.origin.y,region.origin.z,region.size.width,region.size.height,region.size.depth};gTileDispatches++;
  ENCODE([self check:nmb_render_dispatch_threads_per_tile_in_region(self.handle,threads,words) what:"dispatchThreadsPerTile"]);
 }
-- (void)setStencilReferenceValue:(uint32_t)v {if(gDrawStats)[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];ENCODE([self check:nmb_render_set_stencil_reference(self.handle,v,v) what:"setStencilReferenceValue"]);}
+- (void)setStencilReferenceValue:(uint32_t)v {
+ if(gDrawStats)[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];
+ if(!_stateCache.updateStencilReference(v,v))return;
+ ENCODE([self check:nmb_render_set_stencil_reference(self.handle,v,v) what:"setStencilReferenceValue"]);
+}
 - (void)setStencilFrontReferenceValue:(uint32_t)f backReferenceValue:(uint32_t)b {
- if(gDrawStats)[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];ENCODE([self check:nmb_render_set_stencil_reference(self.handle,f,b) what:"setStencilReferenceValues"]);
+ if(gDrawStats)[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];
+ if(!_stateCache.updateStencilReference(f,b))return;
+ ENCODE([self check:nmb_render_set_stencil_reference(self.handle,f,b) what:"setStencilReferenceValues"]);
 }
 - (void)setBlendColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a {
- const std::array<float,4> c={r,g,b,a};if(gDrawStats)[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];ENCODE([self check:nmb_render_set_blend_color(self.handle,c.data()) what:"setBlendColor"]);
+ const std::array<float,4> c={r,g,b,a};
+ if(gDrawStats)[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];
+ if(!_stateCache.updateBlendColor(c.data()))return;
+ ENCODE([self check:nmb_render_set_blend_color(self.handle,c.data()) what:"setBlendColor"]);
 }
 // NATIVE_METAL_SKIP_DRAWS=PASS:FIRST:LAST: every command buffer's render pass PASS (counted from 1) leaves out its draws FIRST..LAST
 // (counted from 1), to find which draws make what a frame shows.
@@ -4292,17 +4828,21 @@ static void completed(NBCommandBuffer *commandBuffer) {
 // IOGPUMetalCommandBuffer's userDictionary: a mutable dictionary per command buffer, which MPS keeps its per-buffer state in (nil lost it).
 static char kUserDictionaryKey;
 - (id)userDictionary {
- @synchronized(self) {
-  NSMutableDictionary *dictionary=objc_getAssociatedObject(self,&kUserDictionaryKey);
-  if(!dictionary){dictionary=[NSMutableDictionary dictionary];objc_setAssociatedObject(self,&kUserDictionaryKey,dictionary,OBJC_ASSOCIATION_RETAIN_NONATOMIC);}
-  return dictionary;
- }
+ std::lock_guard<std::mutex> lock(_callbackLock);
+ NSMutableDictionary *dictionary=objc_getAssociatedObject(self,&kUserDictionaryKey);
+ if(!dictionary){dictionary=[NSMutableDictionary dictionary];objc_setAssociatedObject(self,&kUserDictionaryKey,dictionary,OBJC_ASSOCIATION_RETAIN_NONATOMIC);}
+ return dictionary;
 }
 // iPadOS 27: QuartzCore names the tasks a command buffer works for (GPU time attribution), on every buffer; there is no such accounting here.
 - (void)setResponsibleTaskIDs:(const void *)ids count:(NSUInteger)count {(void)ids;(void)count;}
 - (instancetype)init {
- if((self=[super init])){_scheduledHandlers=[NSMutableArray array];_completedHandlers=[NSMutableArray array];_surfaces=[NSMutableSet set];_writtenSurfaces=[NSMutableSet set];_resourceOwners=[NSMutableSet set];_handlers=dispatch_group_create();_schedulingHandlers=dispatch_group_create();}
- if(self){traceNumber=++gFrameNumber;createdUs=nowUs();createCpu=threadCpuUs();createTid=threadIdLow();earlyEligible=onRenderServerThread();if(earlyEligible){pthread_t none=nullptr;gEncodeReference.compare_exchange_strong(none,pthread_self());traceThread(1);}frontStage(traceNumber,0,1);}
+ if((self=[super init])){_schedulingDelivered=false;_scheduledHandlers=[NSMutableArray array];_completedHandlers=[NSMutableArray array];_surfaces=[NSMutableSet set];_writtenSurfaces=[NSMutableSet set];_resourceOwners=[NSMutableSet set];_handlers=dispatch_group_create();_schedulingHandlers=dispatch_group_create();}
+ if(self){
+  traceNumber=++gFrameNumber;createdUs=nowUs();traceCommandThread(createCpu,createTid);
+  earlyEligible=onRenderServerThread();
+  if(earlyEligible){pthread_t none=nullptr;gEncodeReference.compare_exchange_strong(none,pthread_self());traceThread(1);}
+  FRONT_STAGE(traceNumber,0,1);
+ }
  return self;
 }
 - (void)dealloc {DetailSpan timing(17,(uintptr_t)_handle);[self disown];nmb_command_buffer_release(_handle);}
@@ -4370,15 +4910,18 @@ static char kUserDictionaryKey;
 - (CFTimeInterval)kernelStartTime {return 0;}
 - (CFTimeInterval)kernelEndTime {return 0;}
 - (BOOL)commitAndWaitUntilSubmitted {
+ self.scheduledOnSubmit=YES;
  if(!self.committed && !onEncodeQueue())
   if(const uint64_t ticket=displayhold::take()){
    holdTicket=ticket;
+   displayhold::gTicketed.fetch_add(1,std::memory_order_relaxed);
    [(id<MTLCommandBuffer>)self commit];
    NBCommandBuffer *previous;
    {std::lock_guard<std::mutex> lock(displayhold::gDeferredLock);previous=displayhold::gDeferred;displayhold::gDeferred=self;}
    if(previous)dispatch_group_wait(previous.schedulingHandlers,DISPATCH_TIME_FOREVER);
    return YES;
   }
+ displayhold::noteSync();
  [(id<MTLCommandBuffer>)self commit];[self waitUntilScheduled];return !self.failedLocally;
 }
 - (CFTimeInterval)GPUStartTime {return self.submitted && !self.failedLocally?nmb_command_buffer_gpu_time(_handle,false):0;}
@@ -4405,7 +4948,13 @@ static char kUserDictionaryKey;
  return [self encoder:[NBComputeEncoder new] make:^{return nmb_compute_encoder_new(handle);} what:@"computeCommandEncoder"];
 }
 - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)type {
- if(type!=MTLDispatchTypeSerial){[self refuse:@"concurrent compute dispatch"];return nil;}
+ // UniXNU-piano: a concurrent encoder's dispatches run serially, as computeCommandEncoderWithDescriptor: already runs a concurrent
+ // pass: serial keeps every ordering a concurrent encoder promises (its memoryBarrier calls order nothing more). Refusing it failed the
+ // whole command buffer of the clients that ask for one (Core ML, MPSGraph) and gave RenderBox-style callers a nil encoder.
+ if(type!=MTLDispatchTypeSerial) {
+  static std::atomic<bool> told{false};
+  if(!told.exchange(true))NBLOG(@"native-metal: a concurrent compute encoder runs serially");
+ }
  return [self computeCommandEncoder];
 }
 - (id<MTLBlitCommandEncoder>)blitCommandEncoder {
@@ -4565,11 +5114,30 @@ static void noteSampleBuffers(id attachments,const char *what) {
  }
  return made;
 }
-- (void)addScheduledHandler:(MTLCommandBufferHandler)block {if(block)@synchronized(self){[_scheduledHandlers addObject:[block copy]];}}
-- (void)addCompletedHandler:(MTLCommandBufferHandler)block {if(block)@synchronized(self){[_completedHandlers addObject:[block copy]];}}
+- (void)addScheduledHandler:(MTLCommandBufferHandler)block {
+ if(!block)return;
+ MTLCommandBufferHandler immediate=nil;
+ {
+  std::lock_guard<std::mutex> lock(_callbackLock);
+  if(_schedulingDelivered)immediate=[block copy];
+  else{self.scheduledOnSubmit=YES;[_scheduledHandlers addObject:[block copy]];}
+ }
+ if(immediate)immediate((id<MTLCommandBuffer>)self);
+}
+- (void)addCompletedHandler:(MTLCommandBufferHandler)block {
+ if(!block)return;
+ MTLCommandBufferHandler immediate=nil;
+ {
+  std::lock_guard<std::mutex> lock(_callbackLock);
+  if(_completionDelivered)immediate=[block copy];
+  else [_completedHandlers addObject:[block copy]];
+ }
+ if(immediate)immediate((id<MTLCommandBuffer>)self);
+}
 // Swift's async wait resumes after actual completion and the ordinary completed handlers, including registration after completion.
 - (void)__waitUntilCompletedAsync:(MTLCommandBufferHandler)block {
- @synchronized(self){
+ {
+  std::lock_guard<std::mutex> lock(_callbackLock);
   if(!_completionDelivered){
    if(!_completionWaiters)_completionWaiters=[NSMutableArray array];
    [_completionWaiters addObject:[block copy]];return;
@@ -4577,13 +5145,18 @@ static void noteSampleBuffers(id attachments,const char *what) {
  }
  block((id<MTLCommandBuffer>)self);
 }
-// A drawable (RenderBox's CAMetalLayer path) is presented once the GPU has written it: this runtime's scheduling comes before completion.
-- (void)presentDrawable:(id<MTLDrawable>)drawable {[self addCompletedHandler:^(id<MTLCommandBuffer>){[drawable present];}];}
-- (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)time {[self addCompletedHandler:^(id<MTLCommandBuffer>){[drawable presentAtTime:time];}];}
+// A drawable (RenderBox's CAMetalLayer path) is presented only when the command buffer actually completed.
+- (void)presentDrawable:(id<MTLDrawable>)drawable {self.scheduledOnSubmit=YES;[self addCompletedHandler:^(id<MTLCommandBuffer>cb){if(nmb_should_present_drawable_for_status(cb.status))[drawable present];}];}
+- (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)time {self.scheduledOnSubmit=YES;[self addCompletedHandler:^(id<MTLCommandBuffer>cb){if(nmb_should_present_drawable_for_status(cb.status))[drawable presentAtTime:time];}];}
 - (void)enqueue {}
 - (void)event:(id<MTLEvent>)event value:(uint64_t)value signal:(bool)signal {
  if(![(id)event isKindOfClass:[NBEvent class]]){[self refuse:@"foreign event"];return;}
  if(self.committed){[self refuse:@"event encoded after commit"];return;}
+ if(signal){
+  std::lock_guard<std::mutex> lock(_callbackLock);
+  if(!_encodedSignals)_encodedSignals=[NSMutableArray array];
+  [_encodedSignals addObject:@[(NBEvent *)event,@(value)]];
+ }
  ENCODE(NmbEvent *handle=[(NBEvent *)event handle];
         if(!(signal?nmb_command_buffer_signal_event(self->_handle,handle,value):nmb_command_buffer_wait_event(self->_handle,handle,value)))
          [self refuse:[NSString stringWithFormat:@"%s: %@",signal?"encodeSignalEvent":"encodeWaitForEvent",lastError()]]);
@@ -4606,23 +5179,24 @@ static void noteSampleBuffers(id attachments,const char *what) {
 // own-wait deadlock checks, or where a held scheduling was let through. The queue's completionQueue routes completed handlers only.
 - (void)deliverScheduled {
  NSArray *handlers;
- @synchronized(self){
+ {
+  std::lock_guard<std::mutex> lock(_callbackLock);
   if(_schedulingDelivered)return;
-  _schedulingDelivered=YES;handlers=[_scheduledHandlers copy];[_scheduledHandlers removeAllObjects];
+  _schedulingDelivered=true;handlers=[_scheduledHandlers copy];[_scheduledHandlers removeAllObjects];
  }
  for(MTLCommandBufferHandler block in handlers)block((id<MTLCommandBuffer>)self);
  dispatch_group_leave(_schedulingHandlers);
 }
 // After completion (or a refusal): invalidate the CPU's view of imported surfaces, then completed handlers, once.
 - (void)finish {
- displayhold::end(holdTicket);   // a command buffer that never scheduled (a refusal) holds no swap back
+ displayhold::abandon(holdTicket);   // a command buffer that never scheduled (a refusal) releases without binding seqno
  schedpace::completed(self);   // its own held scheduling before its completed handlers; the queue's next ones through
  surfacesync::end(surfaceTicket);   // its GPU work is done: a lock of its surfaces waits for it no more
  DetailCommandScope commandScope(traceNumber);
  traceThread(3);
- frontStage(traceNumber,self.commitIndex,8);
+ FRONT_STAGE(traceNumber,self.commitIndex,8);
  const uint64_t flushed=flushSurfaces(_surfaces);
- frontStage(traceNumber,self.commitIndex,9,flushed,(uint32_t)_surfaces.count);
+ FRONT_STAGE(traceNumber,self.commitIndex,9,flushed,(uint32_t)_surfaces.count);
  if(_dumpAppIndex) {
   if(self.status==MTLCommandBufferStatusCompleted)for(NSDictionary *read in _dumpPassReads)dumpPrint(_dumpAppIndex,read);
   else dumpWrite("native-metal dump cb %llu: pass snapshots failed: %s\n",(unsigned long long)_dumpAppIndex,self.error.localizedDescription.UTF8String?:"command refused");
@@ -4639,15 +5213,19 @@ static void noteSampleBuffers(id attachments,const char *what) {
  }
  // Actual GPU completion (or a local refusal that never submitted) is the
  // release point. A retained completed command must not pin every old frame.
- frontStage(traceNumber,self.commitIndex,10);
- for(NBTexture *texture in _surfacesInUse)IOSurfaceDecrementUseCount(texture.surface);
- _surfacesInUse=nil;
+ FRONT_STAGE(traceNumber,self.commitIndex,10);
+ NSArray *releaseSurfaces;
+ {std::lock_guard<std::mutex> lock(_surfaceUseLock);releaseSurfaces=_surfacesInUse;_surfacesInUse=nil;}
+ for(NBTexture *texture in releaseSurfaces)IOSurfaceDecrementUseCount(texture.surface);
  [_surfaces removeAllObjects];[_writtenSurfaces removeAllObjects];[self disown];
  self.wallpaperOutput=nil;
  @synchronized(gInFlight){[gInFlight removeObject:self];}
- // Surfaces this command buffer kept alive may now have no other owner: their held imports go.
+ // Surfaces this command buffer kept alive may now have no other owner: drop immediately in clients, or after 2 s idle in the render server.
  trimHeldImports(false);
- frontStage(traceNumber,self.commitIndex,11);
+ FRONT_STAGE(traceNumber,self.commitIndex,11);
+ const bool failed=self.failedLocally || nmb_command_buffer_status(_handle)!=MTLCommandBufferStatusCompleted;
+ // The runtime reports Vulkan's DeviceLost as Metal's code 11 (see -error).
+ const bool lost=!self.failedLocally && nmb_command_buffer_metal_error_code(_handle)==11;
  // A local refusal never reaches the runtime's completion: its runtime command buffer, which holds every resource its encoders
  // recorded, goes now, as Metal releases a failed command buffer's resources once it completes with its error, however long the
  // caller keeps the command buffer object. Every later answer of it is the frontend's (failedLocally).
@@ -4656,11 +5234,23 @@ static void noteSampleBuffers(id attachments,const char *what) {
   NmbCommandBuffer *handle=_handle;_handle=nullptr;
   nmb_command_buffer_release(handle);
  }
+ NSArray *scheduledHandlers=nil;
  NSArray *completedHandlers;
- @synchronized(self){
-  // A frontend refusal or a failed submission never scheduled. Unblock its waiter without inventing a scheduled event.
-  if(!_schedulingDelivered){_schedulingDelivered=YES;[_scheduledHandlers removeAllObjects];dispatch_group_leave(_schedulingHandlers);}
+ NSArray *encodedSignals;
+ bool leaveScheduling=false;
+ {
+  std::lock_guard<std::mutex> lock(_callbackLock);
+  // A frontend refusal or a failed submission must still run un-delivered scheduled handlers strictly before completed handlers.
+  if(!_schedulingDelivered){_schedulingDelivered=true;scheduledHandlers=[_scheduledHandlers copy];[_scheduledHandlers removeAllObjects];leaveScheduling=true;}
   completedHandlers=[_completedHandlers copy];[_completedHandlers removeAllObjects];
+  encodedSignals=_encodedSignals;_encodedSignals=nil;
+ }
+ if(failed) {
+  for(NSArray *pair in encodedSignals) {
+   NBEvent *event=pair[0];
+   uint64_t value=[pair[1] unsignedLongLongValue];
+   nmb_event_signal_failed_command(event.handle,value);
+  }
  }
  if(!watched.empty()) {
   // A command buffer refused before its commit never hashed its sources.
@@ -4674,28 +5264,32 @@ static void noteSampleBuffers(id attachments,const char *what) {
    }
   watched.clear();[_sampled removeAllObjects];
  }
- // The runtime reports Vulkan's DeviceLost as Metal's code 11 (see -error).
- const bool lost=!self.failedLocally && nmb_command_buffer_metal_error_code(_handle)==11;
  void (^run)(void)=^{
-  frontStage(self->traceNumber,self.commitIndex,12);
+  FRONT_STAGE(self->traceNumber,self.commitIndex,12);
   DetailCommandScope commandScope(self->traceNumber);
+  if(leaveScheduling){
+   for(MTLCommandBufferHandler block in scheduledHandlers)block((id<MTLCommandBuffer>)self);
+   dispatch_group_leave(self->_schedulingHandlers);
+  }
   for(MTLCommandBufferHandler block in completedHandlers){DetailSpan timing(3,(uintptr_t)(__bridge void *)block,blockInvoke(block),true);block((id<MTLCommandBuffer>)self);}
+  NSArray *lateCompleted;
   NSArray *waiters;
-  @synchronized(self){self->_completionDelivered=YES;waiters=self->_completionWaiters;self->_completionWaiters=nil;}
+  {std::lock_guard<std::mutex> lock(self->_callbackLock);self->_completionDelivered=YES;lateCompleted=[self->_completedHandlers copy];[self->_completedHandlers removeAllObjects];waiters=self->_completionWaiters;self->_completionWaiters=nil;}
+  for(MTLCommandBufferHandler block in lateCompleted)block((id<MTLCommandBuffer>)self);
   for(MTLCommandBufferHandler block in waiters)block((id<MTLCommandBuffer>)self);
-  frontStage(self->traceNumber,self.commitIndex,13);
+  FRONT_STAGE(self->traceNumber,self.commitIndex,13);
   dispatch_group_leave(self->_handlers);
   if(lost)endRenderServerAfterGpuLoss();
  };
  dispatch_queue_t queue=_queue.completionQueue;
  if(queue)dispatch_async(queue,run);else run();
- frontStage(traceNumber,self.commitIndex,14);
+ FRONT_STAGE(traceNumber,self.commitIndex,14);
 }
 - (void)commit {
  if(self.committed){NBLOG(@"native-metal: commit twice");return;}
  self.committed=YES;
  self.committedUs=nowUs();
- commitCpu=threadCpuUs();commitTid=threadIdLow();
+ traceCommandThread(commitCpu,commitTid);
  {
   std::lock_guard<std::mutex> lock(gCommitLock);
   // Assign once under the same lock as publication. A concurrent commit cannot reuse this index.
@@ -4711,20 +5305,24 @@ static void noteSampleBuffers(id attachments,const char *what) {
  // displayed slots while IOSurfaceIsInUse stays true, and the lock screen's video decoder pool grew to 44 surfaces (1.2 GB). Every
  // compositor surface, and in-place video imports in other clients, is counted from commit until the GPU completed (failed
  // submissions too), recorded on the caller's thread so queued work is covered before the encoding thread submits it.
- if((kMacOS && isRenderServer()) || ycbcrPlanesInPlace())for(NBTexture *texture in _surfaces)
-  if(texture.surface) {
-   if(!_surfacesInUse)_surfacesInUse=[NSMutableArray array];
-   IOSurfaceIncrementUseCount(texture.surface);[_surfacesInUse addObject:texture];
-  }
+ if((kMacOS && isRenderServer()) || ycbcrPlanesInPlace()) {
+  NSMutableArray *counted=nil;
+  for(NBTexture *texture in _surfaces)
+   if(texture.surface) {
+    if(!counted)counted=[NSMutableArray array];
+    IOSurfaceIncrementUseCount(texture.surface);[counted addObject:texture];
+   }
+  if(counted){std::lock_guard<std::mutex> lock(_surfaceUseLock);_surfacesInUse=counted;}
+ }
  surfaceTicket=surfacesync::begin(_surfaces,_writtenSurfaces);   // before the commit returns: the caller may lock a surface next
- frontStage(traceNumber,self.commitIndex,2);
+ FRONT_STAGE(traceNumber,self.commitIndex,2);
  ENCODE([self submit]);
  encodeFlush();
 }
 // The runtime's half of a commit, on the encoding thread after the command buffer's encoders.
 - (void)submit {
  DetailCommandScope commandScope(traceNumber);
- frontStage(traceNumber,self.commitIndex,3);
+ FRONT_STAGE(traceNumber,self.commitIndex,3);
  std::unique_lock<std::recursive_mutex> wallpaperLock(gWallpaperLock,std::defer_lock);
  if(freezeWallpaperOn()) {
   wallpaperLock.lock();
@@ -4737,22 +5335,27 @@ static void noteSampleBuffers(id attachments,const char *what) {
   ++gWallpaperAllowed;
  }
  if(!self.encodeFailure) {
-  frontStage(traceNumber,self.commitIndex,4);
+  FRONT_STAGE(traceNumber,self.commitIndex,4);
   const uint64_t flushed=flushSurfaces(_surfaces);
-  frontStage(traceNumber,self.commitIndex,5,flushed,(uint32_t)_surfaces.count);
+  FRONT_STAGE(traceNumber,self.commitIndex,5,flushed,(uint32_t)_surfaces.count);
   if(gLogTextures)dumpSurfacesOnce(_surfaces,_resourceOwners);
   for(WatchedSource &source:watched){source.hash=hashSource(source.bytes,source.length);gSourcesWatched[source.surface]++;}
   surfacesync::awaitWriters(surfaceTicket);   // the render server's reads of other processes' surfaces wait for their writers
   // Completion owns this reference; the runtime orders the non-owning scheduled callback before it.
   void *context=(__bridge_retained void *)self;
-  const uint64_t appIndex=self.dumpReadback?0:gAppCommits.fetch_add(1)+1;
-  const auto range=dumpRange();
-  const bool capture=appIndex && range.first && appIndex>=range.first && appIndex<(uint64_t)range.first+range.second;
+  static const bool countAppCommits=dumpDescribes();
+  uint64_t appIndex=0;bool capture=false;
+  if(countAppCommits && !self.dumpReadback) {
+   appIndex=gAppCommits.fetch_add(1)+1;
+   const auto range=dumpRange();
+   capture=range.first && appIndex>=range.first && appIndex<(uint64_t)range.first+range.second;
+  }
   if(capture && dumpAtPassEnd()){self.dumpAppIndex=appIndex;dumpReadback(self,appIndex);}
-  frontStage(traceNumber,self.commitIndex,6);
-  if(nmb_command_buffer_on_completed(_handle,completed,context) &&
+  FRONT_STAGE(traceNumber,self.commitIndex,6);
+  if(((!self.scheduledOnSubmit && !_writtenSurfaces.count) || nmb_command_buffer_set_scheduled_on_submit(_handle,true)) &&
+     nmb_command_buffer_on_completed(_handle,completed,context) &&
      nmb_command_buffer_on_scheduled(_handle,scheduled,context) && nmb_command_buffer_commit(_handle)) {
-   frontStage(traceNumber,self.commitIndex,7);
+   FRONT_STAGE(traceNumber,self.commitIndex,7);
    self.submitted=YES;
    if(capture && !dumpAtPassEnd())dumpReadback(self,appIndex);
    [self fireEarly];return;
@@ -4767,7 +5370,7 @@ static void noteSampleBuffers(id attachments,const char *what) {
 - (void)fireEarly {
  if(!earlyEligible || encodedWork.passes==0 || !earlyOn())return;
  NSArray *handlers;
- @synchronized(self){handlers=[_completedHandlers copy];[_completedHandlers removeAllObjects];}
+ {std::lock_guard<std::mutex> lock(_callbackLock);handlers=[_completedHandlers copy];[_completedHandlers removeAllObjects];}
  if(!handlers.count)return;
  dispatch_queue_t queue=_queue.completionQueue?:dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE,0);
  dispatch_async(queue,^{for(MTLCommandBufferHandler block in handlers)block((id<MTLCommandBuffer>)self);});
@@ -4782,9 +5385,9 @@ static void noteSampleBuffers(id attachments,const char *what) {
   gWaitTimeouts++;
   NBLOG(@"native-metal: completion wait failed (status %llu)",(unsigned long long)nmb_command_buffer_status(_handle));
  }
- const uint32_t cpuStart=threadCpuUs();
+ const uint32_t cpuStart=traceWanted()?threadCpuUs():0;
  dispatch_group_wait(_handlers,DISPATCH_TIME_FOREVER);
- {
+ if(traceWanted()) {
   TraceRec rec={};rec.type=2;rec.t0=began;rec.t1=nowUs();rec.tid=threadIdLow();rec.a=(uint32_t)(uintptr_t)__builtin_return_address(0);
   rec.cpu0=cpuStart;rec.cpu1=threadCpuUs();traceNote(rec.tid);tracePush(rec);
  }
@@ -4798,9 +5401,9 @@ static void noteSampleBuffers(id attachments,const char *what) {
  if(!self.failedLocally && !nmb_command_buffer_wait_scheduled(_handle)){
   NBLOG(@"native-metal: waitUntilScheduled refused: %@",lastError());return;
  }
- const uint32_t cpuStart=threadCpuUs();
+ const uint32_t cpuStart=traceWanted()?threadCpuUs():0;
  dispatch_group_wait(_schedulingHandlers,DISPATCH_TIME_FOREVER);
- {
+ if(traceWanted()) {
   TraceRec rec={};rec.type=3;rec.t0=began;rec.t1=nowUs();rec.tid=threadIdLow();rec.a=(uint32_t)(uintptr_t)__builtin_return_address(0);
   rec.cpu0=cpuStart;rec.cpu1=threadCpuUs();traceNote(rec.tid);tracePush(rec);
  }
@@ -4844,7 +5447,7 @@ static void completed(void *context) {
   CommitRecord &r=gCommitRing[commandBuffer.commitIndex%32];
   if(r.index==commandBuffer.commitIndex) {
    r.callbackUs=took;
-   {
+   if(traceWanted()) {
     traceStartWriter();traceNote(commandBuffer->createTid);
     if(commandBuffer->commitTid!=commandBuffer->createTid)traceNote(commandBuffer->commitTid);
     TraceRec rec={};rec.type=1;rec.idx=r.index;rec.t0=commandBuffer->createdUs;rec.t1=r.committedUs;rec.t2=r.scheduledUs>=0?r.committedUs+(uint64_t)r.scheduledUs:0;
@@ -5530,6 +6133,7 @@ static void countAskedTexture(NBTexture *texture,const NmbTextureDescriptor &des
 @property(nonatomic,strong) NSArray *resources;
 @end
 @implementation NBResourceGroup
+- (BOOL)containsResource:(id<MTLResource>)resource {return [_resources indexOfObjectIdenticalTo:resource]!=NSNotFound;}
 @end
 
 // Creation and archive population must use the same complete supported descriptor.
@@ -5626,14 +6230,56 @@ static bool pipelineArchives(NSArray *list,std::vector<NmbBinaryArchive *> &arch
 @protocol NBOriginalStitching
 - (NSString *)newDagStringWithGraphs:(NSArray<MTLFunctionStitchingGraph *> *)graphs;
 @end
+@interface NBArchitecture : NSObject
+@end
+@implementation NBArchitecture
+- (id)driverVersion {return [NSNumber numberWithUnsignedLongLong:0];}
+- (unsigned int)versionCombined {return 0;}
+- (NSUInteger)cpuType {return 0x0100000C;}   // CPU_TYPE_ARM64
+- (NSUInteger)subType {return 0;}
+- (NSString *)name {return gName;}
+@end
+// Metal's own MTLTargetDeviceArchitecture when available (ARM64_E 0x01000013, A830 slice id 0x130 outside Apple's 0x53..0x252),
+// else NBArchitecture above so MTLAssetUpgraderD does not abort on a nil targetDeviceArchitecture.
+static id nbTargetDeviceArchitecture() {
+ Class cls=NSClassFromString(@"MTLTargetDeviceArchitecture");
+ if(!cls || !class_respondsToSelector(cls,sel_registerName("setCpuType:")) ||
+    !class_respondsToSelector(cls,sel_registerName("setSubType:")) ||
+    !class_respondsToSelector(cls,sel_registerName("setDriverVersion:")) ||
+    !class_respondsToSelector(cls,sel_registerName("setVersion:")))return [NBArchitecture new];
+ id arch=[[cls alloc] init];
+ if(!arch)return [NBArchitecture new];
+ struct NBArchVersion {unsigned short major;unsigned char minor;unsigned char update;} version={0,0,0};
+ ((void (*)(id,SEL,int))objc_msgSend)(arch,sel_registerName("setCpuType:"),0x01000013);
+ ((void (*)(id,SEL,int))objc_msgSend)(arch,sel_registerName("setSubType:"),0x130);
+ ((void (*)(id,SEL,unsigned long long))objc_msgSend)(arch,sel_registerName("setDriverVersion:"),(unsigned long long)0);
+ ((void (*)(id,SEL,struct NBArchVersion))objc_msgSend)(arch,sel_registerName("setVersion:"),version);
+ static std::atomic<int> told{0};
+ if(told.fetch_add(1)<1)NBLOG(@"native-metal: target device architecture: cpuType %x subType %x",0x01000013,0x130);
+ return arch;
+}
+static BOOL deviceDoesBarycentrics();
 @interface NBDeviceMethods : NSObject
 @end
 static void fillBaseLimits(id device);
 @implementation NBDeviceMethods
+// The frontend provides neither counter sample buffers nor sparse placement.
+- (BOOL)supportsCounterSampling:(MTLCounterSamplingPoint)point {(void)point;return NO;}
+- (BOOL)supportsPlacementSparse {return NO;}
 - (NSString *)name {return gName;}
 // MPSCore reads the GPU core count of every Apple GPU family (no count: no MPS device, and its image cache is nil); the Adreno's
 // shader processors count as eight cores, which only sizes MPS's kernel choices.
 - (NSUInteger)gpuCoreCount {return 8;}
+// SPI device properties queried by Blender/frameworks: amplification 8 (MAX_VERTEX_AMPLIFICATION), threadgroup memory 32768
+// (Turnip maxComputeSharedMemorySize, freedreno a830 cs_shared_mem_size 32 KiB), large MRT yes (MAX_RTS 8).
+- (NSUInteger)maxVertexAmplificationCount {return 8;}
+- (NSUInteger)maxComputeThreadgroupMemory {return 32768;}
+- (BOOL)isLargeMRTSupported {return YES;}
+- (BOOL)supportsComputeCompressedTextureWrite {return NO;}
+- (BOOL)supportsConditionalLoadStore {return NO;}
+- (BOOL)supportsShaderBarycentricCoordinates {return deviceDoesBarycentrics();}
+- (BOOL)areBarycentricCoordsSupported {return deviceDoesBarycentrics();}
+- (id)targetDeviceArchitecture {return nbTargetDeviceArchitecture();}
 // A texture over a buffer starts where a linear texture may: the texel-buffer alignment the runtime answers for the linear one.
 - (NSUInteger)minimumTextureBufferAlignmentForPixelFormat:(NSUInteger)format {
  return ((NSUInteger (*)(id,SEL,NSUInteger))objc_msgSend)(self,sel_registerName("minimumLinearTextureAlignmentForPixelFormat:"),format);
@@ -5699,7 +6345,7 @@ static void fillBaseLimits(id device);
  NBSharedEvent *event=[NBSharedEvent new];event.handle=handle;return (id<MTLSharedEvent>)event;
 }
 // The options only choose Apple's event storage; the event is the same.
-- (id<MTLSharedEvent>)newSharedEventWithOptions:(NSUInteger)options {(void)options;return [(id<MTLDevice>)self newSharedEvent];}
+- (id<MTLSharedEvent>)newSharedEventWithOptions:(NSInteger)options {(void)options;return [(id<MTLDevice>)self newSharedEvent];}
 - (id<MTLFence>)newFence {
  NmbFence *handle=nmb_fence_new(gDevice);if(!handle)return nil;
  NBFence *fence=[NBFence new];fence.handle=handle;return (id<MTLFence>)fence;
@@ -5843,7 +6489,7 @@ static void fillBaseLimits(id device);
  if(start<(uintptr_t)base || start-(uintptr_t)base>=allocation || !row){refuseSurface(3,surface,d,plane,start-(uintptr_t)base,row);return nil;}
  const size_t bytes=(allocation+page-1)&~(page-1);
  NBBuffer *buffer=surfaceBuffer(surface,base,bytes);if(!buffer){refuseSurface(4,surface,d,plane,start-(uintptr_t)base,row);return nil;}
- NBTexture *texture=planes>=2?textureOnSurface(buffer,d,surface,plane,start-(uintptr_t)base,row):textureOnBuffer(buffer,d,start-(uintptr_t)base,row,true);
+ NBTexture *texture=planes?textureOnSurface(buffer,d,surface,planes,plane,start-(uintptr_t)base,row):textureOnBuffer(buffer,d,start-(uintptr_t)base,row,true);
  if(!texture){refuseSurface(5,surface,d,plane,start-(uintptr_t)base,row);return nil;}
  if(gLogTextures)logTexture("iosurface",d,surface,plane,base,start-(uintptr_t)base,row,texture!=nil);
  gSurfaceTextures++;texture.surface=(IOSurfaceRef)CFRetain(surface);[texture countUse];return (id<MTLTexture>)texture;
@@ -5866,13 +6512,31 @@ static void journalLibrary(NmbLibrary *handle,const char *source,const void *byt
  }
  journal(line);
 }
+static NSError *nbNoAirSliceError() {
+ return [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorCompileFailure
+                 userInfo:@{NSLocalizedDescriptionKey:@"This library does not have a compatible AIR slice for this device"}];
+}
+static const uint8_t *nbAirSliceBytes(const uint8_t *bytes,size_t size,size_t *loaded,NSError **error) {
+ const uint8_t *slice=nullptr;size_t sliceLen=0;std::string diag;
+ if(nbFindAirSlice(bytes,size,&slice,&sliceLen,&diag)==NbFatStatus::NoAirSlice) {
+  static std::atomic<int> told{0};
+  if(told.fetch_add(1)<64)NBLOG(@"native-metal: fat metallib refused (%zu bytes): %s",size,diag.c_str());
+  if(error)*error=nbNoAirSliceError();
+  *loaded=0;return nullptr;
+ }
+ *loaded=sliceLen;return slice;
+}
 - (id<MTLLibrary>)newLibraryWithData:(dispatch_data_t)data error:(NSError **)error {
  const void *bytes=nullptr;size_t size=0;dispatch_data_t mapped=dispatch_data_create_map(data,&bytes,&size);
+ size_t loaded=0;NSError *fatError=nil;
+ const uint8_t *load=nbAirSliceBytes((const uint8_t *)bytes,size,&loaded,&fatError);
+ if(!load && fatError){if(error)*error=fatError;return nil;}
+ if(!load){load=(const uint8_t *)bytes;loaded=size;}
  const uint64_t libraryBegan=nowUs();
- NmbLibrary *handle=nmb_library_new(gDevice,bytes,size,false);gTimeLibrary.add(libraryBegan);
+ NmbLibrary *handle=nmb_library_new(gDevice,load,loaded,false);gTimeLibrary.add(libraryBegan);
  if(!handle)return failWith<id<MTLLibrary>>(error,@"library",nil);
- journalLibrary(handle,"data",bytes,size);
- NBLibrary *library=[NBLibrary new];library.handle=handle;library.storage=mapped;libraryAirBytes(library,bytes,size);
+ journalLibrary(handle,"data",load,loaded);
+ NBLibrary *library=[NBLibrary new];library.handle=handle;library.storage=mapped;libraryAirBytes(library,load,loaded);
  if(error)*error=nil;return (id<MTLLibrary>)library;
 }
 // A library file that cannot be read (macOS run36: QuartzCore's default.metallib failed with NSCocoaErrorDomain 260 on a fresh Data
@@ -5894,11 +6558,15 @@ static void reportUnreadableLibrary(NSString *path) {
 - (id<MTLLibrary>)newLibraryWithFile:(NSString *)path error:(NSError **)error {
  NSData *bytes=path?[NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:error]:nil;
  if(!bytes){if(path)reportUnreadableLibrary(path);return nil;}
+ size_t loaded=0;NSError *fatError=nil;
+ const uint8_t *load=nbAirSliceBytes((const uint8_t *)bytes.bytes,bytes.length,&loaded,&fatError);
+ if(!load && fatError){if(error)*error=fatError;return nil;}
+ if(!load){load=(const uint8_t *)bytes.bytes;loaded=bytes.length;}
  const uint64_t libraryBegan=nowUs();
- NmbLibrary *handle=nmb_library_new(gDevice,bytes.bytes,bytes.length,false);gTimeLibrary.add(libraryBegan);
+ NmbLibrary *handle=nmb_library_new(gDevice,load,loaded,false);gTimeLibrary.add(libraryBegan);
  if(!handle)return failWith<id<MTLLibrary>>(error,@"library",nil);
- journalLibrary(handle,(std::string("file:")+path.UTF8String).c_str(),nullptr,bytes.length);
- NBLibrary *library=[NBLibrary new];library.handle=handle;library.storage=bytes;libraryAirBytes(library,bytes.bytes,bytes.length);
+ journalLibrary(handle,(std::string("file:")+path.UTF8String).c_str(),nullptr,loaded);
+ NBLibrary *library=[NBLibrary new];library.handle=handle;library.storage=bytes;libraryAirBytes(library,load,loaded);
  if(error)*error=nil;return (id<MTLLibrary>)library;
 }
 // _MTLDevice's limits (private, iPadOS 27): a pointer to the device's limits struct, whose layout is not published. IconRendering reads
@@ -6346,6 +7014,7 @@ static uint64_t askAnswer(SEL cmd,NSUInteger arg) {
 }
 static NSUInteger countArgAnswer(id,SEL cmd,NSUInteger arg) {return (NSUInteger)askAnswer(cmd,arg);}
 static BOOL flagArgAnswer(id,SEL cmd,NSUInteger arg) {return askAnswer(cmd,arg)!=0;}
+static BOOL signedFlagArgAnswer(id,SEL cmd,NSInteger arg) {return askAnswer(cmd,(NSUInteger)arg)!=0;}
 // droidvmFamilyBlockers: the rows of Apple's tables that keep a GPU family (a raw MTLGPUFamily) from being claimed on this device, each with
 // its state, one per line (nmb_device_family_blockers): what gfxprobe families prints for a family supportsFamily: answers false.
 static NSString *familyBlockers(id,SEL,NSInteger family) {
@@ -6354,7 +7023,35 @@ static NSString *familyBlockers(id,SEL,NSInteger family) {
  return [NSString stringWithUTF8String:text.c_str()];
 }
 static BOOL (*gFamilyAnswer)(id,SEL,NSInteger);
-enum FamilyCaller {FamilyCallerOther,FamilyCallerRenderBox,FamilyCallerWebGPU,FamilyCallerANGLE};
+enum FamilyCaller {FamilyCallerOther,FamilyCallerRenderBox,FamilyCallerWebGPU,FamilyCallerANGLE,FamilyCallerBrowserGPU,FamilyCallerApp};
+static BOOL deviceDoesBarycentrics() {
+ static const BOOL does=[]() -> BOOL {
+  if(!gDevice)return NO;
+  std::string text(nmb_device_family_blockers(gDevice,1007,nullptr,0)+1,'\0');
+  nmb_device_family_blockers(gDevice,1007,text.data(),text.size());
+  return text.find("Tile shaders")!=std::string::npos && text.find("Barycentric coordinates")==std::string::npos;
+ }();
+ return does;
+}
+static bool appImage(const Dl_info &caller) {
+ static const void *const own=[]() -> const void * {Dl_info me;return dladdr((const void *)&deviceDoesBarycentrics,&me)?me.dli_fbase:nullptr;}();
+ if(caller.dli_fbase==own)return false;
+ return nbIsAppImagePath(caller.dli_fname);
+}
+// The other images that hold ANGLE's Metal display or Dawn's Metal backend (the browsers' GL, WebGL and WebGPU), matched by exact
+// library basename or framework directory: a standalone ANGLE or Dawn, and the Chromium frameworks that link both in (Chrome,
+// Chromium, Edge, Brave, Electron apps). WebKit's ANGLE is FamilyCallerANGLE.
+static bool browserGpuImage(const char *path) {
+ const char *slash=strrchr(path,'/');
+ if(!slash)return false;
+ static const char *const libraries[]={"libGLESv2.dylib","libwebgpu_dawn.dylib"};
+ for(const char *library:libraries)if(strcmp(slash+1,library)==0)return true;
+ static const char *const frameworks[]={
+  "/Google Chrome Framework.framework/","/Chromium Framework.framework/","/Microsoft Edge Framework.framework/",
+  "/Brave Browser Framework.framework/","/Electron Framework.framework/"};
+ for(const char *framework:frameworks)if(strstr(path,framework))return true;
+ return false;
+}
 // The framework whose code is at a return address, looked up once per address: dladdr searches the image's symbol table, and
 // QuartzCore's pixel-format queries ask supportsFamily: for every surface it makes (a masked corner, a backdrop, a blur's mips) and every
 // IOSurface it checks -- the render server's display thread spent 15% of its running time in that search during page swipes.
@@ -6368,6 +7065,8 @@ static FamilyCaller familyCaller(void *address) {
   if(strstr(caller.dli_fname,"/RenderBox.framework/"))kind=FamilyCallerRenderBox;
   else if(strstr(caller.dli_fname,"/WebGPU.framework/"))kind=FamilyCallerWebGPU;
   else if(strstr(caller.dli_fname,"/libANGLE-shared.dylib"))kind=FamilyCallerANGLE;
+  else if(browserGpuImage(caller.dli_fname))kind=FamilyCallerBrowserGPU;
+  else if(appImage(caller))kind=FamilyCallerApp;
  }
  std::lock_guard<std::mutex> hold(lock);
  if(known.size()<4096)known.emplace(address,kind);
@@ -6382,9 +7081,26 @@ static FamilyCaller familyCaller(void *address) {
 // and Apple3's tier-1 argument buffers count their entries against the 31 buffers a function takes. This device's are tier 2, so ANGLE is
 // told Apple4 too. Its other Apple4 checks pick what this device does: non-uniform dispatch, render passes without attachments, render
 // targets under 4 bytes a pixel, and raster order groups for pixel local storage, which WebKit does not offer pages.
+// ANGLE's Metal display exists on macOS only for a default device in MTLGPUFamilyMac2 (IsMetalRendererAvailable), so Chrome's GPU
+// process failed "Initialization of all (1) EGL display types failed" on this device and lost GL, WebGL and WebGPU with it; WebKit's
+// ANGLE has the same check. The Mac2 rows this device does not meet beyond the ones its Apple3 answer already waives are mesh shading,
+// tessellation through indirect arguments, texture barriers, device notifications and some stencil resolves (droidvmFamilyBlockers:
+// 2002 against 1003); ANGLE on arm64 and Dawn use none of them, and each feature they take from Mac2 is either asked apart (BC
+// compression, sample counts, depth24Stencil8, raster order groups, argument-buffer and read-write-texture tiers) or within what the
+// runtime builds (stencil resolve through Vulkan 1.2's subpass resolve, passes without attachments). So these images alone are told
+// Mac2; every other caller (WindowServer, QuartzCore, RenderBox, games that would take mesh shading or tessellation from it) keeps the
+// device's own answer.
 static BOOL familyForCaller(id self,SEL _cmd,NSInteger family) {
- if(family>=1003 && family<2000) {   // MTLGPUFamilyApple3 to Apple10
+ if((family>=1003 && family<2000) || family==2002) {   // MTLGPUFamilyApple3 to Apple10, MTLGPUFamilyMac2
   const FamilyCaller kind=familyCaller(__builtin_return_address(0));
+  if(family==2002) {
+   if(kind==FamilyCallerANGLE || kind==FamilyCallerBrowserGPU)return YES;
+   if(kind==FamilyCallerApp) {
+    static std::once_flag told;std::call_once(told,[](){NBLOG(@"native-metal: family Mac2 answered for an app image (%s)",getprogname());});
+    return YES;
+   }
+   return gFamilyAnswer(self,_cmd,family);
+  }
   if(kind==FamilyCallerRenderBox)return NO;
   if((kind==FamilyCallerWebGPU || kind==FamilyCallerANGLE) && family==1004)return YES;   // MTLGPUFamilyApple4
  }
@@ -6455,7 +7171,13 @@ static void installAnswers(Class cls) {
   SEL sel=sel_registerName(name);uint64_t value=0;
   switch(kind) {
   case NMB_ANSWER_COUNT: case NMB_ANSWER_FLAG:
-   if(!nmb_device_answer(gDevice,name,0,&value)){NBLOG(@"native-metal: no device answer: %@",lastError());continue;}
+   // UniXNU-piano: the unified log and the problem notes only (harmlessProblem): five such lines from every Metal process filled the
+   // console after a login with nothing the process draws depending on them.
+   if(!nmb_device_answer(gDevice,name,0,&value)){
+    if(class_getInstanceMethod(cls,sel))continue;
+    NSString *nbText=[NSString stringWithFormat:@"native-metal: no device answer: %@",lastError()];
+    os_log(OS_LOG_DEFAULT,"%{public}s",nbText.UTF8String?:"?");noteProblem(nbText);continue;
+   }
    // Extended-range 10-bit (XR10) framebuffers are withheld: this display chain presents 8-bit BGRX scanout only. The render server picks its
    // wide-gamut 64-bit (and Apple-compressed) framebuffer when a device offers them, and the display driver could not show it (int-089: the
    // swap's surface was '&w4a', 8 bytes per pixel, and every swap was refused).
@@ -6468,6 +7190,7 @@ static void installAnswers(Class cls) {
    break;
   case NMB_ANSWER_COUNT_ARG: class_addMethod(cls,sel,(IMP)countArgAnswer,"Q24@0:8Q16");break;
   case NMB_ANSWER_FLAG_ARG: class_addMethod(cls,sel,(IMP)flagArgAnswer,"B24@0:8Q16");break;
+  case NMB_ANSWER_FLAG_SIGNED_ARG: class_addMethod(cls,sel,(IMP)signedFlagArgAnswer,"B24@0:8q16");break;
   }
  }
  if(Method family=class_getInstanceMethod(cls,@selector(supportsFamily:))) {
@@ -6568,6 +7291,12 @@ static void logClientMemory() {
  dispatch_resume(timer);
 }
 
+static void renderWorkerStart() {
+ // The display and encoder wait on these workers. A default-priority submit,
+ // completion or allocator worker can otherwise sit runnable behind app work.
+ (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE,0);
+ renderWorkers().add();
+}
 extern "C" bool native_bridge_metal_system_cache(const char *reader,const uint32_t *owners,unsigned count,bool writer) {
  if(gDeviceObject)return false;
  nmb_cache_readable_by_all(writer);
@@ -6591,7 +7320,8 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
    if(fd!=STDERR_FILENO){dup2(fd,STDERR_FILENO);close(fd);}
   }
  }
- gDevice=nmb_device_open(loader,cache);
+ const char *cachePath=cache ? cache : "";
+ gDevice=isRenderServer()?nmb_device_open_with_worker_start(loader,cachePath,renderWorkerStart):nmb_device_open(loader,cachePath);
  if(loader)gLoaderPath=loader;
  if(diagOn() && loader) {
   if(gpuTraceOn())if(void *library=dlopen(loader,RTLD_NOW|RTLD_NOLOAD))
@@ -6654,7 +7384,7 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
    {"NBComputeEncoder","MTLComputeCommandEncoder"},{"NBRenderEncoder","MTLRenderCommandEncoder"},{"NBBlitEncoder","MTLBlitCommandEncoder"},
    {"NBHeap","MTLHeap"},{"NBBinaryArchive","MTLBinaryArchive"},{"NBArgumentEncoder","MTLArgumentEncoder"},
    {"NBIndirectCommandBuffer","MTLIndirectCommandBuffer"},{"NBIndirectRenderCommand","MTLIndirectRenderCommand"},
-   {"NBIndirectComputeCommand","MTLIndirectComputeCommand"}};
+   {"NBIndirectComputeCommand","MTLIndirectComputeCommand"},{"DVMLinearTextureLayout","MTLTextureLayout"},{"NBResourceGroup","MTLResourceGroupSPI"}};
   for(const auto &c:conformances){Class k=objc_getClass(c[0]);Protocol *pr=objc_getProtocol(c[1]);if(k&&pr)class_addProtocol(k,pr);}}
  objc_registerClassPair(cls);
  gDeviceObject=[cls new];
@@ -6974,7 +7704,7 @@ extern "C" size_t native_bridge_metal_telemetry(char *out,size_t size) {
   {
    uint64_t held=0,heldBytes=0;
    {std::lock_guard<std::mutex> lock(gSurfaceImportLock);
-    for(const auto &entry:gHeldImports){++held;heldBytes+=nmb_buffer_length(entry.second.buffer.handle);}}
+    gHeldImports.forEach([&](const SurfaceImportKey &key,const auto &){++held;heldBytes+=key.bytes;});}
    row("PE warn %llu crit %llu freed %llu | imports held %llu %lluM | tuc flush %llu",(ull)gPressureEvents[0].load(),
     (ull)gPressureEvents[1].load(),(ull)gPressureEvents[2].load(),(ull)held,(ull)(heldBytes>>20),(ull)bc[4]);
   }
@@ -7159,8 +7889,9 @@ extern "C" size_t native_bridge_metal_telemetry(char *out,size_t size) {
   if(nmb_device_scheduler_counts(gDevice,qs)) {
    row("Q host %llu gate %llu ev %llu early %llu | held %llu %llums | grp %llu/%llu kept %llu idle %llu",(ull)qs[0],(ull)qs[1],
     (ull)qs[2],(ull)qs[3],(ull)qs[4],(ull)(qs[5]/1000000),(ull)qs[6],(ull)qs[7],(ull)qs[8],(ull)qs[9]);
-   row("Q pending 0:%llu 1:%llu 2-3:%llu 4+:%llu | cb %llu gw %llu",(ull)qs[10],(ull)qs[11],(ull)qs[12],(ull)qs[13],(ull)qs[14],
-    (ull)qs[15]);
+   row("Q pending 0:%llu 1:%llu 2-3:%llu 4+:%llu | cb %llu gw %llu sbh %llu",(ull)qs[10],(ull)qs[11],(ull)qs[12],(ull)qs[13],(ull)qs[14],
+    (ull)qs[15],(ull)nmb_device_scheduled_behind_host_steps(gDevice));
+   row("DH ticketed=%llu sync=%llu",(ull)displayhold::gTicketed.load(),(ull)displayhold::gSync.load());
   }
  }
  row("N no-copy %llu dealloc %llu/%llu surface %llu/%llu",(ull)gNoCopyAll.load(),(ull)gNoCopyReleased.load(),

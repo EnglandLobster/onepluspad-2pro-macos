@@ -211,7 +211,8 @@ Native build inputs
   userland/metal/macOS-DroidVM the plugin source
   overlay/metal/NativeAdrenoMetalPlugin.mm of that macOS-DroidVM revision
   (BSD-2-Clause-Patent), each at its upstream path and named in its
-  ORIGIN.toml. The Metal patches
+  ORIGIN.toml; the Metal patches named here that changed them were
+  applied there and remain in the repository history. The Metal patches
   metal-command-buffer-monitor-deadlock, metal-compositor-worker-scheduling
   and metal-runtime-worker-start port UniXNU/AdrenoMetal (MIT)
   545f65bf3395ad80407faffc13aec7bf98e458d9 and
@@ -257,28 +258,28 @@ Native build inputs
   lists the licences of the bundled crates).
   Desktop trust cache assembly inventories the final APFS files using
   image/macho_inventory.c and image/trust_gate.py.
-  userland/metal/patches/metal-encode-thread-handshake, metal-compiler-arguments,
+  The Metal patches metal-encode-thread-handshake, metal-compiler-arguments,
   metal-function-reflection (with AirSignature.h) and metal-browser-gpu-family
   port frontend patches 0008-0011 of lenzhang/UniXNU-xiaomipad8pro
   5ba8df86d8957842d5f6e7a26b22b492b1e2746e (tooling/metal/turnip-a830/frontend;
   MIT, Copyright (c) 2026, Leo Zhang) to this frontend.
-  userland/metal/patches/metal-oop-compiler-xpc (with OopCompilerHelpers.h)
+  The Metal patch metal-oop-compiler-xpc (with OopCompilerHelpers.h)
   ports frontend patch 0021 of lenzhang/UniXNU-xiaomipad8pro
   223b22cc92e5acff648c715b906cb41df5c450a1 (tooling/metal/turnip-a830/frontend,
   commits 5fb214a6 and 5c12fd4b; MIT, Copyright (c) 2026, Leo Zhang) so shader
   compilation goes over com.apple.MTLCompilerService XPC out of process.
-  userland/metal/patches/metal-app-compat (with AppCompatHelpers.h) ports
+  The Metal patch metal-app-compat (with AppCompatHelpers.h) ports
   frontend patches 0013, 0016 and 0019 of lenzhang/UniXNU-xiaomipad8pro
   223b22cc92e5acff648c715b906cb41df5c450a1 (tooling/metal/turnip-a830/frontend,
   commits a3cd6e5a, f5c5de0f and 1175c1ee; MIT, Copyright (c) 2026, Leo Zhang)
   for SPI device answers, app MTLGPUFamilyMac2/barycentric queries,
   MTLTargetDeviceArchitecture and 0xCAFEBABE fat AIR slice loading.
-  userland/metal/patches/metal-failed-cb-runtime and metal-failed-cb-frontend
+  The Metal patches metal-failed-cb-runtime and metal-failed-cb-frontend
   (with CommandBufferContract.h) port drawable presentation completion gating
   and failed command-buffer signal and callback completion from
   lenzhang/UniXNU-xiaomipad8pro e6b67916 and 1bcbbfaa
   (tooling/metal/turnip-a830; MIT, Copyright (c) 2026, Leo Zhang).
-  userland/metal/patches/metal-device-startup.patch updates
+  The Metal patch metal-device-startup updates
   NativeAdrenoMetalPlugin.mm (with MetalCacheDir.h) to probe
   com.apple.metal/<owner>/m2v at m2v/v1 depth, following
   lenzhang/UniXNU-xiaomipad8pro 8095f0469ac073656d3fe86055a37d5a7a3373e3.

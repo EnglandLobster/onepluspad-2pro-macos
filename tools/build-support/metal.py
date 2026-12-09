@@ -11,7 +11,8 @@ import subprocess
 PROJECT = Path('/project')
 GFX = Path('/build/metal')
 BUILDER = GFX / 'builder'
-METAL = BUILDER / 'sources/UniXNU/drivers/NativeMetal'
+METAL = PROJECT / 'userland/metal/NativeMetal'
+PLUGIN = PROJECT / 'userland/metal/macOS-DroidVM/overlay/metal'
 NATIVE = GFX / 'native'
 SDK = BUILDER / 'toolchains/sdks/MacOSX26.1.sdk'
 BRIDGE = BUILDER / 'out/metal/bridge'
@@ -60,30 +61,6 @@ def _compile_objc(item):
     run('/usr/bin/ccache', '/usr/lib/llvm-21/bin/clang++', '-target', 'arm64e-apple-macos14.0', '-isysroot', SDK,
         '-fobjc-arc', '-O2', '-std=c++17', '-Wno-deprecated-declarations', '-c', '-x', 'objective-c++',
         '-I', METAL, src, '-o', GFX / (name + '.o'))
-
-
-def _apply_patches():
-    for base, name in ((METAL, 'metal-native-display'), (METAL, 'metal-cache-argument'),
-                       (METAL, 'metal-optional-shader-cache'), (METAL, 'metal-encode-thread-handshake'),
-                       (METAL, 'metal-compiler-arguments'), (METAL, 'metal-function-reflection'),
-                       (METAL, 'metal-browser-gpu-family'), (BUILDER, 'metal-device-startup'),
-                       (METAL, 'metal-command-buffer-monitor-deadlock'), (METAL, 'metal-compositor-worker-scheduling'),
-                       (METAL, 'metal-compositor-worker-adapt'),
-                       (METAL, 'metal-render-state-dedup'),
-                       (METAL, 'metal-display-hold'),
-                       (METAL, 'metal-purgeable-placement-arc'),
-                       (METAL, 'metal-oop-compiler-xpc'),
-                       (METAL, 'metal-app-compat'),
-                       (METAL, 'metal-failed-cb-frontend'),
-                       (METAL, 'metal-surface-import-cache'),
-                       (METAL, 'metal-sandbox-shader-cache'),
-                       (METAL, 'metal-submit-overhead'),
-                       (METAL, 'metal-device-query-abi'),
-                       (METAL, 'metal-function-attribute-classes'),
-                       (METAL, 'metal-texture-hazard-mode'),
-                       (METAL, 'metal-texture-layout-protocol'),
-                       (METAL, 'metal-resource-group-membership')):
-        run('patch', '--batch', '--fuzz=0', '-p1', '-d', base, '-i', PROJECT / f'userland/metal/patches/{name}.patch')
 
 
 def _bridge(lock, rust):
@@ -160,8 +137,7 @@ def _bridge(lock, rust):
 
 def main():
     _link_sdk()
-    _apply_patches()
-    units = [('plugin', BUILDER / 'overlay/metal/NativeAdrenoMetalPlugin.mm'),
+    units = [('plugin', PLUGIN / 'NativeAdrenoMetalPlugin.mm'),
              ('frontend', METAL / 'NativeBridgeMetalFrontend.mm'),
              ('reporter', NATIVE / 'tooling/metal/turnip-a830/abort_reporter.mm')]
     jobs = max(1, int(os.environ.get('JOBS', '8')))

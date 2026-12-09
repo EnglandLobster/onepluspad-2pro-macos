@@ -13,10 +13,12 @@
 #include <objc/runtime.h>
 #include <objc/message.h>
 #include <stdio.h>
+#include <os/log.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
+#include "MetalCacheDir.h"
 #include "NativeBridgeMetalFrontend.h"
 #include "bridge/NativeMetalObjects.h"
 
@@ -294,13 +296,20 @@ static void addIOGPUMethods(id device)
 static id deviceForPort(io_service_t port)
 {
     static id device;
-    static bool tried;
+    static bool opening;
     @synchronized([NativeAdrenoMetalDevice class]) {
-        if (tried)
+        if (device || opening)
             return device;
-        tried = true;
+        struct OpeningDevice {
+            bool &flag;
+            explicit OpeningDevice(bool &value) : flag(value) { flag = true; }
+            ~OpeningDevice() { flag = false; }
+        } guard(opening);
+        const bool window = !strcmp(getprogname(), "WindowServer");
+        if (window) os_log(OS_LOG_DEFAULT, "Adreno Metal: plugin entered");
         char turnip[1024];
         if (!turnipPath(turnip, sizeof turnip)) {
+            if (window) os_log_error(OS_LOG_DEFAULT, "Adreno Metal: cannot locate Turnip beside the plugin");
             fprintf(stderr, "NativeAdrenoMetal: %s: no Turnip beside the plugin\n", getprogname());
             return nil;
         }
@@ -370,40 +379,59 @@ static id deviceForPort(io_service_t port)
             }
         } else if (access("/private/var/ngpu/debug/no-system-cache", F_OK) != 0)
             native_bridge_metal_system_cache(kSystemCache, kSystemCacheOwners, 1, false);
-        // The runtime needs a writable shader-cache directory: the user cache directory, the process's own folder in it (a platform
-        // sandbox lets a service write only there), the temp directory, else /private/var/tmp.
-        char candidates[4][512] = {};
-        if (!confstr(_CS_DARWIN_USER_CACHE_DIR, candidates[0], sizeof candidates[0] - 16))
-            candidates[0][0] = 0;
-        if (NSString *bundle = NSBundle.mainBundle.bundleIdentifier; candidates[0][0] && bundle.length) {
-            snprintf(candidates[1], sizeof candidates[1] - 16, "%s%s/", candidates[0], bundle.UTF8String);
-            mkdir(candidates[1], 0700);
-        }
-        if (!confstr(_CS_DARWIN_USER_TEMP_DIR, candidates[2], sizeof candidates[2] - 16))
-            candidates[2][0] = 0;
-        strlcpy(candidates[3], "/private/var/tmp/", sizeof candidates[3]);
-        for (unsigned i = 0; i < 4 && !device; i++) {
-            if (!candidates[i][0])
-                continue;
-            strlcat(candidates[i], "m2v", sizeof candidates[i]);
-            mkdir(candidates[i], 0700);
-            if (access(candidates[i], W_OK) != 0)
-                continue;
-            @try {
-                device = native_bridge_metal_open(turnip, candidates[i], registryID, missingSelector);
-            } @catch (NSException *exception) {
-                fprintf(stderr, "NativeAdrenoMetal: %s: %s\n", getprogname(), exception.reason.UTF8String);
-                device = nil;
+        // The runtime needs a writable shader-cache directory. First where Metal itself keeps one, the user cache directory's
+        // com.apple.metal/<bundle or program> (sandbox profiles allow METAL_CACHE_PATH), then the user cache directory, the process's
+        // own folder in it, the temp directory, else /private/var/tmp. Probe at the m2v/v1 depth the runtime actually writes so a
+        // sandbox that allows only one directory level fails here and falls through.
+        char cacheDir[512] = {};
+        char tempDir[512] = {};
+        if (!confstr(_CS_DARWIN_USER_CACHE_DIR, cacheDir, sizeof cacheDir))
+            cacheDir[0] = 0;
+        if (!confstr(_CS_DARWIN_USER_TEMP_DIR, tempDir, sizeof tempDir))
+            tempDir[0] = 0;
+        NSString *bundle = NSBundle.mainBundle.bundleIdentifier;
+        char candidates[5][512] = {};
+        buildMetalCacheCandidates(cacheDir, tempDir, bundle.length ? bundle.UTF8String : nullptr, getprogname(), candidates);
+        if (!device && !(geteuid() == 0 && getenv("NATIVE_METAL_PRIMER"))) {
+            unsigned writable = 0;
+            for (unsigned i = 0; i < 5 && !device; i++) {
+                char m2v[544] = {};
+                if (!probeMetalCacheDir(candidates[i], m2v, sizeof m2v))
+                    continue;
+                writable++;
+                if (window) os_log(OS_LOG_DEFAULT, "Adreno Metal: opening native device, explicit cache=1");
+                @try {
+                    device = native_bridge_metal_open(turnip, m2v, registryID, missingSelector);
+                } @catch (NSException *exception) {
+                    if (window) os_log_error(OS_LOG_DEFAULT, "Adreno Metal: %{public}@", exception.reason);
+                    device = nil;
+                }
+                if (!device) {
+                    const char *reason = nmb_last_error();
+                    if (window) os_log_error(OS_LOG_DEFAULT, "Adreno Metal: device creation failed: %{public}s", reason ? reason : "no detail");
+                    const char *kind = reason ? strstr(reason, "kind") : nullptr;
+                    fprintf(stderr, "NativeAdrenoMetal: %s: %s refused: %.160s\n", getprogname(), m2v, kind ? kind : reason ? reason : "");
+                }
             }
-            if (!device) {   // the reason past the path, which the kernel's log line would cut off
-                const char *error = nmb_last_error(), *kind = error ? strstr(error, "kind") : nullptr;
-                fprintf(stderr, "NativeAdrenoMetal: %s: %s refused: %.160s\n", getprogname(), candidates[i], kind ? kind : error ? error : "");
+            if (!device && !writable) {
+                if (window) os_log(OS_LOG_DEFAULT, "Adreno Metal: opening native device, explicit cache=0");
+                @try {
+                    device = native_bridge_metal_open(turnip, nullptr, registryID, missingSelector);
+                } @catch (NSException *exception) {
+                    if (window) os_log_error(OS_LOG_DEFAULT, "Adreno Metal: %{public}@", exception.reason);
+                    device = nil;
+                }
+                if (!device && window) {
+                    const char *reason = nmb_last_error();
+                    os_log_error(OS_LOG_DEFAULT, "Adreno Metal: device creation failed: %{public}s", reason ? reason : "no detail");
+                }
             }
         }
         if (device) {
             IOObjectRetain(port);
             gAcceleratorPort = port;
             addIOGPUMethods(device);
+            if (window) os_log(OS_LOG_DEFAULT, "Adreno Metal: device registered");
             fprintf(stderr, "NativeAdrenoMetal: %s: device %s\n", getprogname(), [[device name] UTF8String]);
         } else
             fprintf(stderr, "NativeAdrenoMetal: %s: no device: %.100s\n", getprogname(), nmb_last_error());

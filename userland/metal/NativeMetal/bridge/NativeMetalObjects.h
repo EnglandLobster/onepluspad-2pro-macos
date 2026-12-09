@@ -39,6 +39,10 @@ const void *nmb_function_constant_air(size_t *length);
 void nmb_set_panic_note(void (*note)(const char *what));
 /* loader: a library exporting vkGetInstanceProcAddr (Turnip on the tablet). cache: a writable directory for translated shaders. */
 NmbDevice *nmb_device_open(const char *loader, const char *cache);
+/* Device workers call this once before starting work. The callback must be
+ * thread-safe, return promptly and remain callable for the process lifetime.
+ * A null callback preserves the ordinary device-open scheduling. */
+NmbDevice *nmb_device_open_with_worker_start(const char *loader, const char *cache, void (*worker_start)(void));
 void nmb_device_release(NmbDevice *);
 size_t nmb_device_name(const NmbDevice *, char *out, size_t size);
 uint64_t nmb_device_max_buffer_length(const NmbDevice *);
@@ -124,6 +128,7 @@ size_t nmb_heap_sites(uint64_t *out, size_t max);
 // No-copy ranges checked, and those whose pages had changed since a buffer was last made over them (reported to the runtime as remapped).
 bool nmb_no_copy_remaps(uint64_t out[2]);
 bool nmb_device_scheduler_counts(const NmbDevice *, uint64_t out[16]);
+uint64_t nmb_device_scheduled_behind_host_steps(const NmbDevice *);
 uint32_t nmb_device_trim_memory(const NmbDevice *, uint32_t idle_ms);
 // While on, the runtime keeps no memory for later placements (the board's metal2vulkan 0020): on under memory pressure, off at normal.
 size_t nmb_device_hold_back_memory(const NmbDevice *, bool on);
@@ -137,7 +142,7 @@ size_t nmb_last_warning(char *out, size_t size);
 bool nmb_device_max_threads_per_threadgroup(const NmbDevice *, uint64_t out[3]);
 /* Device queries the runtime answers by Metal selector: Apple's private counts and flags where the device has an answer of its own,
  * and the public queries. A selector's kind says its result and argument. */
-enum {NMB_ANSWER_COUNT = 0, NMB_ANSWER_FLAG = 1, NMB_ANSWER_COUNT_ARG = 2, NMB_ANSWER_FLAG_ARG = 3};
+enum {NMB_ANSWER_COUNT = 0, NMB_ANSWER_FLAG = 1, NMB_ANSWER_COUNT_ARG = 2, NMB_ANSWER_FLAG_ARG = 3, NMB_ANSWER_FLAG_SIGNED_ARG = 4};
 const char *nmb_device_answer_selector(size_t index, uint32_t *kind /* NMB_ANSWER_* */); /* NULL past the last */
 bool nmb_device_answer(const NmbDevice *, const char *selector, uint64_t arg, uint64_t *out); /* false: no answer, nmb_last_error says why */
 size_t nmb_device_vendor_name(const NmbDevice *, char *out, size_t size);
@@ -379,6 +384,7 @@ bool nmb_command_buffer_on_completed(NmbCommandBuffer *, void (*handler)(void *c
 /* Runs on actual scheduling, before completion. Not called if submission fails before scheduling.
  * The caller keeps context alive until completion (or a refused commit). */
 bool nmb_command_buffer_on_scheduled(NmbCommandBuffer *, void (*handler)(void *context), void *context);
+bool nmb_command_buffer_set_scheduled_on_submit(NmbCommandBuffer *, bool enabled);
 bool nmb_command_buffer_commit(NmbCommandBuffer *);
 /* Wait for scheduling and scheduled handlers only; false on a refused wait. */
 bool nmb_command_buffer_wait_scheduled(NmbCommandBuffer *);
@@ -402,6 +408,7 @@ bool nmb_shared_event_wait(NmbEvent *, uint64_t value, uint64_t timeout_ms);
 bool nmb_shared_event_notify(NmbEvent *, uint64_t value, void (*handler)(void *context, uint64_t value), void *context);
 bool nmb_command_buffer_signal_event(NmbCommandBuffer *, NmbEvent *, uint64_t value);
 bool nmb_command_buffer_wait_event(NmbCommandBuffer *, NmbEvent *, uint64_t value);
+bool nmb_event_signal_failed_command(NmbEvent *, uint64_t value);
 NmbFence *nmb_fence_new(NmbDevice *);
 void nmb_fence_release(NmbFence *);
 /* stages: Metal's MTLRenderStages for a render encoder, ignored otherwise */
