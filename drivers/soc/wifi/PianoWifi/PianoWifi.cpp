@@ -72,6 +72,7 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
+#include <LogLine.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IODeviceTreeSupport.h>   // gIODTPlane: /chosen/mac-address-wifi0
@@ -422,14 +423,18 @@ void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void note(const char *fmt, ...)
 {
   stackMark();
-  char line[400];
+  char line[erhai_log::kFormatBufSize];
   va_list ap;
   va_start(ap, fmt);
-  vsnprintf(line, sizeof line, fmt, ap);
+  const int n = vsnprintf(line, sizeof line, fmt, ap);
   va_end(ap);
+  if (n < 0) line[0] = '\0';
   if (gDeferBuf && current_thread() == gDeferThread && (gSyncNotes || gSyncAfterLevel5)) {
     deferPrintHeld(gDeferBuf);
-    IOLog("PianoWifi: %s [+%llu ms, printed at once]\n", line, (unsigned long long)(nowMs() - gDeferSince));
+    const size_t used = strlen(line);
+    if (used + 1 < sizeof line)
+      snprintf(line + used, sizeof line - used, " [+%llu ms, printed at once]", (unsigned long long)(nowMs() - gDeferSince));
+    erhai_log::logLine("PianoWifi: ", line);
     return;
   }
   if (gDeferBuf && current_thread() == gDeferThread) {
@@ -446,7 +451,7 @@ void note(const char *fmt, ...)
     }
     return;
   }
-  IOLog("PianoWifi: %s\n", line);
+  erhai_log::logLine("PianoWifi: ", line);
 }
 
 // Prints held lines from `buffer` that nobody has printed yet, each claimed first; returns how many this call printed.
@@ -458,7 +463,7 @@ unsigned deferPrintHeld(const char *buffer)
     const unsigned count = __atomic_load_n(&gDeferCount, __ATOMIC_ACQUIRE);
     if (at >= count) return printed;
     if (!__atomic_compare_exchange_n(&gDeferPrinted, &at, at + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) continue;
-    IOLog("PianoWifi: %s\n", buffer + (at % kDeferLines) * kDeferBytes);
+    erhai_log::logLine("PianoWifi: ", buffer + (at % kDeferLines) * kDeferBytes);
     ++printed;
   }
 }
@@ -6350,8 +6355,9 @@ static void haltWatchReport(unsigned atS)
     }
     it->release();
   }
-  IOLog("PianoWifi: halt watch +%u s: the halt has not ended; %u service(s) with the shutdown not acknowledged%s%s\n", atS,
-        nPending, nPending ? ": " : "", pending);
+  erhai_log::logf("PianoWifi: ",
+                  "halt watch +%u s: the halt has not ended; %u service(s) with the shutdown not acknowledged%s%s", atS,
+                  nPending, nPending ? ": " : "", pending);
   if (IORegistryIterator *it = IORegistryIterator::iterateOver(gIOPowerPlane, kIORegistryIterateRecursively)) {
     while (IORegistryEntry *entry = it->getNextObject()) {
       OSObject *pm = entry->copyProperty("IOPowerManagement");
@@ -6382,8 +6388,9 @@ static void haltWatchReport(unsigned atS)
     }
     it->release();
   }
-  IOLog("PianoWifi: halt watch +%u s: %u of %u power-plane service(s) with a power change in progress%s%s\n", atS, nChanging,
-        nPower, nChanging ? ": " : "", changing);
+  erhai_log::logf("PianoWifi: ",
+                  "halt watch +%u s: %u of %u power-plane service(s) with a power change in progress%s%s", atS, nChanging,
+                  nPower, nChanging ? ": " : "", changing);
 }
 
 static volatile uint32_t sHaltWatching;   // a watch is running (a later shutdown notice arms another once it has ended)

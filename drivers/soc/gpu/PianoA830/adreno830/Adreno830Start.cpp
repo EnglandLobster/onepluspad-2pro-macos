@@ -65,6 +65,7 @@ extern "C" __attribute__((weak)) void adreno830_qualification_unsafe(A830ExitOri
 
 #ifndef ADRENO830_HOST_TEST
 #include <IOKit/IOLib.h>
+#include <LogLine.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOService.h>
@@ -2212,7 +2213,7 @@ bool tierProbe(uint64_t pa,unsigned run,void *cookie)
 }
 void tierProbeLine(const char *line,void *)
 {
-    IOLog("PianoA830: %s\n",line);
+    erhai_log::logLine("PianoA830: ", line);
 }
 #endif
 

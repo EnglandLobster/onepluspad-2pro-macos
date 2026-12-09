@@ -30,6 +30,7 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
+#include <LogLine.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOUserClient.h>
@@ -110,12 +111,10 @@ bool mapRegion(Region &r, uint64_t pa, uint64_t bytes)
 void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void note(const char *fmt, ...)
 {
-  char line[320];
   va_list ap;
   va_start(ap, fmt);
-  vsnprintf(line, sizeof line, fmt, ap);
+  erhai_log::vlogf("PianoInput: ", fmt, ap);
   va_end(ap);
-  IOLog("PianoInput: %s\n", line);
 }
 
 void stage(int32_t value, const char *what)

@@ -28,6 +28,7 @@
 //  - "piano-gpu-ceiling" with one slot per caller (PianoGpuCeiling.h), the lowest wins; piano-gpu-ceiling-clients.
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
+#include <LogLine.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/graphics/IOAccelerator.h>
@@ -101,7 +102,7 @@ extern "C" void adreno830_qualification_note(const char *line) {
     gQualLog->push(line);
     IOSimpleLockUnlockEnableInterrupt(gQualLogLock,irq);
   }
-  IOLog("PianoA830: %s\n",line); // convenience only; qualification evidence comes from the read-only export
+  erhai_log::logLine("PianoA830: ", line); // convenience only; qualification evidence comes from the read-only export
 }
 extern "C" void adreno830_qualification_unsafe(A830ExitOrigin origin,uint64_t protectionAt,bool safeLow,bool safeOff) {
   a830ExitTrace.terminal(origin,protectionAt,safeLow,safeOff);
@@ -264,14 +265,15 @@ const char *stageName(unsigned stage)
 
 extern "C" void piano_a830_note(const char *format, ...)
 {
-  char line[256];
+  char line[erhai_log::kFormatBufSize];
   va_list ap;
   va_start(ap, format);
-  vsnprintf(line, sizeof line, format, ap);
+  const int n = vsnprintf(line, sizeof line, format, ap);
   va_end(ap);
+  if (n < 0) line[0] = '\0';
   const bool starter = gTraceSync && gRunThread && current_thread() == gRunThread;
   if (starter) __atomic_store_n(&gRunNoteSince, mach_absolute_time(), __ATOMIC_RELAXED);
-  IOLog("PianoA830: %s\n", line);
+  erhai_log::logLine("PianoA830: ", line);
   if (starter) __atomic_store_n(&gRunNoteSince, 0ull, __ATOMIC_RELAXED);
 }
 
@@ -448,10 +450,12 @@ void runPhase(uint32_t phase)
 void printLine(const char *line, uint64_t stamp)
 {
   if (gTraceSync && stamp) {
+    char prefix[40];
     const uint64_t ms = msOf(stamp);
-    IOLog("PianoA830: [%llu.%03llu] %s\n", ms / 1000, ms % 1000, line);
+    snprintf(prefix, sizeof prefix, "PianoA830: [%llu.%03llu] ", ms / 1000, ms % 1000);
+    erhai_log::logLine(prefix, line);
   } else {
-    IOLog("PianoA830: %s\n", line);
+    erhai_log::logLine("PianoA830: ", line);
   }
 }
 
@@ -548,7 +552,7 @@ void logger(void *, wait_result_t)
       uint32_t drops = 0;
       while (ringPop(line, &drops)) {
         if (drops) IOLog("PianoA830: (%u lines dropped: the ring was full)\n", drops);
-        IOLog("PianoA830: %s\n", line);
+        erhai_log::logLine("PianoA830: ", line);
       }
       if (drops) IOLog("PianoA830: (%u lines dropped: the ring was full)\n", drops);
     }
@@ -1029,10 +1033,11 @@ void llccIslandSummary(const char *mode, const char *result, const LlccIslandRea
 {
   const auto &b = readback.before;
   const auto &a = readback.after;
-  IOLog("PianoA830: %s SUMMARY result=%s ATTR before=%08x/%08x/%08x/%08x after=%08x/%08x/%08x/%08x "
-        "ALLOC3 before=%08x after=%08x valid=%02x/%02x\n",
-        mode, result, b[0], b[1], b[2], b[3], a[0], a[1], a[2], a[3], b[4], a[4],
-        readback.beforeSeen, readback.afterSeen);
+  erhai_log::logf("PianoA830: ",
+                  "%s SUMMARY result=%s ATTR before=%08x/%08x/%08x/%08x after=%08x/%08x/%08x/%08x "
+                  "ALLOC3 before=%08x after=%08x valid=%02x/%02x",
+                  mode, result, b[0], b[1], b[2], b[3], a[0], a[1], a[2], a[3], b[4], a[4],
+                  readback.beforeSeen, readback.afterSeen);
 }
 
 int sysctlLlccAudit(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)

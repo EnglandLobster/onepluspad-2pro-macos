@@ -23,6 +23,7 @@
 // network's name or address in the log.
 #pragma once
 #include <IOKit/IOLocks.h>
+#include <LogLine.h>
 #include <kern/clock.h>
 #include <kern/thread_call.h>
 #include <libkern/c++/OSBoolean.h>
@@ -214,12 +215,10 @@ const pianowifi::a80211::Identity kIdentity = {"PianoWifi 1.0 (apple80211 M1)", 
 void note80211(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void note80211(const char *fmt, ...)
 {
-  char line[300];
   va_list ap;
   va_start(ap, fmt);
-  vsnprintf(line, sizeof line, fmt, ap);
+  erhai_log::vlogf("PianoWifi80211: ", fmt, ap);
   va_end(ap);
-  IOLog("PianoWifi80211: %s\n", line);
 }
 // machdep.piano_wifi_a80211 (root to write): the accept mode, read and set at run time. Filled in at run time rather than by
 // SYSCTL_OID's static initializer: its parent and handler are signed pointers on arm64e (PianoWifi.cpp's pattern).

@@ -17,6 +17,7 @@
 // carry as their source; until that is there it keeps the locally administered address below, piano's own made-up one and
 // not the unit's (the unit's own is in the `persist` partition, never logged, never committed).
 #include <IOKit/IOLib.h>
+#include <LogLine.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOBSD.h>   // kIOBSDNameKey
@@ -44,12 +45,10 @@ constexpr uint64_t kWaitNs = 2ULL * 1000 * 1000 * 1000;
 void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void note(const char *fmt, ...)
 {
-  char line[300];
   va_list ap;
   va_start(ap, fmt);
-  vsnprintf(line, sizeof line, fmt, ap);
+  erhai_log::vlogf("PianoWifiEthernet: ", fmt, ap);
   va_end(ap);
-  IOLog("PianoWifiEthernet: %s\n", line);
 }
 }  // namespace
 

@@ -33,6 +33,7 @@
 // (the carveout mapping: 0 write-combined = Normal non-cacheable as Linux's ioremap_wc, 1 Device-nGnRE, 2 Device-nGnRnE),
 // piano-power-load-first=1 (an image's segments are written before its init_image and mem_setup).
 #include <IOKit/IOLib.h>
+#include <LogLine.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
@@ -122,12 +123,10 @@ char gText[96];
 
 void say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void say(const char *fmt, ...) {
-    char line[384];
     va_list ap;
     va_start(ap, fmt);
-    vsnprintf(line, sizeof line, fmt, ap);
+    erhai_log::vlogf("ErhaiAdsp: ", fmt, ap);
     va_end(ap);
-    IOLog("ErhaiAdsp: %s\n", line);
 }
 void stage(int value) {gStage = value; say("step %d done: %s", value, piano_adsp_stage_name(value));}
 void fail(int step, int error) {
@@ -354,9 +353,8 @@ void tracePacket(unsigned port, unsigned event, const char *name, uint32_t id, c
     uint32_t &n = gTraceCounts[port][event];
     if (n >= kTraceCap) return;
     ++n;
-    // Bypass say's 200-byte stage buffer: all boundary fields must survive in the early console capture.
-    IOLog("ErhaiAdsp: [sens-trace1] ev=%s port=%s id=%u ms=%llu n=%u/64 v=%u type=%u src=%u:%u dst=%u:%u size=%u bytes=%u "
-        "txn=%d qmi=%d msg=%d sns=%d owner=%u op=%u confirm=%u wh=%u th=%u tt=%u rh=%u rt=%u len=%u end=%llu read=%llu rc=%d\n",
+    say("[sens-trace1] ev=%s port=%s id=%u ms=%llu n=%u/64 v=%u type=%u src=%u:%u dst=%u:%u size=%u bytes=%u "
+        "txn=%d qmi=%d msg=%d sns=%d owner=%u op=%u confirm=%u wh=%u th=%u tt=%u rh=%u rt=%u len=%u end=%llu read=%llu rc=%d",
         name, port ? "pmic" : "light", id, (unsigned long long)nowMs(), n, h.version, h.type, h.src_node, h.src_port,
         h.dst_node, h.dst_port, h.size, bytes, h.txn, h.qmi_type, h.msg, h.sns, h.owner, h.op, h.confirm, before,
         gGlink.tx.head ? *gGlink.tx.head : 0, gGlink.tx.tail ? *gGlink.tx.tail : 0,

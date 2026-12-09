@@ -51,6 +51,7 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
+#include <LogLine.h>
 #include <IOKit/IOMessage.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/pwr_mgt/IOPM.h>
@@ -132,12 +133,10 @@ void readArgs()
 void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void note(const char *fmt, ...)
 {
-  char line[400];
   va_list ap;
   va_start(ap, fmt);
-  vsnprintf(line, sizeof line, fmt, ap);
+  erhai_log::vlogf("PianoPolicy: ", fmt, ap);
   va_end(ap);
-  IOLog("PianoPolicy: %s\n", line);
 }
 
 uint64_t nowMs()

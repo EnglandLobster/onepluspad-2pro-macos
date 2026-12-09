@@ -35,6 +35,7 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
+#include <LogLine.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <libkern/libkern.h>
@@ -130,13 +131,18 @@ void readArgs()
 void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void note(const char *fmt, ...)
 {
-  char line[400];
+  char line[erhai_log::kFormatBufSize];
   va_list ap;
   va_start(ap, fmt);
-  vsnprintf(line, sizeof line, fmt, ap);
+  const int n = vsnprintf(line, sizeof line, fmt, ap);
   va_end(ap);
-  if (qbt_bt_trace_enabled) IOLog("Sm8750Bluetooth: %s [uptime_ms=%llu]\n", line, qbt_bt_uptime_ms());
-  else IOLog("Sm8750Bluetooth: %s\n", line);
+  if (n < 0) line[0] = '\0';
+  if (qbt_bt_trace_enabled) {
+    const size_t used = strlen(line);
+    if (used + 1 < sizeof line)
+      snprintf(line + used, sizeof line - used, " [uptime_ms=%llu]", qbt_bt_uptime_ms());
+  }
+  erhai_log::logLine("Sm8750Bluetooth: ", line);
 }
 
 void stage(int32_t value, const char *what)
