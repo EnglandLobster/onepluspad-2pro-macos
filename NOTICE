@@ -347,9 +347,11 @@ UEFI firmware build inputs
   Corporation) from the pinned Mu_Basecore tree for the launcher failure page.
   The board package firmware/erhai/uefi-erhai.patch is
   patches/uefi-erhai.patch of linux0922/UniXNU-erhai
-  5d1f305549cb2c5376f583e08a628546efca064b, unchanged; the build applies it
-  in the external firmware directory. It adds Platforms/OnePlus/erhaiPkg,
-  BootShim/BootShim.S and Resources/Configs/erhai.toml. Its files carry
+  5d1f305549cb2c5376f583e08a628546efca064b, with the memory map in its
+  MemoryMapLib.c changed to this board's stock memory map and carve-outs;
+  the build applies it in the external firmware directory. It adds
+  Platforms/OnePlus/erhaiPkg, BootShim/BootShim.S and
+  Resources/Configs/erhai.toml. Its files carry
   Project Mu BSD-2-Clause-Patent headers where they have one; the
   repository has no separate licence file and states that its components
   keep their original licences. drivers/board/erhai/touch/Nt36536.cpp also
