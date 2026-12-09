@@ -104,6 +104,10 @@ if [ -f "drivers/soc/display/tests/sleep-scanout.cpp" ]; then
   "$OUT/sleep-scanout"
 fi
 
+$CXX_BIN -std=c++20 -O1 $FLAGS -I"$OUT" -I"drivers/soc/display/PianoDpu" \
+  drivers/soc/display/tests/cold-link.cpp -o "$OUT/cold-link"
+"$OUT/cold-link"
+
 if [ -f "drivers/soc/display/tests/scale-policy.cpp" ]; then
   $CXX_BIN -std=c++20 -O1 $FLAGS -I"drivers/soc/display/NativeGopDisplay" \
     drivers/soc/display/tests/scale-policy.cpp -o "$OUT/scale-policy"

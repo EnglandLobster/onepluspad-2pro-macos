@@ -36,6 +36,7 @@
 #include <stdarg.h>
 #include "DpuSurvey.h"
 #include "DpuAhbVote.h"
+#include "DpuColdLink.h"
 #include "DpuFlipKernel.h"
 #include "DpuPanel.h"
 #include "PianoDpuFlipClient.h"
@@ -491,6 +492,33 @@ void reportDsi(const Survey &s)
   }
 }
 
+// The link image the cold path writes (DpuColdLink.h), computed from the mode the boot chain runs, against the words the survey
+// just read (no load of its own): every word equal means the cold path reprograms exactly what the boot left.
+void reportColdImage(const Survey &s)
+{
+  if (!s.dsiRead[0] || !s.dsiRead[1]) return;
+  const int m = matchMode(viewDsi(s.dsi[0]), true);
+  cold::Image im{};
+  if (m < 0 || !cold::image(kModes[m], &im)) {
+    note("cold image: no panel mode to compute it from");
+    return;
+  }
+  uint32_t differ = 0;
+  for (unsigned l = 0; l < 2; ++l) {
+    const DsiRegs &d = s.dsi[l];
+    const IntfRegs &f = s.intfs[1 + l];
+    const DscRegs &c = s.dscs[l];
+    for (unsigned e = 0; e < 2; ++e)
+      differ |= cold::differences(im, {d.activeH, d.activeV, d.total, d.activeHsync, d.vsyncVpos, d.compress},
+                                  {f.hsyncCtl, f.vsyncPeriod, f.vsyncWidth, f.dispVStart, f.dispVEnd, f.dispHctl, f.dataHctl},
+                                  {c.mainConf[e], c.picSize[e], c.sliceSize[e]});
+  }
+  note("cold image: %u Hz: %u of %u words equal the boot's on both links (differ %04x); pclk %llu byte %llu bit %llu Hz, "
+       "pll dec %u frac %05x inverters %02x vco-config %02x, pixel divider %u (bit clock) or %u (half)",
+       kModes[m].hz, cold::kWords - unsigned(__builtin_popcount(differ)), cold::kWords, differ, im.rate.pclkHz, im.rate.byteHz,
+       im.rate.bitHz, im.pll.decimal, im.pll.fraction, im.pll.clockInverters, im.pll.vcoConfig1, im.pll.pixDivBit, im.pll.pixDivByTwo);
+}
+
 void reportSmmu(const SmmuSurvey &m)
 {
   note("SMMU scr0 %08x idr0 %08x idr1 %08x: %u stream-match groups, %u banks, %u pages%s%s", m.scr0, m.idr0, m.idr1, m.groups, m.banks,
@@ -708,6 +736,7 @@ void PianoDpu::run()
     reportDsc(s);
     reportIntfs(s);
     reportDsi(s);
+    reportColdImage(s);
   } else {
     stage(2, "MDSS, DPU and DSI skipped: the gate is closed (docs/drivers/dpu.md section 8: the next step)");
   }
