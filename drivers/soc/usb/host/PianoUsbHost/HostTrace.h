@@ -67,14 +67,17 @@ inline uint8_t flags(int vbus, bool diagnostic, unsigned loans)
 // The writer: write(offset, value) stores one byte of the trace. One thread runs the loan (begin, advance, end); the timer calls
 // tick, the panic and halt actions mark.
 template <class Write> struct Writer {
+  static constexpr uint32_t kNotReached = 0xffffffffu;
   Write write;
   uint8_t step = 0, loans = 0;
   uint64_t beginMs = 0;
+  uint32_t reachedMs[kReturn + 1];   // this loan's first arrival at each step, ms after the begin (kept after the end)
 
   void begin(uint64_t now, int vbus, bool diagnostic, uint8_t ponPos)
   {
     if (loans < 255) ++loans;
     beginMs = now;
+    for (uint32_t &t : reachedMs) t = kNotReached;
     write(2, ponPos);
     write(3, flags(vbus, diagnostic, loans));
     store(kBegin, now);
@@ -110,12 +113,32 @@ template <class Write> struct Writer {
  private:
   void store(uint8_t s, uint64_t now)
   {
+    if (s != kIdle && s <= kReturn && reachedMs[s] == kNotReached)
+      reachedMs[s] = now - beginMs > 0xfffffffeu ? 0xfffffffeu : uint32_t(now - beginMs);
     const uint8_t v = s == kIdle ? 0 : uint8_t(s | (__atomic_load_n(&step, __ATOMIC_ACQUIRE) & ~kStepMask));
     __atomic_store_n(&step, v, __ATOMIC_RELEASE);
     write(0, v);
     write(1, s == kIdle ? 0 : tenths(now - beginMs));
   }
 };
+
+// The last loan's steps as one line, for the registry once it ends: the boot's log loses them (dmesg is a ring a minute of the
+// loan's lines overruns, and the debug console is gone during it). "loan N: step +seconds, ..." in step order.
+template <class Write> size_t loanLine(char *buf, size_t size, const Writer<Write> &w)
+{
+  if (!size) return 0;
+  size_t n = 0;
+  const auto put = [&](int c) { if (c > 0) n = n + size_t(c) < size ? n + size_t(c) : size - 1; };
+  buf[0] = 0;
+  put(snprintf(buf, size, "loan %u:", w.loans));
+  for (unsigned s = kBegin; s <= kReturn && n + 1 < size; ++s) {
+    const uint32_t t = w.reachedMs[s];
+    if (t != Writer<Write>::kNotReached)
+      put(snprintf(buf + n, size - n, " %u %s +%u.%u s,", s, stepName(uint8_t(s)), t / 1000, t % 1000 / 100));
+  }
+  if (n && buf[n - 1] == ',') buf[--n] = 0;
+  return n;
+}
 
 // ---- the PMIC PON log (pmk8550 SDAM5 and SDAM6): a ring of 4-byte records over the FIFO bytes of each SDAM; SDAM5 holds the
 // header (OnePlus kernel drivers/soc/qcom/pmic-pon-log.c: REG_SDAM_COUNT 0x45, REG_PUSH_PTR 0x46, REG_PUSH_SDAM_NUM 0x47,

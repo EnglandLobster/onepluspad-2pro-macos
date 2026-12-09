@@ -1080,6 +1080,7 @@ struct TraceStore {
   }
 };
 trace::Writer<TraceStore> gTrace;
+const char *gLoanEndReason = "none";   // the last loan's END reason (loanEndName)
 uint8_t gPonPos = 0xff;   // the PON log's push position at this boot's start
 thread_call_t gTraceTick;
 uint64_t gTraceFastUntil;   // root ports sampled every 20 ms until a device enumerated or this time
@@ -1100,10 +1101,20 @@ void traceTick(thread_call_param_t, thread_call_param_t)
 void traceBegin(int vbus, bool diagnostic)
 {
   gTrace.begin(nowMs(), vbus, diagnostic, gPonPos);
+  gLoanEndReason = "none";
   gTraceFastUntil = 0;
   if (gTraceTick) traceArm();
 }
 void traceStep(trace::Step s) { gTrace.advance(s, nowMs()); }
+// The loan just ended: its steps with their times, the END reason and how it came back, in the registry, where a reader finds
+// them after the return (the log has lost the loan's first lines by then).
+void publishLoan(IOService *self, const char *result)
+{
+  char line[3 * trace::kLineMax];
+  const size_t n = trace::loanLine(line, sizeof line, gTrace);
+  snprintf(line + n, sizeof line - n, "; END %s; RETURN %s", gLoanEndReason, result);
+  self->setProperty("piano-usbhost-last-loan", line);
+}
 // What Apple's driver does with the attached device, from our side: the root ports' state and the enumerated devices (reads only).
 void traceSample(const Xhci &x)
 {
@@ -1978,7 +1989,8 @@ void portManager(IOService *self)
       for (unsigned i = 1; i <= gLive.x.maxPorts; ++i) present |= (gHal.rd(portscAt(gLive.x, i)) & kPortCcs) != 0;
       const LoanEnd reason = gLoan.end(nowMs(), ready, v.connected, hostWitness, present);
       if (reason != LoanEnd::none) {
-        note("usb-a2b loan END reason %s present %u", loanEndName(reason), present);
+        gLoanEndReason = loanEndName(reason);
+        note("usb-a2b loan END reason %s present %u", gLoanEndReason, present);
         a = SwitchAction::toDevice;
       } else if (gLoan.diagnostic) a = SwitchAction::none;
     }
@@ -2008,6 +2020,7 @@ void portManager(IOService *self)
           gLoan.returned(gReturnSafe, gReturnSafe, reclaimed);
           if (gLoan.phase == LoanPhase::device) gTrace.end();
           note("usb-a2b loan FAILED return %s step=%s", gLoan.phase == LoanPhase::device ? "device" : "HELD for boot guard", gLoanFailure);
+          publishLoan(self, gLoan.phase == LoanPhase::device ? "device after a failed start" : "held for the boot guard");
         }
         rs.done(a, ok);
       }
@@ -2019,6 +2032,7 @@ void portManager(IOService *self)
       rs.done(a, reclaimed);
       rs.failedThisConnection = true; // no re-entry on the same cable after expiry
       note("usb-a2b loan RETURN %s domain-pinned %u", reclaimed ? "device" : "FAILED held for boot guard", sharedDomain(false));
+      publishLoan(self, reclaimed ? "device" : "held for the boot guard");
     }
     if (gLive.active && nowMs() >= gLive.nextPoll) {
       livePoll(gLive);

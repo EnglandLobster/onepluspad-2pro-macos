@@ -123,6 +123,22 @@ int main()
     assert(ponPushed(10, 10, 2) == 0 && ponPushed(230, 2, 2) == 6 && ponPushed(5, 9, 0) == 0);
     assert(flags(1, false, 40) == (2 | 31 << 3) && tenths(99) == 0 && tenths(25499) == 254 && tenths(25500) == 255);
   }
+  {   // The last loan's steps with their times survive its end, for the registry; a new loan starts them afresh.
+    Writer<Store> w;
+    w.begin(10000, 1, true, 0x20);
+    w.advance(kRelease, 10100);
+    w.advance(kAppleUp, 13250);
+    w.advance(kAppleUp, 14000);   // the first arrival counts
+    w.advance(kReturn, 70120);
+    w.end();
+    char loan[600];
+    loanLine(loan, sizeof loan, w);
+    assert(!strcmp(loan, "loan 1: 1 loan begun +0.0 s, 2 gadget release asked +0.1 s, 8 Apple xHCI running +3.2 s, "
+                         "13 loan returning +60.1 s"));
+    w.begin(80000, 1, true, 0x20);
+    loanLine(loan, sizeof loan, w);
+    assert(!strcmp(loan, "loan 2: 1 loan begun +0.0 s"));
+  }
   {   // Every report line fits the log's 255 characters with the driver's prefix: all steps, both bits, the widest fields.
     static_assert(sizeof "PianoUsbHost: " - 1 + kLineMax == 254, "the log's line (LogLine.h kMaxLine)");
     uint8_t records[kPonReportBytes];
