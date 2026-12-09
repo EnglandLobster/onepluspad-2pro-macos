@@ -22,10 +22,10 @@
 //   piano-dpu-panel-hs=1                 DCS in high speed (default: low power, the panel's MIPI_DSI_MODE_LPM)
 //   piano-dpu-panel-video-only=1         clear CMD_MODE_EN when restoring video after a successful stopped-host wake
 //   piano-dpu-panel-test=N               standalone level-1 DCS test, 5 s asleep and 5 s awake each
-//   piano-dpu-cold=1|2|3                 system sleep with the internal display off powers the display off (DpuCold.h's depth: 1
+//   piano-dpu-cold=0|1|2|3               system sleep with the internal display off powers the display off (DpuCold.h's depth: 1
 //                                        the panel, 2 + the DSI link, 3 + MDSS, its clocks and PLLs, and MMCX let go in sleep) and
-//                                        rebuilds it at wake; a failed step puts back what it took down (default 0: the engines stop
-//                                        and the panel keeps its power, MMCX is held)
+//                                        rebuilds it at wake; a failed step puts back what it took down (default 2; 0: the engines
+//                                        stop and the panel keeps its power, MMCX is held)
 // Platform functions (IOService::callPlatformFunction on the PianoDpu service, registered when a slice is on; no link dependency):
 //   "PianoDpuSwap"          no parameters: a frame was shown
 //   "PianoDpuMode"          p1 = configured fixed rate, p2 = optional unsigned * for the verified rate
@@ -1283,7 +1283,7 @@ void coldCcNote(const char *tag)
 // At start, with interrupts on: the maps, cmd-db's two resources, the display's MMCX need (so DRV-2's vote is in the cache).
 void coldInit()
 {
-  uint32_t n = 0;
+  uint32_t n = 2;   // the panel and the DSI link
   PE_parse_boot_argn("piano-dpu-cold", &n, sizeof n);
   if (!n) return;
   gColdConfigured = n > cold::kMdssDepth ? cold::kMdssDepth : n;
@@ -1486,7 +1486,7 @@ void sleepScanoutPostResume()
     gSleepExternalActive = false;
     if (gSleepState.stopped) {
       bool rebuilt = false;
-      const bool powered = coldWake(gSleepState.seq, &rebuilt);   // without piano-dpu-cold: true, nothing read
+      const bool powered = coldWake(gSleepState.seq, &rebuilt);   // with piano-dpu-cold=0: true, nothing read
       auto *intf = gSleepIntf ? reinterpret_cast<volatile uint32_t *>(gSleepIntf->getVirtualAddress()) : nullptr;
       if (!powered) {
         note("sleep scanout: resume skipped: the display is not powered");

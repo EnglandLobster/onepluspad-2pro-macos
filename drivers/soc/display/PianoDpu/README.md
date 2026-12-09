@@ -23,13 +23,14 @@ flips, a ladder of four steps (`piano-dpu-flip=1..4`), the last of which serves 
   (B1c: 120 <-> 60 Hz by the vertical front porch, verified, reverted on an anomaly, an idle policy), `piano-dpu-pcc=1|2` (B1d: Night
   Light in the DSPPs' PCC from macOS's colour matrices), `piano-dpu-panel=1` (B1e: the panel's light sleep with display sleep over the
   DSI command FIFO, the timing engines stopped slave first). One thread, its own page maps and a store guard that cannot reach TLMM.
-- `piano-dpu-cold=1|2|3` (`DpuCold.h`, default 0): a system sleep with the internal display off powers the display off after the
+- `piano-dpu-cold=0|1|2|3` (`DpuCold.h`, default 2): a system sleep with the internal display off powers the display off after the
   timing engines stop, the way Linux does: 1 the panel (display-off, sleep-in, reset, LCD bias, vddio), 2 also both DSI hosts' link
   clocks, the DSI PLL and both PHYs, 3 also MDSS (VBIF halted, its clocks, the GDSC, the DISPCC PLLs) with MMCX's sleep vote at 0. At
   wake MMCX is voted back and confirmed, then the display is rebuilt from the words read at sleep entry (the boot's link, PHY, PLL
   and clock words, the DPU's configuration) and the panel re-initialised with the board's on-commands. A power-off step that fails
   puts back what it took down (the panel keeps its power); a failed rebuild leaves the display dark without touching unpowered
-  blocks; either turns the cold path off for the boot. Lines: `cold #N: off to depth ...`, `cold #N: on from depth ...`.
+  blocks; either turns the cold path off for the boot. 0 keeps the panel powered through the sleep (only the timing engines stop).
+  Lines: `cold #N: off to depth ...`, `cold #N: on from depth ...`.
 
 Design, hardware facts, the staged plan, the boot arguments and the test plan with the expected lines: `docs/drivers/dpu.md`.
 
