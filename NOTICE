@@ -581,9 +581,10 @@ Erhai physical buttons (PianoInput)
   drivers/board/erhai/input adapts Leo Zhang's PianoInput (package/PianoInput,
   BSD-2-Clause-Patent) at the pinned native driver revision to read the board's
   PON (KPDPWR/RESIN) and PM8550 GPIO6 button mapping from boards/erhai/board.toml.
-  drivers/board/erhai/input holds package/PianoInput, package/common/PianoIrq.h
-  and the three package/include headers it uses unchanged without the
-  package/ prefix (drivers/board/erhai/input/ORIGIN.toml).
+  drivers/board/erhai/input holds package/PianoInput and
+  package/common/PianoIrq.h unchanged without the package/ prefix
+  (drivers/board/erhai/input/ORIGIN.toml); the three package/include headers
+  it uses are those of drivers/soc/power, the same files.
 
 Native DPU and display interface
   Copyright (c) 2026, Leo Zhang. BSD-2-Clause-Patent.
@@ -624,8 +625,9 @@ USB host controller and Type-C observations
   at 3365412ecd7bfe63fd7a7c83e309a25c8bec6119.
   drivers/soc/usb/host holds the files the build takes at this revision,
   imported unchanged without the package/ prefix: PianoUsbHost, PianoXhciHost,
-  PianoDwc3, PianoPower, include, common, data/usb-xhci and the ABI tooling
-  (drivers/soc/usb/host/ORIGIN.toml). Local changes select the
+  PianoDwc3, common, data/usb-xhci and the ABI tooling
+  (drivers/soc/usb/host/ORIGIN.toml); the PianoPower and include headers it
+  uses are those of drivers/soc/power, the same files. Local changes select the
   SBU switch, serialize SMMU setup, borrow the gadget's domain and keep the
   nub's interrupt deliverable when Apple's driver registers it again;
   tooling/k27/kext/PianoUsbHostStackA2.json carries the storage and HID
@@ -653,10 +655,10 @@ Sensor driver, FastRPC file pack and orientation and light policies
   package/include/PianoPowerContract.h, package/include/PianoDspMemory.h and tooling/k27/kext/PianoSensors.json.
   Copyright (c) 2026, UniXNU contributors and Leo Zhang. BSD-2-Clause-Patent.
   See the pinned package LICENSE and UPSTREAM files for individual credits.
-  drivers/soc/sensors holds package/PianoSensors, package/PianoAuto and
-  package/include of that commit unchanged without the package/ prefix
-  (drivers/soc/sensors/ORIGIN.toml); include/PianoGpuQualificationDisplay.h
-  is MIT.
+  drivers/soc/sensors holds package/PianoSensors and package/PianoAuto of
+  that commit unchanged without the package/ prefix
+  (drivers/soc/sensors/ORIGIN.toml); package/include is the one in
+  drivers/soc/power, the same files.
 
 Native peripheral and display integration:
 - Leo Zhang, https://github.com/lenzhang/UniXNU-xiaomipad8pro,

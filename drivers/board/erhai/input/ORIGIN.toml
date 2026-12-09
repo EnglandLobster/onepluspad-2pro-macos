@@ -7,7 +7,4 @@ license = "BSD-2-Clause-Patent"
 paths = [
     "package/PianoInput",
     "package/common/PianoIrq.h",
-    "package/include/PianoPowerContract.h",
-    "package/include/PianoDisplayFollow.h",
-    "package/include/PianoSpmi.h",
 ]

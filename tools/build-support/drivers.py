@@ -250,9 +250,10 @@ def storage_driver(persistent=False):
 def usb_host():
     board = PROJECT / 'boards/erhai/board.toml'
     host = DRIVERS / 'soc/usb/host'
+    power = DRIVERS / 'soc/power'
     run(sys.executable, host / 'board-header.py', board, INCLUDE / 'ErhaiUsbHostBoard.h')
     compile_driver('PianoUsbHost', [host / 'PianoUsbHost/PianoUsbHost.cpp'],
-                   [host / name for name in ('PianoUsbHost', 'PianoDwc3', 'PianoPower', 'include')] + [INCLUDE],
+                   [host / 'PianoUsbHost', host / 'PianoDwc3', power / 'PianoPower', power / 'include', INCLUDE],
                    descriptor=host / 'PianoUsbHost.json')
     abi = host / 'tooling/k27/xhci-abi.py'
     base = INPUTS / 'desktop_collection.bin'
@@ -304,7 +305,7 @@ def input_driver():
         f'#define ERHAI_INPUT_GPIO_VOL_UP_BIT {board["gpio_vol_up_bit"]:#x}u\n')
     tree = DRIVERS / 'board/erhai/input'
     inp = tree / 'PianoInput'
-    compile_driver('PianoInput', [inp / 'PianoInput.cpp'], [inp, tree / 'include', INCLUDE],
+    compile_driver('PianoInput', [inp / 'PianoInput.cpp'], [inp, DRIVERS / 'soc/power/include', INCLUDE],
                    ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1', 'ERHAI_INPUT_BOARD=1', 'PIANO_KEXT_NAME="PianoInput"'])
 
 
@@ -391,7 +392,7 @@ def sensors_driver():
     sensors, auto = folder / 'PianoSensors', folder / 'PianoAuto'
     run(sys.executable, folder / 'board-header.py', PROJECT / 'boards/erhai/board.toml', INCLUDE / 'ErhaiSensorsBoard.h')
     sources = [sensors / 'PianoSensors.cpp', *sorted(sensors.glob('*.c')), auto / 'AutoStream.c']
-    compile_driver('PianoSensors', sources, [sensors, auto, folder / 'include', INCLUDE],
+    compile_driver('PianoSensors', sources, [sensors, auto, DRIVERS / 'soc/power/include', INCLUDE],
                    ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'], descriptor=folder / 'PianoSensors.json')
 
 

@@ -312,9 +312,10 @@ def usb_version():
     usb = tomllib.loads((REPO / 'boards/erhai/board.toml').read_text())['usb']
     state = hashlib.sha256(json.dumps(usb, sort_keys=True).encode())
     state.update(audio_tools()['compiler_inputs']('usb'))
-    root = REPO / 'drivers/soc/usb'
-    for path in sorted(p for p in root.rglob('*') if p.is_file() and 'tests' not in p.relative_to(root).parts):
-        state.update(path.relative_to(REPO).as_posix().encode() + b'\0' + path.read_bytes() + b'\0')
+    # The host driver includes the upstream PianoPower and include headers of drivers/soc/power.
+    for root in (REPO / 'drivers/soc/usb', REPO / 'drivers/soc/power/PianoPower', REPO / 'drivers/soc/power/include'):
+        for path in sorted(p for p in root.rglob('*') if p.is_file() and 'tests' not in p.relative_to(root).parts):
+            state.update(path.relative_to(REPO).as_posix().encode() + b'\0' + path.read_bytes() + b'\0')
     return state.hexdigest()
 
 
@@ -365,9 +366,9 @@ def input_version():
     spec = tomllib.loads((REPO / 'boards/erhai/board.toml').read_text())['input']
     state = hashlib.sha256(json.dumps(spec, sort_keys=True).encode())
     state.update(audio_tools()['compiler_inputs']('input'))
-    tree = REPO / 'drivers/board/erhai/input'
-    for path in sorted(p for p in tree.rglob('*') if p.is_file() and 'tests' not in p.relative_to(tree).parts):
-        state.update(path.relative_to(REPO).as_posix().encode() + b'\0' + path.read_bytes() + b'\0')
+    for tree in (REPO / 'drivers/board/erhai/input', REPO / 'drivers/soc/power/include'):
+        for path in sorted(p for p in tree.rglob('*') if p.is_file() and 'tests' not in p.relative_to(tree).parts):
+            state.update(path.relative_to(REPO).as_posix().encode() + b'\0' + path.read_bytes() + b'\0')
     return state.hexdigest()
 
 
@@ -433,9 +434,9 @@ def sensors_version():
     inputs = [board['sensors'], board['audio']['smmu'], board['audio']['smmu_size']]
     state = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode())
     state.update(audio_tools()['compiler_inputs']('sensors'))
-    folder = REPO / 'drivers/soc/sensors'
-    for path in sorted(p for p in folder.rglob('*') if p.is_file() and 'tests' not in p.relative_to(folder).parts):
-        state.update(path.relative_to(REPO).as_posix().encode() + b'\0' + path.read_bytes() + b'\0')
+    for folder in (REPO / 'drivers/soc/sensors', REPO / 'drivers/soc/power/include'):
+        for path in sorted(p for p in folder.rglob('*') if p.is_file() and 'tests' not in p.relative_to(folder).parts):
+            state.update(path.relative_to(REPO).as_posix().encode() + b'\0' + path.read_bytes() + b'\0')
     return state.hexdigest()
 
 

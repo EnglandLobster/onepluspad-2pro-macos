@@ -7,5 +7,4 @@ license = "BSD-2-Clause-Patent AND MIT"
 paths = [
     "package/PianoSensors",
     "package/PianoAuto",
-    "package/include",
 ]
