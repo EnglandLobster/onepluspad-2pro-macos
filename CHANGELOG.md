@@ -3,6 +3,17 @@
 
 [English](CHANGELOG.en.md)
 
+## 0.7.1
+
+2026-12-09
+
+修复版：解决配对 BLE 鼠标和经典蓝牙键鼠时的内核崩溃，新增 256 GB 存储支持、自定义分区比例与无损原地重挂 `boot_a` 升级，并加入面向 AI 助手的安装引导文档。从 `0.6.x` 或 `0.7.0` 升级直接运行 `tools/install update`，无需重新分区或重装系统。
+
+- **蓝牙鼠标、键盘触发内核崩溃（#140、#159）**：`0.7.0` 修好 WCN7860 控制器 BLE 长包协商后，蓝牙鼠标已经能跑完配对流程，但系统紧接着会在启动用户态驱动 `AppleUserHIDDrivers` 时当场崩溃重启——这其实和之前老款蓝牙 3.0 鼠标一配对就秒重启（#140）是同一个锅。原因是交叉编译出来的 XNU 没有开启编译器自带的签名 Block 描述符支持，当苹果原厂驱动 `IOHIDFamily.kext` 把一个带 `ptrauth_key_asda` PAC 签名的 Block 传进内核 `_Block_copy` / `_Block_get_descriptor` 时，内核按普通指针直接解引用导致数据中止异常。现已合入带签名的 macOS Block 描述符兼容补丁（作者 `lateautumn233`），蓝牙鼠标与键盘（经典蓝牙与低功耗 BLE HOGP）配对使用均恢复正常。
+- **Metal 渲染与 640×480 视频硬件编码**：修正 `Sm8750Video` 中 H.264 8 位四管线行缓冲逐路对齐、`kCmdStart` 端口就绪等待与 VBR 档位处理，`640×480` 等中小分辨率 `H.264` 硬件编码不再出错（PR #160，作者 `bigshezhang`）；完善 Metal 设备能力查询与签名选择器检查（PR #154）、函数属性类返回（PR #155）、纹理危险追踪模式（PR #156）、块状纹理布局协议（PR #157）与资源组归属记录（PR #158，作者 `EnglandLobster`）。
+- **开机选单看门狗与无损升级链路**：修复停留在图形化开机菜单的工具子页时不再喂狗导致的 32 秒强制重启；`tools/install update` 现支持在保留全部个人数据、系统卷、Android 与 Ubuntu 的前提下自动检测 `stage0` 或板级 UEFI 变化并安全重挂 `boot_a`（先将 RAM 安装环境停泊进 `boot_a` 并用 `fastboot boot` 临时试跑校验 PMIC SDAM2 启动守卫计数清零，再写入 `boot_a` 并做全分区 SHA-256 读回校验，升级 UEFI 类修复从此告别重装）。
+- **256 GB 机型与自定义分区、`AGENT-INSTALL` 文档**：安装器放开 256 GB UFS（12 GB / 16 GB 内存，可用 `--disk-gib 256` 或 `--disk-sectors`）及自定义 Android / Linux 分区大小（`--android-gib` / `--linux-gib`）；新增中文 [AI Agent 安装契约](docs/AGENT-INSTALL.md)，用户把一行指令交给 AI 编程助手就能在逐项确认配置后引导完成构建、安装、升级与恢复。
+
 ## 0.7.0
 
 2026-12-09

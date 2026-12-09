@@ -3,6 +3,17 @@
 
 [中文](CHANGELOG.md)
 
+## 0.7.1
+
+2026-12-09
+
+A fix release: resolves the kernel panic triggered when pairing BLE mice and Classic Bluetooth HID keyboards or mice, adds 256 GB storage support with flexible Android/Linux partition sizing and lossless `boot_a` re-hooking during in-place upgrades, and introduces a guided setup contract for AI agents. Upgrading from `0.6.x` or `0.7.0` uses `tools/install update` directly without repartitioning or losing data.
+
+- **Kernel crash on Bluetooth mice and keyboards (#140, #159)**: once `0.7.0` fixed WCN7860 ATT MTU negotiation, BLE mice finally completed GATT HID setup—only to hit the same instant reboot when spawning `AppleUserHIDDrivers` as Classic BT 3.0 mice (#140). The cross-compiled XNU kernel lacked compiler-emitted signed Block descriptor handling, so when Apple's `IOHIDFamily.kext` passed a `ptrauth_key_asda`-signed descriptor into `_Block_copy` / `_Block_get_descriptor`, the kernel dereferenced the raw pointer and took an immediate data abort. Importing `lateautumn233`'s signed macOS Block descriptor fix resolves crashes on both Classic HID and BLE HOGP mice and keyboards.
+- **Metal bridge and 640×480 video encoding**: aligned per-pipe 4-pipe AVC 8-bit line scratch buffer sizes, gated bitstream queueing on `kCmdStart` port acknowledgements, and kept VBR on stage 2 in `Sm8750Video` so `640×480` H.264 hardware encoding works cleanly (PR #160, by `bigshezhang`), and completed Metal unsupported capability/selector checks (PR #154), function attribute classes (PR #155), texture hazard tracking reporting (PR #156), block texture layout registration (PR #157), and resource group membership (PR #158, by `EnglandLobster`).
+- **Boot picker watchdog and lossless `boot_a` upgrades**: kept feeding the Gunyah watchdog inside the graphical boot picker's Tools submenu instead of timing out after 32 seconds; `tools/install update` now checks `stage0` and board UEFI alongside the ESP and automatically re-hooks `boot_a` (backing up old `boot_a`, parking the RAM installer during a PMIC SDAM2 `fastboot boot` trial check, flashing with full SHA-256 readback verification, and rolling back both ESP and `boot_a` on failure) so UEFI updates no longer require wiping and reinstalling.
+- **256 GB support, custom partition sizing, and AI agent guide**: added 256 GB UFS disk sizing (`--disk-gib 256` / `--disk-sectors`, verified with 12 GB / 16 GB RAM) and custom `--android-gib` / `--linux-gib` partition allocations; added the Chinese [AI agent install and upgrade guide](docs/AGENT-INSTALL.md) so users can point an AI coding assistant at a single URL to walk through building, installing, upgrading, and recovery safely.
+
 ## 0.7.0
 
 2026-12-09
