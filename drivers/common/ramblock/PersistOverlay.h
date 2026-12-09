@@ -47,6 +47,10 @@ constexpr uint32_t kBlock = 4096;
 constexpr uint32_t kHeaderBytes = 64;
 constexpr uint32_t kSelfContained = 1;   // extension flag: every seed page is in the window; a clear bit reads as zero
 constexpr uint32_t kBound = 2;           // extension flag: the store belongs to the window at bytes 88..95's LBA
+// extension flag: the store is the whole system disk (the installer writes it, self-contained, against the empty seed of its size).
+// It is never started over or replaced (sheng-data-reset, data-store-replace) and is used only with that empty seed; any other seed
+// keeps it untouched. An empty seed is used only with such a store: it never makes a new one.
+constexpr uint32_t kSystem = 4;
 
 // zlib's crc32: crc32(b, n, crc32(a, m)) is the CRC of a followed by b.
 inline uint32_t crc32 (const uint8_t *data, size_t bytes, uint32_t prior = 0)
@@ -134,7 +138,8 @@ inline int checkHeader (const uint8_t block[kBlock], uint64_t pages, const uint8
 
 // Resumed: a valid store (this seed's, or self-contained). Fresh: initialised now (blank, damaged, or replaced on request).
 // Blank: read-only open of a window that is not a valid store. Kept: another seed's store, left untouched (the caller runs volatile).
-enum class Open { Resumed, Fresh, Blank, Failed, Kept };
+// Missing: the seed is a system disk's empty seed and the window holds no system store for it; nothing was written.
+enum class Open { Resumed, Fresh, Blank, Failed, Kept, Missing };
 
 struct Overlay {
   uint64_t pages = 0, generation = 0, present = 0, flattened = 0;
@@ -149,6 +154,8 @@ struct Overlay {
   uint8_t storeSeed[32] = {};      // the seed digest in the header (zero when there is no valid header)
   uint64_t boundLba = 0;           // the window LBA the store is bound to (kBound), 0 when unbound
   bool boundElsewhere = false;     // open(bindLba): a valid store not bound to bindLba, kept as another seed's
+  bool system = false;             // the header names a system disk (kSystem)
+  bool refused = false;            // a request to start over or replace was refused because a system disk is involved
 
   bool has (uint64_t i) const { return (__atomic_load_n (&bitmap[i >> 3], __ATOMIC_ACQUIRE) >> (i & 7)) & 1; }
 
@@ -199,12 +206,15 @@ struct Overlay {
   // nonzero value only the store whose seedTag it is (data-store-replace=0x<8 hex>).
   // `bindLba` (data-store-lba): this window's LBA; a valid store bound elsewhere or not bound is Kept (as header 3), a new store is
   // bound to it. 0: no binding asked for, every store as before.
+  // `systemSeed`: the seed is the empty seed of a system disk. Then only a self-contained system store (kSystem) made for this seed is
+  // Resumed; another valid store is Kept and a blank or damaged window is Missing, nothing written. A system store opened with any
+  // other seed is Kept. Neither ever starts over or is replaced: `discard` and `replace` are refused (refused) when they would.
   template <class Ops> Open open (Ops &ops, uint64_t pageCount, const uint8_t seed[32], bool ro, uint8_t *bits, bool discard = false,
-                                  uint32_t replace = 0, uint64_t bindLba = 0)
+                                  uint32_t replace = 0, uint64_t bindLba = 0, bool systemSeed = false)
   {
     pages = pageCount; bitmap = bits; readOnly = ro; present = 0; active = false;
     if (dirtyBitmap && pageCount) memset (dirtyBitmap, 0, dirtyBitmapBytes (pageCount));
-    flags = 0; flattened = 0; selfContained = sameSeed = replaced = boundElsewhere = false; generation = 0; boundLba = 0;
+    flags = 0; flattened = 0; selfContained = sameSeed = replaced = boundElsewhere = system = refused = false; generation = 0; boundLba = 0;
     memset (storeSeed, 0, sizeof storeSeed);
     uint64_t bb = bitmapBlocks (pages);
     uint8_t block[kBlock];
@@ -223,10 +233,21 @@ struct Overlay {
         boundElsewhere = true;
         header = 3;
       }
+      system = flags & kSystem;
+      if (system && !(systemSeed && sameSeed && (flags & kSelfContained))) header = 3;
+      else if (!system && systemSeed) header = 3;
       selfContained = header == 0 && (flags & kSelfContained);
     }
     const bool replaceIt = replace == 1 || (replace && replace == seedTag (storeSeed));
-    const bool startOver = !ro && header != 1 && header != 2 && (discard || (header == 3 && replaceIt));
+    bool startOver = !ro && header != 1 && header != 2 && (discard || (header == 3 && replaceIt));
+    if (systemSeed || system) {
+      refused = startOver;
+      startOver = false;
+      if (systemSeed && (header == 1 || header == 2)) {
+        memset (bitmap, 0, bb * kBlock);
+        return Open::Missing;
+      }
+    }
     if (header == 0 && !startOver) {
       for (uint64_t b = 0; b < bb; ++b) if (!ops.read (1 + b, 1, bitmap + b * kBlock)) return Open::Failed;
       // Bits past the last page must be clear, or the loader would read blocks outside the window.

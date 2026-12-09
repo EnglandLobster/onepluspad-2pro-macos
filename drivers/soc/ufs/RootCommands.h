@@ -3,19 +3,6 @@
 // leozhang, 2026-11-18: video: dispose output surface references without stopping the task client
 // Shared production command path. Included inside the root transport namespace.
 // The host harness replaces only MMIO, DMA synchronization, clock and lock primitives.
-// UniXNU-piano: timing of the command path for native-ufs-perf=1 (the port's hostPerfNow/hostPerfSpan/hostPerfDepth; hostPerfNow is 0
-// and the others return at once while it is off, so nothing here changes what a command does). Kinds of span:
-enum : unsigned {
-  kUfsPerfTake,        // waiting for a command slot
-  kUfsPerfClean,       // the data buffer's clean and invalidate before the doorbell
-  kUfsPerfDevice,      // doorbell to the completion seen (the device's time plus the poll's granularity)
-  kUfsPerfInval,       // the data buffer's invalidate after the completion
-  kUfsPerfSlotCopy,    // memcpy out of the slot's data area (a read that did not qualify for zero copy)
-  kUfsPerfCommand,     // one hostRead4k command through the slot's data area, retries included
-  kUfsPerfCommandZc,   // one hostRead4k command straight into the caller's buffer (zero copy)
-  kUfsPerfCommandDirect,   // one hostReadPrd command into a window client's physical pages (native-ufs-direct)
-  kUfsPerfCommandKinds
-};
 // One command slot (RootTransportLayout.h): its request list entry, command descriptor and data area.
 struct UfsSlot {
   unsigned index;
@@ -110,7 +97,7 @@ struct PartitionRange {
   }
 };
 
-// Published only after the complete LUN 0 GPT and root manifest have been validated.
+// Published only after the complete LUN 0 GPT has been validated and its macos partition found.
 static PartitionRange gAllowedData;
 static uint64_t gStoreRegionFirst, gStoreRegionBlocks;
 // The first window block UNMAP may touch (the store's page area; native_ufs_store_unmap_open), 0 while unmap is off.
@@ -207,10 +194,8 @@ static IOReturn hostPrepareTransfer (const UfsSlot &slot, uint32_t direction, ui
   if (!gListUncached) cacheCivac (slot.utrd, 32);
   cacheCivac (slot.ucd, kPrdtOffset + 16 * (entries ? entries : 1U));
   if (dataBytes && !dataSynced) {
-    const uint64_t cleanStart = hostPerfNow ();
     if (direction == 1) cacheClean (prds ? buffer : slot.data, dataBytes);
     else cacheCivac (prds ? buffer : slot.data, dataBytes);
-    hostPerfSpan (kUfsPerfClean, cleanStart, dataBytes);
   }
   clock_interval_to_deadline (timeoutUs, kMicrosecondScale, deadline);
   return kIOReturnSuccess;
@@ -223,7 +208,6 @@ static IOReturn hostIssueAsyncDirect (const UfsSlot &slot, uint32_t direction, u
   IOReturn prep = hostPrepareTransfer (slot, direction, dataBytes, timeoutUs, deadline, ocs, prd, prds, buffer, dataSynced);
   if (prep != kIOReturnSuccess) return prep;
   if (!hostAsyncSubmitDirect (slot, *deadline)) return recordTransport (kIOReturnNotReady, *ocs);
-  hostPerfDepth (1);
   return kIOReturnSuccess;
 }
 
@@ -234,7 +218,6 @@ static IOReturn hostIssueAsync (const UfsSlot &slot, uint32_t direction, uint32_
   IOReturn prep = hostPrepareTransfer (slot, direction, dataBytes, timeoutUs, deadline, ocs, prd, prds, buffer, dataSynced);
   if (prep != kIOReturnSuccess) return prep;
   if (!hostAsyncSubmit (slot, *deadline, cb, ctx)) return recordTransport (kIOReturnNotReady, *ocs);
-  hostPerfDepth (1);
   return kIOReturnSuccess;
 }
 
@@ -247,14 +230,12 @@ static IOReturn hostIssue (const UfsSlot &slot, uint32_t direction, uint32_t dat
   hostWrite (0x20, 1);  // Polled bring-up / panic path: acknowledge completion only; preserve error evidence.
   __atomic_or_fetch (&gPolledOutstanding, slot.bit, __ATOMIC_RELEASE);
   hostWrite (0x58, slot.bit);
-  hostPerfDepth (1);
   return kIOReturnSuccess;
 }
 
 static IOReturn hostCompleteTransfer (const UfsSlot &slot, uint32_t direction, uint32_t dataBytes, int asyncStatus, uint32_t ocsVal, bool isLive,
                                       uint32_t *ocs, const void *buffer = nullptr, bool dataSynced = false, bool *live = nullptr)
 {
-  hostPerfDepth (-1);
   *ocs = ocsVal;
   if (isLive) {
     if (live) *live = true;
@@ -265,9 +246,7 @@ static IOReturn hostCompleteTransfer (const UfsSlot &slot, uint32_t direction, u
   }
   cacheInvalidate (slot.ucd, kPrdtOffset);
   if (direction == 2 && dataBytes && !dataSynced) {
-    const uint64_t invalidateStart = hostPerfNow ();
     cacheInvalidate (buffer ? buffer : slot.data, dataBytes);
-    hostPerfSpan (kUfsPerfInval, invalidateStart, dataBytes);
   }
   gRootDiagnostic.response = loadBe32 (slot.ucd + kRspOffset);
   return recordTransport ((asyncStatus == kUfsAsyncOk && *ocs == 0) ? kIOReturnSuccess : kIOReturnIOError, *ocs);
@@ -280,9 +259,7 @@ static IOReturn hostAwait (const UfsSlot &slot, uint32_t direction, uint32_t dat
 {
   HardwareTransferPort port = { slot, deadline };
   UfsTransferPoll state;
-  const uint64_t deviceStart = hostPerfNow ();
   UfsTransferEnd end = pollUfsTransfer (port, state);
-  hostPerfSpan (kUfsPerfDevice, deviceStart, dataBytes);
   if (end == UfsTransferEnd::Completed) __atomic_and_fetch (&gPolledOutstanding, ~slot.bit, __ATOMIC_RELEASE);
   gRootDiagnostic.polls = state.polls;
   gRootDiagnostic.dbSeen = state.doorbellSeen;
@@ -299,7 +276,6 @@ static IOReturn hostSubmit (const UfsSlot &slot, uint32_t direction, uint32_t da
   uint64_t deadline = 0;
   if (hostInterruptMode ()) {
     hostCpuQosBegin ();
-    const uint64_t deviceStart = hostPerfNow ();
     IOReturn result = hostIssueAsyncDirect (slot, direction, dataBytes, timeoutUs, &deadline, ocs, prd, prds, buffer, dataSynced);
     if (result != kIOReturnSuccess) {
       hostCpuQosEnd ();
@@ -310,7 +286,6 @@ static IOReturn hostSubmit (const UfsSlot &slot, uint32_t direction, uint32_t da
     bool waitLive = false;
     hostAsyncWaitDirect (slot.index, &waitStatus, &waitOcs, &waitLive);
     hostCpuQosEnd ();
-    hostPerfSpan (kUfsPerfDevice, deviceStart, dataBytes);
     return hostCompleteTransfer (slot, direction, dataBytes, waitStatus, waitOcs, waitLive, ocs, prds ? buffer : nullptr, dataSynced, live);
   }
   IOReturn result = hostIssue (slot, direction, dataBytes, timeoutUs, &deadline, ocs, prd, prds, buffer, dataSynced);
@@ -621,9 +596,7 @@ static IOReturn hostRead4k (uint8_t lun, uint64_t lba, uint32_t blocks, void *ds
     return kIOReturnSuccess;
   }
   bool pooled;
-  const uint64_t takeStart = hostPerfNow ();
   const UfsSlot slot = hostSlotTake (&pooled);
-  hostPerfSpan (kUfsPerfTake, takeStart, 0);
   UfsPrd *prd = gSlotPrds[slot.index];
   const unsigned prds = hostBuildPrds (dst, uint64_t (blocks) * 4096, prd);
   if (!prds && blocks > kDataMax / 4096) {
@@ -636,7 +609,6 @@ static IOReturn hostRead4k (uint8_t lun, uint64_t lba, uint32_t blocks, void *ds
     }
     return kIOReturnSuccess;
   }
-  const uint64_t commandStart = hostPerfNow ();
   gRootDiagnostic.lba = lba;
   uint8_t cdb[10] = { 0x28, 0, uint8_t (lba >> 24), uint8_t (lba >> 16), uint8_t (lba >> 8), uint8_t (lba),
                       0, uint8_t (blocks >> 8), uint8_t (blocks), 0 };
@@ -647,12 +619,9 @@ static IOReturn hostRead4k (uint8_t lun, uint64_t lba, uint32_t blocks, void *ds
     if (!hostRetryable (status, scsi, attempt)) break;
   }
   if (status == kIOReturnSuccess && !prds) {
-    const uint64_t copyStart = hostPerfNow ();
     memcpy (dst, slot.data, blocks * 4096U);
-    hostPerfSpan (kUfsPerfSlotCopy, copyStart, blocks * 4096U);
   }
   hostSlotGive (slot, pooled);
-  hostPerfSpan (prds ? kUfsPerfCommandZc : kUfsPerfCommand, commandStart, blocks * 4096U);
   return status;
 }
 
@@ -710,16 +679,13 @@ static IOReturn hostReadSegments (uint8_t lun, uint64_t lba, uint32_t blocks, Se
   if (!gHost.ready || !ufsRangeFitsRead10 (lba, blocks) || blocks > kXferMax / 4096)
     return kIOReturnBadArgument;
   bool pooled;
-  const uint64_t takeStart = hostPerfNow ();
   const UfsSlot slot = hostSlotTake (&pooled);
-  hostPerfSpan (kUfsPerfTake, takeStart, 0);
   UfsPrd *prd = gSlotPrds[slot.index];
   const unsigned prds = hostPrdsFromSegments (segments, baseOffset, uint64_t (blocks) * 4096, prd, limit);
   if (!prds) {
     hostSlotGive (slot, pooled);
     return kIOReturnIOError;
   }
-  const uint64_t commandStart = hostPerfNow ();
   hostDmaCivacPhys (prd, prds);
   gRootDiagnostic.lba = lba;
   uint8_t cdb[10] = { 0x28, 0, uint8_t (lba >> 24), uint8_t (lba >> 16), uint8_t (lba >> 8), uint8_t (lba),
@@ -735,7 +701,6 @@ static IOReturn hostReadSegments (uint8_t lun, uint64_t lba, uint32_t blocks, Se
   if (live) *live = cmdLive;
   if (!cmdLive) hostDmaInvalPhys (prd, prds);
   hostSlotGive (slot, pooled);
-  hostPerfSpan (kUfsPerfCommandDirect, commandStart, blocks * 4096U);
   return status;
 }
 
@@ -818,7 +783,6 @@ struct UfsAsyncStoreReq {
   void *buffer = nullptr;
   uint8_t cdb[10] = {};
   unsigned attempt = 0;
-  uint64_t deviceStart = 0;
   uint64_t storeT0 = 0;
   UfsStorePublicCb cb = nullptr;
   void *ctx = nullptr;
@@ -828,7 +792,6 @@ static UfsAsyncStoreReq gAsyncStoreReqs[kSlots];
 static void hostStoreAsyncComplete (void *rawCtx, int asyncStatus, uint32_t ocsVal, bool isLive)
 {
   auto *req = static_cast<UfsAsyncStoreReq *> (rawCtx);
-  hostPerfSpan (kUfsPerfDevice, req->deviceStart, req->dataBytes);
   const uint32_t dir = req->write ? 1U : 2U;
   uint32_t ocs = 15;
   bool live = false;
@@ -850,7 +813,6 @@ static void hostStoreAsyncComplete (void *rawCtx, int asyncStatus, uint32_t ocsV
         hostScsiPrepare (req->slot, 0, req->cdb, 10, dir, req->dataBytes, prds, &scsi) == kIOReturnSuccess) {
       if (req->physPages && !req->write) hostDmaCivacPhys (prd, prds);
       uint64_t deadline = 0;
-      req->deviceStart = hostPerfNow ();
       if (hostIssueAsync (req->slot, dir, req->dataBytes, kUfsScsiTimeoutUs, &deadline, &ocs,
                           hostStoreAsyncComplete, req, prds ? prd : nullptr, prds,
                           (!req->physPages && prds) ? req->buffer : nullptr, req->physPages) == kIOReturnSuccess) {
@@ -932,7 +894,6 @@ static IOReturn hostStoreSubmitAsync (bool write, bool fua, uint64_t lba, uint32
   hostCpuQosBegin ();
   IOReturn status = hostScsiPrepare (slot, 0, req.cdb, 10, write ? 1U : 2U, dataBytes, prds, &scsi);
   if (status == kIOReturnSuccess) {
-    req.deviceStart = hostPerfNow ();
     status = hostIssueAsync (slot, write ? 1U : 2U, dataBytes, kUfsScsiTimeoutUs, &deadline, &ocs,
                              hostStoreAsyncComplete, &req, prds ? prd : nullptr, prds, prds ? buf : nullptr);
   }
@@ -1031,7 +992,6 @@ static int hostStoreSubmitPagesBatchAsync (bool write, bool fua, uint64_t baseLb
     hostCpuQosBegin ();
     IOReturn status = hostScsiPrepare (slot, 0, req.cdb, 10, dir, dataBytes, prdCounts[c], &scsi);
     if (status == kIOReturnSuccess) {
-      req.deviceStart = hostPerfNow ();
       status = hostIssueAsync (slot, dir, dataBytes, kUfsScsiTimeoutUs, &deadline, &ocs,
                                hostStoreAsyncComplete, &req, prd, prdCounts[c], nullptr, true);
     }

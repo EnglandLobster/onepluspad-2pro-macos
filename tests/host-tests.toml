@@ -1357,6 +1357,19 @@ c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanit
 '''
 
 [[test]]
+name = "ramblock-persist-system"
+paths = ["drivers/common/ramblock/", "image/system_disk.py", "image/packed_ramdisk.py"]
+run = '''
+python3 -c 'import sys; sys.path.insert(0, "image"); import system_disk as s, packed_ramdisk as p
+pages = 70000
+open(sys.argv[1], "wb").write(s.store_header(pages, pages)); open(sys.argv[2], "w").write(p.logical_hash(pages * 4096, []))' \
+  "$OUT/header" "$OUT/digest"
+c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -Idrivers/common/ramblock drivers/common/ramblock/tests/persist_system.cpp -o "$OUT/t"
+"$OUT/t" "$OUT/header" "$OUT/digest"
+'''
+
+[[test]]
 name = "kernel-darwin26-abi"
 paths = [
   "kernel/patches/xnu-12377.121.6/series",

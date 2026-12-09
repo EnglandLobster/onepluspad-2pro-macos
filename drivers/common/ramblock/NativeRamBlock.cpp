@@ -765,16 +765,21 @@ public:
         storeTrace("window open at LBA %llu; opening the store (%s, data-store-replace %#x, sheng-data-reset %d)", first,
                    mode == 1 ? "read only" : "read-write", replaceRequested(), discardRequested() ? 1 : 0);
         const uint64_t bind = bindRequested();
+        // An empty seed is a system disk's: the disk is all in the store the installer wrote (PersistOverlay.h kSystem).
+        const bool systemSeed = isBig && !big.capacity;
         persist::Open result = overlayBits && stage ? overlay.open(ops, pages, seedHash, mode == 1, overlayBits, discardRequested(),
-                                                                   replaceRequested(), bind)
+                                                                   replaceRequested(), bind, systemSeed)
                                                     : persist::Open::Failed;
+        if (overlay.refused)
+          IOLog("NativeRamBlock: sheng-data-reset or data-store-replace ignored: the store is a system disk, never started over\n");
         if (bind)
           IOLog("NativeRamBlock: data-store-lba=%llu: window at LBA %llu, store %s\n", bind, first,
                 overlay.boundElsewhere ? (overlay.boundLba ? "bound to another window: kept" : "not bound to a window: kept")
                 : result == persist::Open::Fresh ? "new, bound to it" : overlay.boundLba == bind ? "bound to it" : "-");
         storeTrace("store opened: %s (header check %d, generation %llu, present %llu)",
                    result == persist::Open::Resumed ? "resumed" : result == persist::Open::Fresh ? "fresh"
-                   : result == persist::Open::Blank ? "blank" : result == persist::Open::Kept ? "kept" : "FAILED",
+                   : result == persist::Open::Blank ? "blank" : result == persist::Open::Kept ? "kept"
+                   : result == persist::Open::Missing ? "missing" : "FAILED",
                    overlay.header, overlay.generation, overlay.present);
         native_data_persist_header = static_cast<uint32_t>(overlay.header);
         native_data_persist_flags = overlay.flags;
@@ -783,6 +788,16 @@ public:
         if (result == persist::Open::Failed) {
           native_data_persist_state = 4;
           overlay.active = false;
+        } else if (result == persist::Open::Missing) {
+          native_data_persist_state = 4;
+          overlay.active = false;
+          IOLog("NativeRamBlock: the macos partition holds no system disk (header %d): nothing written; install the system disk\n",
+                overlay.header);
+        } else if (result == persist::Open::Kept && (systemSeed || overlay.system)) {
+          native_data_persist_state = 7;
+          overlay.active = false;
+          IOLog("NativeRamBlock: %s (store seed %s, this seed %s): kept untouched\n",
+                overlay.system ? "the store is a system disk made for another seed or size" : "the store is not a system disk", theirs, ours);
         } else if (result == persist::Open::Blank) {
           native_data_persist_state = 1;
         } else if (result == persist::Open::Kept) {

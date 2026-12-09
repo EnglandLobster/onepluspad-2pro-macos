@@ -244,7 +244,10 @@ def storage_driver(persistent=False):
                'NATIVE_UFS_UNVERIFIED_ROOT=1']
     if persistent:
         defines.append('NATIVE_UFS_DATA_WRITES=1')
+    # The driver publishes no block device of its own (the system disk is NativeRamBlock's), so upstream's link
+    # descriptor, with its IOBlockStorageDevice subclass check, does not describe it.
     compile_driver('NativeUfs', [DRIVERS / 'soc/ufs/NativeUfs.cpp'], includes, defines,
+                   descriptor=DRIVERS / 'soc/ufs/NativeUfs.json',
                    destination=Path('/build/persistent-kexts') if persistent else OUTPUT)
 
 
