@@ -57,7 +57,7 @@ Linux 主机
 
 ### 去补丁栈化规则
 
-`drivers/` 下的补丁文件（如 `drivers/**/patches/` 及各子系统的 `.patch`）冻结为对接钉住上游源码的薄胶水层（直至对应驱动迁入仓内直管源码目录），不再向上堆叠大段业务逻辑补丁。从上游整树导入的驱动，上游文件按原路径（去掉开头的 `package/`）放在模块目录，树根 `ORIGIN.toml` 写明来源提交；导入提交之后的历史就是本项目的全部改动，直接改源码，用 `tools/upstream-diff` 查看和三方合并上游的新提交。所有新增状态机、协议解析、硬件控制与策略逻辑，必须写成 `drivers/` 下独立的 C/C++ 头文件或编译单元，并配备 `tests/host-tests.toml` 中开启 `-Wall -Wextra -Werror` 与 `ASan+UBSan` 的宿主机单元测试。
+`drivers/` 下的补丁文件（如 `drivers/**/patches/` 及各子系统的 `.patch`）冻结为对接钉住上游源码的薄胶水层（直至对应驱动迁入仓内直管源码目录），不再向上堆叠大段业务逻辑补丁。从上游整树导入的驱动，上游文件按原路径（去掉开头的 `package/`）放在模块目录，树根 `ORIGIN.toml` 写明来源提交；导入提交之后的历史就是本项目的全部改动，直接改源码，用 `tools/upstream-diff` 查看和三方合并上游的新提交。`userland/metal/` 的 Metal 前端与插件入口也是这样导入的树；它们所用的 metal2vulkan 是大型第三方项目，不收进仓内，本项目对它的改动是 `userland/metal/patches/` 里的一个补丁序列，顺序只看 `series`。所有新增状态机、协议解析、硬件控制与策略逻辑，必须写成 `drivers/` 下独立的 C/C++ 头文件或编译单元，并配备 `tests/host-tests.toml` 中开启 `-Wall -Wextra -Werror` 与 `ASan+UBSan` 的宿主机单元测试。
 
 ## 启动方式
 
