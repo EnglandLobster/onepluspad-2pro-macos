@@ -637,6 +637,10 @@ Sensor driver, FastRPC file pack and orientation and light policies
   package/include/PianoPowerContract.h, package/include/PianoDspMemory.h and tooling/k27/kext/PianoSensors.json.
   Copyright (c) 2026, UniXNU contributors and Leo Zhang. BSD-2-Clause-Patent.
   See the pinned package LICENSE and UPSTREAM files for individual credits.
+  drivers/soc/sensors holds package/PianoSensors, package/PianoAuto and
+  package/include of that commit unchanged without the package/ prefix
+  (drivers/soc/sensors/ORIGIN.toml); include/PianoGpuQualificationDisplay.h
+  is MIT.
 
 Native peripheral and display integration:
 - Leo Zhang, https://github.com/lenzhang/UniXNU-xiaomipad8pro,
