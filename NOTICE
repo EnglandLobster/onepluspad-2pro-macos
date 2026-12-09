@@ -442,6 +442,8 @@ UniXNU-xiaomipad8pro (Leo Zhang), revision 3365412ecd7bfe63fd7a7c83e309a25c8bec6
   package/PianoWifi/WifiSmmuWindow.h and WifiHw.h of that revision unchanged
   without the package/ prefix (drivers/soc/power/ORIGIN.toml);
   include/PianoGpuQualificationDisplay.h and PianoPower/Sm8750Scm.{c,h} are MIT.
+  drivers/soc/audio holds package/PianoAudio of that revision unchanged
+  without the package/ prefix (drivers/soc/audio/ORIGIN.toml).
 
 Linux SM8750, revision 658c139dd9f3f51acd019545febb65f7a7956be2, GPL-2.0-only
   drivers/soc/audio/AwRegisters.h retains Awinic's register definitions
