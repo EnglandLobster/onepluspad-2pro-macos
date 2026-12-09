@@ -29,9 +29,6 @@ GLUE = K27 / 'NativeKextGlue.cpp'
 os.environ['PIANO_K27_TREE'] = str(WORK)
 
 DRIVER_SPECS = {
-    'input': {
-        'patches': ('erhai-buttons.patch',),
-    },
     'policy': {
         'patches': ('policy-hardening.patch',),
     },
@@ -326,20 +323,10 @@ def input_driver():
         f'#define ERHAI_INPUT_GPIO_PPID {board["gpio_ppid"]:#x}u\n'
         f'#define ERHAI_INPUT_GPIO_VOL_DOWN_BIT {board["gpio_vol_down_bit"]:#x}u\n'
         f'#define ERHAI_INPUT_GPIO_VOL_UP_BIT {board["gpio_vol_up_bit"]:#x}u\n')
-    with stage_dir('input') as stage:
-        archive = stage / 'input.tar'
-        run('git', '-C', NATIVE, 'archive', '--output', archive, 'HEAD', 'package/PianoInput',
-            'package/common/PianoIrq.h', 'package/include/PianoPowerContract.h',
-            'package/include/PianoDisplayFollow.h', 'package/include/PianoSpmi.h')
-        with tarfile.open(archive) as files:
-            files.extractall(stage, filter='data')
-        for patch in DRIVER_SPECS['input']['patches']:
-            run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', stage,
-                '-i', DRIVERS / 'board/erhai/input' / patch)
-        inp = stage / 'package/PianoInput'
-        compile_driver('PianoInput', [inp / 'PianoInput.cpp'],
-                       [inp, stage / 'package/include', INCLUDE],
-                       ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1', 'ERHAI_INPUT_BOARD=1', 'PIANO_KEXT_NAME="PianoInput"'])
+    tree = DRIVERS / 'board/erhai/input'
+    inp = tree / 'PianoInput'
+    compile_driver('PianoInput', [inp / 'PianoInput.cpp'], [inp, tree / 'include', INCLUDE],
+                   ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1', 'ERHAI_INPUT_BOARD=1', 'PIANO_KEXT_NAME="PianoInput"'])
 
 
 def platform_standin():
