@@ -13,7 +13,7 @@
 
 1. **操作目标（三选一）**
    - `fresh`：首次全新安装，或更换系统卷/分区方案（**会清空整台平板 Android、Linux、macOS 的全部用户数据**）
-   - `update`：从 `0.6.x` / `0.7.x` 无损升级到当前版本（保留 `macos_root`、`macos_data` 中的全部文件与设置、Android、Linux 及现有分区表；若 `stage0` 或板级 UEFI 有变化会自动重挂并校验 `boot_a`）
+   - `update`：在系统盘相同的版本之间无损升级（保留 `macos` 分区上系统盘里的全部文件与设置、Android、Linux 及现有分区表；系统盘本身变化或从 `macos_root`/`macos_data` 旧布局过来时不能升级，须备份后重新安装；若 `stage0` 或板级 UEFI 有变化会自动重挂并校验 `boot_a`）
    - `recover`：查看状态 `inspect`、中断后续跑 `resume`、回退升级或恢复原厂 Android `restore-android`
 2. **平板硬件规格**
    - 型号确认：必须是国内版一加平板 2 Pro（`OPD2413`，且 Bootloader 已解锁、当前活动槽为 A 槽；海外版 OnePlus Pad 3 不支持）
@@ -26,7 +26,7 @@
    - `android-linux-macos`：Android + Ubuntu + macOS 三系统
 4. **自定义分区大小（仅 `fresh` 全新安装可选）**
    - 是否保留默认值：默认 Android `userdata` 为 `16 GiB`；含 Linux 时剩余空间与 macOS 对半平分（Linux 系统固定 `60 GiB` + 其余作 `linux_data`）。
-   - 如需调整：询问用户 `--android-gib <GiB>`（>= `16`）和/或 `--linux-gib <GiB>`（>= `68`，其中 `60 GiB` 固定给 `linux_rootfs`），剩余空间自动分配给 `macos_data`（仍须保留足够空间，过小会被安装器拒绝）。
+   - 如需调整：询问用户 `--android-gib <GiB>`（>= `16`）和/或 `--linux-gib <GiB>`（>= `68`，其中 `60 GiB` 固定给 `linux_rootfs`），剩余空间自动分配给 `macos`（仍须保留足够空间，过小会被安装器拒绝）。
 5. **主机与路径**
    - 构建与安装主机（构建需 x86_64 Linux，>=8 核 CPU、Docker、`/dev/kvm`、支持稀疏文件且约 70 GiB 空闲空间；安装本身只需 Linux/macOS + Python >= 3.11 + `fastboot`）
    - Apple 输入目录 `--inputs`（含 `iPhoneOS26.5.sdk/`、`MacOSX26.1.sdk/`、`Kernel_Debug_Kit_26.5.2_build_25F84.dmg`，可选 `erhai-memory.json`）
@@ -101,7 +101,7 @@ python3 tools/install \
   [--linux-gib <GIB>]
 ```
 
-- 核对输出的机型、内存表摘要、新 GPT 分区表计划（特别是 `userdata`、`linux_*`、`macos_root`、`macos_data` 大小）。
+- 核对输出的机型、内存表摘要、新 GPT 分区表计划（特别是 `userdata`、`linux_*`、`macos` 大小）。
 - 如果平板的 `boot_a` 之前已经装过修改版内核或仅剩 macOS，但本次选择了含 Android 的布局，需要额外传入原厂三件套备份 `--android-backup /path/to/original-android`。
 
 ### 第 2 步：在用户确认后执行安装
@@ -174,7 +174,7 @@ python3 tools/install update \
 
 1. **严禁**对用户运行 `fastboot erase boot_a`（本机型 ABL 在 `boot_a` 缺少 AVB footer 时拒绝 `fastboot boot`，会卡死恢复链路）。
 2. **严禁**在 `fastbootd` 模式下刷写或运行安装器，必须确认处于 bootloader fastboot。
-3. **严禁**手工向 `macos_data` 直接刷入 APFS `data.img` 或 `scratch-data.img`（`macos_data` 由安装器写空白覆盖层首块、启动时由驱动展开种子）。
+3. **严禁**手工向 `macos` 直接刷入 `disk.img`（`macos` 里是系统盘的存储，只能由安装器写入安装包里的 `disk.sparse`）。
 4. **严禁**未经只读预览直接传递 `--erase-android` 或 `--execute`。
 5. **严禁**手工猜测或直接用 `sgdisk` 替用户改分区，所有分区调整必须通过 `tools/install` 及其参数 `--disk-gib` / `--disk-sectors` / `--android-gib` / `--linux-gib` 完成。
 6. **严禁**跳过交互式确认，尤其是会抹除数据的 `fresh` 安装与 `restore-android`。

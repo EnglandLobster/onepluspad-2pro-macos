@@ -19,7 +19,7 @@ This page covers the first installation, moving to a new version, and getting ba
 
 | Purpose | Requirements |
 | --- | --- |
-| Building the bundle | An x86_64 Linux computer with KVM or an Apple Silicon Mac with Docker Desktop. See the [build requirements](BUILD.en.md) for tools, inputs and disk space |
+| Building the bundle | An x86_64 Linux computer with KVM (an Apple Silicon Mac cannot build the system disk yet). See the [build requirements](BUILD.en.md) for tools, inputs and disk space |
 | Apple developer files | The iPhoneOS SDK from Xcode 26.5, the macOS SDK from Xcode 26.1 and Kernel Debug Kit 26.5.2, downloaded from the Apple Developer website, which requires signing in; where to put them is in [build inputs](BUILD.en.md#inputs) |
 | Installing | A Linux or macOS computer with Python 3.11 or later, fastboot and permission to access USB serial devices. The same computer can build and install the bundle |
 | Connection | A USB-C data cable |
@@ -47,7 +47,7 @@ Midway the command starts the tablet once to read its memory map, and does not t
 | Partition | During installation |
 | --- | --- |
 | Android `userdata`, `metadata` | Erased; `userdata` defaults to 16 GiB in all four layouts, or set a custom size with `--android-gib` |
-| Space after `userdata` | Repartitioned into the four macOS partitions (`macos_esp`, `macos_nvram`, `macos_root`, `macos_data`); layouts with Linux default to an equal split (`60 GiB` `linux_rootfs` + `linux_data`) or a custom `--linux-gib` (>= 68 GiB) |
+| Space after `userdata` | Repartitioned into the three macOS partitions (`macos_esp`, `macos_nvram`, `macos`); layouts with Linux default to an equal split (`60 GiB` `linux_rootfs` + `linux_data`) or a custom `--linux-gib` (>= 68 GiB) |
 | `boot_a` | Parked with the RAM installer first; once all partitions and ESP files are written and verified by a `fastboot boot` trial boot, flashed once with the Stage 0 image and read back in full |
 | `init_boot_a`, `vendor_boot_a` | Never written by installation or upgrades (installation on Android layouts refuses if modified and prompts to restore stock Android first); flashed back with the stock triplet when restoring Android |
 | Stock bootloaders and firmware (xbl, abl, tz, hyp, aop, devcfg, uefi), Android system partitions, slot B, vbmeta, persist and calibration partitions, dtbo, recovery, misc | Never written by installation or upgrades |
@@ -71,10 +71,10 @@ The installer supports both 256 GB and 512 GB UFS geometries (`--disk-gib 256|51
 
 | `--layout` | Allocation | At power-on |
 | --- | --- | --- |
-| `macos` | 16 GiB `userdata` placeholder; 1 GiB ESP, 8 MiB NVRAM, 48 GiB system volume, about 395 GiB macOS Data | Starts macOS by default; hold a Volume key for the boot menu |
-| `android-macos` | 16 GiB Android `userdata`; 1 GiB ESP, 8 MiB NVRAM, 48 GiB system volume, about 395 GiB macOS Data | Unified menu switches between macOS and stock Android |
-| `linux-macos` | 16 GiB `userdata` placeholder; 60 GiB Linux system + about 162 GiB Linux data; 1 GiB ESP, 8 MiB NVRAM, 48 GiB system volume, about 173 GiB macOS Data | Unified menu switches between macOS and Ubuntu (UEFI direct) |
-| `android-linux-macos` | 16 GiB Android `userdata`; 60 GiB Linux system + about 162 GiB Linux data; 1 GiB ESP, 8 MiB NVRAM, 48 GiB system volume, about 173 GiB macOS Data | Unified menu switches across macOS, Ubuntu and stock Android |
+| `macos` | 16 GiB `userdata` placeholder; 1 GiB ESP, 8 MiB NVRAM, about 443 GiB macOS system disk | Starts macOS by default; hold a Volume key for the boot menu |
+| `android-macos` | 16 GiB Android `userdata`; 1 GiB ESP, 8 MiB NVRAM, about 443 GiB macOS system disk | Unified menu switches between macOS and stock Android |
+| `linux-macos` | 16 GiB `userdata` placeholder; 60 GiB Linux system + about 162 GiB Linux data; 1 GiB ESP, 8 MiB NVRAM, about 221 GiB macOS system disk | Unified menu switches between macOS and Ubuntu (UEFI direct) |
+| `android-linux-macos` | 16 GiB Android `userdata`; 60 GiB Linux system + about 162 GiB Linux data; 1 GiB ESP, 8 MiB NVRAM, about 221 GiB macOS system disk | Unified menu switches across macOS, Ubuntu and stock Android |
 
 Each tablet's identity is generated at installation: on the computer the installer generates a random ECID (XNU derives the hardware UUID from it, and the Bluetooth address follows from it), a locally administered Wi‑Fi address (also used as NVRAM ROM), a 10-character serial number and a 17-character MLB, writes them in v2 format to `EFI/DARWIN/IDENTITY.BIN` on the ESP, and at startup the loader puts them into the device tree and NVRAM; a copy stays in `--work/identity/`. Tablets with the same memory map can therefore share one bundle with distinct hardware identities and network addresses, while a different memory map requires rebuilding; see [Target memory map](BUILD.en.md#target-memory-map). A reinstallation generates a new identity.
 
@@ -106,7 +106,7 @@ After the backup, the installer parks the RAM installer in `boot_a` and reads it
 
 ## Upgrade
 
-To move an installed system to a new version, use `tools/install update`. **It updates only the boot components (the ESP files and, when Stage 0 or board UEFI changes, re-hooks `boot_a` losslessly): it does not erase Android, write the system volume or Data, or change the partition table**, so your files and settings stay.
+To move an installed system to a new version, use `tools/install update`. **It updates only the boot components (the ESP files and, when Stage 0 or board UEFI changes, re-hooks `boot_a` losslessly): it does not erase Android, write the system disk on the `macos` partition, or change the partition table**, so your files and settings stay. A version whose system disk itself changes (Apple's system, where the cryptexes go or the scripts that lay out the disk) cannot be applied this way; the installer refuses and asks for a new installation. Coming from an earlier version with the two partitions `macos_root` and `macos_data` also requires a new installation: back up your files, then install as described under [Installation](#installation).
 
 | Content | During an upgrade |
 | --- | --- |
@@ -114,15 +114,14 @@ To move an installed system to a new version, use `tools/install update`. **It u
 | `boot_a` | Left untouched when unchanged; when `stage0` or board UEFI differs on a unified-Stage-0 install, backs up the existing `boot_a`, parks the RAM installer in `boot_a`, re-hooks while keeping any embedded Android kernel, runs a PMIC SDAM2 guard counter `fastboot boot` trial check, and flashes + verifies full SHA-256 readback |
 | `EFI/UniXNU/unixnu.toml` on the ESP | Preserved unchanged; never overwritten or seeded during an upgrade |
 | Other firmware, calibration files and the identity file on the ESP | Kept; a missing sensor calibration pack is added; a missing identity is generated in v2 format, and an existing v1 identity is upgraded to v2 (preserving ECID and Wi‑Fi address while adding serial and MLB) before boot components are updated |
-| NVRAM (`macos_nvram`), system volume (`macos_root`), Data (your files and settings), Android, Linux, partition table | Untouched |
+| NVRAM (`macos_nvram`), system disk (`macos`, with your files and settings), Android, Linux, partition table | Untouched |
 
 The project's own components (graphics plugin, Wi‑Fi and Bluetooth services, camera app, command-line tools, peripheral firmware) live in the read-only project image in `BOOT.BIN`, with the programs under `/opt/erhai`; the commands in `/usr/local/bin` and the app in the Applications folder are links to it, checked at each boot, and those directories stay writable. When upgrading from an earlier version, project files the old version left in those directories are moved to `/private/var/db/erhai-relocated/` at the first boot, not deleted.
 
 The installer decides from the installed `VERSION` whether an upgrade applies; if not, it refuses and writes nothing:
 
 - `boot_a` must already carry unified Stage 0 (legacy direct-boot or stock `boot_a` images are still refused with a prompt to reinstall); when `stage0` or `uefi-esp` changes on a unified install, `update` automatically re-hooks and verifies `boot_a` in place without reinstalling.
-- The new bundle's system volume and Data capacity must match the installed ones. The installer checks the system volume's code identity (the code-signing hashes of all its programs), its build inputs (the Apple system images, the files on the volume and the scripts that assemble it) and the Data length, not the image bytes, so a fresh clone or a rebuild in another directory still upgrades in place. Changing the system volume or the Data capacity needs a new installation.
-- Build updates on the same kind of host (Linux or Mac) as the installation. Bundles built on the two hosts are not guaranteed to upgrade each other; reinstall after switching hosts.
+- The new bundle's system disk must match the installed one. The installer checks the system's code identity (the code-signing hashes of all its programs), its build inputs (the Apple system images, the files on the system disk and the scripts that assemble it) and the system disk's size, not the image bytes, so a fresh clone or a rebuild in another directory still upgrades in place. Changing the system or the system disk's size needs a new installation.
 - Without a recognizable `VERSION` on the ESP it refuses rather than guess compatibility.
 
 Build the new version's bundle as in [preparation](#preparation), with the installed layout; put the tablet in fastboot, preview, then execute:

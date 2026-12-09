@@ -53,7 +53,7 @@ The kernel, drivers, and userland integration are organized into five modular pl
 | Plane 2: Kernel Core & Darwin 26 ABI Boundary | `kernel/patches/<xnu version>/` | EL1 4 KiB-page XNU patch series (bijective with `series`); full Darwin 26 / macOS 27.3 syscall, descriptor, and IOKit KPI/vtable parity; callers are authenticated strictly by UID or entitlement, never by process name or blanket sandbox grants |
 | Plane 3: SoC Interconnect, Power, Thermal & Scheduler Closed-Loop Plane | `drivers/common/`, `drivers/soc/{thermal,power,adsp}/`, `kernel/` | Unified RPMh active/sleep TCS cache, PDC wakeup routing, LLCC and stage-1 SMMU isolation; runqueue/QoS-driven CPU/GMU DVFS, closed-loop junction/skin thermal control bridged to macOS thermal notifications, SUPERVOOC/PPS dual-pump charging with bounded idle latency holds, and `s2idle` rail collapse |
 | Plane 4: Unified Graphics, Display & Media Pipeline | `drivers/soc/{gpu,display,dp,video,camera}/`, `userland/{turnip,metal}/` | Built around four explicit primitives: `FenceTimeline` (monotonic 64-bit fence retirement, read-only shared memstore, and IRQ wakeups with no untimed driver `assert_wait`), `SwapChain` (hardware VSync, multi-pipe DPU scanout, and HiDPI scaling), `GpuVm` (coherent stage-1 SMMU virtual memory and deterministic capacity reclamation), and `ZeroCopySurface` (direct `IOSurface` sharing across Adreno 830 / Turnip / Metal, DPU, and Iris VPU 3.5 VideoToolbox) |
-| Plane 5: Stock Userland Integration & Zero-Modification Policy | `image/`, `userland/` | The Apple system volume on `macos_root` stays unmodified and read-only; all project frameworks, daemons, firmware files, and signed utilities ship exclusively in the read-only Project overlay image and trust cache inside `BOOT.BIN`, integrating with stock macOS services through standard OS contracts |
+| Plane 5: Stock Userland Integration & Zero-Modification Policy | `image/`, `userland/` | The Apple System volume in the system disk on `macos` stays unmodified and read-only (only its volume group field is written); all project frameworks, daemons, firmware files, and signed utilities ship exclusively in the read-only Project overlay image and trust cache inside `BOOT.BIN`, integrating with stock macOS services through standard OS contracts |
 
 ### De-patchification rule
 
@@ -77,7 +77,7 @@ With the tablet in fastboot, run on the computer:
 fastboot -s DEVICE_SERIAL boot /path/to/macos-boot.img
 ```
 
-The default development configuration resets after five minutes, returning to the installed system. The read-only configuration uses temporary Data; `--persistent-data` saves Data in the dedicated `macos_data` partition. With `--esp`, firmware reads `EFI/DARWIN/BOOT.BIN` from `macos_esp`.
+The default development configuration resets after five minutes, returning to the installed system. `--persistent-data` reads and writes the whole system disk in its store on the `macos` partition. With `--esp`, firmware reads `EFI/DARWIN/BOOT.BIN` from `macos_esp`.
 
 ### Stage 0 and unified boot manager
 
@@ -97,10 +97,9 @@ Internal storage uses four dedicated partitions:
 | --- | --- | --- |
 | `macos_esp` | EFI System, FAT32, 1 GiB | `EFI/DARWIN/BOOT.BIN`, `VERSION`, plus other firmware and this tablet's calibration files |
 | `macos_nvram` | Project-defined fixed GUID, 8 MiB | Reserved NVRAM backing partition; zeroed at installation, no runtime reader or writer yet |
-| `macos_root` | Apple APFS | System volume (OS and SystemOS), at least 48 GiB (`macos_root_gib` in `boards/erhai/board.toml`) |
-| `macos_data` | Apple APFS type | Data overlay; its initial contents are the Data seed inside `BOOT.BIN`, expanded by the driver |
+| `macos` | Apple APFS type | The store of the system disk, at least 64 GiB (`macos_gib` in `boards/erhai/board.toml`). The disk has Apple's layout: in its GPT an ISC container (xART, Hardware) and a main container (System, Data, Preboot, VM; System and Data in one volume group). The installer writes it whole; `BOOT.BIN` carries only an empty seed of its size |
 
-`BOOT.BIN` holds the kernel collection, the Apple device tree, the Data seed, the project image and the trust cache. The project image carries the project's own components and is shown read-only over the project's own directories at boot, so they are replaced together when an upgrade replaces `BOOT.BIN`; see [building](BUILD.en.md#complete-desktop-build). UEFI identifies the read-only window by GPT type and the `macos_esp` name and reads `BOOT.BIN` from it.
+`BOOT.BIN` holds the kernel collection, the Apple device tree, the system disk's empty seed, the project image and the trust cache. The project image carries the project's own components and is shown read-only over the project's own directories at boot, so they are replaced together when an upgrade replaces `BOOT.BIN`; see [building](BUILD.en.md#complete-desktop-build). UEFI identifies the read-only window by GPT type and the `macos_esp` name and reads `BOOT.BIN` from it.
 
 See [Contributing: Sources, data and storage](../CONTRIBUTING.en.md#sources-data-and-storage) for storage write rules, and [Installation](INSTALL.en.md#preparation) for the four partition layouts and untouched stock partitions. Build outputs contain locally acquired Apple and stock components and are not distributed with the source.
 

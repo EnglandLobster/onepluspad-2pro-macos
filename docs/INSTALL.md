@@ -19,7 +19,7 @@
 
 | 用途 | 要求 |
 | --- | --- |
-| 构建安装包 | 支持 KVM 的 x86_64 Linux 电脑，或装有 Docker Desktop 的 Apple Silicon Mac。工具、输入和磁盘空间见[构建要求](BUILD.md) |
+| 构建安装包 | 支持 KVM 的 x86_64 Linux 电脑（Apple Silicon Mac 暂不能构建系统盘）。工具、输入和磁盘空间见[构建要求](BUILD.md) |
 | Apple 开发者文件 | Xcode 26.5 的 iPhoneOS SDK、Xcode 26.1 的 macOS SDK 和 Kernel Debug Kit 26.5.2，从 Apple Developer 网站下载，需要登录，放法见[构建的输入](BUILD.md#输入) |
 | 安装 | Linux 或 macOS 电脑，Python 3.11 以上、fastboot，有权限访问 USB 串口。构建和安装可使用同一台电脑 |
 | 连接 | 一根 USB-C 数据线 |
@@ -47,7 +47,7 @@ tools/build bundle --inputs /path/to/inputs --output /path/to/build --layout mac
 | 分区 | 安装时 |
 | --- | --- |
 | Android 的 `userdata`、`metadata` | 擦除；四种形态下默认将 `userdata` 缩到 16 GiB，也可用 `--android-gib` 指定容量 |
-| `userdata` 之后的空间 | 重新分成 macOS 的四个分区（`macos_esp`、`macos_nvram`、`macos_root`、`macos_data`）；含 Linux 的形态默认将剩余空间与 macOS 对半平分（或用 `--linux-gib` 指定，至少 68 GiB），另建 `linux_rootfs`（60 GiB）与 `linux_data` |
+| `userdata` 之后的空间 | 重新分成 macOS 的三个分区（`macos_esp`、`macos_nvram`、`macos`）；含 Linux 的形态默认将剩余空间与 macOS 对半平分（或用 `--linux-gib` 指定，至少 68 GiB），另建 `linux_rootfs`（60 GiB）与 `linux_data` |
 | `boot_a` | 先放 RAM 安装环境；分区与 ESP 全部写完并经 `fastboot boot` 临时启动核验默认系统后，一次性写入 Stage 0 启动镜像并整分区读回核对 |
 | `init_boot_a`、`vendor_boot_a` | 安装、升级都不写；含 Android 形态若发现这两个分区不是原厂内容会拒绝安装并提示先恢复原厂 Android；恢复 Android 时刷回原厂三件套 |
 | 原厂引导程序和固件（xbl、abl、tz、hyp、aop、devcfg、uefi）、Android 系统分区、B 槽、vbmeta、persist 和校准分区、dtbo、recovery、misc | 安装、升级都不写 |
@@ -71,10 +71,10 @@ python3 tools/install --serial DEVICE_SERIAL --bundle /path/to/build/bundle-maco
 
 | `--layout` | 分配 | 开机 |
 | --- | --- | --- |
-| `macos` | `userdata` 16 GiB 占位；ESP 1 GiB、NVRAM 8 MiB、系统卷 48 GiB、macOS Data 约 395 GiB | 默认直进 macOS；按住音量键打开启动菜单 |
-| `android-macos` | Android `userdata` 16 GiB；ESP 1 GiB、NVRAM 8 MiB、系统卷 48 GiB、macOS Data 约 395 GiB | 统一菜单切换 macOS 与原厂 Android |
-| `linux-macos` | `userdata` 16 GiB 占位；Linux 系统 60 GiB + 数据约 162 GiB；ESP 1 GiB、NVRAM 8 MiB、系统卷 48 GiB、macOS Data 约 173 GiB | 统一菜单切换 macOS 与 Ubuntu（UEFI 直启） |
-| `android-linux-macos` | Android `userdata` 16 GiB；Linux 系统 60 GiB + 数据约 162 GiB；ESP 1 GiB、NVRAM 8 MiB、系统卷 48 GiB、macOS Data 约 173 GiB | 统一菜单切换 macOS、Ubuntu 与原厂 Android |
+| `macos` | `userdata` 16 GiB 占位；ESP 1 GiB、NVRAM 8 MiB、macOS 系统盘约 443 GiB | 默认直进 macOS；按住音量键打开启动菜单 |
+| `android-macos` | Android `userdata` 16 GiB；ESP 1 GiB、NVRAM 8 MiB、macOS 系统盘约 443 GiB | 统一菜单切换 macOS 与原厂 Android |
+| `linux-macos` | `userdata` 16 GiB 占位；Linux 系统 60 GiB + 数据约 162 GiB；ESP 1 GiB、NVRAM 8 MiB、macOS 系统盘约 221 GiB | 统一菜单切换 macOS 与 Ubuntu（UEFI 直启） |
+| `android-linux-macos` | Android `userdata` 16 GiB；Linux 系统 60 GiB + 数据约 162 GiB；ESP 1 GiB、NVRAM 8 MiB、macOS 系统盘约 221 GiB | 统一菜单切换 macOS、Ubuntu 与原厂 Android |
 
 每台平板的身份在安装时生成：安装器在电脑上随机生成 ECID（XNU 由它算出硬件 UUID，蓝牙地址也由它派生）、本地管理的 Wi‑Fi 地址（同时作为 NVRAM ROM）、10 位序列号和 17 位 MLB，以 v2 格式写进 ESP 的 `EFI/DARWIN/IDENTITY.BIN`，开机时由加载器填进设备树和 NVRAM；`--work/identity/` 留一份。因此同内存表的平板可共用同一安装包且各台硬件标识与网络地址均不同；内存表不符须重编，见[目标平板的内存表](BUILD.md#目标平板的内存表)。重新安装会生成新的身份。
 
@@ -106,7 +106,7 @@ python3 tools/install --serial DEVICE_SERIAL --bundle /path/to/build/bundle-maco
 
 ## 升级
 
-已装好的系统换成新版本，用 `tools/install update`。**它只更新启动组件（ESP 及必要时重挂的 `boot_a`）：不擦 Android，不写系统卷和 Data，不改分区表**，你的文件和设置都留着。
+已装好的系统换成新版本，用 `tools/install update`。**它只更新启动组件（ESP 及必要时重挂的 `boot_a`）：不擦 Android，不写 `macos` 分区上的系统盘，不改分区表**，你的文件和设置都留着。系统盘本身（Apple 的系统、cryptex 位置或布局脚本）变了的版本不能这样升级，安装器会拒绝并要求重新安装。从 `macos_root`、`macos_data` 两个分区的旧版过来也必须重新安装：先备份文件，再按[安装](#安装)全新安装。
 
 | 内容 | 升级时 |
 | --- | --- |
@@ -114,15 +114,14 @@ python3 tools/install --serial DEVICE_SERIAL --bundle /path/to/build/bundle-maco
 | `boot_a` | 与新包一致时不动；若 `stage0` 或板级 UEFI 有变化且当前带统一 Stage 0，则先备份旧 `boot_a` 并将 RAM 安装环境停泊进 `boot_a`，自动保留原有 Android 内核（如有）重新挂载、`fastboot boot` 临时试跑并校验 PMIC SDAM2 启动守卫计数清零后，写入新 `boot_a` 并做全分区 SHA-256 读回核对 |
 | ESP 上的 `EFI/UniXNU/unixnu.toml` | 保留用户已有的菜单配置，升级不改写也不补写 |
 | ESP 上的其他固件、校准文件和身份文件 | 保留；没有传感器校准包时补写；身份文件缺失时生成 v2，若是旧版 v1 则保留原有 ECID 与 Wi‑Fi 地址、补齐序列号和 MLB 后升级为 v2，在更新启动组件之前写入 |
-| NVRAM（`macos_nvram`）、系统卷（`macos_root`）、Data（你的文件和设置）、Android、Linux、分区表 | 不动 |
+| NVRAM（`macos_nvram`）、系统盘（`macos`，含你的文件和设置）、Android、Linux、分区表 | 不动 |
 
 项目自己的组件（图形插件、Wi‑Fi 和蓝牙服务、相机应用、命令行工具、外设固件）在 `BOOT.BIN` 的只读项目映像里，装在 `/opt/erhai`；`/usr/local/bin` 里的命令和“应用程序”里的应用是指向它的链接，每次启动时自动核对，这些目录照常可写。从更早的版本升级时，旧版本留在这些目录里的项目文件，第一次启动时移到 `/private/var/db/erhai-relocated/`，不会删除。
 
 安装器按已装的 `VERSION` 判断能不能升级，不能就拒绝，什么都不写：
 
 - `boot_a` 须带有统一 Stage 0；未启用统一启动管理器的旧版直启/原厂 `boot_a` 无法直接识别重挂，仍会拒绝升级并提示重装；当 `stage0` 或 `uefi-esp` 更新时，安装器会自动无损重挂并校验 `boot_a`，无需再重装。
-- 新安装包的系统卷和 Data 容量要和已装的一样。安装器核对系统卷的代码身份（全部程序的代码签名哈希）、构建输入（Apple 系统映像、系统卷里的文件和组装脚本）和 Data 长度，不要求镜像逐字节相同，所以重新克隆仓库、换目录重建之后照样能升级。换系统卷或者改 Data 容量要重新安装。
-- 升级包请在安装时所用的同一种主机（Linux 或 Mac）上构建。两种主机构建的安装包不保证能互相升级，换用另一种主机后请重新安装。
+- 新安装包的系统盘要和已装的一样。安装器核对系统的代码身份（全部程序的代码签名哈希）、构建输入（Apple 系统映像、系统盘里的文件和组装脚本）和系统盘大小，不要求镜像逐字节相同，所以重新克隆仓库、换目录重建之后照样能升级。换系统或者改系统盘大小要重新安装。
 - ESP 上没有可识别的 `VERSION` 时拒绝，不猜兼容性。
 
 按[准备](#准备)构建新版本的安装包，布局和已装的一致；平板进 fastboot，先预览、再执行：

@@ -27,7 +27,7 @@ You can go back. Before writing, the installer saves the partition table from be
 
 ## Why do I have to build it myself instead of downloading it
 
-The build outputs (`BOOT.BIN`, the kernel collection, the system volumes and the bundles) must not be distributed:
+The build outputs (`BOOT.BIN`, the kernel collection, the system disk and the bundles) must not be distributed:
 
 - They contain Apple files. You obtain the macOS system files, the SDKs and the Kernel Debug Kit from Apple yourself, under Apple's software license agreements; this repository neither contains nor distributes Apple files, and whether your use complies with Apple's licenses is for you to confirm.
 - They link together code under incompatible licenses. Several drivers taken from Linux are GPL-2.0-only; compiled into the kernel collection, they are linked with the APSL-2.0 XNU kernel and Apple's own kernel extensions, and such a combination cannot be redistributed. The files are listed in [NOTICE](../NOTICE).
