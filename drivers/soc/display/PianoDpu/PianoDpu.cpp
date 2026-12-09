@@ -95,12 +95,10 @@ void readArgs()
 void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void note(const char *fmt, ...)
 {
-  char line[480];
   va_list ap;
   va_start(ap, fmt);
-  vsnprintf(line, sizeof line, fmt, ap);
+  vlog(fmt, ap);
   va_end(ap);
-  logLine(line);
 }
 
 void stage(int32_t value, const char *what)

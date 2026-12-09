@@ -30,6 +30,7 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
+#include <LogLine.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOUserClient.h>
@@ -139,8 +140,9 @@ static int displayTraceRead(struct sysctl_oid *, void *, int, struct sysctl_req 
     return erhaiTraceRead(&gDisplayTrace, req);
 }
 
-// Every line of an instance names it: "NativeGopDisplay: " (the panel), "NativeGopDisplay-ext: " (D6's second display).
-#define GOPLOG(fmt, ...) IOLog("NativeGopDisplay%s: " fmt, logTag(), ##__VA_ARGS__)
+// Every line of an instance names it: "NativeGopDisplay: " (the panel), "NativeGopDisplay-ext: " (D6's second display). A line
+// longer than the console's 254 characters goes out in pieces (drivers/common/log/LogLine.h).
+#define GOPLOG(fmt, ...) erhai_log::logf(*logTag() ? "NativeGopDisplay-ext: " : "NativeGopDisplay: ", fmt, ##__VA_ARGS__)
 #define GOPSTATUS(...) do { if (fStatusLog) GOPLOG(__VA_ARGS__); } while (0)
 
 // NATIVE_GOP_IOMFB_ABI (tooling/k27/build-native-gop-display.sh, from the collection the kernel collection is built from):
@@ -3385,9 +3387,10 @@ int NativeGopDisplay::shotSysctl(struct sysctl_oid *, void *arg, int, struct sys
             const auto wide = [](uint64_t value) { return static_cast<unsigned long long>(value); };
             const auto &before = dpuDiagnostics.before;
             const auto &after = dpuDiagnostics.after;
-            IOLog("NativeGopDisplay: gop-shot flipped reason=%s count=%llu start-us=%llu end-us=%llu epoch=%llu/%llu bytes=%zu "
+            erhai_log::logf("NativeGopDisplay: ",
+                  "gop-shot flipped reason=%s count=%llu start-us=%llu end-us=%llu epoch=%llu/%llu bytes=%zu "
                   "before=%u target=%s/%08x/%u state=%u flips=%llu reshows=%llu to-boot=%llu "
-                  "after=%u target=%s/%08x/%u state=%u flips=%llu reshows=%llu to-boot=%llu\n",
+                  "after=%u target=%s/%08x/%u state=%u flips=%llu reshows=%llu to-boot=%llu",
                   gopshot::busyReasonName(reason), wide(display->fShotBusy.record(reason)), wide(startUs), wide(endUs),
                   wide(epoch), wide(endEpoch), pixelBytes,
                   unsigned(before.available), before.surface ? "surface" : "boot", before.base, before.stride, before.state,
