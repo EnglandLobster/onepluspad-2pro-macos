@@ -27,7 +27,8 @@ def git(cwd, *args, **kwargs):
 
 def find_tree(name):
     name = name.strip('/')
-    trees = [p.parent.relative_to(ROOT).as_posix() for p in ROOT.glob('drivers/**/ORIGIN.toml')]
+    trees = [p.parent.relative_to(ROOT).as_posix() for top in ('drivers', 'userland')
+             for p in ROOT.glob(top + '/**/ORIGIN.toml')]
     found = [t for t in trees if t == name or t.endswith('/' + name)]
     if len(found) != 1:
         sys.exit(f'upstream-diff: {name} names {len(found)} imported trees; trees: {", ".join(sorted(trees))}')
