@@ -158,6 +158,17 @@ c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanit
 '''
 
 [[test]]
+name = "bluetooth-sleep-resume"
+paths = ["drivers/soc/bluetooth/", "boards/erhai/board.toml"]
+run = '''
+python3 drivers/soc/wifi/board-header.py boards/erhai/board.toml "$OUT/ErhaiWifiBoard.h"
+c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$OUT" -Idrivers/soc/bluetooth -Idrivers/soc/bluetooth/tests \
+  drivers/soc/bluetooth/tests/sleep_resume_host.cpp -o "$OUT/sleep_resume_host"
+"$OUT/sleep_resume_host"
+'''
+
+[[test]]
 name = "bluetooth-bringup"
 paths = ["drivers/soc/bluetooth/", "boards/erhai/board.toml", "pins/kernel.lock.toml"]
 needs = ["BUILD"]
