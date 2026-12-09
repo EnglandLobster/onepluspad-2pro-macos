@@ -81,19 +81,51 @@ struct RequestGate {
 };
 
 inline bool dcsAllowed(uint8_t c) { return c == kDcsDisplayOff || c == kDcsSleepIn || c == kDcsSleepOut || c == kDcsDisplayOn; }
+// A packet in msm's command DMA layout (dsi_cmd_dma_add): word 0 = last-command flag (31) | long (30) | data type << 16 | header
+// byte 2 << 8 | header byte 1 (a short write: the command and its parameter; a long write: the word count), the long payload
+// after it with 0xff to the word, the DMA length that many bytes; an odd word count padded with a zero word for the FIFO.
 struct Packet {
-  uint32_t words[2] = {0, 0};
+  static constexpr unsigned kMaxWords = 8;   // a long write of up to 24 bytes
+  uint32_t words[kMaxWords] = {};
   unsigned count = 0;
   uint32_t bytes = 0;
 };
+constexpr uint32_t kDcsShortWrite = 0x05, kDcsShortWriteParam = 0x15, kDcsLongWrite = 0x39;
 inline Packet dcsShort(uint8_t command)
 {
   Packet p;
-  p.words[0] = 0x80000000u | (0x05u << 16) | command;
+  p.words[0] = 0x80000000u | (kDcsShortWrite << 16) | command;
   p.words[1] = 0;   // the odd count's pad word
   p.count = 2;
   p.bytes = 4;
   return p;
+}
+// A DCS write of `n` bytes (the command, then its parameters): short without (0x05) or with one parameter (0x15), long (0x39)
+// otherwise, as mipi_dsi_dcs_write_buffer chooses. Only these three data types: never a PPS (0x0a) or compression mode (0x07).
+inline bool dcsWrite(const uint8_t *bytes, unsigned n, Packet *out)
+{
+  if (!bytes || !n || n > 4 * (Packet::kMaxWords - 1)) return false;
+  Packet p;
+  if (n <= 2) {
+    p.words[0] = 0x80000000u | ((n == 1 ? kDcsShortWrite : kDcsShortWriteParam) << 16) | (n == 2 ? uint32_t(bytes[1]) << 8 : 0u) | bytes[0];
+    p.count = 1;
+    p.bytes = 4;
+  } else {
+    p.words[0] = 0xc0000000u | (kDcsLongWrite << 16) | ((n >> 8) & 0xffu) << 8 | (n & 0xffu);
+    p.count = 1 + (n + 3) / 4;
+    for (unsigned w = 1; w < p.count; ++w) {
+      uint32_t v = 0;
+      for (unsigned b = 0; b < 4; ++b) {
+        const unsigned i = 4 * (w - 1) + b;
+        v |= uint32_t(i < n ? bytes[i] : 0xffu) << (8 * b);
+      }
+      p.words[w] = v;
+    }
+    p.bytes = 4 * p.count;
+  }
+  if (p.count & 1u) p.words[p.count++] = 0;   // the FIFO takes words in pairs; the length stays the packet's
+  *out = p;
+  return true;
 }
 
 struct Options {
@@ -143,8 +175,9 @@ void restoreDcsLink(Io &io, unsigned l, const LinkSaved &k, bool clearFifo, Writ
   wr(dsiReg(l, kDsiCtrl), k.ctrl);
 }
 
+// One packet on both links (the FIFO route above). `command` names it in the result.
 template <class Io>
-Sent sendDcs(Io &io, uint8_t command, const Options &o, bool commandOnly = false)
+Sent sendPacket(Io &io, const Packet &pk, uint8_t command, const Options &o, bool commandOnly = false)
 {
   Sent s;
   s.command = command;
@@ -152,8 +185,8 @@ Sent sendDcs(Io &io, uint8_t command, const Options &o, bool commandOnly = false
     ++s.stores;
     if (!io.wr(pa, v)) ++s.refused;
   };
-  if (!dcsAllowed(command)) {
-    s.why = "not one of the sleep commands (0x28 0x10 0x11 0x29)";
+  if (!pk.count || pk.count > Packet::kMaxWords || (pk.count & 1u) || !pk.bytes || pk.bytes > 4 * pk.count) {
+    s.why = "not a packet";
     return s;
   }
   for (unsigned l = 0; l < 2; ++l) {
@@ -186,7 +219,6 @@ Sent sendDcs(Io &io, uint8_t command, const Options &o, bool commandOnly = false
       }
       io.delayUs(100);
     }
-  const Packet pk = dcsShort(command);
   for (unsigned l = 0; l < 2; ++l) {
     const LinkSaved &k = s.before[l];
     wr(dsiReg(l, kDsiIntrCtrl), (k.intr & kIntEnables) | kIntDmaDone);
@@ -246,6 +278,19 @@ Sent sendDcs(Io &io, uint8_t command, const Options &o, bool commandOnly = false
     s.why = "ok";
   }
   return s;
+}
+
+// The light sleep's four commands only.
+template <class Io>
+Sent sendDcs(Io &io, uint8_t command, const Options &o, bool commandOnly = false)
+{
+  if (!dcsAllowed(command)) {
+    Sent s;
+    s.command = command;
+    s.why = "not one of the sleep commands (0x28 0x10 0x11 0x29)";
+    return s;
+  }
+  return sendPacket(io, dcsShort(command), command, o, commandOnly);
 }
 
 // --------------------------------------------------------------------------------------------------------- the engines

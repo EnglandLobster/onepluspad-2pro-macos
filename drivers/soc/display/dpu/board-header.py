@@ -12,6 +12,8 @@ def generate(board):
     display = cfg['display']
     panel = display['panel']
     dsc = panel['dsc']
+    power = panel['power']
+    on = panel['on_commands']
     hidpi = display['hidpi']
     gop = tomllib.loads(board.with_name('gop.toml').read_text())['arm-io']['gop-display']
     geometry = gop['u32']
@@ -58,6 +60,20 @@ def generate(board):
         f'constexpr uint32_t kSliceHeight = {dsc["slice"][1]}u;',
         f'constexpr uint32_t kSlicesPerLink = {dsc["slices_per_link"]}u;',
         f'constexpr bool kDscBlockPrediction = {"true" if dsc["block_prediction"] else "false"};',
+        f'constexpr char kPanelVddio[] = {json.dumps(power["vddio"])};',
+        f'constexpr unsigned kPanelVspGpio = {power["vsp_gpio"]}, kPanelVsnGpio = {power["vsn_gpio"]}, '
+        f'kPanelResetGpio = {power["reset_gpio"]};',
+        'constexpr uint32_t kPanelOnMs[3] = {' + ', '.join(map(str, power['on_ms'])) + '};',
+        'constexpr uint32_t kPanelResetMs[3] = {' + ', '.join(map(str, power['reset_ms'])) + '};',
+        'constexpr uint32_t kPanelOffMs[3] = {' + ', '.join(map(str, power['off_ms'])) + '};',
+        *(f'constexpr uint32_t {name} = {power[key]}u;' for name, key in (
+            ('kPanelSleepOutMs', 'sleep_out_ms'), ('kPanelDisplayOnMs', 'display_on_ms'),
+            ('kPanelDisplayOffMs', 'display_off_ms'), ('kPanelSleepInMs', 'sleep_in_ms'))),
+        '// The on-commands: each a length byte, then the DCS command and its parameters.',
+        f'constexpr unsigned kPanelOnCount = {len(on)};',
+        'constexpr uint8_t kPanelOn[] = {',
+        *('  ' + ', '.join(f'{b:#04x}' for b in [len(c), *c]) + ',' for c in on),
+        '};',
         'struct Mode { unsigned hz, hfp, hsync, hbp, vfp, vsync, vbp; };',
         'constexpr Mode kModes[] = {',
     ]
