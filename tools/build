@@ -288,7 +288,7 @@ def ensure_collection_env(output, inputs):
 def storage_version():
     # Storage and common drivers share headers and kext compiler inputs.
     state = hashlib.sha256(audio_tools()['compiler_inputs']('storage'))
-    files = [REPO / 'pins/keystore.lock.toml', REPO / 'pins/software-aes.lock.toml', REPO / 'boot/stage0/handoff.h']
+    files = [REPO / 'pins/keystore.lock.toml', REPO / 'boot/stage0/handoff.h']
     for folder in ('drivers/common', 'drivers/soc/ufs'):
         files += sorted(f for f in (REPO / folder).rglob('*')
                         if f.is_file() and f.suffix in ('.cpp', '.c', '.h', '.inc', '.hpp', '.patch', '.json', '.py'))
@@ -611,9 +611,6 @@ def ensure_driver_groups(output, inputs, groups, versions, persistent=False):
         return
 
     ensure_driver_compile_env(output, inputs)
-    if 'storage' in missing:
-        pin = tomllib.loads((REPO / 'pins/software-aes.lock.toml').read_text())['source']
-        checkout('software-aes', pin, inputs, output / 'software-aes-upstream', objects_only=True)
     if 'sensors' in missing:
         source = tomllib.loads((REPO / 'pins/sensors.lock.toml').read_text())['source']
         checkout('sensors', source, inputs, output / 'sensors-upstream', objects_only=True)

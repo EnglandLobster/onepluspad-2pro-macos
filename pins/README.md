@@ -19,7 +19,6 @@ Git 输入以 URL 和提交固定，下载文件以 SHA-256 固定。SDK setting
 - [perf-benchmarks.lock.toml](perf-benchmarks.lock.toml)
 - [power.lock.toml](power.lock.toml)
 - [sensors.lock.toml](sensors.lock.toml)
-- [software-aes.lock.toml](software-aes.lock.toml)
 - [stock-license-status.lock.toml](stock-license-status.lock.toml)
 - [vendor-firmware.lock.toml](vendor-firmware.lock.toml)
 - [wifi.lock.toml](wifi.lock.toml)

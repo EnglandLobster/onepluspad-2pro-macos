@@ -624,7 +624,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
             'drivers/common/platform/ARMPlatformStandIn.json',
             'drivers/common/crypto/SoftwareAES.json',
             'pins/keystore.lock.toml',
-            'pins/software-aes.lock.toml',
+            'drivers/common/crypto/NativeAES.cpp',
         ):
             p = repo / rel
             orig = p.read_text()

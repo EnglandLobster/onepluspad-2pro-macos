@@ -3,7 +3,6 @@
 """Compile the board's native driver objects against this build of XNU."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -31,9 +30,6 @@ os.environ['PIANO_K27_TREE'] = str(WORK)
 DRIVER_SPECS = {
     'sensors': {
         'patches': ('erhai-sensors.patch', 'service-lifecycle.patch'),
-    },
-    'storage': {
-        'crypto_patches': ('fairplay-uid-selectors.patch',),
     },
 }
 
@@ -454,23 +450,9 @@ def thermal_driver():
 
 
 def software_aes():
-    pin = tomllib.loads((PROJECT / 'pins/software-aes.lock.toml').read_text())['source']
-    with stage_dir('software-aes') as stage:
-        archive = stage / 'software-aes.tar'
-        run('git', '-C', '/build/software-aes-upstream', 'archive', '--output', archive, pin['commit'],
-            *pin['sha256'].keys())
-        with tarfile.open(archive) as files:
-            files.extractall(stage, filter='data')
-        for rel, expected in pin['sha256'].items():
-            actual = hashlib.sha256((stage / rel).read_bytes()).hexdigest()
-            if actual != expected:
-                raise ValueError(f'SoftwareAES {rel}: digest {actual} != pinned {expected}')
-        for patch in DRIVER_SPECS['storage']['crypto_patches']:
-            run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', stage,
-                '-i', DRIVERS / 'common/crypto' / patch)
-        compile_driver('SoftwareAES', [stage / 'NativeAES.cpp'], [stage],
-                       defines=['NATIVE_AES_DARWIN26=1'],
-                       descriptor=DRIVERS / 'common/crypto/SoftwareAES.json')
+    crypto = DRIVERS / 'common/crypto'
+    compile_driver('SoftwareAES', [crypto / 'NativeAES.cpp'], [crypto], defines=['NATIVE_AES_DARWIN26=1'],
+                   descriptor=crypto / 'SoftwareAES.json')
 
 
 def storage_group(persistent=False):
