@@ -1361,12 +1361,19 @@ name = "ramblock-persist-system"
 paths = ["drivers/common/ramblock/", "image/system_disk.py", "image/packed_ramdisk.py"]
 run = '''
 python3 -c 'import sys; sys.path.insert(0, "image"); import system_disk as s, packed_ramdisk as p
-pages = 70000
-open(sys.argv[1], "wb").write(s.store_header(pages, pages)); open(sys.argv[2], "w").write(p.logical_hash(pages * 4096, []))' \
-  "$OUT/header" "$OUT/digest"
+pages = 70144
+open(sys.argv[1], "wb").write(s.store_header(pages, pages)); open(sys.argv[2], "w").write(p.logical_hash(pages * 4096, []))
+with open(sys.argv[3], "wb") as disk:
+    disk.truncate(pages * 4096)
+    for i in (0, 1, 1000, pages - 1):
+        disk.seek(i * 4096); disk.write(bytes([0x80 | i & 0x3f]) * 4096)
+window = (1 + -(-pages // 32768) + pages) * 4096
+count, present, _ = s.store_image(sys.argv[3], sys.argv[4], window)
+s.store_header_image(sys.argv[5], window, count, present)' \
+  "$OUT/header" "$OUT/digest" "$OUT/disk.img" "$OUT/disk.sparse" "$OUT/disk-header.sparse"
 c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
   -Idrivers/common/ramblock drivers/common/ramblock/tests/persist_system.cpp -o "$OUT/t"
-"$OUT/t" "$OUT/header" "$OUT/digest"
+"$OUT/t" "$OUT/header" "$OUT/digest" "$OUT/disk.img" "$OUT/disk.sparse" "$OUT/disk-header.sparse"
 '''
 
 [[test]]

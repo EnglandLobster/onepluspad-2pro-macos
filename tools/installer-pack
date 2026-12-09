@@ -159,9 +159,12 @@ def main():
     (out / 'unixnu.toml').write_text(toml_text, encoding='utf-8')
     add('unixnu_toml', out / 'unixnu.toml', 'unixnu.toml')
     # The store of the system disk, written as the whole macos partition: the partition this layout gives the tablet.
+    # The header goes in a second image, flashed last: an installation that stops earlier leaves no valid store.
     store_bytes = macos_bytes(args.layout, **sizes)
-    system_disk.store_image(args.disk, out / 'disk.sparse', store_bytes)
-    files['disk'] = dict(name='disk.sparse', bytes=(out / 'disk.sparse').stat().st_size, sha256=digest(out / 'disk.sparse'))
+    pages, present, _ = system_disk.store_image(args.disk, out / 'disk.sparse', store_bytes)
+    system_disk.store_header_image(out / 'disk-header.sparse', store_bytes, pages, present)
+    add('disk', out / 'disk.sparse', 'disk.sparse')
+    add('disk_header', out / 'disk-header.sparse', 'disk-header.sparse')
     # The installer refuses a tablet whose memory map differs, and an update over a system of other code or inputs.
     version = dict(version=args.version, disk_bytes=disk_bytes, root_code_sha256=args.root_code_sha256 or root_code(args.disk),
                    root_inputs_sha256=args.root_inputs_sha256 or recorded_inputs(args.disk.parent / STAMP, args.disk),

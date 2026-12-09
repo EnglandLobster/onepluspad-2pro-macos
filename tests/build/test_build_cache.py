@@ -218,10 +218,15 @@ class SystemDiskStoreTest(unittest.TestCase):
         self.assertEqual((count, present), (768, 3))
         total, blocks, kinds = self.decode(self.root / 'disk.sparse')
         self.assertEqual(total, partition // 4096)
-        self.assertEqual(blocks[0], system_disk.store_header(768, 3))
+        # The header block is cleared; the second image writes the header once the rest is on the partition.
+        self.assertEqual(blocks[0], bytes(4096))
         bitmap = blocks[1]
         self.assertEqual([i for i in range(768) if bitmap[i >> 3] >> (i & 7) & 1], sorted(pages))
-        self.assertEqual(digest, hashlib.sha256(blocks[0] + bitmap).hexdigest())
+        self.assertEqual(digest, hashlib.sha256(system_disk.store_header(768, 3) + bitmap).hexdigest())
+        system_disk.store_header_image(self.root / 'disk-header.sparse', partition, count, present)
+        total, header, kinds = self.decode(self.root / 'disk-header.sparse')
+        self.assertEqual((total, header, kinds), (partition // 4096, {0: system_disk.store_header(768, 3)},
+                                                  [system_disk.RAW, system_disk.DONT_CARE]))
         # Page i at block 1 + bitmap blocks + i; nothing else is written, and no chunk fills zeros over the partition.
         self.assertEqual({b - 2: data for b, data in blocks.items() if b >= 2}, pages)
         self.assertEqual(set(kinds), {system_disk.RAW, system_disk.DONT_CARE})

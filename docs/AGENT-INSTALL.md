@@ -174,7 +174,7 @@ python3 tools/install update \
 
 1. **严禁**对用户运行 `fastboot erase boot_a`（本机型 ABL 在 `boot_a` 缺少 AVB footer 时拒绝 `fastboot boot`，会卡死恢复链路）。
 2. **严禁**在 `fastbootd` 模式下刷写或运行安装器，必须确认处于 bootloader fastboot。
-3. **严禁**手工向 `macos` 直接刷入 `disk.img`（`macos` 里是系统盘的存储，只能由安装器写入安装包里的 `disk.sparse`）。
+3. **严禁**手工向 `macos` 直接刷入 `disk.img`（`macos` 里是系统盘的存储，只能由安装器先写安装包里的 `disk.sparse`、再写 `disk-header.sparse`）。
 4. **严禁**未经只读预览直接传递 `--erase-android` 或 `--execute`。
 5. **严禁**手工猜测或直接用 `sgdisk` 替用户改分区，所有分区调整必须通过 `tools/install` 及其参数 `--disk-gib` / `--disk-sectors` / `--android-gib` / `--linux-gib` 完成。
 6. **严禁**跳过交互式确认，尤其是会抹除数据的 `fresh` 安装与 `restore-android`。

@@ -567,7 +567,8 @@ class Acceptance(unittest.TestCase):
         bundle = Path(directory) if directory else (self.root / f'bundle-{layout}')
         bundle.mkdir(parents=True, exist_ok=True)
         systems = LAYOUT_SYSTEMS[layout]
-        roles = ['installer', 'disk', 'esp', 'payload', 'version', 'stage0', 'uefi_esp', 'uni_xnu_efi', 'unixnu_toml']
+        roles = ['installer', 'disk', 'disk_header', 'esp', 'payload', 'version', 'stage0', 'uefi_esp', 'uni_xnu_efi',
+                 'unixnu_toml']
         if 'linux' in systems:
             roles.append('ext4_dxe')
         files = {}
@@ -583,7 +584,7 @@ class Acceptance(unittest.TestCase):
                     stream.seek(6 * 4096)
                     stream.write(boot)
                     stream.truncate(GIB)
-            elif role == 'disk':
+            elif role in ('disk', 'disk_header'):
                 path.write_bytes(sparse_fill_zero(macos_bytes(layout)))
             elif role == 'installer':
                 path.write_bytes(self.installer_bytes)
@@ -723,16 +724,21 @@ class Acceptance(unittest.TestCase):
 
     def test_install_refuses_a_store_for_another_partition_size(self):
         # The store fits one partition size, the one the bundle was built for; any other is refused before a write.
-        def bundle_with(name, store_bytes, sparse_bytes):
+        def bundle_with(name, store_bytes, sparse_bytes, header_bytes):
             bundle, manifest = self.make_bundle('macos', self.root / name)
-            (bundle / 'disk').write_bytes(sparse_fill_zero(sparse_bytes))
+            for role, size in (('disk', sparse_bytes), ('disk_header', header_bytes)):
+                (bundle / role).write_bytes(sparse_fill_zero(size))
+                manifest['files'][role].update(bytes=(bundle / role).stat().st_size, sha256=main.digest(bundle / role))
             manifest['store_bytes'] = store_bytes
-            manifest['files']['disk'].update(bytes=(bundle / 'disk').stat().st_size, sha256=main.digest(bundle / 'disk'))
             (bundle / 'install.json').write_text(json.dumps(manifest))
             return bundle
         smaller = macos_bytes('macos') - 1024 ** 2
-        for bundle, refusal in ((bundle_with('store-differs', smaller, macos_bytes('macos')), 'System disk store size differs'),
-                                (bundle_with('other-partition', smaller, smaller), f'This bundle is for a {smaller}-byte macos')):
+        for bundle, refusal in ((bundle_with('store-differs', smaller, macos_bytes('macos'), smaller),
+                                 'System disk store size differs'),
+                                (bundle_with('header-differs', smaller, smaller, macos_bytes('macos')),
+                                 'System disk store size differs'),
+                                (bundle_with('other-partition', smaller, smaller, smaller),
+                                 f'This bundle is for a {smaller}-byte macos')):
             with self.subTest(refusal=refusal):
                 app = self.app(apply=True, table=stock_table(), bundle=bundle)
                 with self.assertRaisesRegex(ValueError, refusal):
@@ -750,7 +756,7 @@ class Acceptance(unittest.TestCase):
                 self.run_app(app)
                 self.assertTrue((app.work / 'backup/android/boot_a.img').is_file())
                 targets = [c[-2] for c in app.fb.commands if 'flash' in c]
-                self.assertEqual(targets, ['boot_a', 'macos_esp', 'macos_nvram', MACOS_NAME, 'boot_a'])
+                self.assertEqual(targets, ['boot_a', 'macos_esp', 'macos_nvram', MACOS_NAME, MACOS_NAME, 'boot_a'])
                 self.assertTrue((app.work / 'nvram-init.sparse').is_file())
                 self.assertEqual(logical_size(app.work / 'nvram-init.sparse'), 8 * 1024 * 1024)
                 self.assertEqual(app.fb.trial_boots, 1)
@@ -932,7 +938,9 @@ class Acceptance(unittest.TestCase):
 
             instrument(reference)
             self.run_app(reference)
-            self.assertEqual(len(events), 9)
+            self.assertEqual(len(events), 10)
+            # The store's header is flashed last, after the rest of the store.
+            self.assertEqual(events.index('after-flash-header:' + MACOS_NAME), events.index('after-flash:' + MACOS_NAME) + 1)
             expected_boot = reference.channel.live['boot_a']
             shutil.rmtree(reference.work)
             for point in range(1, len(events) + 1):
@@ -1307,7 +1315,7 @@ class Acceptance(unittest.TestCase):
                 del app.channel.files['/run/esp/' + sensors.PACK]
                 self.run_app(app)
                 targets = [c[-2] for c in app.fb.commands if 'flash' in c]
-                self.assertEqual(targets, ['boot_a', 'macos_esp', 'macos_nvram', MACOS_NAME, 'boot_a'])
+                self.assertEqual(targets, ['boot_a', 'macos_esp', 'macos_nvram', MACOS_NAME, MACOS_NAME, 'boot_a'])
                 self.assertIn('device-files:macos_esp', app.state['completed'])
                 self.assertNotIn('/run/esp/' + sensors.PACK, app.channel.files)
                 self.assertFalse(any('erhai-sensors.pack' in c for c in app.channel.commands))
@@ -1519,10 +1527,15 @@ class Acceptance(unittest.TestCase):
             self.assertEqual('ext4_dxe' in manifest['files'], 'linux' in LAYOUT_SYSTEMS[layout])
             self.assertEqual((manifest['disk_bytes'], manifest['store_bytes']), (disk.stat().st_size, macos_bytes(layout)))
             self.assertEqual(logical_size(out_dir / 'disk.sparse'), macos_bytes(layout))
-            # The store: the system disk's header and bitmap first, then the one page that holds data.
+            # The store: a cleared header block, the bitmap and the one page that holds data; the header in an image of its own,
+            # flashed after it, spanning the partition as well.
             store = (out_dir / 'disk.sparse').read_bytes()
-            self.assertEqual(store[40:48], b'SHNGDATA')
-            flags, _, present = struct.unpack_from('<IIQ', store, 40 + 64 + 8)
+            self.assertEqual(store[40:40 + 4096], bytes(4096))
+            self.assertEqual(manifest['files']['disk_header']['name'], 'disk-header.sparse')
+            header = (out_dir / 'disk-header.sparse').read_bytes()
+            self.assertEqual(logical_size(out_dir / 'disk-header.sparse'), macos_bytes(layout))
+            self.assertEqual(header[40:48], b'SHNGDATA')
+            flags, _, present = struct.unpack_from('<IIQ', header, 40 + 64 + 8)
             self.assertEqual((flags, present), (5, 1))
             version = json.loads((out_dir / 'VERSION').read_text())
             self.assertEqual(version['disk_bytes'], disk.stat().st_size)

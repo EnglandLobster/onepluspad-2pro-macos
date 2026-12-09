@@ -23,7 +23,7 @@ OnePlus Pad 2 Pro starts
                     └─▶ Native drivers: display, GPU, storage, touch, stylus, keyboard, Wi‑Fi, audio, sensors, power, cameras
                          └─▶ macOS desktop
 
-Partitions: Android (16 GiB) │ Linux (optional) │ macOS: ESP · system volume · Data
+Partitions: Android (16 GiB) │ Linux (optional) │ macOS: ESP · NVRAM · system disk
 ```
 
 ## Repository layout and where changes go
@@ -97,7 +97,7 @@ Internal storage uses four dedicated partitions:
 | --- | --- | --- |
 | `macos_esp` | EFI System, FAT32, 1 GiB | `EFI/DARWIN/BOOT.BIN`, `VERSION`, plus other firmware and this tablet's calibration files |
 | `macos_nvram` | Project-defined fixed GUID, 8 MiB | Reserved NVRAM backing partition; zeroed at installation, no runtime reader or writer yet |
-| `macos` | Apple APFS type | The store of the system disk, at least 64 GiB (`macos_gib` in `boards/erhai/board.toml`). The disk has Apple's layout: in its GPT an ISC container (xART, Hardware) and a main container (System, Data, Preboot, VM; System and Data in one volume group). The installer writes it whole; `BOOT.BIN` carries only an empty seed of its size |
+| `macos` | Apple APFS type | The store of the system disk, at least 64 GiB (`macos_gib` in `boards/erhai/board.toml`). The disk has Apple's layout: in its GPT an ISC container (xART, Hardware) and a main container (System, Data, Preboot, VM; System and Data in one volume group). The installer writes it in two images: first the store with its header block cleared (the bitmap and the pages that hold data), last the header block alone, so an installation stopped midway leaves no valid store; `BOOT.BIN` carries only an empty seed of its size |
 
 `BOOT.BIN` holds the kernel collection, the Apple device tree, the system disk's empty seed, the project image and the trust cache. The project image carries the project's own components and is shown read-only over the project's own directories at boot, so they are replaced together when an upgrade replaces `BOOT.BIN`; see [building](BUILD.en.md#complete-desktop-build). UEFI identifies the read-only window by GPT type and the `macos_esp` name and reads `BOOT.BIN` from it.
 

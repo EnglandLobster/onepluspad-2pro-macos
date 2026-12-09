@@ -270,7 +270,8 @@ class Installer:
         need(self.manifest and self.manifest.get('format') == 2, 'Expected installer bundle format 2')
         need(self.manifest.get('layout') in LAYOUTS, 'Bundle layout is missing or unsupported')
         need(self.manifest['disk_bytes'] > 0, 'Invalid system disk size')
-        need(logical_size(self.file('disk')) == self.manifest['store_bytes'], 'System disk store size differs')
+        for role in ('disk', 'disk_header'):
+            need(logical_size(self.file(role)) == self.manifest['store_bytes'], 'System disk store size differs')
         need(self.file('esp').stat().st_size == GIB, 'Expected a 1 GiB ESP')
         for role in ('stage0', 'uefi_esp', 'uni_xnu_efi', 'unixnu_toml'):
             need(role in self.manifest['files'], f'Bundle is missing {role}')
@@ -356,9 +357,11 @@ class Installer:
             self.preview(shlex.join([*self.fb.base, 'getvar', 'partition-size:' + part.name]))
         for name in ('userdata', 'metadata'):
             self.preview(shlex.join([*self.fb.base, 'erase', name]))
+        # The store's header last (system_disk.py): an installation stopped before it leaves no valid store.
         for name, file in [('macos_esp', self.work / 'esp.sparse'),
                            ('macos_nvram', self.work / 'nvram-init.sparse'),
-                           (MACOS_NAME, self.file('disk'))]:
+                           (MACOS_NAME, self.file('disk')),
+                           (MACOS_NAME, self.file('disk_header'))]:
             self.preview(shlex.join([*self.fb.base, '-S', '256M', 'flash', name, str(file)]))
         self.preview_device_files(new)
         self.preview(shlex.join([*self.fb.base, 'boot', str(self.work / 'boot-target.img')]) +
@@ -372,7 +375,7 @@ class Installer:
         if not self.apply:
             print('Read-only plan. Add --erase-android to execute this destructive installation.')
             return
-        self.verify_files(['disk', 'esp', 'stage0', 'uefi_esp', 'uni_xnu_efi', 'unixnu_toml'] +
+        self.verify_files(['disk', 'disk_header', 'esp', 'stage0', 'uefi_esp', 'uni_xnu_efi', 'unixnu_toml'] +
                           (['ext4_dxe'] if 'ext4_dxe' in self.manifest['files'] else []))
         live_sizes = self.boot_info()
         self.work.mkdir(parents=True, exist_ok=True)
@@ -477,7 +480,7 @@ class Installer:
         if not self.apply:
             print('Read-only resume plan. Add --erase-android to finish installation.')
             return
-        self.verify_files(['disk', 'esp', 'stage0', 'uefi_esp', 'uni_xnu_efi', 'unixnu_toml'] +
+        self.verify_files(['disk', 'disk_header', 'esp', 'stage0', 'uefi_esp', 'uni_xnu_efi', 'unixnu_toml'] +
                           (['ext4_dxe'] if 'ext4_dxe' in self.manifest['files'] else []))
         encode(self.file('esp'), self.work / 'esp.sparse', first_lba=new.part('macos_esp').first)
         zero_image(self.work / 'nvram-init.sparse', new.part('macos_nvram').size)
@@ -691,6 +694,8 @@ class Installer:
         actions += [('flash', name, file) for name, file in [
             ('macos_esp', self.work / 'esp.sparse'), ('macos_nvram', self.work / 'nvram-init.sparse'),
             (MACOS_NAME, self.file('disk'))]]
+        # The store's header last, after the rest of the store is written (system_disk.py).
+        actions.append(('flash-header', MACOS_NAME, self.file('disk_header')))
         # The identity always, the sensor pack when it was built: one RAM session for both.
         actions.append(('device-files', 'macos_esp', None))
         actions.append(('verify-boot', 'boot_a', boot_target))

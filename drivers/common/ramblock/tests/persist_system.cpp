@@ -3,6 +3,9 @@
 // image/system_disk.py store_header, read from argv[1], with the empty seed's digest in argv[2]) is resumed with that empty seed,
 // and nothing starts it over, replaces it or applies another seed to it: sheng-data-reset (discard), data-store-replace (replace)
 // and a seed change leave every byte of the window as it was. An empty seed never makes a store of its own.
+// The two images an installation flashes (store_image, then store_header_image; argv[3] the disk, argv[4] and argv[5] the images)
+// are applied as the bootloader does: with only the first, over a blank window or an earlier store, no store is opened and
+// nothing written; with both, the disk's pages are the store's and no earlier page comes back.
 #include "../PersistOverlay.h"
 #include <cassert>
 #include <cstdio>
@@ -166,6 +169,58 @@ void testEmptySeedMakesNoStore (const Case &c)
   }
 }
 
+// Applies an Android sparse image (RAW and DONT_CARE chunks, as system_disk.py writes them) to the window, as fastboot flash does.
+void flash (Device &d, const std::vector<uint8_t> &image)
+{
+  auto u16 = [&] (size_t at) { return unsigned (image[at] | image[at + 1] << 8); };
+  auto u32 = [&] (size_t at) { return uint32_t (u16 (at) | u16 (at + 2) << 16); };
+  assert (image.size () >= 28 && u32 (0) == 0xed26ff3a && u32 (12) == persist::kBlock);
+  assert (uint64_t (u32 (16)) * persist::kBlock == d.blocks.size ());   // the image describes the whole partition
+  size_t at = 28;
+  uint64_t block = 0;
+  for (uint32_t chunk = 0, chunks = u32 (20); chunk < chunks; ++chunk) {
+    const unsigned kind = u16 (at);
+    const uint32_t count = u32 (at + 4), bytes = u32 (at + 8);
+    assert (kind == 0xcac1 || kind == 0xcac3);
+    if (kind == 0xcac1) {
+      assert (bytes == 12 + uint64_t (count) * persist::kBlock);
+      memcpy (d.blocks.data () + block * persist::kBlock, image.data () + at + 12, size_t (count) * persist::kBlock);
+    }
+    at += bytes;
+    block += count;
+  }
+  assert (at == image.size () && block * persist::kBlock == d.blocks.size ());
+}
+
+void testInterruptedInstall (const Case &c, const std::vector<uint8_t> &disk, const std::vector<uint8_t> &data,
+                             const std::vector<uint8_t> &header)
+{
+  std::vector<uint64_t> written;
+  for (uint64_t i = 0; i < c.pages; ++i)
+    for (uint64_t at = i * persist::kBlock; at < (i + 1) * persist::kBlock; ++at)
+      if (disk[at]) { written.push_back (i); break; }
+  assert (!written.empty () && written.size () < c.pages);
+  for (int earlier = 0; earlier < 2; ++earlier) {
+    // Over a blank window, and over an earlier installation's complete store (every page present).
+    Device d = earlier ? systemStore (c) : Device (persist::windowBlocks (c.pages));
+    flash (d, data);
+    const std::vector<uint8_t> before = d.blocks;
+    persist::Overlay o;
+    std::vector<uint8_t> bits;
+    assert (openWith (d, o, bits, c.pages, c.empty, false, 0, true) == persist::Open::Missing);
+    assert (!o.active && o.header == 1);
+    assert (d.writes == 0 && d.syncs == 0 && d.blocks == before);
+    flash (d, header);
+    assert (openWith (d, o, bits, c.pages, c.empty, false, 0, true) == persist::Open::Resumed);
+    assert (o.system && o.selfContained && o.present == written.size () && d.writes == 0);
+    for (uint64_t i : written) {
+      assert (o.has (i));
+      assert (!memcmp (d.blocks.data () + persist::pageBlock (c.pages, i) * persist::kBlock, disk.data () + i * persist::kBlock,
+                       persist::kBlock));
+    }
+  }
+}
+
 void testOrdinaryStoresUnchanged (const Case &c)
 {
   // Without kSystem and without an empty seed, a blank window still gets a new store and a reset still starts one over.
@@ -182,8 +237,8 @@ void testOrdinaryStoresUnchanged (const Case &c)
 
 int main (int argc, char **argv)
 {
-  if (argc != 3) {
-    fprintf (stderr, "usage: %s <store header> <empty seed digest>\n", argv[0]);
+  if (argc != 6) {
+    fprintf (stderr, "usage: %s <store header> <empty seed digest> <disk> <store image> <store header image>\n", argv[0]);
     return 2;
   }
   Case c;
@@ -199,6 +254,9 @@ int main (int argc, char **argv)
   testSeedChangeKeepsIt (c);
   testEmptySeedMakesNoStore (c);
   testOrdinaryStoresUnchanged (c);
+  const std::vector<uint8_t> disk = readFile (argv[3]);
+  assert (disk.size () == c.pages * persist::kBlock);
+  testInterruptedInstall (c, disk, readFile (argv[4]), readFile (argv[5]));
   puts ("persist_system: ok");
   return 0;
 }

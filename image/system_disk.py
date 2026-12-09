@@ -10,7 +10,9 @@ UUID changes, as a restore leaves it.
 
 The macOS partition holds the disk as a self-contained store (drivers/common/ramblock/PersistOverlay.h): block 0 the
 header, then a presence bitmap with a bit per page of the disk, then page i at block 1 + bitmap blocks + i. A clear bit reads
-as a zero page, so an installation writes the header, the bitmap and the pages that hold data, nothing else.
+as a zero page, so an installation writes the header, the bitmap and the pages that hold data, nothing else. It writes them in
+two images, as the driver initialises a store: the first clears the header block and writes the bitmap and the pages, the second
+writes only the header. An installation stopped before the second leaves no valid header, and the driver opens no store there.
 """
 import hashlib
 import importlib.util
@@ -186,9 +188,10 @@ RUN = 1024   # pages per RAW chunk (4 MiB)
 
 
 def store_image(disk, destination, partition_bytes):
-    """The Android sparse image that installs the store of DISK on a partition of PARTITION_BYTES: the header and the whole
-    bitmap (its clear bits too, over whatever the partition held), and each page that holds data; the rest is left as it is.
-    Returns (pages, present pages, SHA-256 of the store's header and bitmap)."""
+    """The Android sparse image that installs the store of DISK on a partition of PARTITION_BYTES, all but its header: a zero
+    header block, the whole bitmap (its clear bits too, over whatever the partition held), and each page that holds data; the
+    rest is left as it is. store_header_image writes the header after it. Returns (pages, present pages, SHA-256 of the store's
+    header and bitmap)."""
     logical = Path(disk).stat().st_size
     pages = logical // PAGE
     bitmap_blocks = -(-pages // (8 * PAGE))
@@ -248,9 +251,20 @@ def store_image(disk, destination, partition_bytes):
             if run:
                 raw(run_start, run)
         skip_to(blocks)
-        out.seek(meta_at)
-        out.write(store_header(pages, present))
+        out.seek(meta_at + PAGE)
         out.write(bitmap)
         out.seek(0)
         out.write(struct.pack('<IHHHHIIII', SPARSE_MAGIC, 1, 0, 28, 12, PAGE, blocks, chunks, 0))
     return pages, present, hashlib.sha256(store_header(pages, present) + bytes(bitmap)).hexdigest()
+
+
+def store_header_image(destination, partition_bytes, pages, present):
+    """The Android sparse image written after store_image's: the store's header in block 0 and nothing else. It describes the
+    whole partition (the rest DONT_CARE): given a shorter image, the bootloader writes zeros over the rest of the partition."""
+    blocks = partition_bytes // PAGE
+    if blocks < 2:
+        raise ValueError(f'a partition of {partition_bytes} bytes holds no store')
+    with open(destination, 'xb') as out:
+        out.write(struct.pack('<IHHHHIIII', SPARSE_MAGIC, 1, 0, 28, 12, PAGE, blocks, 2, 0))
+        out.write(struct.pack('<HHII', RAW, 0, 1, 12 + PAGE) + store_header(pages, present))
+        out.write(struct.pack('<HHII', DONT_CARE, 0, blocks - 1, 12))

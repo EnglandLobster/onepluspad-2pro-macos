@@ -23,7 +23,7 @@ Linux 主机
                     └─▶ 原生驱动：显示、GPU、存储、触控、手写笔、键盘、Wi‑Fi、音频、传感器、电源、相机
                          └─▶ macOS 桌面
 
-存储分区：Android（16 GiB）│ Linux（可选）│ macOS：ESP · 系统卷 · Data
+存储分区：Android（16 GiB）│ Linux（可选）│ macOS：ESP · NVRAM · 系统盘
 ```
 
 ## 仓库布局与改动位置
@@ -97,7 +97,7 @@ fastboot -s DEVICE_SERIAL boot /path/to/macos-boot.img
 | --- | --- | --- |
 | `macos_esp` | EFI System，FAT32，1 GiB | `EFI/DARWIN/BOOT.BIN`、`VERSION`，以及其他固件和本机校准文件 |
 | `macos_nvram` | 项目自定固定 GUID，8 MiB | 预留 NVRAM 分区；安装时清零，当前运行时尚无读写方 |
-| `macos` | Apple APFS 类型 | 系统盘的存储，至少 64 GiB（`boards/erhai/board.toml` 的 `macos_gib`）。系统盘按 Apple 的布局：GPT 里一个 ISC 容器（xART、Hardware），一个主容器（System、Data、Preboot、VM，System 和 Data 同在一个卷组）。安装器整块写入；`BOOT.BIN` 只带同样大小的空种子 |
+| `macos` | Apple APFS 类型 | 系统盘的存储，至少 64 GiB（`boards/erhai/board.toml` 的 `macos_gib`）。系统盘按 Apple 的布局：GPT 里一个 ISC 容器（xART、Hardware），一个主容器（System、Data、Preboot、VM，System 和 Data 同在一个卷组）。安装器分两次写入：先写头块清零后的存储（位图和有数据的页），最后单独写头块，中途停下的安装不留下有效的存储；`BOOT.BIN` 只带同样大小的空种子 |
 
 `BOOT.BIN` 包含内核集合、Apple 设备树、系统盘的空种子、项目映像和信任缓存。项目映像装着项目自己的组件，启动时只读叠在项目专属的目录上，所以升级换 `BOOT.BIN` 时它们一起更换，见[构建](BUILD.md#完整桌面构建)。UEFI 按 GPT 类型和 `macos_esp` 名称识别只读窗口，从中读取 `BOOT.BIN`。
 
