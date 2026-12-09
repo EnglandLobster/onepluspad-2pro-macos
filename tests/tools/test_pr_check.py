@@ -519,6 +519,45 @@ class PrCheckTests(unittest.TestCase):
             self.assertIn('FAIL arch ', res.stdout)
             self.assertIn('Sm8750Foo.cpp', res.stdout)
 
+    def test_upstream_tree_import_is_exempt_from_line_and_size_gates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = init_sample_repo(tmp)
+            run_git(repo, 'checkout', '-q', '-b', 'import')
+            tree = repo / 'drivers/soc/upstream'
+            (tree / 'PianoUp').mkdir(parents=True)
+            (tree / 'ORIGIN.toml').write_text('# SPDX-License-Identifier: BSD-2-Clause-Patent\n', encoding='utf-8')
+            (tree / 'PianoUp/PianoUp.cpp').write_text(
+                '// SPDX-License-Identifier: BSD-2-Clause-Patent\n'
+                '#pragma clang diagnostic ' 'ignored "-Wunused-variable"\n'
+                'void name(char *buf) { proc_selfname(buf, 16); }\n' + ''.join(f'int v{i} = {i};\n' for i in range(400)),
+                encoding='utf-8')
+            (repo / 'NOTICE').write_text('SPDX-License-Identifier: BSD-2-Clause-Patent\ndrivers/soc/upstream\n',
+                                         encoding='utf-8')
+            run_git(repo, 'add', '.')
+            origin = 'Origin: upstream 0123456789abcdef0123456789abcdef01234567'
+            message = ['-m', 'upstream: import the driver from upstream', '-m', 'Take the upstream files unchanged.']
+            run_git(repo, 'commit', '-q', *message, '-m', origin)
+            res = self.run_check(repo, '--base', 'main', '--no-tests')
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertNotIn('CHECK size', res.stdout)
+
+            # Without Origin:, the same lines are local code and checked in full.
+            run_git(repo, 'commit', '-q', '--amend', *message)
+            res = self.run_check(repo, '--base', 'main', '--no-tests')
+            self.assertEqual(res.returncode, 1)
+            self.assertIn('FAIL dead ', res.stdout)
+            self.assertIn('FAIL arch ', res.stdout)
+            self.assertIn('CHECK size', res.stdout)
+
+            # Neither is an Origin: commit that also changes code outside the tree.
+            (repo / 'drivers/soc/local.cpp').write_text('// SPDX-License-Identifier: BSD-2-Clause-Patent\nint x;\n',
+                                                        encoding='utf-8')
+            run_git(repo, 'add', '.')
+            run_git(repo, 'commit', '-q', '--amend', *message, '-m', origin)
+            res = self.run_check(repo, '--base', 'main', '--no-tests')
+            self.assertEqual(res.returncode, 1)
+            self.assertIn('FAIL arch ', res.stdout)
+
 
 if __name__ == '__main__':
     unittest.main()
