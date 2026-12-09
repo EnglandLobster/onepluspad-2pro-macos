@@ -36,7 +36,6 @@ DRIVER_SPECS = {
         'patches': ('erhai-sensors.patch', 'service-lifecycle.patch'),
     },
     'storage': {
-        'network_patches': ('null-ethernet-address.patch',),
         'crypto_patches': ('fairplay-uid-selectors.patch',),
     },
 }
@@ -467,15 +466,7 @@ def extra_driver(name):
 
 def null_ethernet():
     # Upstream's built-in en0, with this tablet's address from the device tree (drivers/common/network).
-    with stage_dir('network') as stage:
-        archive = stage / 'network.tar'
-        run('git', '-C', NATIVE, 'archive', '--output', archive, 'HEAD', 'package/PianoNullEthernet')
-        with tarfile.open(archive) as files:
-            files.extractall(stage, filter='data')
-        for patch in DRIVER_SPECS['storage']['network_patches']:
-            run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', stage,
-                '-i', DRIVERS / 'common/network' / patch)
-        compile_driver('PianoNullEthernet', [stage / 'package/PianoNullEthernet/PianoNullEthernet.cpp'], [INCLUDE])
+    compile_driver('PianoNullEthernet', [DRIVERS / 'common/network/PianoNullEthernet/PianoNullEthernet.cpp'], [INCLUDE])
 
 
 def thermal_driver():
