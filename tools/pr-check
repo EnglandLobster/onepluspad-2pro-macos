@@ -506,6 +506,17 @@ def _in_origin_tree(rev, path):
     return any(_has_origin(rev, '/'.join(parts[:depth])) for depth in range(1, len(parts) + 1))
 
 
+@functools.cache
+def _blobs(rev):
+    return {line.split()[2] for line in git('ls-tree', '-r', rev).splitlines()}
+
+
+def _copy_kept(rev, path):
+    """A file deleted at rev whose content stays in the tree: one of two identical copies removed."""
+    blob = git('rev-parse', '--verify', '-q', f'{rev}^:{path}', check=False)
+    return blob is not None and blob.strip() in _blobs(rev)
+
+
 # The build and registration files an import commit updates along with its tree.
 IMPORT_SUPPORT = ('NOTICE', 'pins/', 'tools/build', 'tests/host-tests.toml', 'tests/build/')
 
@@ -594,7 +605,7 @@ def check_lines(rev, short, files, pins, imported=False):
         in_kernel_or_drivers = path.startswith(('kernel/', 'drivers/'))
         in_spdx_guarded = path.startswith(('kernel/', 'drivers/', 'boot/menu/', 'userland/'))
         if f.status == 'D':
-            if is_test(f.old) and not upstream:
+            if is_test(f.old) and not upstream and not _copy_kept(rev, f.old):
                 report('FAIL', 'dead', f'{short}:{f.old}', 'deletes a test file; keep the test, and change what it checks '
                        'only together with the behaviour it checks, saying why in the commit message')
             continue

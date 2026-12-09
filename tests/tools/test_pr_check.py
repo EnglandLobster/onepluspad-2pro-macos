@@ -559,5 +559,29 @@ class PrCheckTests(unittest.TestCase):
             self.assertIn('FAIL arch ', res.stdout)
 
 
+    def test_removing_one_of_two_identical_test_copies_keeps_the_test(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = init_sample_repo(tmp)
+            body = '// SPDX-License-Identifier: BSD-2-Clause-Patent\nint main(void) { return 0; }\n'
+            for tree in ('a', 'b'):
+                (repo / f'drivers/soc/{tree}/tests').mkdir(parents=True)
+                (repo / f'drivers/soc/{tree}/tests/check.c').write_text(body, encoding='utf-8')
+            (repo / 'drivers/soc/b/tests/only.c').write_text(body + '// b\n', encoding='utf-8')
+            run_git(repo, 'add', '.')
+            run_git(repo, 'commit', '-q', '-m', 'base: two copies of a test')
+            run_git(repo, 'checkout', '-q', '-b', 'dedupe')
+            run_git(repo, 'rm', '-q', 'drivers/soc/b/tests/check.c')
+            message = ['-m', 'b: use the test of a', '-m', 'The copy in b is identical to the one in a.']
+            run_git(repo, 'commit', '-q', *message)
+            res = self.run_check(repo, '--base', 'main', '--no-tests')
+            self.assertNotIn('FAIL dead ', res.stdout)
+
+            # A test whose content is nowhere else is still a deleted test.
+            run_git(repo, 'rm', '-q', 'drivers/soc/b/tests/only.c')
+            run_git(repo, 'commit', '-q', '--amend', *message)
+            res = self.run_check(repo, '--base', 'main', '--no-tests')
+            self.assertIn('FAIL dead ', res.stdout)
+            self.assertIn('only.c', res.stdout)
+
 if __name__ == '__main__':
     unittest.main()
