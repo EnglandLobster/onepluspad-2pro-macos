@@ -3,6 +3,20 @@
 
 [中文](CHANGELOG.md)
 
+## 0.7.2
+
+2026-12-10
+
+A fix release: fixes the kernel panic at the end of ordinary restarts, powers the display and its link off in system sleep, gives macOS and Ubuntu 123 MiB more usable memory each, fixes Bluetooth after waking from sleep, and adds building on Apple silicon Macs. Upgrade from `0.6.x` or `0.7.x` with `tools/install update`; no reinstall is needed.
+
+- **Kernel panic on restart**: the system and Data volumes were not marked as system mounts, so the first unmount pass of shutdown removed them, launchd then failed to read a shared library and exited, and most ordinary restarts ended in a kernel panic that also cut short the writes pending at shutdown. Both volumes are now unmounted only after init is suspended, as on macOS.
+- **Display off in sleep**: in system sleep the panel, the DSI link and the whole display subsystem (MDSS) are powered off, the DISPCC PLLs the display runs on are stopped and the display drops its MMCX sleep vote; on wake the power comes back and the display is rebuilt with the boot configuration.
+- **Memory map**: the UEFI memory map is now built from the memory stock ABL actually grants, with the whole ADSP region kept reserved, giving macOS and Ubuntu 123 MiB more each; the two stock no-map regions the mainline device tree lacked are now reserved.
+- **Bluetooth after sleep**: the WCN7860 stays powered during sleep and its GENI UART is suspended and resumed as on stock, so scanning and connecting work after wake.
+- **Boot menu watchdog**: the main menu, the Tools submenu and the confirmation dialog share one input wait that feeds the watchdog, so staying in the confirmation dialog for about half a minute no longer resets the tablet.
+- **Building on macOS hosts**: building on an Apple silicon macOS host is supported (#133, by `EnglandLobster`).
+- **Reset cause and panic record**: each boot records how the previous session ended (an ordinary restart, a kernel panic or a hardware reset), and a panic's message and the console before it survive the reset; driver log lines longer than the kernel's line buffer are split.
+
 ## 0.7.1
 
 2026-12-09
