@@ -704,6 +704,7 @@ paths = ["firmware/boot-manager/", "boot/stage0/handoff.h", "tools/gen-picker-as
 run = '''
 cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all firmware/boot-manager/tests/test_boot_manager.c -o "$OUT/t"
 "$OUT/t"
+python3 firmware/boot-manager/tests/test_menu_watchdog.py
 FONT=/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc
 PIN_SHA=b76b0433203017ca80401b2ee0dd69350349871c4b19d504c34dbdd80541690a
 if [ -f "$FONT" ] && [ "$(sha256sum "$FONT" | awk '{print $1}')" = "$PIN_SHA" ] && python3 -c "import PIL" 2>/dev/null; then
