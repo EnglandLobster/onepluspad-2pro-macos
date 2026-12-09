@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // PianoDpu B1b in the kernel (DpuFlip.cpp).
 #pragma once
+#include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOReturn.h>
+#include <string.h>
 #include "DpuSurvey.h"
 
 class IOService;
@@ -13,6 +15,19 @@ struct PianoDpuScanoutDiagnostics;
 namespace pianodpu {
 
 namespace flip { struct Stats; struct CleanQualification; }
+
+// One driver log line. The log keeps 255 characters of a line and drops the newline of a longer one, so the next line ran on into
+// its cut end: a longer line goes out in pieces, each after the first starting with "+ ".
+inline void logLine(const char *line)
+{
+  constexpr size_t kPiece = 236;
+  char piece[kPiece + 1];
+  const size_t n = strlen(line);
+  for (size_t at = 0; at == 0 || at < n; at += kPiece) {
+    strlcpy(piece, line + at, sizeof piece);
+    IOLog("PianoDpu: %s%s\n", at ? "+ " : "", piece);
+  }
+}
 
 // piano-dpu=2: B1b's ladder (piano-dpu-flip=N, docs/drivers/dpu.md section 8) on the calling thread, after the survey s and m
 // (smmuLevel: piano-dpu-smmu, 3 lets a bank the boot loader translates be walked and taken over). Step 4 does not return while

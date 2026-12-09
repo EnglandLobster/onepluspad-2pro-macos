@@ -10,8 +10,8 @@
 //     output and bit dividers at 1 when the VCO itself can run at the bit clock (clk_divider_bestdiv's exact first divider);
 //   disp/dpu1/dpu_hw_intf.c: dpu_hw_intf_setup_timing_engine (DSC over a wide bus: data width = bytes per line / 6);
 //   disp/dpu1/dpu_hw_dsc_1_2.c: dpu_hw_dsc_config_1_2 (MAIN_CONF, PICTURE_SIZE, SLICE_SIZE; split panel, two encoders a link).
-// The DSC parameters are the panel's (Linux panel-novatek-nt36536.c, csot_xn242_dsc_cfg): v1.2, 8 bpc, 8 bpp, slices 848x20,
-// two a link, block prediction; the panel's decoder is configured by its own on-commands, never by a DCS PPS.
+// The DSC parameters are the panel's, from board.toml [display.panel] dsc (ErhaiDpuBoard.h: kDsc*, kSlice*); the panel's decoder
+// is configured by its own on-commands, never by a DCS PPS.
 #pragma once
 #include <stdint.h>
 #include "DpuHw.h"
@@ -19,8 +19,7 @@
 namespace pianodpu {
 namespace cold {
 
-constexpr unsigned kLinks = 2, kLanes = 4, kRgbBpp = 24;
-constexpr unsigned kDscBpc = 8, kDscBpp = 8, kDscMinor = 2, kSliceWidth = 848, kSliceHeight = 20, kSlicesPerLink = 2;
+constexpr unsigned kLinks = 2, kLanes = 4, kRgbBpp = 24;   // Linux csot_xn242_desc: two bonded links of four lanes, RGB888
 constexpr uint64_t kPllRefHz = 19200000, kPllMinHz = 600000000, kPllMaxHz = 5000000000;
 constexpr unsigned kPllFracBits = 18;
 constexpr uint32_t kDsiCompressedPixelStream = 0x0b;   // MIPI_DSI_COMPRESSED_PIXEL_STREAM
@@ -158,7 +157,8 @@ inline bool image(const Mode &m, Image *out)
   im.intf.dataHctl = (start + t.dataWidth - 1) << 16 | start;
   // dpu_hw_dsc_config_1_2: minor version, bpp in 1/16 at bit 10, block prediction (20), RGB conversion (4), line buffer depth
   // bpc + 1 (drm_dsc_setup_rc_params' line_buf_depth for 8 bpc DSC 1.2), bpc; the picture is one link's.
-  im.dsc.mainConf = kDscMinor << 28 | (kDscBpp << 4) << 10 | 1u << 20 | 1u << 4 | (kDscBpc + 1) << 6 | kDscBpc;
+  im.dsc.mainConf = kDscMinor << 28 | (kDscBpp << 4) << 10 | uint32_t(kDscBlockPrediction) << 20 | 1u << 4 | (kDscBpc + 1) << 6 |
+                    kDscBpc;
   im.dsc.picSize = kPanelHeight << 16 | kPanelWidth / kLinks;
   im.dsc.sliceSize = kSliceHeight << 16 | kSliceWidth;
   *out = im;

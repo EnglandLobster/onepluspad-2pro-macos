@@ -77,7 +77,7 @@ void note(const char *fmt, ...)
   va_start(ap, fmt);
   vsnprintf(line, sizeof line, fmt, ap);
   va_end(ap);
-  IOLog("PianoDpu: %s\n", line);
+  logLine(line);
 }
 
 void stage(int32_t value, const char *what)
@@ -579,7 +579,7 @@ class KernelHw {
     va_start(ap, fmt);
     vsnprintf(text, sizeof text, fmt, ap);
     va_end(ap);
-    IOLog("PianoDpu: %s\n", text);
+    logLine(text);
   }
 };
 

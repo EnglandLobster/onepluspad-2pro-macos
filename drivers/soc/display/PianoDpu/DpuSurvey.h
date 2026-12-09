@@ -6,8 +6,9 @@
 // Order: (1) the clock gate: GCC's display AHB branch, then DISPCC's MDSS GDSC and the MDSS AHB / MDP branches. A load from an
 // unclocked MDSS block can stall the bus (UniXNU's SM8750 phone ports hung or reset on exactly that), so nothing of MDSS, the DPU
 // or the DSI controllers is loaded unless the gate passes. (2) MDSS top, DPU top, the 10 pipes, the 6 CTLs, the 8 LMs, the 4 DSPPs'
-// PCC/GC words, MERGE_3D, the 4 DSC cores, INTF1 and INTF2 (the panel's; the DP INTFs 0 and 3 are not read), each DSI controller
-// only with its own byte and pixel clocks on. (3) The panel ID pin (TLMM, always readable). (4) The
+// PCC/GC words, MERGE_3D, the 4 DSC cores with their rate-control words, INTF1 and INTF2 (the panel's; the DP INTFs 0 and 3 are not
+// read), each DSI controller only with its own byte and pixel clocks on, the two DSI PHYs' common and lane words, and each PHY's PLL
+// words only with that PLL powered. (3) The panel ID pin (TLMM, always readable). (4) The
 // apps SMMU's entries for the DPU's streams and their context banks. (5) Optionally (smmu level 3), the bank's own translation of
 // the splash framebuffer, walked in its page tables: loads from the table memory the boot loader left, which XNU does not own.
 #pragma once
@@ -39,9 +40,43 @@ struct DsppRegs {
   uint32_t pcc[13];   // +0x1700 .. +0x1730: enable, then the constant and matrix words
   uint32_t gcEnable, gcSwap;
 };
+// The words the cold path programs (DpuColdLink.h, after msm dpu_hw_dsc_1_2.c and dsi_phy_7nm.c) that the rest of the survey does
+// not show: read once at boot, with the boot chain's display running, to check the computed image against them.
+constexpr uint32_t kDscRc = 0x3c;         // encoder MISC_SIZE .. RC_RANGE_BPG_OFFSETS_2: HRD delays, RC scale, offsets, flatness,
+constexpr unsigned kDscRcWords = 24;      // model size, RC config, buffer thresholds, min/max QP and BPG offsets
+constexpr uint32_t kDsc4hsMerge = 0x10;   // encoder ctl DSC_4HS_MERGE_EN +0x10, DSC_4HS_MERGE_CFG +0x14
+// PHY common: CLK_CFG0/1, GLBL_CTRL, RBUF_CTRL, VREG_CTRL_0, CTRL_0..3, LANE_CFG0/1, PLL_CNTRL, DPHY_SOT; LANE_CTRL0..4,
+// TIMING_CTRL_0..13; GLBL_HSTX_STR_CTRL_0/1, the three RESCODE offsets, LPTX_STR, PEMPH_0/1, STR_SWI_CAL_SEL, VREG_CTRL_1,
+// CTRL_4, GLBL_DIGTOP_SPARE4, PHY_STATUS, LANE_STATUS0/1, GLBL_DIGTOP_SPARE10, CTRL_5.
+constexpr uint16_t kPhyCmnWords[] = {0x010, 0x014, 0x018, 0x01c, 0x020, 0x024, 0x028, 0x02c, 0x030, 0x034, 0x038, 0x03c, 0x040,
+                                     0x0a0, 0x0a4, 0x0a8, 0x0ac, 0x0b0, 0x0b4, 0x0b8, 0x0bc, 0x0c0, 0x0c4, 0x0c8, 0x0cc, 0x0d0,
+                                     0x0d4, 0x0d8, 0x0dc, 0x0e0, 0x0e4, 0x0e8, 0x0ec, 0x0f0, 0x0f4, 0x0f8, 0x0fc, 0x100, 0x104,
+                                     0x108, 0x10c, 0x110, 0x114, 0x128, 0x140, 0x148, 0x14c, 0x1ac, 0x1b0};
+constexpr unsigned kPhyCmnCount = sizeof kPhyCmnWords / sizeof kPhyCmnWords[0];
+constexpr unsigned kPhyLaneCount = 5, kPhyLaneWords = 7;   // per lane CFG0..2, TEST_DATAPATH, PIN_SWAP, LPRX_CTRL, TX_DCTRL
+// PLL: every word Linux's set_rate and hzindep programming writes, SYSTEM_MUXES, the decimal and fractional divider, OUTDIV_RATE,
+// COMMON_STATUS_ONE (lock).
+constexpr uint16_t kPhyPllWords[] = {0x004, 0x010, 0x018, 0x020, 0x024, 0x028, 0x044, 0x068, 0x078, 0x090, 0x094, 0x0a8,
+                                     0x0b8, 0x0bc, 0x0c8, 0x0e0, 0x0e4, 0x0e8, 0x0ec, 0x150, 0x154, 0x158, 0x160, 0x168,
+                                     0x170, 0x178, 0x190, 0x194, 0x1b0, 0x240, 0x248, 0x250, 0x258, 0x260};
+constexpr unsigned kPhyPllCount = sizeof kPhyPllWords / sizeof kPhyPllWords[0];
+template <unsigned N>
+constexpr unsigned wordIndex(const uint16_t (&words)[N], uint32_t off)
+{
+  for (unsigned k = 0; k < N; ++k)
+    if (words[k] == off) return k;
+  return N;
+}
+static_assert(wordIndex(kPhyCmnWords, kPhyCtrl0) < kPhyCmnCount, "CTRL_0 is a common word");
+
 struct DscRegs {
   uint32_t mainCnf;
   uint32_t dfCtrl[2], mainConf[2], picSize[2], sliceSize[2], ctl[2], cfg[2];
+  uint32_t rc[2][kDscRcWords], merge4hs[2][2];
+};
+struct PhyRegs {
+  uint32_t cmn[kPhyCmnCount], lane[kPhyLaneCount][kPhyLaneWords], pll[kPhyPllCount];
+  bool pllRead;   // the PLL's digital top and bias were on (CMN_CTRL_0 bits 6 and 5)
 };
 struct IntfRegs {
   uint32_t en, config, hsyncCtl, vsyncPeriod, vsyncWidth, dispVStart, dispVEnd, actVStart, actVEnd, dispHctl, actHctl, border,
@@ -69,6 +104,7 @@ struct Survey {
   IntfRegs intfs[kIntfCount]{};
   DsiRegs dsi[2]{};
   bool dsiRead[2] = {false, false};   // a controller is read only with its byte and pixel clocks on
+  PhyRegs phy[2]{};
   unsigned loads = 0;
 };
 
@@ -221,6 +257,8 @@ void surveyDpu(Survey &s, Load load)
     s.merge3d[i][0] = rd(kMdp + kMerge3dBase[i]);
     s.merge3d[i][1] = rd(kMdp + kMerge3dBase[i] + 4);
   }
+  // The DSC cores are MDP blocks like the pipes and mixers: the gate's MDSS GDSC, MDSS AHB and MDP core clock cover all of their
+  // words, the rate-control ones included.
   for (unsigned i = 0; i < kDscCount; ++i) {
     const uint64_t b = kMdp + kDscBase + kDscStride * i;
     DscRegs &d = s.dscs[i];
@@ -232,6 +270,8 @@ void surveyDpu(Survey &s, Load load)
       d.sliceSize[e] = rd(b + kDscEnc[e] + 0x38);
       d.ctl[e] = rd(b + kDscCtl[e]);
       d.cfg[e] = rd(b + kDscCtl[e] + 4);
+      for (unsigned k = 0; k < kDscRcWords; ++k) d.rc[e][k] = rd(b + kDscEnc[e] + kDscRc + 4 * k);
+      for (unsigned k = 0; k < 2; ++k) d.merge4hs[e][k] = rd(b + kDscCtl[e] + kDsc4hsMerge + 4 * k);
     }
   }
   for (unsigned i = 0; i < kIntfCount; ++i) {
@@ -266,6 +306,21 @@ void surveyDpu(Survey &s, Load load)
     static_assert(sizeof at / sizeof at[0] == sizeof to / sizeof to[0], "DSI table");
     for (unsigned k = 0; k < sizeof at / sizeof at[0]; ++k) *to[k] = rd(b + at[k]);
     for (unsigned k = 0; k < 3; ++k) d.timing[k] = rd(b + kDsiTimingWords[k]);
+  }
+  for (unsigned i = 0; i < 2; ++i) {
+    // A DSI PHY's common and lane words need the MDSS GDSC (the PHYs are MDSS children) and the MDSS AHB clock (the PHY's "iface"
+    // clock, Linux sm8750.dtsi phy@ae95000), both of which the gate just checked. No link clock is involved: Linux reads CLK_CFG0/1
+    // with only these on (dsi_7nm_pll_save_state).
+    PhyRegs &p = s.phy[i];
+    for (unsigned k = 0; k < kPhyCmnCount; ++k) p.cmn[k] = rd(kDsiPhy[i] + kPhyCmnWords[k]);
+    for (unsigned l = 0; l < kPhyLaneCount; ++l)
+      for (unsigned k = 0; k < kPhyLaneWords; ++k) p.lane[l][k] = rd(kDsiPhy[i] + kDsiPhyLanes + kDsiPhyLaneStride * l + 4 * k);
+    // The PLL's words additionally need the PHY's digital top and the PLL bias powered: Linux sets PLL_SHUTDOWNB before every PLL
+    // read (dsi_pll_enable_pll_bias in recalc_rate and save_state) and DIGTOP_PWRDN_B before any PLL access (dsi_7nm_phy_enable).
+    // The survey stores nothing, so it reads a PLL only where the boot chain left both bits set.
+    p.pllRead = (p.cmn[wordIndex(kPhyCmnWords, kPhyCtrl0)] & 0x60u) == 0x60u;
+    if (!p.pllRead) continue;
+    for (unsigned k = 0; k < kPhyPllCount; ++k) p.pll[k] = rd(kDsiPll[i] + kPhyPllWords[k]);
   }
   s.loads += n;
 }

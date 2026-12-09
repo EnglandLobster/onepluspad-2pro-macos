@@ -11,6 +11,7 @@ def generate(board):
     cfg = tomllib.loads(board.read_text())
     display = cfg['display']
     panel = display['panel']
+    dsc = panel['dsc']
     hidpi = display['hidpi']
     gop = tomllib.loads(board.with_name('gop.toml').read_text())['arm-io']['gop-display']
     geometry = gop['u32']
@@ -50,6 +51,13 @@ def generate(board):
         f'constexpr uint32_t kSmmuSlotBytes = {slot_bytes:#x}u;',
         f'constexpr uint32_t kProductId = {product_id:#x}u;',
         f'constexpr uint64_t kBuiltinProductId = {builtin_product_id:#x}ULL;',
+        f'constexpr uint32_t kDscMinor = {dsc["version"][1]}u;',
+        f'constexpr uint32_t kDscBpc = {dsc["bpc"]}u;',
+        f'constexpr uint32_t kDscBpp = {dsc["bpp"]}u;',
+        f'constexpr uint32_t kSliceWidth = {dsc["slice"][0]}u;',
+        f'constexpr uint32_t kSliceHeight = {dsc["slice"][1]}u;',
+        f'constexpr uint32_t kSlicesPerLink = {dsc["slices_per_link"]}u;',
+        f'constexpr bool kDscBlockPrediction = {"true" if dsc["block_prediction"] else "false"};',
         'struct Mode { unsigned hz, hfp, hsync, hbp, vfp, vsync, vbp; };',
         'constexpr Mode kModes[] = {',
     ]

@@ -110,7 +110,7 @@ void note(const char *fmt, ...)
   va_start(ap, fmt);
   vsnprintf(line, sizeof line, fmt, ap);
   va_end(ap);
-  IOLog("PianoDpu: %s\n", line);
+  logLine(line);
 }
 
 uint64_t nowUs()

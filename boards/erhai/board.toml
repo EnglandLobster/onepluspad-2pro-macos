@@ -70,6 +70,10 @@ model = "CSOT XN242"
 size_mm = [274, 193]
 # Linux panel-novatek-nt36536.c, csot_xn242_modes: 1696 pixels a DSI link, two links, by 2400.
 active = [3392, 2400]
+# Linux panel-novatek-nt36536.c, csot_xn242_dsc_cfg: DSC 1.2, bits per component, compressed bits per pixel, the slice
+# (width, height) and slices a DSI link, block prediction. The panel's decoder takes these from its own on-commands (the vendor
+# 0x91 block), never from a DCS PPS.
+dsc = { version = [1, 2], bpc = 8, bpp = 8, slice = [848, 20], slices_per_link = 2, block_prediction = true }
 
 [[display.panel.modes]]
 hz = 120

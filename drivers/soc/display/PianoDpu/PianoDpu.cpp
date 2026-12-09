@@ -100,7 +100,7 @@ void note(const char *fmt, ...)
   va_start(ap, fmt);
   vsnprintf(line, sizeof line, fmt, ap);
   va_end(ap);
-  IOLog("PianoDpu: %s\n", line);
+  logLine(line);
 }
 
 void stage(int32_t value, const char *what)
@@ -519,6 +519,64 @@ void reportColdImage(const Survey &s)
        im.rate.bitHz, im.pll.decimal, im.pll.fraction, im.pll.clockInverters, im.pll.vcoConfig1, im.pll.pixDivBit, im.pll.pixDivByTwo);
 }
 
+// The cold path's words the boot never showed (DpuSurvey.h: the DSI compression word, the PHYs' common, lane and PLL words, the DSC
+// encoders' rate-control words), as offset=value pairs from the block's base, 13 a line (IOLog cuts a line at 255 characters).
+void noteWords(const char *block, const uint16_t *off, const uint32_t *v, unsigned n)
+{
+  constexpr unsigned kPerLine = 13;
+  const unsigned lines = (n + kPerLine - 1) / kPerLine;
+  for (unsigned l = 0; l < lines; ++l) {
+    char text[kPerLine * 13 + 1];
+    size_t at = 0;
+    for (unsigned k = l * kPerLine; k < n && k < (l + 1) * kPerLine; ++k)
+      at += size_t(snprintf(text + at, sizeof text - at, " %03x=%08x", off[k], v[k]));
+    note("cold %s %u/%u:%s", block, l + 1, lines, text);
+  }
+}
+
+void reportColdWords(const Survey &s)
+{
+  char block[16];
+  for (unsigned i = 0; i < 2; ++i) {
+    if (!s.dsiRead[i]) continue;
+    const uint16_t off = kDsiVidCompress;
+    snprintf(block, sizeof block, "dsi%u", i);
+    noteWords(block, &off, &s.dsi[i].compress, 1);
+  }
+  for (unsigned i = 0; i < 2; ++i) {
+    const PhyRegs &p = s.phy[i];
+    snprintf(block, sizeof block, "phy%u", i);
+    noteWords(block, kPhyCmnWords, p.cmn, kPhyCmnCount);
+    uint16_t off[kPhyLaneCount * kPhyLaneWords];
+    for (unsigned k = 0; k < kPhyLaneCount * kPhyLaneWords; ++k)
+      off[k] = uint16_t(kDsiPhyLanes + kDsiPhyLaneStride * (k / kPhyLaneWords) + 4 * (k % kPhyLaneWords));
+    snprintf(block, sizeof block, "phy%u lanes", i);
+    noteWords(block, off, &p.lane[0][0], kPhyLaneCount * kPhyLaneWords);
+    snprintf(block, sizeof block, "pll%u", i);
+    if (p.pllRead)
+      noteWords(block, kPhyPllWords, p.pll, kPhyPllCount);
+    else
+      note("cold pll%u: not read (CMN_CTRL_0 %08x: digital top or PLL bias off)", i, p.cmn[wordIndex(kPhyCmnWords, kPhyCtrl0)]);
+  }
+  for (unsigned i = 0; i < kDscCount; ++i)
+    for (unsigned e = 0; e < 2; ++e) {
+      const DscRegs &d = s.dscs[i];
+      if ((d.ctl[e] & 0xfu) == 0xfu) continue;   // no pingpong feeds this encoder
+      uint16_t off[kDscRcWords + 2];
+      uint32_t v[kDscRcWords + 2];
+      for (unsigned k = 0; k < kDscRcWords; ++k) {
+        off[k] = uint16_t(kDscEnc[e] + kDscRc + 4 * k);
+        v[k] = d.rc[e][k];
+      }
+      for (unsigned k = 0; k < 2; ++k) {
+        off[kDscRcWords + k] = uint16_t(kDscCtl[e] + kDsc4hsMerge + 4 * k);
+        v[kDscRcWords + k] = d.merge4hs[e][k];
+      }
+      snprintf(block, sizeof block, "dsc%u enc%u", i, e);
+      noteWords(block, off, v, kDscRcWords + 2);
+    }
+}
+
 void reportSmmu(const SmmuSurvey &m)
 {
   note("SMMU scr0 %08x idr0 %08x idr1 %08x: %u stream-match groups, %u banks, %u pages%s%s", m.scr0, m.idr0, m.idr1, m.groups, m.banks,
@@ -737,6 +795,7 @@ void PianoDpu::run()
     reportIntfs(s);
     reportDsi(s);
     reportColdImage(s);
+    reportColdWords(s);
   } else {
     stage(2, "MDSS, DPU and DSI skipped: the gate is closed (docs/drivers/dpu.md section 8: the next step)");
   }

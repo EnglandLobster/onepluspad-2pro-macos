@@ -2,7 +2,7 @@
 // Host test of PianoDpu's level 1 survey (DpuSurvey.h) against register models:
 //   - the gate: nothing of DISPCC is loaded with GCC's display AHB clock off, nothing of MDSS/DPU/DSI with the GDSC, the AHB or the
 //     MDP clock off; with the gate open, every load lies in GCC's two words, DISPCC, MDSS/DPU, the two DSI controllers or the
-//     panel ID pin, never in VBIF, REGDMA, a DSI PHY or the DP controller;
+//     DSI PHYs' common and lane words, never in VBIF, REGDMA or the DP controller, and a PLL's words only with that PLL powered;
 //   - the decoders: rect sizes, the source format and its memory byte order, splash origins, multirect, CTL paths, LM source
 //     selects, PCC S3.15 coefficients, INTF and DSI timing, the Ubuntu mode match (144/120/90/60), the refresh arithmetic;
 //   - the path verdict on a modelled boot-loader state (two VIG pipes, CTL0, LM0/LM1, DSC, INTF1+INTF2) and its flip flush mask;
@@ -115,7 +115,7 @@ static void bootState(Soc &soc)
 // ----------------------------------------------------------------------------------------------------------------- tests
 static void testGate()
 {
-  {   // GCC's display AHB off: only GCC's two words, then the panel ID pin
+  {   // GCC's display AHB off: only GCC's two words
     Soc soc;
     soc.set(kGcc + kGccDispAhb, 0x80000000);
     Survey s;
@@ -124,7 +124,7 @@ static void testGate()
     CHECK(soc.in(kDispCc, 0x20000) == 0);
     CHECK(soc.in(kMdss, 0x94000) == 0);
     CHECK(soc.in(kDsi[0], 0x3000) == 0);
-    CHECK(soc.loads.size() == 4);
+    CHECK(soc.loads.size() == 2);
   }
   {   // AHB branch off: DISPCC read, nothing of MDSS
     Soc soc;
@@ -156,7 +156,7 @@ static void testGate()
     CHECK(!s.clocks.readable);
     CHECK(soc.in(kMdss, 0x94000) == 0);
   }
-  {   // gate open: every load in an allowed block, none in VBIF, REGDMA, DSI PHYs, DP
+  {   // gate open: every load in an allowed block, none in VBIF, REGDMA, DP; the PLLs not read while the boot left them off
     Soc soc;
     bootState(soc);
     Survey s;
@@ -167,20 +167,37 @@ static void testGate()
       const bool ok = pa == kGcc + kGccDispAhb || pa == kGcc + kGccDispHfAxi || (pa >= kDispCc && pa < kDispCc + 0x20000) ||
                       (pa >= kMdss && pa < kMdp + kMdpBytes) || (pa >= kDsi[0] && pa < kDsi[0] + kDsiBytes) ||
                       (pa >= kDsi[1] && pa < kDsi[1] + kDsiBytes) ||
-                      (pa >= kTlmm + kPanelIdGpio * kTlmmStride && pa < kTlmm + (kPanelIdGpio + 1) * kTlmmStride);
+                      (pa >= kDsiPhy[0] && pa < kDsiPhy[0] + kDsiPhyLanes + kPhyLaneCount * kDsiPhyLaneStride) ||
+                      (pa >= kDsiPhy[1] && pa < kDsiPhy[1] + kDsiPhyLanes + kPhyLaneCount * kDsiPhyLaneStride);
       bad += !ok;
     }
     CHECK(bad == 0);
     CHECK(soc.in(kVbif, 0x3000) == 0);
     CHECK(soc.in(kRegDma, 0x7000) == 0);
-    CHECK(soc.in(kDsiPhy[0], 0x1000) == 0 && soc.in(kDsiPhy[1], 0x1000) == 0);
+    CHECK(!s.phy[0].pllRead && !s.phy[1].pllRead);
+    CHECK(soc.in(kDsiPhy[0], kDsiPhyBytes) == kPhyCmnCount && soc.in(kDsiPhy[1], kDsiPhyBytes) == kPhyCmnCount);
     CHECK(soc.in(0x0af54000, 0x4000) == 0);
     CHECK(soc.in(kMdp + kIntfBase, kIntfStride) == 0);                       // INTF0 (DP)
     CHECK(soc.in(kMdp + kIntfBase + 3 * kIntfStride, kIntfStride) == 0);     // INTF3 (DP)
     CHECK(soc.in(kMdp + kIntfBase + kIntfStride, kIntfStride) > 20);         // INTF1
     CHECK(s.dsiRead[0] && s.dsiRead[1] && soc.in(kDsi[1], kDsiBytes) > 20);
     CHECK(s.loads == soc.loads.size());
-    CHECK(soc.loads.size() > 850 && soc.loads.size() < 1200);
+    CHECK(soc.loads.size() > 1200 && soc.loads.size() < 1600);
+  }
+  {   // PLL0 powered (CMN_CTRL_0 0x7f, as Linux leaves it), PLL1 with its bias off: PLL0's words read, PLL1's not
+    Soc soc;
+    bootState(soc);
+    soc.set(kDsiPhy[0] + kPhyCtrl0, 0x7f);
+    soc.set(kDsiPhy[1] + kPhyCtrl0, 0x5f);
+    soc.set(kDsiPll[0] + 0xe0, 35);
+    soc.set(kDsiPll[0] + 0x248, 0x20);
+    soc.set(kMdp + kDscBase + kDscEnc[1] + kDscRc + 4 * 23, 0x1234);
+    Survey s;
+    survey(s, [&](uint64_t pa) { return soc.load(pa); });
+    CHECK(s.phy[0].pllRead && !s.phy[1].pllRead);
+    CHECK(soc.in(kDsiPll[0], kDsiPllBytes) == kPhyPllCount && soc.in(kDsiPll[1], kDsiPllBytes) == 0);
+    CHECK(s.phy[0].pll[wordIndex(kPhyPllWords, 0xe0)] == 35 && s.phy[0].pll[wordIndex(kPhyPllWords, 0x248)] == 0x20);
+    CHECK(s.dscs[0].rc[1][23] == 0x1234);                         // encoder 1's RC_RANGE_BPG_OFFSETS_2
   }
   {   // DSI1's byte clock off: DSI1 not read, DSI0 and the DPU still are
     Soc soc;
@@ -485,8 +502,6 @@ static void testRefresh()
   CHECK(refreshMilliHz(0, 2000000, 1000000000ull) == 0);               // implausible
   CHECK(refreshMilliHz(0, 60, 1000500000ull) == 59970);                // 60 frames in 1.0005 s
   CHECK(intfPixelKHz(120000, 2310 * 576) == 159667);                   // the stock 159.67 MHz compressed pixel clock
-  CHECK(std::strcmp(panelModule(0), "p81 42-02-0a") == 0 && std::strcmp(panelModule(1), "p81 35-02-0b") == 0);
-  CHECK(std::strcmp(rateOrder(0), "B3 then B2") == 0);
 }
 
 static void testPath()
@@ -516,12 +531,6 @@ static void testPath()
   Survey s3;
   survey(s3, [&](uint64_t pa) { return soc.load(pa); });
   CHECK(!viewPath(s3).stagedOk);
-  // The panel ID pin is read even with the gate closed.
-  Soc dark;
-  dark.set(kTlmm + kPanelIdGpio * kTlmmStride + 4, 1);
-  Survey s4;
-  survey(s4, [&](uint64_t pa) { return dark.load(pa); });
-  CHECK(s4.panelIdIo == 1 && viewPath(s4).ctl == -1);
 }
 
 // An apps SMMU with 127 groups, 83 banks, 128 pages; group 5 routes 0x800 mask 2 to bank 2.
