@@ -98,7 +98,10 @@ test_cmddb_arc_keepalive_and_handover(void)
 	    (data & ~PIANO_BCM_COMMIT_BIT) == 0u && !resp);
 	assert(plan_count_addr(plan.wake, 0x50018u, &data, &resp) == 1u &&
 	    (data & PIANO_BCM_COMMIT_BIT) != 0u && (data & 0x3FFFu) == 1u && resp);
-	assert(plan_count_addr(plan.sleep, 0x5001Cu, NULL, NULL) == 0u);
+	/* SN2 (0x5001C), an HLOS BCM nobody voted: 0 asleep, nothing restored at the wake. */
+	assert(plan_count_addr(plan.sleep, 0x5001Cu, &data, &resp) == 1u &&
+	    (data & ~PIANO_BCM_COMMIT_BIT) == 0u && !resp);
+	assert(plan_count_addr(plan.wake, 0x5001Cu, NULL, NULL) == 0u);
 
 	/* After ADSP handover, lcx.lvl and lmx.lvl withdraw on sleep. */
 	piano_rpmh_mark_adsp_handover(&cache);
@@ -925,6 +928,109 @@ test_ddr_stats_capture_and_delta(void)
 	assert(strstr(cap.lines[0], "1555MHz") == NULL);
 }
 
+/*
+ * The boot chain's bus votes left in DRV-2 (the model is the ACTIVE TCS RAM a boot leaves: CMD_ENABLE clear,
+ * the same address twice in one transfer, the later word in force) and the HLOS BCMs nobody votes.
+ */
+static void
+test_boot_bus_votes_taken_into_sleep_set(void)
+{
+	struct synthetic_cmddb db;
+	memset(&db, 0, sizeof(db));
+	db.hdr.version = 1u;
+	db.hdr.magic[0] = 0xdbu;
+	db.hdr.magic[1] = 0x30u;
+	db.hdr.magic[2] = 0x03u;
+	db.hdr.magic[3] = 0x0cu;
+
+	db.hdr.header[0].slv_id = PIANO_CMD_DB_SLV_ARC;
+	db.hdr.header[0].header_offset = (uint16_t)(offsetof(struct synthetic_cmddb, arcs) - sizeof(struct piano_cmddb_header));
+	db.hdr.header[0].cnt = 1u;
+	set_name8(db.arcs[0].id, "cx.lvl");
+	db.arcs[0].addr = 0x30000u;
+
+	const char *bcm_names[] = { "MC0", "SH0", "SN0", "SN2", "SN4", "MM0", "MM1", "CN0", "CE0", "IP0" };
+	const uint32_t bcm_addrs[] = { 0x50000u, 0x50004u, 0x50010u, 0x50018u, 0x50020u, 0x50028u, 0x5002Cu, 0x50030u,
+		0x50034u, 0x50038u };
+	const uint8_t bcm_vcds[] = { 0u, 1u, 2u, 2u, 3u, 4u, 4u, 5u, 6u, 7u };
+	db.hdr.header[1].slv_id = PIANO_CMD_DB_SLV_BCM;
+	db.hdr.header[1].header_offset = (uint16_t)(offsetof(struct synthetic_cmddb, bcms) - sizeof(struct piano_cmddb_header));
+	db.hdr.header[1].data_offset = (uint16_t)(offsetof(struct synthetic_cmddb, aux) - sizeof(struct piano_cmddb_header));
+	db.hdr.header[1].cnt = 10u;
+	for (uint32_t i = 0; i < 10u; i++) {
+		set_name8(db.bcms[i].id, bcm_names[i]);
+		db.bcms[i].addr = bcm_addrs[i];
+		db.bcms[i].len = 8u;
+		db.bcms[i].offset = (uint16_t)(i * 8u);
+		db.aux[i * 8u + 6u] = bcm_vcds[i];
+	}
+
+	struct piano_rpmh_cache cache;
+	memset(&cache, 0, sizeof(cache));
+	assert(piano_rpmh_seed_from_cmddb(&cache, &db, sizeof(db)));
+
+	/* ACTIVE TCS 0 as a boot leaves it, read in command order. */
+	const struct { uint32_t addr, data; } amc[] = {
+		{ 0x50004u, 0x60004001u },  /* SH0: keepalive, not taken */
+		{ 0x50018u, 0x213c44f0u },  /* SN2: replaced below */
+		{ 0x50010u, 0x60004001u },  /* SN0: keepalive */
+		{ 0x50018u, 0x20004001u },  /* SN2: the word in force */
+		{ 0x50028u, 0x628e109fu },  /* MM0: the boot display's bandwidth */
+		{ 0x5002Cu, 0x0u },         /* MM1: nothing */
+		{ 0x50038u, 0x60000010u },  /* IP0: a BCM outside the HLOS list still standing */
+		{ 0x30000u, 0x3u },         /* cx.lvl: an ARC, not a bus vote */
+		{ 0x0u, 0x0u },
+	};
+	uint32_t taken = 0u;
+	for (size_t i = 0; i < sizeof(amc) / sizeof(amc[0]); i++) {
+		taken += piano_rpmh_seed_boot_word(&cache, amc[i].addr, amc[i].data) ? 1u : 0u;
+	}
+	assert(taken == 5u);
+	/* The boot chain's SLEEP set is not carried over for a BCM or an SM8750 ARC. */
+	piano_rpmh_seed_tcs_slot(&cache, PIANO_RPMH_STATE_SLEEP, 0x50028u, 0x60001000u);
+	piano_rpmh_seed_tcs_slot(&cache, PIANO_RPMH_STATE_SLEEP, 0x30000u, 0x2u);
+
+	struct piano_rpmh_flush_plan plan;
+	assert(piano_rpmh_plan_flush(&cache, 16u, &plan) == KERN_SUCCESS);
+	uint32_t data = 0u;
+	bool resp = false;
+	/* MM0, SN2, IP0: 0 asleep, the boot word again at the wake. */
+	assert(plan_count_addr(plan.sleep, 0x50028u, &data, &resp) == 1u && (data & ~PIANO_BCM_COMMIT_BIT) == 0u && !resp);
+	assert(plan_count_addr(plan.wake, 0x50028u, &data, &resp) == 1u &&
+	    (data & ~PIANO_BCM_COMMIT_BIT) == (0x628e109fu & ~PIANO_BCM_COMMIT_BIT) && resp);
+	assert(plan_count_addr(plan.sleep, 0x50018u, &data, NULL) == 1u && (data & ~PIANO_BCM_COMMIT_BIT) == 0u);
+	assert(plan_count_addr(plan.wake, 0x50018u, &data, NULL) == 1u && (data & ~PIANO_BCM_COMMIT_BIT) == 0x20004001u);
+	assert(plan_count_addr(plan.sleep, 0x50038u, &data, NULL) == 1u && (data & ~PIANO_BCM_COMMIT_BIT) == 0u);
+	assert(plan_count_addr(plan.wake, 0x50038u, &data, NULL) == 1u && (data & ~PIANO_BCM_COMMIT_BIT) == 0x20000010u);
+	/* MM1 and SN4 (HLOS, no vote) and CE0: 0 asleep, nothing at the wake; MM1's boot word was 0: no command at all. */
+	assert(plan_count_addr(plan.sleep, 0x5002Cu, NULL, NULL) == 0u);
+	assert(plan_count_addr(plan.sleep, 0x50020u, &data, NULL) == 1u && (data & ~PIANO_BCM_COMMIT_BIT) == 0u);
+	assert(plan_count_addr(plan.wake, 0x50020u, NULL, NULL) == 0u);
+	assert(plan_count_addr(plan.sleep, 0x50034u, &data, NULL) == 1u && (data & ~PIANO_BCM_COMMIT_BIT) == 0u);
+	assert(plan_count_addr(plan.wake, 0x50034u, NULL, NULL) == 0u);
+	/* MM0 and MM1 share a clock domain: the commit bit goes on the last command of it, MM0 asleep. */
+	assert(plan_count_addr(plan.sleep, 0x50028u, &data, NULL) == 1u && (data & PIANO_BCM_COMMIT_BIT) != 0u);
+	/* Keepalives as before; cx.lvl asleep 0 (its boot SLEEP word dropped), no wake word. */
+	assert(plan_count_addr(plan.wake, 0x50004u, &data, NULL) == 1u && (data & 0x3FFFu) == 1u);
+	assert(plan_count_addr(plan.sleep, 0x30000u, &data, NULL) == 1u && data == 0u);
+	assert(plan_count_addr(plan.wake, 0x30000u, NULL, NULL) == 0u);
+
+	/* A driver's vote replaces the boot word as the awake value; the SLEEP value stays 0. */
+	assert(piano_rpmh_cache_update(&cache, PIANO_RPMH_STATE_ACTIVE, 0x50020u, PIANO_BCM_TCS_CMD(1u, 1u, 0u, 9u)));
+	assert(piano_rpmh_plan_flush(&cache, 16u, &plan) == KERN_SUCCESS);
+	assert(plan_count_addr(plan.wake, 0x50020u, &data, NULL) == 1u &&
+	    (data & ~PIANO_BCM_COMMIT_BIT) == PIANO_BCM_TCS_CMD(0u, 1u, 0u, 9u));
+	assert(plan_count_addr(plan.sleep, 0x50020u, &data, NULL) == 1u && (data & ~PIANO_BCM_COMMIT_BIT) == 0u);
+
+	struct captured_lines cap;
+	memset(&cap, 0, sizeof(cap));
+	piano_rpmh_emit_boot_votes(&cache, capture_emitted_line, &cap);
+	assert(cap.count == 2u);
+	assert(strcmp(cap.lines[0], "piano-rpmh: boot bus votes in DRV-2 (4, 0 asleep, back at the wake): "
+	    "SN2(0x50018)=0x20004001, MM0(0x50028)=0x228e109f, MM1(0x5002c)=0x0, IP0(0x50038)=0x20000010") == 0);
+	assert(strcmp(cap.lines[1], "piano-rpmh: HLOS BCMs with no vote yet (1, 0 asleep and after the wake): CE0(0x50034)") == 0);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -938,6 +1044,7 @@ main(int argc, char **argv)
 	test_amc_skips_pending_irq_and_preserves_other_irq_bits();
 	test_amc_timeout_marks_stuck_and_preserves_inflight_state();
 	test_non_keepalive_bcm_sleep_and_tcs_decode();
+	test_boot_bus_votes_taken_into_sleep_set();
 	test_tcs_snap_dump_bounded_and_complete(emit_stdout);
 	test_disp_rsc_capture_and_format(emit_stdout);
 	test_mmcx_sleep_preserved();
