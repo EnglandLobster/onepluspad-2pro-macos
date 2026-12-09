@@ -1389,17 +1389,22 @@ void coldSleep(unsigned seq)
        (unsigned long long)(off.us / 1000), off.stores, off.dcsSent, vote);
 }
 
-// A rebuilt link's hosts: TEST_PATTERN_GEN_CTRL as their power-on left it, and the configuration words that read otherwise than
-// at sleep entry (the first four).
+// A rebuilt link's hosts: TEST_PATTERN_GEN_CTRL as their power-on left it; the boot chain's words outside Linux's that the power-on
+// had changed (power-on value -> the value written back); the configuration words that still read otherwise than at sleep entry.
 void coldDsiNote(unsigned seq, const cold::Report &on)
 {
-  char list[160] = "";
-  size_t n = 0;
-  for (unsigned k = 0; k < on.diffs && n < sizeof list; ++k)
-    n += size_t(snprintf(list + n, sizeof list - n, "%s dsi%u+%03x %08x->%08x", k ? "," : ":", on.diff[k].link, on.diff[k].off,
-                         on.diff[k].was, on.diff[k].now));
-  note("cold #%u: DSI hosts rebuilt: test-pattern control at power-on %08x/%08x; %u/%u configuration words read otherwise than "
-       "at sleep entry%s", seq, on.tpgFound[0], on.tpgFound[1], on.dsiDiffer[0], on.dsiDiffer[1], list);
+  const auto list = [](char *out, size_t size, const cold::Report::Diff *d, unsigned n) {
+    size_t at = 0;
+    out[0] = 0;
+    for (unsigned k = 0; k < n && at < size; ++k)
+      at += size_t(snprintf(out + at, size - at, "%s dsi%u+%03x %08x->%08x", k ? "," : ":", d[k].link, d[k].off, d[k].was, d[k].now));
+  };
+  char reset[12 * 30 + 1], differ[4 * 30 + 1];
+  list(reset, sizeof reset, on.reset, on.resets);
+  list(differ, sizeof differ, on.diff, on.diffs);
+  note("cold #%u: DSI hosts rebuilt: test-pattern control at power-on %08x/%08x; %u/%u boot chain words the power-on had "
+       "changed, written back%s; %u/%u configuration words read otherwise than at sleep entry%s", seq, on.tpgFound[0],
+       on.tpgFound[1], on.resetDiffer[0], on.resetDiffer[1], reset, on.dsiDiffer[0], on.dsiDiffer[1], differ);
 }
 
 // Wake, before the engines start: true when the display is powered and they may.

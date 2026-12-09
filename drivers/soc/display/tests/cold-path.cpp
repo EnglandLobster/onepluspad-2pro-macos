@@ -10,6 +10,7 @@
 // are run.
 #include "DpuCold.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <map>
 #include <string>
@@ -29,7 +30,14 @@ static unsigned gChecks, gFailures;
   } while (0)
 
 using Bytes = std::vector<uint8_t>;
-constexpr uint32_t kTpgPowerOn = 0x00000100;   // a host's TEST_PATTERN_GEN_CTRL after a power-on: non-zero (its value is unknown)
+constexpr uint32_t kTpgPowerOn = 0x00000004;   // a host's TEST_PATTERN_GEN_CTRL after a power-on (the tablet's: TPG_DMA_FIFO_MODE)
+// The command engine words the tablet's boot chain sets (CMD_CFG0, CMD_CFG1, CMD_MODE_MDP_CTRL2) and the values a power-on leaves
+// in them, as the tablet read them; DMA_CMD_OFFSET, the boot chain's last command buffer (not rebuilt, not compared).
+struct BootWord {
+  uint32_t off, boot, powerOn;
+};
+constexpr BootWord kBootWords[] = {{0x040, 0x06100008, 0x06100006}, {0x044, 0x00013c2c, 0x00003c2c}, {0x1b8, 0x00110006, 0x00000006}};
+constexpr uint32_t kDmaCmdOffset = 0x048, kDmaCmdOffsetBoot = 0xd3611000;
 
 struct Model {
   std::map<uint64_t, uint32_t> reg;
@@ -230,14 +238,22 @@ struct Model {
   {
     for (auto it = reg.begin(); it != reg.end();)
       it = mdss(it->first) ? reg.erase(it) : std::next(it);
-    for (unsigned l = 0; l < 2; ++l) reg[kDsi[l] + slices::kDsiTpgCtrl] = kTpgPowerOn;
+    powerOnHosts();
+  }
+  void powerOnHosts()
+  {
+    for (unsigned l = 0; l < 2; ++l) {
+      reg[kDsi[l] + slices::kDsiTpgCtrl] = kTpgPowerOn;
+      for (const BootWord &w : kBootWords)
+        reg[kDsi[l] + w.off] = w.powerOn;
+    }
   }
   // MMCX collapsed and came back: DISPCC at its reset values, the display blocks with it.
   void collapseMmcx()
   {
     for (auto it = reg.begin(); it != reg.end();)
       it = dispcc(it->first) || mdss(it->first) ? reg.erase(it) : std::next(it);
-    for (unsigned l = 0; l < 2; ++l) reg[kDsi[l] + slices::kDsiTpgCtrl] = kTpgPowerOn;
+    powerOnHosts();
     for (uint32_t c : kRcgCmd) reg[kDispCc + c] = kRcgRootOff;
     const uint32_t branches[] = {kCcAhb, kCcMdp, kCcMdpLut, kCcVsync, kCcEsc[0], kCcEsc[1], kCcByte[0], kCcByte[1],
                                  kCcByteIntf[0], kCcByteIntf[1], kCcPclk[0], kCcPclk[1]};
@@ -344,7 +360,8 @@ static Boot boot(Model &m, uint32_t ahbCfg = kAhbOnXo)
     b.words.erase(kDsi[l] + kDsiIntrCtrl);   // its masks are checked apart: the even bits are status
     b.set(m, kDsi[l] + kDsiVidCompress, 0x06a00b11);
     b.set(m, kDsi[l] + slices::kDsiTrigCtrl, 0x4);
-    m.reg[kDsi[l] + 0x050] = 0x00110033;   // DMA_FIFO_CTRL as a boot chain may leave it: not rebuilt, reported
+    for (const BootWord &w : kBootWords) b.set(m, kDsi[l] + w.off, w.boot);
+    m.reg[kDsi[l] + kDmaCmdOffset] = kDmaCmdOffsetBoot;
     m.reg[kDsi[l] + kDsiIntrCtrl] = 0x00010000;   // VIDEO_DONE latched: status, not configuration
     for (const auto &[o, v] : kPhy0) {
       uint32_t w = v;
@@ -460,12 +477,20 @@ static void cycle(unsigned depth, uint32_t ahbCfg = kAhbOnXo)
     CHECK(up[3].what == int(kPanelResetGpio) && up[3].on && !up[4].on && up[5].on && up[4].us - up[3].us >= 10000 &&
           up[5].us - up[4].us >= 5000);
   }
-  // The rebuilt hosts: the power-on's TEST_PATTERN_GEN_CTRL reported, the one word no rebuild writes reported as different.
+  // The rebuilt hosts: the power-on's TEST_PATTERN_GEN_CTRL and the boot chain's words it changed reported, every configuration
+  // word back as the boot chain left it (the command engine's as the tablet's boot chain sets them), DMA_CMD_OFFSET left alone.
   if (depth >= kLink) {
     CHECK(on.dsiChecked && on.tpgFound[0] == (depth >= kMdssDepth ? kTpgPowerOn : 0u) && on.tpgFound[1] == on.tpgFound[0]);
-    const unsigned differ = depth >= kMdssDepth ? 1u : 0u;
-    CHECK(on.dsiDiffer[0] == differ && on.dsiDiffer[1] == differ && on.diffs == 2 * differ);
-    if (differ) CHECK(on.diff[0].off == 0x050 && on.diff[0].was == 0x00110033u && on.diff[0].now == 0 && on.diff[1].link == 1);
+    const unsigned reset = depth >= kMdssDepth ? 3u : 0u;
+    CHECK(on.resetDiffer[0] == reset && on.resetDiffer[1] == reset && on.resets == 2 * reset);
+    if (reset) CHECK(on.reset[0].off == 0x040 && on.reset[0].was == 0x06100006u && on.reset[0].now == 0x06100008u);
+    CHECK(on.dsiDiffer[0] == 0 && on.dsiDiffer[1] == 0 && on.diffs == 0);
+    for (unsigned l = 0; l < 2; ++l) {
+      CHECK(m.get(kDsi[l] + 0x040) == 0x06100008u && (m.get(kDsi[l] + 0x040) & 0xfu) == 8u);   // CMD_CFG0 DST_FORMAT RGB888
+      CHECK(m.get(kDsi[l] + 0x044) == 0x00013c2cu);   // CMD_CFG1: 0x2c, 0x3c, INSERT_DCS_COMMAND
+      CHECK(m.get(kDsi[l] + 0x1b8) == 0x00110006u);   // CMD_MODE_MDP_CTRL2: BURST_MODE, DATABUS_WIDEN
+      CHECK(!std::count(m.stored.begin(), m.stored.end(), kDsi[l] + kDmaCmdOffset));
+    }
   } else {
     CHECK(!on.dsiChecked);
   }

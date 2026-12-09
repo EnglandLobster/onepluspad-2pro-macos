@@ -122,19 +122,29 @@ constexpr uint32_t kDsiIntrMasks = 0xaaaaaaaau;   // INTR_CTRL's mask bits; the 
 // TEST_PATTERN_GEN_CTRL at 0 and the TPG DMA FIFO out of reset (dsi_ctrl_hw_cmn_reset_cmd_fifo, after each command). Linux never
 // takes that route (its commands are DMA from memory) and leaves both as a power-on finds them; an MDSS GDSC power-off resets the
 // hosts, and the tablet's TEST_PATTERN_GEN_CTRL then reads non-zero, which the sender takes for a FIFO in use.
-// The hosts' other configuration words in downstream's register map (dsi_ctrl_reg.h), read at sleep entry and compared after a
-// rebuild for the log, none of them a status, a trigger or a FIFO port: the video mode data types, the command mode MDP and DMA
-// words, EXT_MUX, the MISR controls, LP_TIMER, EOT_PACKET, DEBUG_BUS_CTL, AXI2AHB, LANE_MISR_CTRL, the test-pattern generator's
-// control and configuration, MDP_CTRL2 and stream 2, VBIF_CTRL, AES_CTRL, RDBK_DATA_CTRL, the timing flush and double-buffer
-// words with the TPG FIFO reset, the scratch words, DYNAMIC_REFRESH_CTRL, the compression words, deskew, DEBUG_CTRL, the secure
-// display colours, CPHY_MODE_CTRL, LOGICAL_LANE_SWAP_CTRL and SPLIT_LINK.
+// The hosts' other configuration words in downstream's register map (dsi_ctrl_reg.h), none of them a status, a trigger, a FIFO
+// port or a transfer's own word (DMA_CMD_OFFSET, the msm DMA_BASE of the boot chain's last command, is left out): the video mode
+// data types, the command mode MDP words, DMA_FIFO_CTRL, the null packet, the command streams, EXT_MUX, the MISR controls,
+// LP_TIMER, EOT_PACKET, DEBUG_BUS_CTL, AXI2AHB, LANE_MISR_CTRL, the test-pattern generator's control and configuration, MDP_CTRL2
+// and stream 2, VBIF_CTRL, AES_CTRL, RDBK_DATA_CTRL, the timing flush and double-buffer words with the TPG FIFO reset, the scratch
+// words, DYNAMIC_REFRESH_CTRL, the compression words, deskew, DEBUG_CTRL, the secure display colours, CPHY_MODE_CTRL,
+// LOGICAL_LANE_SWAP_CTRL and SPLIT_LINK. Read at sleep entry; a rebuild writes each back as read (after Linux's words, so the
+// image is the boot chain's whole), but TEST_PATTERN_GEN_CTRL and the TPG FIFO reset (the route's idle state above) and the
+// timing flush (a trigger). On this tablet the boot chain sets the command engine's words for the video mode panel as Linux's
+// dsi_ctrl_enable does for a command mode one (dsi_host.c, the !MIPI_DSI_MODE_VIDEO branch; downstream dsi_ctrl_hw_cmn.c
+// cmd_engine_setup and setup_cmd_stream): CMD_CFG0 (+0x040, msm 0x03c) DST_FORMAT RGB888, CMD_CFG1 (+0x044) WR_MEM_START 0x2c,
+// WR_MEM_CONTINUE 0x3c and INSERT_DCS_COMMAND, CMD_MODE_MDP_CTRL2 (+0x1b8) BURST_MODE and DATABUS_WIDEN (DSC on a wide bus);
+// Linux and downstream leave them at the power-on value for a video mode panel, the engine they configure being off.
 constexpr uint32_t kDsiCheckWords[] = {
-  0x014, 0x018, 0x01c, 0x040, 0x044, 0x048, 0x050, 0x054, 0x058, 0x05c, 0x060, 0x064, 0x088, 0x08c, 0x0a0, 0x0a4, 0x0b8, 0x0c8,
-  0x124, 0x130, 0x144, 0x15c, 0x160, 0x164, 0x168, 0x16c, 0x170, 0x174, 0x178, 0x194, 0x19c, 0x1a0, 0x1a4, 0x1a8, 0x1ac, 0x1b0,
-  0x1b4, 0x1b8, 0x1bc, 0x1c0, 0x1cc, 0x1d0, 0x1d4, 0x1e4, 0x1e8, 0x1ec, 0x1f0, 0x1f8, 0x1fc, 0x200, 0x2a4, 0x2a8, 0x2ac, 0x2b0,
-  0x2b4, 0x2bc, 0x2c0, 0x2c8, 0x2d0, 0x2d4, 0x2d8, 0x310, 0x330};
+  0x014, 0x018, 0x01c, 0x040, 0x044, 0x050, 0x054, 0x058, 0x05c, 0x060, 0x064, 0x088, 0x08c, 0x0a0, 0x0a4, 0x0b8, 0x0c8, 0x124,
+  0x130, 0x144, 0x15c, 0x160, 0x164, 0x168, 0x16c, 0x170, 0x174, 0x178, 0x194, 0x19c, 0x1a0, 0x1a4, 0x1a8, 0x1ac, 0x1b0, 0x1b4,
+  0x1b8, 0x1bc, 0x1c0, 0x1cc, 0x1d0, 0x1d4, 0x1e4, 0x1e8, 0x1ec, 0x1f0, 0x1f8, 0x1fc, 0x200, 0x2a4, 0x2a8, 0x2ac, 0x2b0, 0x2b4,
+  0x2bc, 0x2c0, 0x2c8, 0x2d0, 0x2d4, 0x2d8, 0x310, 0x330};
 constexpr unsigned kDsiCheckCount = sizeof kDsiCheckWords / sizeof kDsiCheckWords[0];
-static_assert(slices::kDsiTpgCtrl == 0x15c && slices::kDsiShadow[2] == 0x1ec, "the TPG words");
+constexpr uint32_t kDsiTimingFlush = 0x1e4;
+static_assert(slices::kDsiTpgCtrl == 0x15c && slices::kDsiShadow[2] == 0x1ec && slices::kDsiShadow[0] == kDsiTimingFlush,
+              "the TPG and timing words");
+constexpr bool rebuiltAsRead(uint32_t off) { return off != slices::kDsiTpgCtrl && off != slices::kDsiShadow[2] && off != kDsiTimingFlush; }
 
 // PHY common (dsi_phy_7nm.xml): CLK_CFG0/1, RBUF_CTRL, CTRL_3, PLL_CNTRL, LANE_CTRL0, GLBL_DIGTOP_SPARE4 (the digital reset),
 // PHY_STATUS bit 0 (REFGEN ready), GLBL_DIGTOP_SPARE10 (the REFGEN vote); lane LPRX_CTRL; PLL SYSTEM_MUXES, COMMON_STATUS_ONE bit 0.
@@ -382,8 +392,9 @@ struct Report {
   uint32_t stores = 0, refused = 0, dcsSent = 0, dcsFailed = 0;
   uint8_t lastDcs = 0;          // its command
   uint64_t us = 0;
-  // A rebuilt link: TEST_PATTERN_GEN_CTRL as the hosts' power-on left it, and the configuration words (kDsiWords but CTRL and
-  // INTR_CTRL, then kDsiCheckWords) that read otherwise than at sleep entry once the hosts are back, the first four of them.
+  // A rebuilt link: TEST_PATTERN_GEN_CTRL as the hosts' power-on left it; the kDsiCheckWords the power-on had changed (the boot
+  // chain's words outside Linux's), the first twelve; and the configuration words (kDsiWords but CTRL and INTR_CTRL, then
+  // kDsiCheckWords) that read otherwise than at sleep entry once the hosts are back, the first four.
   struct Diff {
     uint8_t link;
     uint16_t off;
@@ -391,6 +402,8 @@ struct Report {
   };
   bool dsiChecked = false;
   uint32_t tpgFound[2] = {};
+  unsigned resetDiffer[2] = {}, resets = 0;
+  Diff reset[12] = {};
   unsigned dsiDiffer[2] = {}, diffs = 0;
   Diff diff[4] = {};
 };
@@ -690,12 +703,25 @@ struct Run {
         if (!branch(b[l], true)) return false;
     }
     at("DSI hosts on");
-    for (unsigned l = 0; l < 2; ++l) r.tpgFound[l] = io.rd(kDsi[l] + slices::kDsiTpgCtrl);
-    // dsi_timing_setup (with the DSC word), the command FIFO route idle (dsi_ctrl_hw_cmn_reset_cmd_fifo: TEST_PATTERN_GEN_CTRL
-    // 0, the TPG DMA FIFO reset pulsed), dsi_sw_reset, dsi_ctrl_enable (CTRL enabled, without the mode bits).
+    // Loads first, before any store (the clocks are on): what the hosts' power-on left (Report::tpgFound, Report::reset).
+    for (unsigned l = 0; l < 2; ++l) {
+      r.tpgFound[l] = io.rd(kDsi[l] + slices::kDsiTpgCtrl);
+      for (unsigned k = 0; k < kDsiCheckCount; ++k) {
+        const uint32_t found = io.rd(kDsi[l] + kDsiCheckWords[k]);
+        if (found == s.dsiCheck[l][k] || !rebuiltAsRead(kDsiCheckWords[k])) continue;
+        ++r.resetDiffer[l];
+        if (r.resets < 12) r.reset[r.resets++] = {uint8_t(l), uint16_t(kDsiCheckWords[k]), found, s.dsiCheck[l][k]};
+      }
+    }
+    // dsi_timing_setup (with the DSC word); the boot chain's other words as read at sleep entry (kDsiCheckWords); the command FIFO
+    // route idle (dsi_ctrl_hw_cmn_reset_cmd_fifo: TEST_PATTERN_GEN_CTRL 0, the TPG DMA FIFO reset pulsed); dsi_sw_reset,
+    // dsi_ctrl_enable (CTRL enabled, without the mode bits).
     for (unsigned l = 0; l < 2; ++l)
       for (unsigned k = 0; k < kDsiWordCount; ++k)
         if (kDsiWords[k] != kDsiCtrl && kDsiWords[k] != kDsiIntrCtrl) wr(kDsi[l] + kDsiWords[k], s.dsi[l][k]);
+    for (unsigned l = 0; l < 2; ++l)
+      for (unsigned k = 0; k < kDsiCheckCount; ++k)
+        if (rebuiltAsRead(kDsiCheckWords[k])) wr(kDsi[l] + kDsiCheckWords[k], s.dsiCheck[l][k]);
     for (unsigned l = 0; l < 2; ++l) {
       wr(kDsi[l] + slices::kDsiTpgCtrl, 0);
       wr(kDsi[l] + slices::kDsiShadow[2], 1);
