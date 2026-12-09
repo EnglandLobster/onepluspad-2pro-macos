@@ -1442,6 +1442,19 @@ cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize
 '''
 
 [[test]]
+name = "turnip-autotune-mode"
+paths = ["userland/turnip/patches/", "tests/turnip/test_autotune_mode.py"]
+needs = ["MESA_SOURCE"]
+run = '''
+mkdir "$OUT/mesa"
+git -C "$MESA_SOURCE" archive 6faf5977d56fb4d7b859a6047590e30b2573f811 | tar -x -C "$OUT/mesa"
+for p in userland/turnip/patches/00*.patch; do
+  patch --batch --forward -s -p1 -d "$OUT/mesa" -i "$PWD/$p" || exit 1
+done
+PYTHONDONTWRITEBYTECODE=1 python3 tests/turnip/test_autotune_mode.py "$OUT/mesa/src/freedreno/vulkan"
+'''
+
+[[test]]
 name = "turnip-tile-cull-render-area"
 paths = ["userland/turnip/patches/", "tests/turnip/test_tile_cull_render_area.cpp"]
 needs = ["MESA_SOURCE"]
@@ -1449,7 +1462,7 @@ run = '''
 export LC_ALL=C
 mkdir "$OUT/mesa"
 git -C "$MESA_SOURCE" archive 6faf5977d56fb4d7b859a6047590e30b2573f811 | tar -x -C "$OUT/mesa"
-for p in userland/turnip/patches/{0001..0053}-*.patch; do
+for p in userland/turnip/patches/00*.patch; do
   patch --batch --forward --fuzz=0 -p1 -d "$OUT/mesa" -i "$PWD/$p" > "$OUT/patch.log" ||
     { cat "$OUT/patch.log"; exit 1; }
   if grep -E 'succeeded .*\((offset|fuzz)' "$OUT/patch.log"; then
@@ -1457,7 +1470,7 @@ for p in userland/turnip/patches/{0001..0053}-*.patch; do
     exit 1
   fi
 done
-echo "Mesa 0001..0053: zero fuzz and zero offsets"
+echo "Mesa and the series: zero fuzz and zero offsets"
 
 python3 - "$OUT/mesa/src/freedreno/vulkan" > "$OUT/tile_cull.inc" <<'PY'
 import sys
