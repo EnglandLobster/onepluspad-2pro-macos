@@ -118,6 +118,23 @@ static_assert(dsiIndex(kDsiCtrl) < kDsiWordCount && dsiIndex(kDsiIntrCtrl) < kDs
               "the DSI words");
 constexpr uint32_t kDsiEnableClocks = 0x23f;      // DSI_CLK_CTRL_ENABLE_CLKS (dsi_sw_reset)
 constexpr uint32_t kDsiIntrMasks = 0xaaaaaaaau;   // INTR_CTRL's mask bits; the even bits are write-one-to-clear status
+// The command FIFO route DpuPanel.h sends through (downstream dsi_ctrl_hw_cmn_kickoff_fifo_command) is idle with
+// TEST_PATTERN_GEN_CTRL at 0 and the TPG DMA FIFO out of reset (dsi_ctrl_hw_cmn_reset_cmd_fifo, after each command). Linux never
+// takes that route (its commands are DMA from memory) and leaves both as a power-on finds them; an MDSS GDSC power-off resets the
+// hosts, and the tablet's TEST_PATTERN_GEN_CTRL then reads non-zero, which the sender takes for a FIFO in use.
+// The hosts' other configuration words in downstream's register map (dsi_ctrl_reg.h), read at sleep entry and compared after a
+// rebuild for the log, none of them a status, a trigger or a FIFO port: the video mode data types, the command mode MDP and DMA
+// words, EXT_MUX, the MISR controls, LP_TIMER, EOT_PACKET, DEBUG_BUS_CTL, AXI2AHB, LANE_MISR_CTRL, the test-pattern generator's
+// control and configuration, MDP_CTRL2 and stream 2, VBIF_CTRL, AES_CTRL, RDBK_DATA_CTRL, the timing flush and double-buffer
+// words with the TPG FIFO reset, the scratch words, DYNAMIC_REFRESH_CTRL, the compression words, deskew, DEBUG_CTRL, the secure
+// display colours, CPHY_MODE_CTRL, LOGICAL_LANE_SWAP_CTRL and SPLIT_LINK.
+constexpr uint32_t kDsiCheckWords[] = {
+  0x014, 0x018, 0x01c, 0x040, 0x044, 0x048, 0x050, 0x054, 0x058, 0x05c, 0x060, 0x064, 0x088, 0x08c, 0x0a0, 0x0a4, 0x0b8, 0x0c8,
+  0x124, 0x130, 0x144, 0x15c, 0x160, 0x164, 0x168, 0x16c, 0x170, 0x174, 0x178, 0x194, 0x19c, 0x1a0, 0x1a4, 0x1a8, 0x1ac, 0x1b0,
+  0x1b4, 0x1b8, 0x1bc, 0x1c0, 0x1cc, 0x1d0, 0x1d4, 0x1e4, 0x1e8, 0x1ec, 0x1f0, 0x1f8, 0x1fc, 0x200, 0x2a4, 0x2a8, 0x2ac, 0x2b0,
+  0x2b4, 0x2bc, 0x2c0, 0x2c8, 0x2d0, 0x2d4, 0x2d8, 0x310, 0x330};
+constexpr unsigned kDsiCheckCount = sizeof kDsiCheckWords / sizeof kDsiCheckWords[0];
+static_assert(slices::kDsiTpgCtrl == 0x15c && slices::kDsiShadow[2] == 0x1ec, "the TPG words");
 
 // PHY common (dsi_phy_7nm.xml): CLK_CFG0/1, RBUF_CTRL, CTRL_3, PLL_CNTRL, LANE_CTRL0, GLBL_DIGTOP_SPARE4 (the digital reset),
 // PHY_STATUS bit 0 (REFGEN ready), GLBL_DIGTOP_SPARE10 (the REFGEN vote); lane LPRX_CTRL; PLL SYSTEM_MUXES, COMMON_STATUS_ONE bit 0.
@@ -258,6 +275,7 @@ struct Snapshot {
   unsigned depth = 0;
   uint32_t pinCfg[3] = {};
   uint32_t dsi[2][kDsiWordCount] = {};
+  uint32_t dsiCheck[2][kDsiCheckCount] = {};    // kDsiCheckWords as read (depth 2 and 3)
   PhyRegs phy[2] = {};
   uint32_t pll[2][kPllWordCount] = {}, rcgCfg[kRcgCount] = {}, rcgMnd[kRcgCount][3] = {}, byteDiv[2] = {};
   bool ccRead = false;                          // the MDP and AHB sources and both DISPCC PLLs were read (readCcPlls)
@@ -321,6 +339,8 @@ bool capture(Io &io, unsigned depth, Snapshot &s, const char **why)
       for (unsigned k = 0; k < kPhyPllCount; ++k) p.pll[k] = io.rd(kDsiPll[l] + kPhyPllWords[k]);
     }
     if (!(pllWord(s.phy[0], kPllStatusOne) & 1u)) return *why = "the DSI PLL is not locked", false;
+    for (unsigned l = 0; l < 2; ++l)
+      for (unsigned k = 0; k < kDsiCheckCount; ++k) s.dsiCheck[l][k] = io.rd(kDsi[l] + kDsiCheckWords[k]);
     for (unsigned r = 0; r < kRcgCount; ++r) {
       s.rcgCfg[r] = io.rd(kDispCc + kRcgCmd[r] + 4);
       for (unsigned k = 0; k < 3; ++k) s.rcgMnd[r][k] = io.rd(kDispCc + kRcgCmd[r] + 8 + 4 * k);
@@ -362,6 +382,17 @@ struct Report {
   uint32_t stores = 0, refused = 0, dcsSent = 0, dcsFailed = 0;
   uint8_t lastDcs = 0;          // its command
   uint64_t us = 0;
+  // A rebuilt link: TEST_PATTERN_GEN_CTRL as the hosts' power-on left it, and the configuration words (kDsiWords but CTRL and
+  // INTR_CTRL, then kDsiCheckWords) that read otherwise than at sleep entry once the hosts are back, the first four of them.
+  struct Diff {
+    uint8_t link;
+    uint16_t off;
+    uint32_t was, now;
+  };
+  bool dsiChecked = false;
+  uint32_t tpgFound[2] = {};
+  unsigned dsiDiffer[2] = {}, diffs = 0;
+  Diff diff[4] = {};
 };
 
 template <class Io>
@@ -659,10 +690,18 @@ struct Run {
         if (!branch(b[l], true)) return false;
     }
     at("DSI hosts on");
-    // dsi_timing_setup (with the DSC word), dsi_sw_reset, dsi_ctrl_enable (CTRL enabled, without the mode bits).
+    for (unsigned l = 0; l < 2; ++l) r.tpgFound[l] = io.rd(kDsi[l] + slices::kDsiTpgCtrl);
+    // dsi_timing_setup (with the DSC word), the command FIFO route idle (dsi_ctrl_hw_cmn_reset_cmd_fifo: TEST_PATTERN_GEN_CTRL
+    // 0, the TPG DMA FIFO reset pulsed), dsi_sw_reset, dsi_ctrl_enable (CTRL enabled, without the mode bits).
     for (unsigned l = 0; l < 2; ++l)
       for (unsigned k = 0; k < kDsiWordCount; ++k)
         if (kDsiWords[k] != kDsiCtrl && kDsiWords[k] != kDsiIntrCtrl) wr(kDsi[l] + kDsiWords[k], s.dsi[l][k]);
+    for (unsigned l = 0; l < 2; ++l) {
+      wr(kDsi[l] + slices::kDsiTpgCtrl, 0);
+      wr(kDsi[l] + slices::kDsiShadow[2], 1);
+      io.delayUs(1);
+      wr(kDsi[l] + slices::kDsiShadow[2], 0);
+    }
     swReset();
     for (unsigned l = 0; l < 2; ++l) {
       wr(kDsi[l] + kDsiClkCtrl, s.dsiWord(l, kDsiClkCtrl));
@@ -675,7 +714,24 @@ struct Run {
       wr(kDsiPhy[l] + kPhyRbuf, 1);
     }
     resetHosts();
+    checkHosts();
     return r.ok;
+  }
+  // Loads only, the hosts' clocks on: what of their configuration reads otherwise than at sleep entry (Report::diff).
+  void checkHosts()
+  {
+    r.dsiChecked = true;
+    const auto same = [this](unsigned l, uint32_t off, uint32_t was) {
+      const uint32_t now = io.rd(kDsi[l] + off);
+      if (now == was) return;
+      ++r.dsiDiffer[l];
+      if (r.diffs < 4) r.diff[r.diffs++] = {uint8_t(l), uint16_t(off), was, now};
+    };
+    for (unsigned l = 0; l < 2; ++l) {
+      for (unsigned k = 0; k < kDsiWordCount; ++k)
+        if (kDsiWords[k] != kDsiCtrl && kDsiWords[k] != kDsiIntrCtrl) same(l, kDsiWords[k], s.dsi[l][k]);
+      for (unsigned k = 0; k < kDsiCheckCount; ++k) same(l, kDsiCheckWords[k], s.dsiCheck[l][k]);
+    }
   }
 
   // ------------------------------------------------------------------------------------------------------- MDSS

@@ -1389,6 +1389,19 @@ void coldSleep(unsigned seq)
        (unsigned long long)(off.us / 1000), off.stores, off.dcsSent, vote);
 }
 
+// A rebuilt link's hosts: TEST_PATTERN_GEN_CTRL as their power-on left it, and the configuration words that read otherwise than
+// at sleep entry (the first four).
+void coldDsiNote(unsigned seq, const cold::Report &on)
+{
+  char list[160] = "";
+  size_t n = 0;
+  for (unsigned k = 0; k < on.diffs && n < sizeof list; ++k)
+    n += size_t(snprintf(list + n, sizeof list - n, "%s dsi%u+%03x %08x->%08x", k ? "," : ":", on.diff[k].link, on.diff[k].off,
+                         on.diff[k].was, on.diff[k].now));
+  note("cold #%u: DSI hosts rebuilt: test-pattern control at power-on %08x/%08x; %u/%u configuration words read otherwise than "
+       "at sleep entry%s", seq, on.tpgFound[0], on.tpgFound[1], on.dsiDiffer[0], on.dsiDiffer[1], list);
+}
+
 // Wake, before the engines start: true when the display is powered and they may.
 bool coldWake(unsigned seq, bool *rebuilt)
 {
@@ -1408,6 +1421,7 @@ bool coldWake(unsigned seq, bool *rebuilt)
   if (gColdOff) {
     gColdOff = false;
     const cold::Report on = cold::powerOn(gColdIo, *gColdSnap, gColdSnap->depth);
+    if (on.dsiChecked) coldDsiNote(seq, on);
     if (on.ok) {
       *rebuilt = true;
       note("cold #%u: on from depth %u in %llu ms (%u stores, DCS %u)", seq, gColdSnap->depth, (unsigned long long)(on.us / 1000),

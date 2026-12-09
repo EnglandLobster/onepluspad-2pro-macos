@@ -29,6 +29,7 @@ static unsigned gChecks, gFailures;
   } while (0)
 
 using Bytes = std::vector<uint8_t>;
+constexpr uint32_t kTpgPowerOn = 0x00000100;   // a host's TEST_PATTERN_GEN_CTRL after a power-on: non-zero (its value is unknown)
 
 struct Model {
   std::map<uint64_t, uint32_t> reg;
@@ -223,17 +224,20 @@ struct Model {
       }
     reg[pa] = v;
   }
-  // The GDSC's domain loses its words (the retention flops kept nothing the cold path relies on).
+  // The GDSC's domain loses its words (the retention flops kept nothing the cold path relies on); the hosts' TEST_PATTERN_GEN_CTRL
+  // comes back non-zero, as on the tablet.
   void collapseGdsc()
   {
     for (auto it = reg.begin(); it != reg.end();)
       it = mdss(it->first) ? reg.erase(it) : std::next(it);
+    for (unsigned l = 0; l < 2; ++l) reg[kDsi[l] + slices::kDsiTpgCtrl] = kTpgPowerOn;
   }
   // MMCX collapsed and came back: DISPCC at its reset values, the display blocks with it.
   void collapseMmcx()
   {
     for (auto it = reg.begin(); it != reg.end();)
       it = dispcc(it->first) || mdss(it->first) ? reg.erase(it) : std::next(it);
+    for (unsigned l = 0; l < 2; ++l) reg[kDsi[l] + slices::kDsiTpgCtrl] = kTpgPowerOn;
     for (uint32_t c : kRcgCmd) reg[kDispCc + c] = kRcgRootOff;
     const uint32_t branches[] = {kCcAhb, kCcMdp, kCcMdpLut, kCcVsync, kCcEsc[0], kCcEsc[1], kCcByte[0], kCcByte[1],
                                  kCcByteIntf[0], kCcByteIntf[1], kCcPclk[0], kCcPclk[1]};
@@ -340,6 +344,7 @@ static Boot boot(Model &m, uint32_t ahbCfg = kAhbOnXo)
     b.words.erase(kDsi[l] + kDsiIntrCtrl);   // its masks are checked apart: the even bits are status
     b.set(m, kDsi[l] + kDsiVidCompress, 0x06a00b11);
     b.set(m, kDsi[l] + slices::kDsiTrigCtrl, 0x4);
+    m.reg[kDsi[l] + 0x050] = 0x00110033;   // DMA_FIFO_CTRL as a boot chain may leave it: not rebuilt, reported
     m.reg[kDsi[l] + kDsiIntrCtrl] = 0x00010000;   // VIDEO_DONE latched: status, not configuration
     for (const auto &[o, v] : kPhy0) {
       uint32_t w = v;
@@ -454,6 +459,15 @@ static void cycle(unsigned depth, uint32_t ahbCfg = kAhbOnXo)
     CHECK(up[1].us - up[0].us >= 2000 && up[2].us - up[1].us >= 8000 && up[3].us - up[2].us >= 10000);
     CHECK(up[3].what == int(kPanelResetGpio) && up[3].on && !up[4].on && up[5].on && up[4].us - up[3].us >= 10000 &&
           up[5].us - up[4].us >= 5000);
+  }
+  // The rebuilt hosts: the power-on's TEST_PATTERN_GEN_CTRL reported, the one word no rebuild writes reported as different.
+  if (depth >= kLink) {
+    CHECK(on.dsiChecked && on.tpgFound[0] == (depth >= kMdssDepth ? kTpgPowerOn : 0u) && on.tpgFound[1] == on.tpgFound[0]);
+    const unsigned differ = depth >= kMdssDepth ? 1u : 0u;
+    CHECK(on.dsiDiffer[0] == differ && on.dsiDiffer[1] == differ && on.diffs == 2 * differ);
+    if (differ) CHECK(on.diff[0].off == 0x050 && on.diff[0].was == 0x00110033u && on.diff[0].now == 0 && on.diff[1].link == 1);
+  } else {
+    CHECK(!on.dsiChecked);
   }
   if (depth >= kMdssDepth) {
     CHECK(m.pllRuns(0) && m.pllRuns(1) == pll1);
