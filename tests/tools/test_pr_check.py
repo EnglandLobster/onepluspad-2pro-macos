@@ -529,7 +529,7 @@ class PrCheckTests(unittest.TestCase):
             (tree / 'PianoUp/PianoUp.cpp').write_text(
                 '// SPDX-License-Identifier: BSD-2-Clause-Patent\n'
                 '#pragma clang diagnostic ' 'ignored "-Wunused-variable"\n'
-                'void name(char *buf) { proc_selfname(buf, 16); }\n' + ''.join(f'int v{i} = {i};\n' for i in range(400)),
+                'void name(char *buf) { proc_selfname(buf, 16); }\nclass PianoUp {};\n' + ''.join(f'int v{i} = {i};\n' for i in range(400)),
                 encoding='utf-8')
             (repo / 'NOTICE').write_text('SPDX-License-Identifier: BSD-2-Clause-Patent\ndrivers/soc/upstream\n',
                                          encoding='utf-8')

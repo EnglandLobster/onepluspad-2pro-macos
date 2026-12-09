@@ -553,6 +553,8 @@ def check_in_tree_naming(head, whole):
             continue
         if not path.startswith(('drivers/', 'userland/', 'firmware/')) or path.startswith(LEGACY_PATCH_PREFIXES):
             continue
+        if _in_origin_tree(head, path):
+            continue
         if Path(path).suffix not in (CODE | {'.json'}):
             continue
         removed = Counter(line.strip() for kind, _, _, line in f.lines if kind == '-')
