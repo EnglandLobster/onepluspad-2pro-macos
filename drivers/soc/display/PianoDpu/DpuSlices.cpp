@@ -56,6 +56,7 @@
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
 #include <string.h>
+#include <sys/sysctl.h>
 #include "DpuSliceArgs.h"
 #include "DpuPcc.h"
 #include "DpuNightShift.h"
@@ -1174,6 +1175,7 @@ ColdRegion gColdRegions[] = {
   {kVbif, 0x1000, nullptr, 0},
 };
 unsigned gColdConfigured, gColdDepth;   // piano-dpu-cold; the depth in force (0 after a failure)
+bool gColdFailed;                       // a step failed: the cold path is off for the boot
 bool gColdOff, gColdSleepVote;          // the display is off; MMCX's SLEEP vote is 0 for this sleep
 cold::Snapshot *gColdSnap;
 PianoMmArc gColdMmcx;
@@ -1278,6 +1280,32 @@ void coldCcNote(const char *tag)
   }
 }
 
+// machdep.piano_dpu_cold: the depth the next sleeps power the display down to, 0 up to the boot's piano-dpu-cold (whose start
+// made what that depth needs), so that one boot can compare depths. Refused after a failure turned the path off for the boot.
+int coldDepthSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+  int value = int(__atomic_load_n(&gColdDepth, __ATOMIC_RELAXED));
+  const int err = sysctl_handle_int(oidp, &value, 0, req);
+  if (err || !req->newptr) return err;
+  if (value < 0 || unsigned(value) > gColdConfigured || gColdFailed) return EINVAL;
+  __atomic_store_n(&gColdDepth, unsigned(value), __ATOMIC_RELAXED);
+  note("cold: depth %d from the next sleep (machdep.piano_dpu_cold; the boot's piano-dpu-cold=%u)", value, gColdConfigured);
+  return 0;
+}
+void registerColdDepthSysctl()
+{
+  static struct sysctl_oid oid;
+  oid.oid_parent = &sysctl__machdep_children;
+  oid.oid_number = OID_AUTO;
+  oid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  oid.oid_name = "piano_dpu_cold";
+  oid.oid_handler = coldDepthSysctl;
+  oid.oid_fmt = "I";
+  oid.oid_descr = "PianoDpu cold path depth for the next sleeps (0 .. piano-dpu-cold)";
+  oid.oid_version = SYSCTL_OID_VERSION;
+  sysctl_register_oid(&oid);
+}
+
 // At start, with interrupts on: the maps, cmd-db's two resources, the display's MMCX need (so DRV-2's vote is in the cache).
 void coldInit()
 {
@@ -1335,6 +1363,7 @@ void coldInit()
     return;
   }
   gColdDepth = gColdConfigured;
+  registerColdDepthSysctl();
   note("cold: piano-dpu-cold=%u: vddio %s at %#x, mmcx.lvl at %#x (%u levels); a sleep with the internal display off powers it "
        "down to depth %u", gColdDepth, kPanelVddio, gColdLdo, gColdMmcx.addr, gColdMmcx.count, gColdDepth);
   // The PLLs depth 3 stops and rebuilds, as the boot left them (loads only: DISPCC is in MMCX, up while the display runs).
@@ -1348,9 +1377,10 @@ void coldInit()
 void coldSleep(unsigned seq)
 {
   gColdOff = gColdSleepVote = false;
-  if (!gColdDepth) return;
+  const unsigned depth = __atomic_load_n(&gColdDepth, __ATOMIC_RELAXED);
+  if (!depth) return;
   const char *why = "";
-  if (!cold::capture(gColdIo, gColdDepth, *gColdSnap, &why)) {
+  if (!cold::capture(gColdIo, depth, *gColdSnap, &why)) {
     const cold::Snapshot &s = *gColdSnap;
     if (s.ccRefused >= 0)
       note("cold #%u: kept (%s: pll%d, mode %08x opmode %08x user %08x): the panel keeps its power", seq, why, s.ccRefused,
@@ -1371,6 +1401,7 @@ void coldSleep(unsigned seq)
          seq, off.step, off.failed, off.lastDcs, off.dcsWhy, off.stores, off.reached, undo.ok ? "ok" : "FAILED",
          (unsigned long long)(undo.us / 1000), undo.ok ? "" : " at ", undo.ok ? "" : undo.failed);
     gColdDepth = 0;
+    gColdFailed = true;
     return;
   }
   gColdOff = true;
@@ -1419,6 +1450,7 @@ bool coldWake(unsigned seq, bool *rebuilt)
       note("cold #%u: MMCX's ACTIVE vote (hlvl %u) did not complete (%d): the display is not touched", seq, held, rc);
       gColdOff = gColdSleepVote = false;
       gColdDepth = 0;
+      gColdFailed = true;
       return false;
     }
     gColdSleepVote = false;
@@ -1435,6 +1467,7 @@ bool coldWake(unsigned seq, bool *rebuilt)
       note("cold #%u: on FAILED at %s (%s; DCS %02x: %s, %u sent) after %llu ms; cold off for this boot", seq, on.step, on.failed,
            on.lastDcs, on.dcsWhy, on.dcsSent, (unsigned long long)(on.us / 1000));
       gColdDepth = 0;
+      gColdFailed = true;
     }
   }
   const char *why = "";

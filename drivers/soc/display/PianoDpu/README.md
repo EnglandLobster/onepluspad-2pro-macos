@@ -30,7 +30,8 @@ flips, a ladder of four steps (`piano-dpu-flip=1..4`), the last of which serves 
   and clock words, the DPU's configuration) and the panel re-initialised with the board's on-commands. A power-off step that fails
   puts back what it took down (the panel keeps its power); a failed rebuild leaves the display dark without touching unpowered
   blocks; either turns the cold path off for the boot. 0 keeps the panel powered through the sleep (only the timing engines stop).
-  Lines: `cold #N: off to depth ...`, `cold #N: on from depth ...`.
+  `sysctl machdep.piano_dpu_cold=N` sets the depth of the next sleeps, from 0 up to the boot's value, so one boot can compare
+  depths. Lines: `cold #N: off to depth ...`, `cold #N: on from depth ...`.
 
 Design, hardware facts, the staged plan, the boot arguments and the test plan with the expected lines: `docs/drivers/dpu.md`.
 
