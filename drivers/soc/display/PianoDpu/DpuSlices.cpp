@@ -24,7 +24,7 @@
 //   piano-dpu-panel-test=N               standalone level-1 DCS test, 5 s asleep and 5 s awake each
 //   piano-dpu-cold=0|1|2|3               system sleep with the internal display off powers the display off (DpuCold.h's depth: 1
 //                                        the panel, 2 + the DSI link, 3 + MDSS, its clocks and PLLs, and MMCX let go in sleep) and
-//                                        rebuilds it at wake; a failed step puts back what it took down (default 2; 0: the engines
+//                                        rebuilds it at wake; a failed step puts back what it took down (default 3; 0: the engines
 //                                        stop and the panel keeps its power, MMCX is held)
 // Platform functions (IOService::callPlatformFunction on the PianoDpu service, registered when a slice is on; no link dependency):
 //   "PianoDpuSwap"          no parameters: a frame was shown
@@ -1309,7 +1309,7 @@ void registerColdDepthSysctl()
 // At start, with interrupts on: the maps, cmd-db's two resources, the display's MMCX need (so DRV-2's vote is in the cache).
 void coldInit()
 {
-  uint32_t n = 2;   // the panel and the DSI link
+  uint32_t n = cold::kMdssDepth;   // the panel, the DSI link and MDSS, MMCX let go
   PE_parse_boot_argn("piano-dpu-cold", &n, sizeof n);
   if (!n) return;
   gColdConfigured = n > cold::kMdssDepth ? cold::kMdssDepth : n;
