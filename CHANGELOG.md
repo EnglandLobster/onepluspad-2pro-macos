@@ -3,6 +3,15 @@
 
 [English](CHANGELOG.en.md)
 
+## 0.7.3
+
+2026-12-10
+
+修复版：屏幕上有大窗口时，动画和窗口合成恢复到约 120 fps，合成时 GPU 的负载和频率大幅下降。从 `0.6.x` 或 `0.7.x` 升级运行 `tools/install update`，无需重装。
+
+- **大窗口下的帧率**：全屏窗口在后面时，前面的动画只有约 77 fps，GPU 每帧约 8.3 ms，频率顶到 1100 MHz。原因是两个 Turnip 补丁在模式选择之前，就把 WindowServer 的合成 pass 一律定成了 GMEM：一个针对不占内存的 memoryless 附件，一个针对读自身附件的 framebuffer fetch。合成 pass 每个只有几笔绘制，GMEM 下却要把整屏读进 tile 内存再写回。现在这两类 pass 由 Turnip 的 autotune 按带宽选择，framebuffer fetch 的读回也计入带宽估算（改动了 #57、#127 引入的 GMEM 偏好）。同一场景下动画达到约 116 fps，GPU 每帧约 2.9 ms，频率降到 734 MHz；没有大窗口时，合成从每帧约 4.2 ms 降到 0.8 ms。
+- **合成遥测**：开启 `NATIVE_METAL_TIMING=1` 时，报告里每次提交多记屏幕大小 pass 的数目和目标 surface，便于排查合成问题。
+
 ## 0.7.2
 
 2026-12-10
