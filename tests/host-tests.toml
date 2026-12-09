@@ -211,7 +211,7 @@ make -s -C drivers/soc/camera test OUT="$OUT" PACKAGE="$OUT/package" CXX="c++ -f
 name = "audio-output-volume"
 paths = ["drivers/soc/audio/OutputVolume.h", "drivers/soc/audio/ErhaiAudio.cpp", "drivers/soc/audio/tests/", "drivers/soc/audio/PianoAudio/PianoAudioDevice.cpp", "drivers/soc/audio-output/compile.py"]
 run = '''
-! grep -q 'int(vol)/100' drivers/soc/audio/ErhaiAudio.cpp
+! grep -q 'int(vol)/100' drivers/soc/audio/ErhaiAudio.cpp || exit 1
 grep -q 'erhai_output_volume_q15' drivers/soc/audio/ErhaiAudio.cpp
 grep -q 'erhai_output_level_dictionary' drivers/soc/audio/PianoAudio/PianoAudioDevice.cpp
 c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/audio drivers/soc/audio/tests/output_volume.cpp -lm -o "$OUT/t"
@@ -789,8 +789,8 @@ git init -q "$OUT/xnu"
 git -C "$OUT/xnu" apply --include=osfmk/arm64/piano_pm_blockers.h \
   "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-observe-s2idle-sleep-blockers-and-reserve-LLCC-ISLAND1.patch" \
   "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-align-LLCC-ISLAND1-views-with-llcc-qcom.patch"
-! grep -qE '0x0C320000|PIANO_SYSPM_VX' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-observe-s2idle-sleep-blockers-and-reserve-LLCC-ISLAND1.patch"
-! grep -qE '^\+.*(and_attr0|rb_and0|and_trp)' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-align-LLCC-ISLAND1-views-with-llcc-qcom.patch"
+! grep -qE '0x0C320000|PIANO_SYSPM_VX' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-observe-s2idle-sleep-blockers-and-reserve-LLCC-ISLAND1.patch" || exit 1
+! grep -qE '^\+.*(and_attr0|rb_and0|and_trp)' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-align-LLCC-ISLAND1-views-with-llcc-qcom.patch" || exit 1
 grep -q 'PIANO_LLCC_BCAST_AND_PA + (PIANO_LLCC_ISLAND1_STAT' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-align-LLCC-ISLAND1-views-with-llcc-qcom.patch"
 cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
   -I"$OUT/xnu/osfmk/arm64" tests/kernel/test_llcc_island.c -o "$OUT/t"
@@ -819,9 +819,9 @@ git -C "$OUT/xnu" apply --include=osfmk/arm64/piano_rpmh.h \
   "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-dump-DISP-RSC-status-and-TCSes-on-sleep-entry.patch"
 git -C "$OUT/xnu" apply --include=osfmk/arm64/piano_rpmh.h \
   "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-preserve-mmcx-sleep-vote-and-log-ddr-stats.patch"
-! grep -qE '^\+.*(PIANO_RSC_TCS_CMD_WAIT|0x20u.*wr32|mxa\.lvl)' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-add-unified-SM8750-RPMh-transport-sleep-cache-and-TCS-.patch"
-! grep -qE '^\+.*(PIANO_RSC_TCS_CMD_WAIT|0x20u.*wr32|PIANO_RSC_CMD_STATUS_COMPL)' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-wait-for-fresh-IRQ-and-order-cleanup-in-RPMh-active-TC.patch"
-! grep -q '__builtin_memcpy' "$OUT/xnu/osfmk/arm64/piano_rpmh.h"
+! grep -qE '^\+.*(PIANO_RSC_TCS_CMD_WAIT|0x20u.*wr32|"mxa\.lvl")' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-add-unified-SM8750-RPMh-transport-sleep-cache-and-TCS-.patch" || exit 1
+! grep -qE '^\+.*(PIANO_RSC_TCS_CMD_WAIT|0x20u.*wr32|PIANO_RSC_CMD_STATUS_COMPL)' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-wait-for-fresh-IRQ-and-order-cleanup-in-RPMh-active-TC.patch" || exit 1
+! grep -q '__builtin_memcpy' "$OUT/xnu/osfmk/arm64/piano_rpmh.h" || exit 1
 grep -q 'VM_WIMG_WCOMB' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-add-unified-SM8750-RPMh-transport-sleep-cache-and-TCS-.patch"
 grep -q '"xo\.lvl"' "$OUT/xnu/osfmk/arm64/piano_rpmh.h"
 grep -q '"nsp2\.lvl"' "$OUT/xnu/osfmk/arm64/piano_rpmh.h"
@@ -860,7 +860,7 @@ run = '''
 git init -q "$OUT/xnu"
 git -C "$OUT/xnu" apply --include=osfmk/arm64/piano_pdc.h \
   "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-add-unified-PDC-wakeup-for-Hall-GPIO-PMK8550-RTC-and-P.patch"
-! grep -qiE '^\+.*(0x16000000|GICD|piano-rtc-wake)' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-add-unified-PDC-wakeup-for-Hall-GPIO-PMK8550-RTC-and-P.patch"
+! grep -qiE '^\+.*(0x16000000|GICD|piano-rtc-wake)' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-add-unified-PDC-wakeup-for-Hall-GPIO-PMK8550-RTC-and-P.patch" || exit 1
 grep -q 'armcpu_spi_attach' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-add-unified-PDC-wakeup-for-Hall-GPIO-PMK8550-RTC-and-P.patch"
 grep -q 'armcpu_spi_set_enabled' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-add-unified-PDC-wakeup-for-Hall-GPIO-PMK8550-RTC-and-P.patch"
 cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
@@ -901,7 +901,7 @@ paths = [
   "tests/tools/test_read_sleep_forensics.py",
 ]
 run = '''
-! grep -qE 'piano_sdam2_probe|piano_sdam2_write\(' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-record-s2idle-elapsed-time-and-poll-count-in-PMIC-SDAM.patch"
+! grep -qE 'piano_sdam2_probe|piano_sdam2_write\(' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-record-s2idle-elapsed-time-and-poll-count-in-PMIC-SDAM.patch" || exit 1
 grep -q 'piano_sdam_read8' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-record-s2idle-elapsed-time-and-poll-count-in-PMIC-SDAM.patch"
 grep -q 'piano_sdam_write8' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-record-s2idle-elapsed-time-and-poll-count-in-PMIC-SDAM.patch"
 python3 tests/tools/test_read_sleep_forensics.py
@@ -941,7 +941,7 @@ c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanit
 name = "metal-cache-dir"
 paths = ["userland/metal/macOS-DroidVM/", "tests/metal/test_cache_dir.cpp"]
 run = '''
-! grep -q 'access(.*W_OK' userland/metal/macOS-DroidVM/overlay/metal/*
+! grep -q 'access(.*W_OK' userland/metal/macOS-DroidVM/overlay/metal/* || exit 1
 c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Iuserland/metal/macOS-DroidVM/overlay/metal tests/metal/test_cache_dir.cpp -o "$OUT/t"
 "$OUT/t"
 '''
@@ -951,7 +951,7 @@ name = "metal-oop-compiler"
 paths = ["userland/metal/NativeMetal/OopCompilerHelpers.h", "userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm", "tests/metal/test_oop_compiler.cpp"]
 run = '''
 grep -q 'com.apple.MTLCompilerService' userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm
-! grep -qE 'NATIVE_METAL_INPROC_COMPILER|codeGenRequestInProc' userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm userland/metal/NativeMetal/OopCompilerHelpers.h
+! grep -qE 'NATIVE_METAL_INPROC_COMPILER|codeGenRequestInProc' userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm userland/metal/NativeMetal/OopCompilerHelpers.h || exit 1
 c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Iuserland/metal/NativeMetal tests/metal/test_oop_compiler.cpp -o "$OUT/t"
 "$OUT/t"
 '''
@@ -960,7 +960,7 @@ c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-
 name = "metal-app-compat"
 paths = ["userland/metal/NativeMetal/AppCompatHelpers.h", "userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm", "tests/metal/test_app_compat.cpp"]
 run = '''
-! grep -qE 'NMB_APP_MAC2|no-app-mac2|NMB_SYSTEM_IMAGE_ROOT' userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm userland/metal/NativeMetal/AppCompatHelpers.h
+! grep -qE 'NMB_APP_MAC2|no-app-mac2|NMB_SYSTEM_IMAGE_ROOT' userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm userland/metal/NativeMetal/AppCompatHelpers.h || exit 1
 c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Iuserland/metal/NativeMetal tests/metal/test_app_compat.cpp -o "$OUT/t"
 "$OUT/t"
 '''
@@ -973,7 +973,7 @@ paths = [
   "tests/metal/test_render_state_cache.cpp",
 ]
 run = '''
-! grep -qE 'objc_(get|set)AssociatedObject' userland/metal/NativeMetal/RenderStateCache.h
+! sed -n '/^@implementation NBRenderEncoder$/,/^@end/p' userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm | grep -E 'objc_(get|set)AssociatedObject' || exit 1
 grep -q '_cachedPipeline=' userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm
 grep -q '_cachedDepthStencil=' userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm
 c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Iuserland/metal/NativeMetal tests/metal/test_render_state_cache.cpp -o "$OUT/t"
@@ -991,7 +991,8 @@ paths = [
 run = '''
 grep -q 'nmb_event_signal_failed_command' userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm
 grep -q 'signal_after_command_failure' userland/metal/patches/metal-failed-cb-runtime.patch
-! grep -qE 'ELECTRON|ANGLE|NMB_.*SWITCH|a830fbcoherent' userland/metal/patches/metal-failed-cb-runtime.patch userland/metal/NativeMetal/CommandBufferContract.h
+! grep -qE 'ELECTRON|ANGLE|NMB_.*SWITCH|a830fbcoherent' userland/metal/patches/metal-failed-cb-runtime.patch userland/metal/NativeMetal/CommandBufferContract.h || exit 1
+! sed -n '/^@implementation NBCommandBuffer$/,/^@end/p' userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm | grep -E '@synchronized\(self\)|ELECTRON|ANGLE|NMB_.*SWITCH|a830fbcoherent' || exit 1
 c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Iuserland/metal/NativeMetal tests/metal/test_failed_cb_contract.cpp -o "$OUT/t"
 "$OUT/t"
 '''
@@ -1041,14 +1042,14 @@ for p in userland/turnip/patches/00*.patch; do
     git -C "$OUT/mesa" apply --include=src/freedreno/vulkan/tu_knl_darwin.cc "$PWD/$p"
   fi
 done
-! grep -qE 'TU_DEBUG_A830_FB_COHERENT|a830fbcoherent|ws-oom2|darwin_retry_failed_ns|tu_darwin_capacity_retry' userland/turnip/patches/0048*.patch userland/turnip/patches/0049*.patch
-! grep -q 'kIOReturnNotReady' userland/turnip/patches/0048-turnip-darwin-capacity-recovery.patch
-! grep -q '"heap"' userland/turnip/patches/0048-turnip-darwin-capacity-recovery.patch
+! grep -qE '^\+.*(TU_DEBUG_A830_FB_COHERENT|a830fbcoherent|ws-oom2|darwin_retry_failed_ns|tu_darwin_capacity_retry)' userland/turnip/patches/0048*.patch userland/turnip/patches/0049*.patch || exit 1
+! grep -q 'kIOReturnNotReady' userland/turnip/patches/0048-turnip-darwin-capacity-recovery.patch || exit 1
+! grep -q '"heap"' userland/turnip/patches/0048-turnip-darwin-capacity-recovery.patch || exit 1
 grep -q 'p_atomic_read(&mem->lazy_initialized)' userland/turnip/patches/0048-turnip-darwin-capacity-recovery.patch
 grep -q 'p_atomic_set(&mem->lazy_initialized, true)' userland/turnip/patches/0048-turnip-darwin-capacity-recovery.patch
-! grep -q 'rb_tree_foreach_safe' "$OUT/mesa/src/freedreno/vulkan/tu_knl_darwin.cc"
-! grep -q 'darwin_retry_failed_ns' "$OUT/mesa/src/freedreno/vulkan/tu_knl_darwin.cc"
-! grep -q 'dev->queues' "$OUT/mesa/src/freedreno/vulkan/tu_knl_darwin.cc"
+! grep -q 'rb_tree_foreach_safe' "$OUT/mesa/src/freedreno/vulkan/tu_knl_darwin.cc" || exit 1
+! grep -q 'darwin_retry_failed_ns' "$OUT/mesa/src/freedreno/vulkan/tu_knl_darwin.cc" || exit 1
+! grep -q 'dev->queues' "$OUT/mesa/src/freedreno/vulkan/tu_knl_darwin.cc" || exit 1
 grep -q 'unlikely(!cs->device)' userland/turnip/patches/0049-turnip-darwin-fence-and-transport-errors.patch
 python3 - "$OUT/mesa/src/freedreno/vulkan/tu_knl_darwin.cc" "userland/turnip/patches/0048-turnip-darwin-capacity-recovery.patch" "$OUT/tu_knl_darwin_slice.inc" "$OUT/tu_device_slice.inc" << 'PY'
 import re, sys
@@ -1298,7 +1299,7 @@ c++ -std=c++17 -O1 -Wall -Wextra \
 name = "ufs-async-queue"
 paths = ["drivers/soc/ufs/", "tools/build-support/drivers.py"]
 run = '''
-! grep -q 'NATIVE_UFS_POLL_ONLY=1' tools/build-support/drivers.py
+! grep -q 'NATIVE_UFS_POLL_ONLY=1' tools/build-support/drivers.py || exit 1
 c++ -std=c++17 -O1 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
   -Idrivers/soc/ufs drivers/soc/ufs/tests/async_queue.cpp -o "$OUT/t"
 "$OUT/t"
@@ -1372,7 +1373,7 @@ git -C "$OUT/xnu" apply --include=osfmk/arm64/piano_halt_policy.h \
   "$PWD/kernel/patches/xnu-12377.121.6/sm8750/k27/0069-k27-piano-psci-halt-restart-and-power-off-through-PSCI-the-guard-keeps-a-started-restart-s-reason.patch"
 git -C "$OUT/xnu" apply --include=osfmk/arm64/piano_orderly_policy.h \
   "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-restore-normal-restart-reason-on-orderly-reboot.patch"
-! grep -q 'piano-boot-guard-orderly' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-restore-normal-restart-reason-on-orderly-reboot.patch"
+! grep -q 'piano-boot-guard-orderly' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-restore-normal-restart-reason-on-orderly-reboot.patch" || exit 1
 cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
   -I"$OUT/xnu/osfmk/arm64" tests/kernel/test_orderly_reboot.c -o "$OUT/t"
 "$OUT/t"

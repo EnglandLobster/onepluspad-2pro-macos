@@ -810,6 +810,25 @@ def check_template(base, body_path):
                    '"N/A" with the reason')
 
 
+HEREDOC = re.compile(r'<<-?\s*([\'"]?)(\w+)\1')
+
+
+def check_test_table(head):
+    """bash -e ignores the status of a negated command (`! cmd`), so such a line asserts nothing."""
+    text = git('show', f'{head}:tests/host-tests.toml', check=False)
+    for test in tomllib.loads(text).get('test', []) if text else []:
+        end = None
+        for line in test['run'].replace('\\\n', ' ').splitlines():
+            if end:
+                end = None if line.strip() == end else end
+                continue
+            if heredoc := HEREDOC.search(line):
+                end = heredoc.group(2)
+            if re.match(r'\s*!\s', line) and '||' not in line:
+                report('FAIL', 'tests', test['name'], f'"{line.strip()[:60]}" never fails the test: bash -e ignores the '
+                       'status of a command negated with "!"; write "! cmd || exit 1"')
+
+
 def check_tests(commits, diffs):
     jobs, skipped = [], defaultdict(list)
     for rev, short, _ in commits:
@@ -897,6 +916,7 @@ def check(base, head, merge_base, body_path, tests):
     check_hygiene(merge_base, head, [(f.new, f.binary) for f in whole if f.status == 'A'])
     check_in_tree_naming(head, whole)
     check_patch_series(head)
+    check_test_table(head)
     if body_path:
         check_template(base, body_path)
     design_val = design_issue_value(Path(body_path).read_text(encoding='utf-8', errors='replace')) if body_path else None

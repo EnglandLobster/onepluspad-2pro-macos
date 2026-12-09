@@ -583,5 +583,26 @@ class PrCheckTests(unittest.TestCase):
             self.assertIn('FAIL dead ', res.stdout)
             self.assertIn('only.c', res.stdout)
 
+    def test_negated_host_test_line_must_fail_the_test(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = init_sample_repo(tmp)
+            run_git(repo, 'checkout', '-q', '-b', 'feat')
+            (repo / 'tests').mkdir()
+            table = repo / 'tests/host-tests.toml'
+            run = "! grep -q bad README\\ntrue\\ncat <<'EOF'\\n! not shell\\nEOF\\n"
+            table.write_text('# SPDX-License-Identifier: BSD-2-Clause-Patent\n'
+                             f'[[test]]\nname = "absent"\npaths = ["README"]\nrun = "{run}"\n', encoding='utf-8')
+            run_git(repo, 'add', '.')
+            run_git(repo, 'commit', '-q', '-m', 'tests: forbid a string', '-m', 'Assert that README never says bad.')
+            res = self.run_check(repo, '--base', 'main', '--no-tests')
+            self.assertIn('FAIL tests absent: "! grep -q bad README" never fails the test', res.stdout)
+            self.assertNotIn('! not shell', res.stdout)
+
+            table.write_text(table.read_text(encoding='utf-8').replace('README\\n', 'README || exit 1\\n', 1),
+                             encoding='utf-8')
+            run_git(repo, 'commit', '-q', '-a', '--amend', '--no-edit')
+            res = self.run_check(repo, '--base', 'main', '--no-tests')
+            self.assertNotIn('FAIL tests absent', res.stdout)
+
 if __name__ == '__main__':
     unittest.main()
