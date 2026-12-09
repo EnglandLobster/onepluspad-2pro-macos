@@ -49,7 +49,6 @@ USERLAND_BOOT_PREFIXES = (
     "-v",
     "sheng-smp",
     "rootauth",
-    "union-hide-lower",
     "offline-apfs-load",
     "native-ufs-root",
     "data-",
