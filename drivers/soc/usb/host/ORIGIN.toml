@@ -8,8 +8,6 @@ paths = [
     "package/PianoUsbHost",
     "package/PianoXhciHost",
     "package/PianoDwc3",
-    "package/PianoPower/PianoAdsp.cpp",
-    "package/PianoPower/PianoQrtr.c",
     "package/common",
     "data/usb-xhci",
     "tooling/k27/xhci-abi.py",
