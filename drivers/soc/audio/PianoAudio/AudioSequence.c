@@ -47,9 +47,16 @@ uint32_t ar_seq_next(ArSeq *s, uint8_t *out, uint32_t capacity)
             const ArStep *st = &s->steps[s->done];
             if (!st->build) {
                 if (st->local) {
+                    int result = st->local(s);
+                    if (result == ArLocalPending) {s->local_pending = 1; return 0;}
+                    s->local_pending = 0;
                     s->locals++;
-                    /* a local action that failed may have half run (two of four amplifiers up): it is undone too */
-                    if (st->local(s)) {s->timed_out_step = (int)s->done; fail(s, ArSeqErrLocal); continue;}
+                    /* A failed or aborted local action may have partially powered the hardware. */
+                    if (result || s->error) {
+                        s->timed_out_step = (int)s->done;
+                        fail(s, result ? ArSeqErrLocal : s->error);
+                        continue;
+                    }
                 }
                 s->done++;
                 continue;
@@ -64,8 +71,10 @@ uint32_t ar_seq_next(ArSeq *s, uint8_t *out, uint32_t capacity)
             const unsigned i = --s->undo_next;
             const ArStep *st = &s->steps[i];
             if (st->undo_local) {
+                int result = st->undo_local(s);
+                if (result == ArLocalPending) {s->undo_next++; return 0;}
                 s->locals++;
-                if (st->undo_local(s)) s->undo_errors++;
+                if (result) s->undo_errors++;
                 continue;
             }
             if (!st->undo || s->dsp_down) continue;
@@ -96,6 +105,10 @@ int ar_seq_receive(ArSeq *s, const uint8_t *in, uint32_t length)
     } else if (kind != s->pending_answer) {
         s->ignored++;
         return ArSeqIgnored;
+    } else if (kind == ArPrmDone) {
+        uint32_t expected = s->pending_opcode == AR_OP_PRM_RELEASE ? AR_OP_PRM_RELEASE_DONE : AR_OP_PRM_REQUEST_DONE;
+        if (a.opcode != expected) {s->ignored++; return ArSeqIgnored;}
+        status = a.status;
     } else if (kind == ArMapped) {
         status = 0;
         if (!a.handle) error = ArSeqErrAnswer;
@@ -136,6 +149,10 @@ void ar_seq_abort(ArSeq *s, int error, int dsp_down)
     if (s->state == ArSeqDown || s->state == ArSeqFailed) return;
     if (dsp_down) s->dsp_down = 1;
     if (!error) error = ArSeqErrAbort;
+    if (s->state == ArSeqIdle && s->local_pending) {
+        if (!s->error) s->error = error;
+        return;  /* Finish the in-flight local action before its reverse action. */
+    }
     if (s->state == ArSeqUnwinding || (s->state == ArSeqWaiting && s->pending_undo)) {
         if (!s->error) s->error = error;
         if (s->state == ArSeqWaiting && dsp_down) s->state = ArSeqUnwinding;   /* no answer will come */
@@ -186,22 +203,30 @@ static int amps_off(const ArSeq *s) {const ArSpeakerPlan *p = plan(s); return p-
 #define CMD(name, b, op, ans) name, b, op, ans, 0
 #define UNDO(b, op, ans) b, op, ans, 0
 #define NOUNDO 0, 0, 0, 0
+#define SPEAKER_GRAPH_STEPS \
+    {CMD("open speaker device graph", open_dev, AR_OP_GRAPH_OPEN, ArBasicResult), UNDO(close_dev, AR_OP_GRAPH_CLOSE, ArBasicResult), 0}, \
+    {CMD("device logger", dev_log, AR_OP_SET_CFG, ArBasicResult), NOUNDO, 0}, \
+    {CMD("device MFC 4 x 32-bit FL FR LS RS", dev_mfc, AR_OP_SET_CFG, ArBasicResult), NOUNDO, 0}, \
+    {CMD("device TDM interface", dev_tdm, AR_OP_SET_CFG, ArBasicResult), NOUNDO, 0}, \
+    {CMD("open playback stream graph", open_str, AR_OP_GRAPH_OPEN, ArBasicResult), UNDO(close_str, AR_OP_GRAPH_CLOSE, ArBasicResult), 0}, \
+    {CMD("stream shared memory format", str_shmem, AR_OP_SET_CFG, ArBasicResult), NOUNDO, 0}, \
+    {CMD("stream decoder and converter", str_pcm, AR_OP_SET_CFG, ArBasicResult), NOUNDO, 0}, \
+    {CMD("stream logger", str_log, AR_OP_SET_CFG, ArBasicResult), NOUNDO, 0}, \
+    {CMD("map the period buffer", map, AR_OP_MEM_MAP, ArMapped), UNDO(unmap, AR_OP_MEM_UNMAP, ArBasicResult), 0}, \
+    {CMD("prepare device", prep_dev, AR_OP_GRAPH_PREPARE, ArBasicResult), NOUNDO, 0}, \
+    {CMD("prepare stream", prep_str, AR_OP_GRAPH_PREPARE, ArBasicResult), NOUNDO, 0}, \
+    {CMD("start device (bit clock runs)", start_dev, AR_OP_GRAPH_START, ArBasicResult), UNDO(stop_dev, AR_OP_GRAPH_STOP, ArBasicResult), 0}, \
+    {CMD("start stream", start_str, AR_OP_GRAPH_START, ArBasicResult), UNDO(stop_str, AR_OP_GRAPH_STOP, ArBasicResult), 0}, \
+    {"amplifiers on", 0, 0, 0, amps_on, 0, 0, 0, amps_off, 0}
+
 static const ArStep kSpeaker[] = {
     {CMD("tdm bit clock 6.144 MHz", clock_on, AR_OP_PRM_REQUEST, ArPrmDone), UNDO(clock_off, AR_OP_PRM_RELEASE, ArPrmDone), 1},
-    {CMD("open speaker device graph", open_dev, AR_OP_GRAPH_OPEN, ArBasicResult), UNDO(close_dev, AR_OP_GRAPH_CLOSE, ArBasicResult), 0},
-    {CMD("device logger", dev_log, AR_OP_SET_CFG, ArBasicResult), NOUNDO, 0},
-    {CMD("device MFC 4 x 32-bit FL FR LS RS", dev_mfc, AR_OP_SET_CFG, ArBasicResult), NOUNDO, 0},
-    {CMD("device TDM interface", dev_tdm, AR_OP_SET_CFG, ArBasicResult), NOUNDO, 0},
-    {CMD("open playback stream graph", open_str, AR_OP_GRAPH_OPEN, ArBasicResult), UNDO(close_str, AR_OP_GRAPH_CLOSE, ArBasicResult), 0},
-    {CMD("stream shared memory format", str_shmem, AR_OP_SET_CFG, ArBasicResult), NOUNDO, 0},
-    {CMD("stream decoder and converter", str_pcm, AR_OP_SET_CFG, ArBasicResult), NOUNDO, 0},
-    {CMD("stream logger", str_log, AR_OP_SET_CFG, ArBasicResult), NOUNDO, 0},
-    {CMD("map the period buffer", map, AR_OP_MEM_MAP, ArMapped), UNDO(unmap, AR_OP_MEM_UNMAP, ArBasicResult), 0},
-    {CMD("prepare device", prep_dev, AR_OP_GRAPH_PREPARE, ArBasicResult), NOUNDO, 0},
-    {CMD("prepare stream", prep_str, AR_OP_GRAPH_PREPARE, ArBasicResult), NOUNDO, 0},
-    {CMD("start device (bit clock runs)", start_dev, AR_OP_GRAPH_START, ArBasicResult), UNDO(stop_dev, AR_OP_GRAPH_STOP, ArBasicResult), 0},
-    {CMD("start stream", start_str, AR_OP_GRAPH_START, ArBasicResult), UNDO(stop_str, AR_OP_GRAPH_STOP, ArBasicResult), 0},
-    {"amplifiers on", 0, 0, 0, amps_on, 0, 0, 0, amps_off, 0},
+    SPEAKER_GRAPH_STEPS,
+};
+
+static const ArStep kSpeakerHoldClock[] = {
+    {CMD("tdm bit clock 6.144 MHz", clock_on, AR_OP_PRM_REQUEST, ArPrmDone), NOUNDO, 1},
+    SPEAKER_GRAPH_STEPS,
 };
 
 const ArStep *ar_speaker_steps(unsigned *count)
@@ -210,12 +235,25 @@ const ArStep *ar_speaker_steps(unsigned *count)
     return kSpeaker;
 }
 
+const ArStep *ar_speaker_steps_held(int clock_already_on, int keep_clock_on, unsigned *count)
+{
+    if (clock_already_on) {
+        *count = sizeof kSpeaker / sizeof kSpeaker[0] - 1u;
+        return kSpeaker + 1;
+    }
+    if (keep_clock_on) {
+        *count = sizeof kSpeakerHoldClock / sizeof kSpeakerHoldClock[0];
+        return kSpeakerHoldClock;
+    }
+    return ar_speaker_steps(count);
+}
+
 void ar_speaker_defaults(ArSpeakerPlan *p)
 {
     for (unsigned i = 0; i < sizeof *p; ++i) ((uint8_t *)p)[i] = 0;
     ar_piano_tdm(&p->tdm);
     p->stream.rate = 48000; p->stream.bits = 16; p->stream.channels = 4;
-    p->slots.rate = 48000; p->slots.bits = 32; p->slots.channels = 4;
+    p->slots.rate = 48000; p->slots.bits = 32; p->slots.channels = ERHAI_AUDIO_TDM_SLOTS;
     p->stream_id = 0x1001;
 }
 
@@ -286,7 +324,7 @@ static uint32_t stop_cap(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {re
 #define MIC_PREPARED 12u
 #define MIC_DEVICE_STEPS \
     {CMD("open mic device graph", open_mic, AR_OP_GRAPH_OPEN, ArBasicResult), UNDO(close_mic, AR_OP_GRAPH_CLOSE, ArBasicResult), 0}, \
-    {CMD("mic device VA TX0 codec DMA", mic_dev, AR_OP_SET_CFG, ArBasicResult), NOUNDO, 0}, \
+    {CMD("mic device RXTX TX3 codec DMA", mic_dev, AR_OP_SET_CFG, ArBasicResult), NOUNDO, 0}, \
     {CMD("mic device logger", mic_log, AR_OP_SET_CFG, ArBasicResult), NOUNDO, 0}, \
     {CMD("open capture stream graph", open_cap, AR_OP_GRAPH_OPEN, ArBasicResult), UNDO(close_cap, AR_OP_GRAPH_CLOSE, ArBasicResult), 0}, \
     {CMD("capture MFC, converter and encoder", cap_cfg, AR_OP_SET_CFG, ArBasicResult), NOUNDO, 0}, \
@@ -297,6 +335,32 @@ static uint32_t stop_cap(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {re
 #define MIC_START_STEPS \
     {CMD("start mic device", start_mic, AR_OP_GRAPH_START, ArBasicResult), UNDO(stop_mic, AR_OP_GRAPH_STOP, ArBasicResult), 0}, \
     {CMD("start capture", start_cap, AR_OP_GRAPH_START, ArBasicResult), UNDO(stop_cap, AR_OP_GRAPH_STOP, ArBasicResult), 0}
+/* Both directions of the WCD9390 SoundWire aggregate require their clocks. */
+static uint32_t rx_mclk_on(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t)
+{
+    return ar_prm_clock(o, c, s->prm_port, t, 0x312u, AR_VA_MCLK_HZ);
+}
+static uint32_t rx_mclk_off(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t)
+{
+    return ar_prm_clock(o, c, s->prm_port, t, 0x312u, 0);
+}
+const ArStep *ar_capture_clock_steps(unsigned *count)
+{
+    static const ArStep clocks[] = {
+        VA_STEPS,
+        {CMD("RX core TX mclk 19.2 MHz", rx_mclk_on, AR_OP_PRM_REQUEST, ArPrmDone),
+         UNDO(rx_mclk_off, AR_OP_PRM_RELEASE, ArPrmDone), 1},
+    };
+    *count = sizeof clocks / sizeof clocks[0];
+    return clocks;
+}
+const ArStep *ar_capture_graph_steps(unsigned *count)
+{
+    static const ArStep graph[] = {MIC_DEVICE_STEPS, MIC_START_STEPS};
+    *count = sizeof graph / sizeof graph[0];
+    return graph;
+}
+
 static int va_on(const ArSeq *s) {const ArMicPlan *p = mic(s); return p->va_on ? p->va_on(p->owner) : 0;}
 static int va_off(const ArSeq *s) {const ArMicPlan *p = mic(s); return p->va_off ? p->va_off(p->owner) : 0;}
 static const ArStep kMicLive[] = {

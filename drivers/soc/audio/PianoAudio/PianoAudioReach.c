@@ -44,8 +44,8 @@
 #define OUT_PORT 1u
 #define IN_PORT 2u
 #define LPAIF 0u
-#define LPAIF_VA 3u
-#define CODEC_TX0 1u
+#define LPAIF_RXTX 1u
+#define CODEC_TX3 4u
 #define INTERLEAVED 1u
 #define DEINTERLEAVED_UNPACKED 3u
 
@@ -137,20 +137,25 @@ static uint32_t graph_open(uint8_t *out, uint32_t capacity, uint32_t port, uint3
 
 void ar_piano_tdm(ArTdm *t)
 {
-    t->lpaif_type = LPAIF; t->intf_idx = 1; t->sync_src = 1; t->data_out_enable = 1; t->slot_mask = 0xf;
-    t->slots = 4; t->slot_width = 32; t->sync_mode = 1; t->invert_sync = 0; t->data_delay = 1;
+    t->lpaif_type = LPAIF; t->intf_idx = 1; t->sync_src = 1; t->data_out_enable = 1; t->slot_mask = (1u << ERHAI_AUDIO_TDM_SLOTS) - 1;
+    t->slots = ERHAI_AUDIO_TDM_SLOTS; t->slot_width = ERHAI_AUDIO_SLOT_WIDTH; t->sync_mode = 0; t->invert_sync = 0; t->data_delay = 0;
 }
 
-unsigned ar_channel_map(unsigned channels, uint8_t map[4])
+unsigned ar_channel_map(unsigned channels, uint8_t map[8])
 {
     static const uint8_t four[4] = {AR_CH_FL, AR_CH_FR, AR_CH_LS, AR_CH_RS};
+    if (channels == 8) {
+        static const uint8_t eight[8] = {1, 2, 6, 3, 4, 5, 8, 9};
+        for (unsigned i = 0; i < 8; ++i) map[i] = eight[i];
+        return 8;
+    }
     if (channels != 1 && channels != 2 && channels != 4) return 0;
     for (unsigned i = 0; i < channels; ++i) map[i] = four[i];
     return channels;
 }
-static void channel_map8(W *w, unsigned channels) {uint8_t m[4] = {0}; ar_channel_map(channels, m); for (unsigned i = 0; i < channels; ++i) put8(w, m[i]);}
-static void channel_map16(W *w, unsigned channels) {uint8_t m[4] = {0}; ar_channel_map(channels, m); for (unsigned i = 0; i < channels; ++i) put16(w, m[i]);}
-static int format_ok(const ArFormat *f) {return f && f->rate && (f->bits == 16 || f->bits == 32) && (f->channels == 1 || f->channels == 2 || f->channels == 4);}
+static void channel_map8(W *w, unsigned channels) {uint8_t m[8] = {0}; ar_channel_map(channels, m); for (unsigned i = 0; i < channels; ++i) put8(w, m[i]);}
+static void channel_map16(W *w, unsigned channels) {uint8_t m[8] = {0}; ar_channel_map(channels, m); for (unsigned i = 0; i < channels; ++i) put16(w, m[i]);}
+static int format_ok(const ArFormat *f) {return f && f->rate && (f->bits == 16 || f->bits == 32) && (f->channels == 1 || f->channels == 2 || f->channels == 4 || f->channels == 8);}
 
 uint32_t ar_open_speaker_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token)
 {
@@ -250,7 +255,11 @@ uint32_t ar_config_speaker_mfc(uint8_t *out, uint32_t capacity, uint32_t port, u
     W w;
     begin(&w, out, capacity, port, AR_APM_IID, token, AR_OP_SET_CFG);
     const uint32_t cmd = cmd_payload_start(&w);
-    mfc_output(&w, AR_IID_SPK_MFC, f, 1);
+    mfc_output(&w, AR_IID_SPK_MFC, f, 0);
+    const uint32_t mixing = param_begin(&w, AR_IID_SPK_MFC, 0x0800101fu);
+    for (unsigned i = 0; i < sizeof(erhai_speaker_mix) / sizeof(*erhai_speaker_mix); ++i)
+        put32(&w, erhai_speaker_mix[i]);
+    param_end(&w, mixing);
     cmd_payload_end(&w, cmd);
     return finish(&w);
 }
@@ -268,6 +277,12 @@ uint32_t ar_config_speaker_tdm(uint8_t *out, uint32_t capacity, uint32_t port, u
     param_end(&w, at);
     hw_ep_mf(&w, AR_IID_SPK_TDM, f);
     frame_size_factor(&w, AR_IID_SPK_TDM);
+    const uint32_t clock = param_begin(&w, AR_IID_SPK_TDM, 0x0800113cu);
+    for (unsigned i = 0; i < 4; ++i) put32(&w, 0);
+    param_end(&w, clock);
+    const uint32_t lane = param_begin(&w, AR_IID_SPK_TDM, 0x0800106au);
+    put32(&w, 2);
+    param_end_aligned(&w, lane, 4);
     cmd_payload_end(&w, cmd);
     return finish(&w);
 }
@@ -281,7 +296,7 @@ uint32_t ar_config_mic_device(uint8_t *out, uint32_t capacity, uint32_t port, ui
     hw_ep_mf(&w, AR_IID_MIC_DMA, f);
     frame_size_factor(&w, AR_IID_MIC_DMA);
     uint32_t at = param_begin(&w, AR_IID_MIC_DMA, PARAM_CODEC_DMA_INTF);
-    put32(&w, LPAIF_VA); put32(&w, CODEC_TX0); put32(&w, channel_mask);
+    put32(&w, LPAIF_RXTX); put32(&w, CODEC_TX3); put32(&w, channel_mask);
     param_end(&w, at);
     at = param_begin(&w, AR_IID_MIC_DMA, PARAM_HW_EP_POWER_MODE);
     put32(&w, 0);
@@ -468,12 +483,15 @@ int ar_parse(const uint8_t *in, uint32_t length, ArAnswer *a)
         a->address = le32(d) | (uint64_t)le32(d + 4) << 32; a->handle = le32(d + 8); a->status = le32(d + 12);
         return ArWriteDone;
     case AR_OP_READ_DONE:
-        /* AudioReach SPF rd_sh_mem_ep_api V2 has no offset word: +20 is
-         * the session timestamp, not a byte offset (unlike the old layout
-         * declared in Linux audioreach.h and inherited through sheng). */
-        if (p.payload_bytes < AR_READ_DONE_BYTES) return ArBad;
-        a->status = le32(d); a->address = le32(d + 4) | (uint64_t)le32(d + 8) << 32; a->handle = le32(d + 12); a->data_bytes = le32(d + 16);
-        a->offset = 0;
+        /* The SPF layout is 56 bytes. The Linux AudioReach V2 ABI adds a
+         * byte offset immediately after data_size (60 bytes in total). */
+        if (p.payload_bytes != AR_READ_DONE_BYTES && p.payload_bytes != AR_READ_DONE_BYTES + 4) return ArBad;
+        a->status = le32(d); a->address = le32(d + 4) | (uint64_t)le32(d + 8) << 32;
+        a->handle = le32(d + 12); a->data_bytes = le32(d + 16);
+        if (p.payload_bytes == AR_READ_DONE_BYTES + 4) {
+            a->offset = le32(d + 20);
+            d += 4;
+        }
         a->timestamp = le32(d + 20) | (uint64_t)le32(d + 24) << 32;
         a->flags = le32(d + 28); a->num_frames = le32(d + 32); a->md_status = le32(d + 36);
         a->md_address = le32(d + 40) | (uint64_t)le32(d + 44) << 32;

@@ -16,6 +16,13 @@
 extern "C" {
 #endif
 
+typedef struct PianoOutputSink {
+    void *context;
+    void (*ready)(void *context, uint64_t anchor_host_time);
+    void (*stopped)(void *context, int failed);
+    uint32_t (*pull)(void *context, int16_t *stereo, uint32_t frames, uint64_t host_time);
+} PianoOutputSink;
+
 typedef struct PianoPcmTransport {
     const char *name;
     void *context;
@@ -31,6 +38,8 @@ typedef struct PianoPcmTransport {
     /* Independent digital input level/mute, applied after FIFO read and before
      * delivery to the mapped HAL ring. Does not change VA gain or clocks. */
     void (*input_control)(void *context, int level_percent, int mute);
+    /* Optional single-clock output consumer driven by hardware/DSP period completions; null keeps the host timer loop. */
+    void (*bind_output)(void *context, const PianoOutputSink *sink);
 } PianoPcmTransport;
 
 typedef struct {

@@ -19,6 +19,7 @@ typedef struct ArSeq ArSeq;
 typedef uint32_t (*ArBuild)(const ArSeq *s, uint8_t *out, uint32_t capacity, uint32_t token);
 /* A local action: 0 done, else an error. */
 typedef int (*ArLocal)(const ArSeq *s);
+enum {ArLocalPending = -0x4152};
 
 typedef struct {
     const char *name;
@@ -52,7 +53,7 @@ struct ArSeq {
     int dsp_down;            /* unwinding without the DSP: only local undos run */
     int timed_out_step;      /* the forward step that may have half run (no answer, a failed local action): undone too, or -1 */
     uint32_t pending_token, pending_opcode, pending_port;
-    int pending_answer, pending_undo;
+    int pending_answer, pending_undo, local_pending;
     uint32_t last_status, last_opcode;   /* of the last answer */
     uint32_t error_status;               /* the status of the answer that failed the sequence */
     unsigned answers, ignored, timeouts, undo_errors, locals;
@@ -89,6 +90,7 @@ typedef struct {
 } ArSpeakerPlan;
 /* The speaker plan's steps (static, ArSpeakerPlan as the sequence's context) and their number. */
 const ArStep *ar_speaker_steps(unsigned *count);
+const ArStep *ar_speaker_steps_held(int clock_already_on, int keep_clock_on, unsigned *count);
 void ar_speaker_defaults(ArSpeakerPlan *p);
 
 /* ---- level 4: the LPASS clocks are the DSP's resources (PRM), requested and released through the sequencer (no context needed):
@@ -130,6 +132,9 @@ const ArStep *ar_mic_live_steps(unsigned *count);
  * no PRM step at all (AR_HOLD_VOTES | AR_HOLD_MCLK); mask 0 is ar_mic_live_steps. Null and 0 steps for an invalid mask. */
 const ArStep *ar_mic_live_steps_held(unsigned mask, unsigned *count);
 void ar_mic_defaults(ArMicPlan *p);
+/* The host runs SoundWire/codec setup between the clock and graph sequences. */
+const ArStep *ar_capture_clock_steps(unsigned *count);
+const ArStep *ar_capture_graph_steps(unsigned *count);
 
 /* ---- the period pump: a running stream keeps up to `depth` periods queued at the DSP, each slot of the mapped buffer written by the
  * owner before its WRITE goes out, refilled as WRITE_DONE returns it. A WRITE_DONE with an error, for an unknown slot, or a period out

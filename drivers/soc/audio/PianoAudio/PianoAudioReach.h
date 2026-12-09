@@ -12,6 +12,7 @@
 #ifndef PIANO_AUDIOREACH_H
 #define PIANO_AUDIOREACH_H
 #include <stdint.h>
+#include "ErhaiAudioBoard.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -55,22 +56,22 @@ extern "C" {
 /* piano's subgraphs and the instance ids the topology gives their modules. */
 #define AR_SG_PLAY 0x4001u
 #define AR_SG_CAPTURE 0x4003u
-#define AR_SG_SPEAKER 0x4005u
-#define AR_SG_MIC 0x4008u
+#define AR_SG_SPEAKER 0x4010u
+#define AR_SG_MIC 0x4009u
 #define AR_IID_PLAY_SHMEM 0x6001u
 #define AR_IID_PLAY_DEC 0x6002u
 #define AR_IID_PLAY_CNV 0x6003u
 #define AR_IID_PLAY_LOG 0x6004u
-#define AR_IID_SPK_LOG 0x6050u
-#define AR_IID_SPK_MFC 0x6051u
-#define AR_IID_SPK_TDM 0x6052u
+#define AR_IID_SPK_LOG 0x6100u
+#define AR_IID_SPK_MFC 0x6101u
+#define AR_IID_SPK_TDM 0x6102u
 #define AR_IID_CAP_LOG 0x6020u
 #define AR_IID_CAP_MFC 0x6021u
 #define AR_IID_CAP_CNV 0x6022u
 #define AR_IID_CAP_ENC 0x6023u
 #define AR_IID_CAP_SHMEM 0x6024u
-#define AR_IID_MIC_DMA 0x6080u
-#define AR_IID_MIC_LOG 0x6081u
+#define AR_IID_MIC_DMA 0x6090u
+#define AR_IID_MIC_LOG 0x6091u
 #define AR_LOG_CODE_DEVICE 0x19abu   /* the topology's logger codes (tap point 1, mode 0) */
 #define AR_LOG_CODE_STREAM 0x19afu
 
@@ -101,10 +102,10 @@ typedef struct {
 /* piano's frame: 48 kHz, 4 x 32-bit slots, mask 0xf, internal long sync, data delay 1, data out enabled (Ubuntu's topology from the
  * stock ACDB). The bit clock is 48000 * 4 * 32 = 6.144 MHz. */
 void ar_piano_tdm(ArTdm *t);
-#define AR_TDM_BIT_CLOCK 6144000u
+#define AR_TDM_BIT_CLOCK (ERHAI_AUDIO_SAMPLE_RATE * ERHAI_AUDIO_TDM_SLOTS * ERHAI_AUDIO_SLOT_WIDTH)
 
 /* The default channel map of n channels (1: FL; 2: FL FR; 4: FL FR LS RS); returns 0 for any other count. */
-unsigned ar_channel_map(unsigned channels, uint8_t map[4]);
+unsigned ar_channel_map(unsigned channels, uint8_t map[8]);
 
 /* Each builder writes one complete GPR packet into out (capacity bytes) and returns its size, or 0 when it does not fit.
  * port: the GPR port the answers come back to; token: echoed in the answer. */
