@@ -871,16 +871,16 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         base_display_abi = build_mod['display_abi_version']()
         base_kernel = build_mod['kernel_version']()
 
-        # (a) Nested patch changes under drivers/soc/display/dpu/*.patch MUST invalidate backlight_version() only.
-        nested_patch = repo / 'drivers/soc/display/dpu/sleep-scanout-status.patch'
-        orig_nested = nested_patch.read_text()
-        nested_patch.write_text(orig_nested + '\n')
+        # (a) Changes in the nested in-tree display sources (drivers/soc/display/PianoDpu) MUST invalidate backlight_version() only.
+        nested_source = repo / 'drivers/soc/display/PianoDpu/DpuSlices.cpp'
+        orig_nested = nested_source.read_text()
+        nested_source.write_text(orig_nested + '\n')
         after_nested = build_mod['driver_versions']()
         self.assertNotEqual(after_nested['backlight'], base_versions['backlight'])
         for grp, ver in base_versions.items():
             if grp != 'backlight':
-                self.assertEqual(after_nested[grp], ver, f'{grp} changed on nested dpu patch edit')
-        nested_patch.write_text(orig_nested)
+                self.assertEqual(after_nested[grp], ver, f'{grp} changed on nested dpu source edit')
+        nested_source.write_text(orig_nested)
         self.assertEqual(build_mod['backlight_version'](), base_versions['backlight'])
 
         # (b) Editing one driver's patch list in drivers.py ONLY changes that driver group's version.

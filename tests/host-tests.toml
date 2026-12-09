@@ -818,8 +818,7 @@ run = "python3 tests/boot/test_boot_hook.py"
 
 [[test]]
 name = "display"
-paths = ["drivers/soc/display/", "drivers/soc/frametrace/", "boards/erhai/board.toml", "boards/erhai/gop.toml", "userland/gop-shot/GopShot.h", "pins/kernel.lock.toml", "pins/camera.lock.toml"]
-needs = ["BUILD"]
+paths = ["drivers/soc/display/", "drivers/soc/frametrace/", "boards/erhai/board.toml", "boards/erhai/gop.toml", "userland/gop-shot/"]
 run = "bash drivers/soc/display/tests/run-host.sh"
 
 [[test]]

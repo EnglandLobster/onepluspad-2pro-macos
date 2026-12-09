@@ -562,19 +562,19 @@ Native DPU and display interface
   lenzhang/UniXNU-xiaomipad8pro at 2438556c77c90c22c7b76e57eb8b40c44b35f1af
   (pins/kernel.lock.toml, origin "native"). package/PianoDpu and its tests,
   package/common/PianoIrq.h and tooling/k27/kext/PianoDpu.json. See
-  package/PianoDpu/LICENSE and UPSTREAM in the pinned source.
+  drivers/soc/display/PianoDpu/LICENSE and UPSTREAM.
   drivers/soc/display holds package/NativeGopDisplay, package/PianoDpu,
   package/include, package/common/PianoIrq.h, package/PianoDp/DpFake.h,
   package/PianoBacklight/PianoBacklightClient.h and
   package/PianoTouch/PianoTouchClient.h of this revision, imported unchanged
   without the package/ prefix (drivers/soc/display/ORIGIN.toml). The display
   adapter supplies the XN242 geometry, timings, SMMU lock and managed-memory checks.
-  drivers/soc/display/gop-native-scaling.patch (by Jack, BSD-2-Clause-Patent)
-  implements full-panel QSEED4 scaling using the register specifications of
+  The full-panel QSEED4 scaling in drivers/soc/display (by Jack,
+  BSD-2-Clause-Patent) uses the register specifications of
   drivers/gpu/drm/msm/disp/dpu1/{dpu_hw_util.c,dpu_hw_sspp.c,dpu_plane.c,catalog/dpu_12_0_sm8750.h}
   in yzddmr6/linux-sm8750 658c139dd9f3f51acd019545febb65f7a7956be2; no Linux
   code or scaler coefficient tables are copied.
-  drivers/soc/display/frame-trace.patch (BSD-2-Clause-Patent) adopts the
+  The frame trace in drivers/soc/display (BSD-2-Clause-Patent) adopts the
   SupportRelbufInfoCb property publication and IOMobileFramebufferLegacy
   relbufinfo_notify_dispatch / swap_notify_dispatch_gated dispatch convention
   from UniXNU/GopFramebuffer (Jelly10086, RinnRei;

@@ -8,8 +8,8 @@
 // The table (4 KiB granule, 32-bit input, the walk starts at level 1):
 //   L1[0] -> L2 for 0-1 GiB; L1[1] invalid; L1[2], L1[3] = 1 GiB identity blocks for 0x80000000-0xffffffff, read-write (what the
 //   bank passed through untranslated before: the boot framebuffer at 0xfc800000 keeps scanning through the switch, and the rest of
-//   DDR below 4 GiB stays reachable as before); L2[128 + k] -> L3 table k for the surface windows: kSlots slots of 32 MiB at IOVA
-//   0x10000000 + 32 MiB * n (one 3200x2136 surface is 6675 pages of 4 KiB), mapped read-only (the DPU only reads a surface), each
+//   DDR below 4 GiB stays reachable as before); L2[128 + k] -> L3 table k for the surface windows: kSlots slots of kSmmuSlotBytes
+//   at IOVA 0x10000000 + kSmmuSlotBytes * n (64 MiB on Erhai for the 150% 4522x3200 canvas), mapped read-only, each
 //   followed by a guard of 4 pages on a zeroed scratch page (a fetch burst past the last row reads zeros instead of faulting).
 // Format: chosen at run time from what the bank is (CBAR type 1: stage 1, stage 2 bypass, AArch64 descriptors with CBA2R VA64 = 1,
 // MAIR0 attribute 0 = Normal non-cacheable; CBAR type 0: stage 2 only, MemAttr Normal non-cacheable). Nested banks (type 3) and
@@ -73,18 +73,22 @@ constexpr uint64_t tableDesc(uint64_t pa) { return (pa & kOutMask) | kDescTable;
 constexpr bool descWritable(Stage stage, uint64_t d) { return stage == Stage::s1 ? ((d >> 7) & 1u) == 0 : ((d >> 7) & 1u) == 1; }
 
 // ---------------------------------------------------------------------------------------------------------- the layout
-constexpr uint32_t kWindowBase = 0x10000000u, kSlotBytes = 32u << 20;
+constexpr uint32_t kWindowBase = 0x10000000u, kSlotBytes = kSmmuSlotBytes;
 constexpr unsigned kSlots = 4;
-constexpr unsigned kSlotPages = kSlotBytes / 4096;               // 8192 PTEs a slot
-constexpr unsigned kL3PerSlot = kSlotBytes >> 21;                // 16 level-3 tables (2 MiB each) a slot
+constexpr unsigned kSlotPages = kSlotBytes / 4096;               // 16384 PTEs a slot on Erhai (64 MiB)
+constexpr unsigned kL3PerSlot = kSlotBytes >> 21;                // 32 level-3 tables (2 MiB each) a slot
 constexpr unsigned kGuardPages = 4;                              // one 16 KiB scratch page after every surface
 constexpr unsigned kL1Page = 0, kL2Page = 1, kL3FirstPage = 2;
-constexpr unsigned kTablePages = kL3FirstPage + kSlots * kL3PerSlot;   // 66 pages, 264 KiB, physically contiguous
+constexpr unsigned kTablePages = kL3FirstPage + kSlots * kL3PerSlot;   // 130 pages, 520 KiB, physically contiguous
 constexpr uint64_t kTableBytes = uint64_t(kTablePages) * 4096;
 constexpr uint64_t kIdentityBase = 0x80000000ull, kIdentityEnd = 0x100000000ull;
 constexpr uint32_t slotIova(unsigned slot) { return kWindowBase + kSlotBytes * slot; }
 static_assert(slotIova(kSlots) <= 0x80000000u, "the windows stay below 2 GiB, out of the identity range");
 static_assert((kWindowBase >> 30) == 0 && ((slotIova(kSlots) - 1) >> 30) == 0, "every window under L1[0]");
+
+// XNU's managed pages include disjoint grants and exclude reserved holes.
+bool managedPage(uint64_t pa);
+uint64_t dramEnd();
 
 struct Tables {
   uint64_t *cpu = nullptr;   // kTablePages * 512 descriptors as the CPU writes them (cacheable; cleaned before the SMMU walks)
@@ -113,16 +117,16 @@ void buildTables(Tables &t, Clean clean)
 template <class Clean>
 bool mapSlot(Tables &t, unsigned slot, const uint64_t *pages, unsigned count, uint64_t guardPa, Clean clean, const char **why)
 {
-  if (slot >= kSlots || !count || count + kGuardPages > kSlotPages) {
-    *why = "does not fit a 32 MiB window";
+  if (slot >= kSlots || !count || count > kSlotPages - kGuardPages) {
+    *why = "does not fit the SMMU window";
     return false;
   }
   for (unsigned i = 0; i < count; ++i)
-    if ((pages[i] & 0xfffu) || pages[i] < kXnuDramBase || pages[i] >= kXnuDramEnd) {
+    if ((pages[i] & 0xfffu) || !managedPage(pages[i])) {
       *why = "a page outside XNU's RAM or not 4 KiB aligned";
       return false;
     }
-  if ((guardPa & 0x3fffu) || guardPa < kXnuDramBase || guardPa >= kXnuDramEnd) {
+  if ((guardPa & 0x3fffu) || !managedPage(guardPa) || !managedPage(guardPa + 0x3000)) {
     *why = "the guard page";
     return false;
   }
@@ -232,7 +236,7 @@ inline BankPlan planBank(const SmmuSurvey &s, uint32_t idr0, uint32_t idr2, bool
     return p;
   }
   p.pasize = oas > 5 ? 5 : oas;
-  if ((kXnuDramEnd - 1) >> kPaBits[p.pasize]) {
+  if ((dramEnd() - 1) >> kPaBits[p.pasize]) {
     p.why = "the output size does not cover XNU's RAM";
     return p;
   }
@@ -388,7 +392,8 @@ struct Slots {
     for (unsigned i = 0; i < kSlots; ++i) {
       if (int(i) == shown || int(i) == pending) continue;
       if (!slot[i].key) return int(i);
-      if (pick < 0 || slot[i].used < slot[pick].used) pick = int(i);
+      // Compare elapsed uses so timestamps on either side of clock wrap keep their order.
+      if (pick < 0 || clock - slot[i].used > clock - slot[pick].used) pick = int(i);
     }
     return pick;
   }

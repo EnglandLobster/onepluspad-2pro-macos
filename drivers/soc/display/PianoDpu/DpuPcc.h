@@ -2,7 +2,7 @@
 // PianoDpu B1d: Night Light (macOS's Night Shift and colour filters) in the DSPPs' PCC (docs/drivers/dpu.md §4.4), portable
 // (tests/dpu_pcc_host.cpp). No floating point: the kernel has none.
 //
-// The PCC is a 3x3 matrix in each DSPP (DpuHw.h: S3.15, 0x8000 = 1.0, output R from inputs R,G,B at +0x10/+0x14/+0x18, G at
+// The PCC is a 3x3 matrix in each DSPP (DpuHw.h: S3.15, 0x8000 = 1.0, input R to outputs R,G,B at +0x10/+0x14/+0x18, G at
 // +0x1c.., B at +0x28..; enable +0 bit 0), applied to the blended picture before the gamma block, latched with the frame by
 // CTL_DSPP_n_FLUSH bit 4 + CTL_FLUSH bit 29. Both halves of the panel (LM0 -> DSPP0, LM1 -> DSPP1) get the same matrix.
 //
@@ -19,8 +19,8 @@
 //     ramps that are scaled copies of each other are a PCC diagonal exactly (scale of the brightest channel = 1.0).
 // The matrix is linear light (a display pipeline applies it between de-gamma and re-gamma); the PCC works on the encoded values. A
 // diagonal is exact there: d in linear light is d^(1/2.2) encoded, which encodeDiagonal applies (piano-dpu-pcc-encode=0: as sent).
-// Any other matrix is applied as sent (an approximation, logged). Negative coefficients are clamped to 0 unless piano-dpu-pcc-
-// negative=1 (msm drops the sign when it converts a CTM, so how the PCC takes a negative S3.15 word is not established).
+// Any other matrix is applied as sent (an approximation, logged). B1d clamps negative coefficients to 0 unless
+// piano-dpu-pcc-negative=1. M4 uses 18-bit two's complement by default.
 #pragma once
 #include "DpuSlices.h"
 
@@ -42,6 +42,7 @@ inline bool same(const Matrix &a, const Matrix &b)
 }
 inline bool isDiagonal(const Matrix &a, int32_t slack = kOne / 256)
 {
+  if (slack < 0) return false;
   for (unsigned o = 0; o < 3; ++o)
     for (unsigned i = 0; i < 3; ++i)
       if (o != i && (a.m[o][i] > slack || a.m[o][i] < -slack)) return false;
@@ -60,7 +61,7 @@ struct Decoded {
   Matrix m{};
   unsigned negativeTwos = 0, negativeSignMagnitude = 0;   // how each negative word was read
 };
-inline Decoded decodeS3132(const uint64_t raw[9])
+inline Decoded decodeS3132(const uint64_t raw[9], bool acceptSignMagnitude = true)
 {
   Decoded d;
   for (unsigned k = 0; k < 9; ++k) {
@@ -73,12 +74,12 @@ inline Decoded decodeS3132(const uint64_t raw[9])
       magnitude = ~v + 1;
       negative = true;
       ++d.negativeTwos;
-    } else if ((v & ~(1ull << 63)) <= kS3132Limit) {   // sign-magnitude
+    } else if (acceptSignMagnitude && (v & ~(1ull << 63)) <= kS3132Limit) {   // sign-magnitude
       magnitude = v & ~(1ull << 63);
       negative = true;
       ++d.negativeSignMagnitude;
     } else {
-      d.why = "a word is outside +-4.0 read either way";
+      d.why = "a negative coefficient is outside +-4.0";
       return d;
     }
     if (magnitude > kS3132Limit) {
@@ -93,17 +94,26 @@ inline Decoded decodeS3132(const uint64_t raw[9])
   return d;
 }
 
-// a * b (b applied first), Q16.16, rounded, clamped to +-8.
-inline Matrix multiply(const Matrix &a, const Matrix &b)
+// a * b (b applied first), Q16.16, rounded and clamped.
+inline Matrix multiply(const Matrix &a, const Matrix &b, int32_t limit = 8 * kOne)
 {
   Matrix r{};
+  if (limit <= 0) return r;
   for (unsigned o = 0; o < 3; ++o)
     for (unsigned i = 0; i < 3; ++i) {
-      int64_t s = 0;
-      for (unsigned k = 0; k < 3; ++k) s += int64_t(a.m[o][k]) * b.m[k][i];
-      s = (s + (s >= 0 ? kOne / 2 : -kOne / 2)) / kOne;
-      if (s > 8 * kOne) s = 8 * kOne;
-      if (s < -8 * kOne) s = -8 * kOne;
+      // Sum the whole and fractional parts separately. Three full-width products can overflow int64_t.
+      int64_t whole = 0, fraction = 0;
+      for (unsigned k = 0; k < 3; ++k) {
+        const int64_t product = int64_t(a.m[o][k]) * b.m[k][i];
+        const int64_t remainder = product % kOne;
+        whole += product / kOne - (remainder < 0);
+        fraction += remainder < 0 ? remainder + kOne : remainder;
+      }
+      whole += fraction / kOne;
+      // The whole part is now floored. Exact half steps round away from zero.
+      int64_t s = whole + (fraction % kOne + kOne / 2 - (whole < 0)) / kOne;
+      if (s > limit) s = limit;
+      if (s < -limit) s = -limit;
       r.m[o][i] = int32_t(s);
     }
   return r;
@@ -194,7 +204,8 @@ inline GammaFit fitGamma(const uint32_t *w, unsigned words)
     gain[c] = sr ? int32_t((sc * kOne + sr / 2) / sr) : 0;
     for (unsigned k = 0; k < kGammaEntries; ++k) {
       const int64_t want = (int64_t(ref[k]) * gain[c] + kOne / 2) / kOne, dev = int64_t(ch[c][k]) - want;
-      const uint32_t milli = uint32_t(((dev < 0 ? -dev : dev) * 1000 + top / 2) / top);
+      const uint64_t magnitude = uint64_t(dev < 0 ? -dev : dev);
+      const uint32_t milli = uint32_t((magnitude * 1000 + top / 2) / top);
       if (milli > g.worstMilli) g.worstMilli = milli;
     }
   }
@@ -219,12 +230,12 @@ inline Words pccWords(const Matrix &m, bool allowNegative)
   Words r;
   for (unsigned o = 0; o < 3; ++o)
     for (unsigned i = 0; i < 3; ++i) {
-      int32_t q = m.m[o][i];
+      int64_t q = m.m[o][i];
       if (q < 0 && !allowNegative) {
         q = 0;
         ++r.clampedNegative;
       }
-      int32_t v = q >= 0 ? (q + 1) / 2 : -((-q + 1) / 2);
+      int64_t v = q >= 0 ? (q + 1) / 2 : -((-q + 1) / 2);
       if (v > 0x1ffff) {
         v = 0x1ffff;
         ++r.saturated;
@@ -233,10 +244,15 @@ inline Words pccWords(const Matrix &m, bool allowNegative)
         v = -0x20000;
         ++r.saturated;
       }
-      r.w[o][i] = uint32_t(v) & 0x3ffffu;
+      r.w[o][i] = uint32_t(v) & kPccWordMask;
     }
   return r;
 }
+
+struct Program {
+  Words words{};
+  bool enabled = false;
+};
 
 struct Apply {
   bool ok = false;
@@ -245,11 +261,11 @@ struct Apply {
   unsigned dspps = 0, stores = 0, refused = 0;
   int32_t latchUs = -1;
   uint32_t enable[kDsppCount] = {};
+  uint32_t readback[kDsppCount][3][3] = {};   // [DSPP][output][input]
 };
-// The matrix (encoded space) into every DSPP of the path, enable, flush, latch, read back. The engines must run (the latch is a
-// frame start): the caller keeps a matrix that arrives while the panel sleeps and applies it at the wake.
+// Stage all DSPPs before the CTL flush at the next frame start, then read back each DSPP.
 template <class Io>
-Apply apply(Io &io, const LivePath &p, const Matrix &encoded, bool allowNegative)
+Apply applyPrograms(Io &io, const LivePath &p, const Program (&programs)[kDsppCount])
 {
   Apply a;
   a.dspps = p.dspps;
@@ -261,7 +277,6 @@ Apply apply(Io &io, const LivePath &p, const Matrix &encoded, bool allowNegative
     a.why = "the CTL's LMs have no DSPP (LM4..7)";
     return a;
   }
-  a.words = pccWords(encoded, allowNegative);
   auto wr = [&](uint64_t pa, uint32_t v) {
     ++a.stores;
     if (!io.wr(pa, v)) ++a.refused;
@@ -269,20 +284,27 @@ Apply apply(Io &io, const LivePath &p, const Matrix &encoded, bool allowNegative
   for (unsigned d = 0; d < kDsppCount; ++d) {
     if (!((a.dspps >> d) & 1u)) continue;
     for (unsigned o = 0; o < 3; ++o)
-      for (unsigned i = 0; i < 3; ++i) wr(pccReg(d, kPccCoef[o][i]), a.words.w[o][i]);
-    wr(pccReg(d, 0), 1);
+      for (unsigned i = 0; i < 3; ++i) wr(pccReg(d, kPccCoef[o][i]), programs[d].words.w[o][i]);
+    wr(pccReg(d, 0), programs[d].enabled);
   }
   for (unsigned d = 0; d < kDsppCount; ++d)
     if ((a.dspps >> d) & 1u) wr(ctlReg(unsigned(p.ctl), kCtlDspp0Flush + 4 * d), kDsppFlushPcc);
+  if (a.refused) {
+    a.why = "a PCC staging store was refused";
+    return a;
+  }
   wr(ctlReg(unsigned(p.ctl), kCtlFlush), kFlushDspp);
   a.latchUs = waitFlush(io, unsigned(p.ctl), kFlushDspp, 60000);
   bool same = true;
   for (unsigned d = 0; d < kDsppCount; ++d) {
     if (!((a.dspps >> d) & 1u)) continue;
     a.enable[d] = io.rd(pccReg(d, 0));
-    same &= (a.enable[d] & 1u) != 0;
+    same &= (a.enable[d] & 1u) == unsigned(programs[d].enabled);
     for (unsigned o = 0; o < 3; ++o)
-      for (unsigned i = 0; i < 3; ++i) same &= (io.rd(pccReg(d, kPccCoef[o][i])) & 0x3ffffu) == a.words.w[o][i];
+      for (unsigned i = 0; i < 3; ++i) {
+        a.readback[d][o][i] = io.rd(pccReg(d, kPccCoef[o][i])) & kPccWordMask;
+        same &= a.readback[d][o][i] == programs[d].words.w[o][i];
+      }
   }
   if (a.refused) a.why = "the store guard refused a store";
   else if (a.latchUs < 0) a.why = "CTL_FLUSH bit 29 did not clear within 60 ms (are the engines running?)";
@@ -291,6 +313,17 @@ Apply apply(Io &io, const LivePath &p, const Matrix &encoded, bool allowNegative
     a.ok = true;
     a.why = "ok";
   }
+  return a;
+}
+
+template <class Io>
+Apply apply(Io &io, const LivePath &p, const Matrix &encoded, bool allowNegative)
+{
+  const Words words = pccWords(encoded, allowNegative);
+  Program programs[kDsppCount];
+  for (Program &program : programs) program = {words, true};
+  Apply a = applyPrograms(io, p, programs);
+  a.words = words;
   return a;
 }
 

@@ -13,11 +13,13 @@
 // a bank the boot loader translates, the four ladder steps, the flip service (windows, LRU, TLB invalidation, refusals, the clean
 // policy, the alpha bit, multirect), the safety reverts (missed latch, fault, underrun, the watch), the interrupt (service, misses),
 // the rate-limited summary.
-//   c++ -std=c++20 -Wall -Wextra -Werror -I.. dpu_flip_host.cpp -o /tmp/dpu_flip_host && /tmp/dpu_flip_host
+//   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -I.. dpu_flip_host.cpp -o /tmp/dpu_flip_host && /tmp/dpu_flip_host
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <algorithm>
+#include <functional>
 #include <set>
 #include <string>
 #include <vector>
@@ -31,6 +33,11 @@ static int failures;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++failures; } } while (0)
 
 // --------------------------------------------------------------------------------------------------------------- RAM
+namespace pianodpu::smmu {
+uint64_t dramEnd() { return 0xb00000000ULL; }
+bool managedPage(uint64_t pa) { return pa >= 0x880000000ULL && pa < dramEnd(); }
+}
+
 struct Ram {
   std::vector<uint64_t> cpu, dram;   // the table buffer
   uint64_t pa = 0x8c1000000ull;
@@ -282,8 +289,8 @@ struct DpuModel {
 };
 
 // The modelled boot-loader state (dpu_host.cpp's): VIG0 left half, VIG1 right half by SRC_XY, 'BGRA' with alpha, CTL0 video on
-// INTF1+INTF2, LM0/LM1, DSC, 120 Hz; the clocks on. variant 1: VIG1 by its address (+6400) instead of SRC_XY; 2: one DMA0 pipe,
-// multirect, rect 1 at +6400.
+// INTF1+INTF2, LM0/LM1, DSC, 120 Hz; the clocks on. variant 1: VIG1 by its address (+6784) instead of SRC_XY; 2: one DMA0 pipe,
+// multirect, rect 1 at +6784.
 static void bootState(DpuModel &d, int variant = 0)
 {
   auto set = [&](uint64_t pa, uint32_t v) { d.regs[pa] = v; };
@@ -301,11 +308,11 @@ static void bootState(DpuModel &d, int variant = 0)
     for (unsigned st = 0; st < kLmStages; ++st) set(kMdp + kLmBase + kLmStride * l + lmStage(st) + kLmFgSrcSel, 0xc0c0);
   if (variant == 2) {
     const uint64_t b = kMdp + kPipes[4].base;   // DMA0
-    set(b + kSrcSize, 2136u << 16 | 1600);
-    set(b + kSrcSizeRec1, 2136u << 16 | 1600);
-    set(b + kOutSize, 2136u << 16 | 1600);
+    set(b + kSrcSize, 2400u << 16 | 1696);
+    set(b + kSrcSizeRec1, 2400u << 16 | 1696);
+    set(b + kOutSize, 2400u << 16 | 1696);
     set(b + kSrc0Addr, uint32_t(kSplash));
-    set(b + kSrc1Addr, uint32_t(kSplash) + 6400);
+    set(b + kSrc1Addr, uint32_t(kSplash) + 6784);
     set(b + kYStride0, kSplashStride << 16 | kSplashStride);
     set(b + kSrcFormat, 0x000236ff);
     set(b + kSrcFormatRec1, 0x000236ff);
@@ -316,13 +323,31 @@ static void bootState(DpuModel &d, int variant = 0)
     set(c + kCtlFetchActive, 1u << 0);
     set(kMdp + kLmBase + lmStage(0) + kLmFgSrcSel, 0xc000);                 // DMA0 rect 0
     set(kMdp + kLmBase + kLmStride + lmStage(0) + kLmFgSrcSel, 0xc010);     // DMA0 rect 1
+  } else if (variant == 3) {
+    set(c + kCtlLayerActive, 0xf);
+    for (unsigned v = 0; v < 4; ++v) {
+      const uint64_t b = kMdp + kPipes[v].base;
+      set(b + 0xa00, scale::kQseed4Version);
+      set(b + kSrcSize, kPanelHeight << 16 | (kPanelWidth / 4));
+      set(b + kOutSize, kPanelHeight << 16 | (kPanelWidth / 4));
+      set(b + kSrcXy, v * (kPanelWidth / 4));
+      set(b + kSrc0Addr, uint32_t(kSplash));
+      set(b + kYStride0, kSplashStride);
+      set(b + kSrcFormat, 0x000237ff);
+      set(b + kUnpack, 0x03020001);
+      set(kMdp + kLmBase + kLmStride * v + lmStage(0) + kLmFgSrcSel, 0xc040u | v);
+      set(kMdp + kLmBase + kLmStride * v + kLmOutSize, kPanelHeight << 16 | (kPanelWidth / 4));
+      set(kMdp + kLmBase + kLmStride * v + kLmOpMode, (v & 1) ? 0x80000000u : 0u);
+    }
+    set(c + kCtlPipeActive, 0xfu << 16);
+    set(c + kCtlFetchActive, 0xfu << 16);
   } else {
     for (unsigned v = 0; v < 2; ++v) {
       const uint64_t b = kMdp + kPipes[v].base;
-      set(b + kSrcSize, 2136u << 16 | 1600);
-      set(b + kOutSize, 2136u << 16 | 1600);
-      set(b + kSrcXy, v && variant == 0 ? 1600 : 0);
-      set(b + kSrc0Addr, uint32_t(kSplash) + (v && variant == 1 ? 6400 : 0));
+      set(b + kSrcSize, 2400u << 16 | 1696);
+      set(b + kOutSize, 2400u << 16 | 1696);
+      set(b + kSrcXy, v && variant == 0 ? 1696 : 0);
+      set(b + kSrc0Addr, uint32_t(kSplash) + (v && variant == 1 ? 6784 : 0));
       set(b + kYStride0, kSplashStride);
       set(b + kSrcFormat, 0x000237ff);
       set(b + kUnpack, 0x03020001);
@@ -332,9 +357,11 @@ static void bootState(DpuModel &d, int variant = 0)
     set(kMdp + kLmBase + lmStage(0) + kLmFgSrcSel, 0xc040);
     set(kMdp + kLmBase + kLmStride + lmStage(0) + kLmFgSrcSel, 0xc041);
   }
-  set(kMdp + kLmBase + kLmOutSize, 2136u << 16 | 1600);
-  set(kMdp + kLmBase + kLmStride + kLmOutSize, 2136u << 16 | 1600);
-  set(kMdp + kLmBase + kLmStride + kLmOpMode, 0x80000000);
+  if (variant != 3) {
+    set(kMdp + kLmBase + kLmOutSize, 2400u << 16 | 1696);
+    set(kMdp + kLmBase + kLmStride + kLmOutSize, 2400u << 16 | 1696);
+    set(kMdp + kLmBase + kLmStride + kLmOpMode, 0x80000000);
+  }
   for (unsigned i = 1; i <= 2; ++i) {
     const uint64_t b = kMdp + kIntfBase + kIntfStride * i;
     const unsigned htotal = 576, vtotal = 2310;
@@ -357,6 +384,7 @@ struct FakeSurface {
   uint64_t length = 0;
   int refs = 0;
   bool cleanable = true, mapFails = false;
+  uint32_t cacheMode = 0;
   unsigned cleans = 0;
   PrepareModel md;   // its memory descriptor's prepares (XNU's read-only rule)
   // 16 KiB pages from base, every fourth 16 KiB page skipped (not contiguous)
@@ -385,18 +413,31 @@ struct HostHw {
   bool irq = true, deliver = true, irqDead = false;
   unsigned misses = 0, handled = 0, strays = 0;
   uint32_t gen = 0, armed = 0, sticky = 0;
+  uint64_t vsyncAbs = 0, vsyncSeq = 0;
+  std::function<bool()> onVsyncIrq;
   std::vector<std::string> notes;
   bool verbose = false, allocFails = false;
-  FakeSurface testBuf{0x900000000ull, 2136ull * 12800};
+  FakeSurface testBuf{0x900000000ull, 2400ull * 13568};
   int liveCookies = 0;
   unsigned readOnlyPrepares = 0;
+  uint64_t nonWcPage = 0, failCleanBytes = 0;
+  std::vector<std::string> cleanEvents;
+  bool traceClean = false;
   HostHw(DpuModel &d, SmmuModel &s, Ram &r) : dpu(d), smmu(s), ram(r) {}
 
   uint32_t rd(uint64_t pa) { return dpu.rd(pa); }
-  void wr(uint64_t pa, uint32_t v) { dpu.wr(pa, v); }
-  void barrier() {}
+  void wr(uint64_t pa, uint32_t v)
+  {
+    if (traceClean && v && pa == DpuModel::kFlush) cleanEvents.emplace_back("flush");
+    dpu.wr(pa, v);
+  }
+  void barrier() { if (traceClean) cleanEvents.emplace_back("barrier"); }
   uint32_t smmuRd(uint32_t off) { return smmu.rd(off); }
   void smmuWr(uint32_t off, uint32_t v) { smmu.wr(off, v); }
+  uint64_t lastVsyncAbs() const { return vsyncAbs; }
+  uint64_t lastVsyncSeq() const { return vsyncSeq; }
+  template <class Fn>
+  void withIntrLock(Fn &&fn) { fn(); }
   uint64_t nowUs() { return now; }
   void tick()   // one frame start: the DPU, then the interrupt when live
   {
@@ -409,6 +450,13 @@ struct HostHw {
         sticky |= bits;
         ++handled;
         ++gen;
+        if (bits & kVsyncIntf1) {
+          ++vsyncSeq;
+          vsyncAbs = now * 24;   // 24 MHz mach absolute ticks in host model
+          if (onVsyncIrq && onVsyncIrq()) {
+            dpu.wr(kMdp + kTopIntrEn, dpu.rd(kMdp + kTopIntrEn) & ~kVsyncIntf1);
+          }
+        }
       } else {
         ++strays;
       }
@@ -496,6 +544,21 @@ struct HostHw {
     ++f->cleans;
     return f->cleanable;
   }
+  uint32_t surfaceCacheMode(void *cookie) { return static_cast<Cookie *>(cookie)->s->cacheMode; }
+  CleanPages surfaceAttributes(const uint64_t *pages, unsigned count)
+  {
+    if (traceClean) cleanEvents.emplace_back("check");
+    advance(10);
+    return cachePages(count, [&](unsigned i) { return pages[i] & sm::kOutMask; },
+                      [&](uint64_t pa, unsigned &attr) { attr = pa == nonWcPage ? 0 : 1; return true; }, 1, 1);
+  }
+  bool surfaceCleanPhysical(const uint64_t *, uint64_t, uint64_t bytes)
+  {
+    if (traceClean) cleanEvents.emplace_back("clean");
+    advance(100);
+    barrier();
+    return failCleanBytes != bytes && failCleanBytes != UINT64_MAX;
+  }
   void surfaceRelease(void *cookie)
   {
     Cookie *c = static_cast<Cookie *>(cookie);
@@ -562,7 +625,7 @@ struct Rig {
   }
 };
 
-static PianoDpuFlipRequest req(FakeSurface *surface, uint64_t row = 12800, uint32_t format = kFourccBgra)
+static PianoDpuFlipRequest req(FakeSurface *surface, uint64_t row = 13568, uint32_t format = kFourccBgra)
 {
   PianoDpuFlipRequest r{};
   r.size = sizeof r;
@@ -570,8 +633,8 @@ static PianoDpuFlipRequest req(FakeSurface *surface, uint64_t row = 12800, uint3
   r.surface = surface;
   r.memory = surface ? &surface->length : nullptr;   // any stable pointer per surface
   r.rowBytes = row;
-  r.width = 3200;
-  r.height = 2136;
+  r.width = 3392;
+  r.height = 2400;
   r.format = format;
   r.copyUs = 39000;
   return r;
@@ -601,7 +664,7 @@ static void testTables()
     if (stage == sm::Stage::s1) CHECK(((l1_3 >> 2) & 7u) == 0 && ((l1_3 >> 6) & 3u) == 1);   // AttrIndx 0, AP 01
     else CHECK(((l1_3 >> 2) & 0xfu) == 5 && ((l1_3 >> 6) & 3u) == 3);                    // MemAttr NC, S2AP RW
     // A surface in slot 1: 16 KiB pages, not contiguous.
-    FakeSurface a(0x8d0000000ull, 2136ull * 12800);
+    FakeSurface a(0x8d0000000ull, 2400ull * 13568);
     const char *why = nullptr;
     CHECK(sm::mapSlot(t, 1, a.pages.data(), unsigned(a.pages.size()), 0x8c2000000ull, [&](const void *p, size_t n) { ram.clean(p, n); }, &why));
     CHECK(ram.coherent());
@@ -630,12 +693,26 @@ static void testTables()
     CHECK(!sm::mapSlot(t, 0, bad, 2, 0x8c2000000ull, [&](const void *, size_t) {}, &why));
     std::vector<uint64_t> many(sm::kSlotPages, 0x8d0000000ull);
     CHECK(!sm::mapSlot(t, 0, many.data(), sm::kSlotPages - sm::kGuardPages + 1, 0x8c2000000ull, [&](const void *, size_t) {}, &why));
+    CHECK(!sm::mapSlot(t, 0, many.data(), UINT32_MAX, 0x8c2000000ull, [&](const void *, size_t) {}, &why));
     CHECK(sm::mapSlot(t, 0, many.data(), sm::kSlotPages - sm::kGuardPages, 0x8c2000000ull, [&](const void *, size_t) {}, &why));
     CHECK(!sm::mapSlot(t, 0, many.data(), 4, 0x8c2001000ull, [&](const void *, size_t) {}, &why));
     CHECK(!sm::mapSlot(t, sm::kSlots, many.data(), 4, 0x8c2000000ull, [&](const void *, size_t) {}, &why));
   }
-  CHECK(sm::kTablePages == 66 && sm::slotIova(3) == 0x16000000u && sm::kSlotPages == 8192);
+  CHECK(sm::kTablePages == 130 && sm::slotIova(3) == 0x1c000000u && sm::kSlotPages == 16384);
   CHECK(sm::kTcrS1 == 0x00800020u && sm::tcr2S1(5) == 0x00038005u && sm::tcrS2(5) == 0x00050060u);
+}
+
+static void testSlotClockWrap()
+{
+  sm::Slots windows;
+  int keys[sm::kSlots] = {};
+  windows.clock = UINT64_MAX - 2;
+  for (unsigned i = 0; i < sm::kSlots; ++i)
+    windows.take(i, &keys[i], &keys[i], nullptr, 1);
+  windows.shown = 3;
+  windows.pending = 1;
+  CHECK(windows.clock == 1 && windows.victim() == 0);
+  CHECK(windows.find(&keys[0], &keys[0]) == 0 && windows.victim() == 2);
 }
 
 static void testPlan()
@@ -897,7 +974,7 @@ static void testLadder()
     r.f.cfg.level = 2;
     r.f.cfg.holdMs = 100;
     CHECK(r.f.ladder(r.s, r.m, false) && r.hw.said("B1b step 2 passed"));
-    CHECK(r.hw.said("address fc8c8000"));   // 0xfc800000 + 64 * 12800
+    CHECK(r.hw.said("address fc8d4000"));   // 0xfc800000 + 64 * 13568
     CHECK(r.dpu.act(0, kSrc0Addr) == uint32_t(kSplash) && r.dpu.act(1, kSrc0Addr) == uint32_t(kSplash) && r.smmu.writes.empty());
   }
   {   // step 3: the test pattern through window 0, then the bank as found
@@ -923,7 +1000,7 @@ static void testLadder()
     CHECK(r.f.flushTo(Target{sm::slotIova(0), kSplashStride, true}).ok);
     r.hw.advance(9000);
     const auto &tp = r.hw.testBuf.pages;
-    CHECK(r.dpu.lastFetch.size() == 4 && r.dpu.lastFetch[0] == tp[0] && r.dpu.lastFetch[2] == tp[1] + 6400 % 4096);
+    CHECK(r.dpu.lastFetch.size() == 4 && r.dpu.lastFetch[0] == tp[0] && r.dpu.lastFetch[2] == tp[1] + 6784 % 4096);
     CHECK(r.dpu.lastFetch[3] == tp.back() + 4095 && !(r.smmu.rd(r.smmu.cb() + sm::kFsr) & sm::kFsrFaults));
     CHECK(r.dpu.act(0, kSrcFormat) == 0x000236ffu);   // alpha cleared on a surface
     CHECK(r.f.flushTo(Target{}).ok && r.dpu.act(0, kSrcFormat) == 0x000237ffu);
@@ -951,15 +1028,15 @@ static void testService()
   Rig r;
   CHECK(r.ready() && r.hw.said("serving flips"));
   CHECK(r.smmu.rd(r.smmu.cb()) == 0x61);
-  FakeSurface a(0x8d0000000ull, 2136ull * 12800), b(0x8e0000000ull, 2136ull * 12800), c(0x8f0000000ull, 2136ull * 12800),
-      d(0x900000000ull + 0x4000000, 2136ull * 12800), e(0x910000000ull, 2136ull * 12800 + 16384);
+  FakeSurface a(0x8d0000000ull, 2400ull * 13568), b(0x8e0000000ull, 2400ull * 13568), c(0x8f0000000ull, 2400ull * 13568),
+      d(0x900000000ull + 0x4000000, 2400ull * 13568), e(0x910000000ull, 2400ull * 13568 + 16384);
   PianoDpuFlipRequest q = req(&a);
   CHECK(r.f.request(q) == kPianoDpuFlipShown && q.latchUs > 0 && q.latchUs < 8400);
   r.hw.advance(9000);
-  CHECK(r.dpu.act(0, kSrc0Addr) == sm::slotIova(0) && r.dpu.act(1, kSrc0Addr) == sm::slotIova(0) && r.dpu.act(1, kSrcXy) == 1600);
-  CHECK(r.dpu.lastFetch[0] == a.pages[0] && r.dpu.lastFetch[2] == a.pages[1] + 6400 % 4096 && r.dpu.lastFetch[3] == a.pages.back() + 4095);
+  CHECK(r.dpu.act(0, kSrc0Addr) == sm::slotIova(0) && r.dpu.act(1, kSrc0Addr) == sm::slotIova(0) && r.dpu.act(1, kSrcXy) == 1696);
+  CHECK(r.dpu.lastFetch[0] == a.pages[0] && r.dpu.lastFetch[2] == a.pages[1] + 6784 % 4096 && r.dpu.lastFetch[3] == a.pages.back() + 4095);
   CHECK(a.refs == 1 && a.cleans == 1 && r.f.slots.shown == 0 && r.dpu.act(0, kSrcFormat) == 0x000236ffu);
-  CHECK(r.hw.said("flip 1: 3200x2136 row 12800 -> window 0 iova 0x10000000 (mapped now)"));
+  CHECK(r.hw.said("flip 1: 3392x2400 row 13568 -> window 0 iova 0x10000000 (mapped now)"));
   // B, then A again (its window kept), C, D: four windows.
   q = req(&b);
   CHECK(r.f.request(q) == kPianoDpuFlipShown && r.f.slots.shown == 1 && a.refs == 1);
@@ -972,16 +1049,16 @@ static void testService()
   // E takes the least recently used window that is not on screen: B's (window 1). The TLB had B's translations of it.
   r.hw.advance(9000);
   q = req(&e);
-  CHECK(r.f.request(q) == kPianoDpuFlipShown && r.f.slots.shown == 1 && b.refs == 0 && e.refs == 1 && r.f.st.evictions == 1);
+  CHECK(r.f.request(q) == kPianoDpuFlipShown && r.f.slots.shown == 1 && b.refs == 0 && e.refs == 1 && r.f.st.evictions == 1 && q.latched == 1);
   r.hw.advance(9000);
-  CHECK(r.dpu.lastFetch[0] == e.pages[0] && r.dpu.lastFetch[3] == e.pages[(2135ull * 12800 + 12799) / 4096] + (2135ull * 12800 + 12799) % 4096);
+  CHECK(r.dpu.lastFetch[0] == e.pages[0] && r.dpu.lastFetch[3] == e.pages[(2399ull * 13568 + 13567) / 4096] + (2399ull * 13568 + 13567) % 4096);
   // E again: no flush, cleaned again.
   const unsigned flushes = r.dpu.flushWrites;
   q = req(&e);
-  CHECK(r.f.request(q) == kPianoDpuFlipShown && r.dpu.flushWrites == flushes && e.cleans == 2 && r.f.st.reshows == 1);
+  CHECK(r.f.request(q) == kPianoDpuFlipShown && r.dpu.flushWrites == flushes && e.cleans == 2 && r.f.st.reshows == 1 && q.latched == 0);
   // Refusals: nothing written to the pipes.
   const size_t writes = r.dpu.writes.size();
-  q = req(&a, 12800, 0x52476841);   // 'RGhA'
+  q = req(&a, 13568, 0x52476841);   // 'RGhA'
   CHECK(r.f.request(q) == kPianoDpuFlipFormat);
   q = req(&a, 12804);
   CHECK(r.f.request(q) == kPianoDpuFlipStride);
@@ -990,7 +1067,7 @@ static void testService()
   q = req(&a, 12736);
   CHECK(r.f.request(q) == kPianoDpuFlipStride);
   q = req(&a);
-  q.width = 1600;
+  q.width = 1696;
   CHECK(r.f.request(q) == kPianoDpuFlipSize);
   q = req(&a);
   q.offset = 32;
@@ -1001,25 +1078,25 @@ static void testService()
   q = req(&a);
   q.version = 7;
   CHECK(r.f.request(q) == kPianoDpuFlipVersionMismatch);
-  FakeSurface small(0x920000000ull, 2135ull * 12800);
+  FakeSurface small(0x920000000ull, 2399ull * 13568);
   q = req(&small);
   CHECK(r.f.request(q) == kPianoDpuFlipSize);
-  FakeSurface huge(0x930000000ull, 33ull << 20);
+  FakeSurface huge(0x930000000ull, 65ull << 20);
   q = req(&huge);
   CHECK(r.f.request(q) == kPianoDpuFlipSize && huge.refs == 0);
-  FakeSurface broken(0x940000000ull, 2136ull * 12800);
+  FakeSurface broken(0x940000000ull, 2400ull * 13568);
   broken.mapFails = true;
   q = req(&broken);
   CHECK(r.f.request(q) == kPianoDpuFlipMemory && broken.refs == 0);
   CHECK(r.dpu.writes.size() == writes && r.f.slots.shown == 1);
-  // A wider row (13312) and a surface larger than the panel.
-  FakeSurface wide(0x950000000ull, 2200ull * 13312);
-  q = req(&wide, 13312);
-  q.width = 3328;
-  q.height = 2200;
+  // A wider row (13696) and a surface larger than the panel.
+  FakeSurface wide(0x950000000ull, 2416ull * 13696);
+  q = req(&wide, 13696);
+  q.width = 3424;
+  q.height = 2416;
   CHECK(r.f.request(q) == kPianoDpuFlipShown);
   r.hw.advance(9000);
-  CHECK((r.dpu.act(0, kYStride0) & 0xffffu) == 13312 && r.dpu.lastFetch[3] == wide.pages[(2135ull * 13312 + 12799) / 4096] + (2135ull * 13312 + 12799) % 4096);
+  CHECK((r.dpu.act(0, kYStride0) & 0xffffu) == 13696 && r.dpu.lastFetch[3] == wide.pages[(2399ull * 13696 + 13567) / 4096] + (2399ull * 13696 + 13567) % 4096);
   // Back to the boot framebuffer.
   q = req(nullptr);
   CHECK(r.f.request(q) == kPianoDpuFlipShown && r.f.slots.shown == -1 && r.dpu.act(0, kSrc0Addr) == uint32_t(kSplash));
@@ -1042,45 +1119,136 @@ static void testClean()
 {
   Rig r;
   CHECK(r.ready());
-  FakeSurface a(0x8d0000000ull, 2136ull * 12800);
+  FakeSurface a(0x8d0000000ull, 2400ull * 13568);
   a.cleanable = false;
   PianoDpuFlipRequest q = req(&a);
   CHECK(r.f.request(q) == kPianoDpuFlipShown && r.f.st.uncleaned == 1 && r.hw.said("without"));
   r.f.cfg.clean = 2;
-  FakeSurface b(0x8e0000000ull, 2136ull * 12800);
+  FakeSurface b(0x8e0000000ull, 2400ull * 13568);
   b.cleanable = false;
   q = req(&b);
   CHECK(r.f.request(q) == kPianoDpuFlipClean && r.f.slots.shown == 0);
   r.f.cfg.clean = 0;
-  FakeSurface c(0x8f0000000ull, 2136ull * 12800);
+  FakeSurface c(0x8f0000000ull, 2400ull * 13568);
   q = req(&c);
   CHECK(r.f.request(q) == kPianoDpuFlipShown && c.cleans == 0);
 }
 
+static void testConditionalClean()
+{
+  constexpr uint64_t pixels = 2400ull * 13568;
+  constexpr uint64_t allocation = pixels + 8192;
+  FakeSurface a(0x8d0000000ull, allocation), b(0x8e0000000ull, allocation), c(0x8f0000000ull, allocation);
+  FakeSurface d(0x900000000ull, allocation), e(0x910000000ull, allocation);
+  for (auto *surface : {&a, &b, &c, &d, &e}) surface->cacheMode = kSurfaceWriteCombined;
+  Rig r;
+  r.f.cfg.cleanSkip = true;
+  CHECK(r.ready());
+  const auto show = [&](FakeSurface &surface, bool complete = true) {
+    auto q = req(&surface);
+    return r.f.request(q, complete);
+  };
+
+  r.hw.traceClean = true;
+  for (int i = 0; i < 5; ++i) {
+    for (auto *surface : {&a, &b, &c}) {
+      r.hw.cleanEvents.clear();
+      r.hw.cleanEvents.emplace_back(i % 2 ? "CPU published" : "GPU retired");
+      CHECK(show(*surface) == kPianoDpuFlipShown);
+      const auto &events = r.hw.cleanEvents;
+      const auto check = std::find(events.begin(), events.end(), "check");
+      const auto clean = std::find(events.begin(), events.end(), "clean");
+      const auto flush = std::find(events.begin(), events.end(), "flush");
+      CHECK(check < flush && flush != events.end());
+      CHECK(std::find(check, flush, "barrier") != flush);
+      if (i == 0) CHECK(check < clean && clean < flush);
+      else CHECK(clean == events.end());
+    }
+  }
+  CHECK(r.f.st.maps == 3 && r.f.st.cleanInits == 3 && r.f.st.cleans == 3 && r.f.st.cleanSkips == 12);
+  CHECK(r.f.st.cleanUs == 300 && r.f.st.cleanCheckUs >= 150);
+  CHECK(r.ram.cleans >= 3 && r.smmu.onlyBankWrites());
+
+  r.hw.cleanEvents.clear();
+  CHECK(show(c) == kPianoDpuFlipShown && r.f.st.cleanSkips == 13);
+  CHECK((r.hw.cleanEvents == std::vector<std::string>{"check", "barrier"}));
+  auto q = req(&c);
+  q.offset = 4096;
+  CHECK(r.f.request(q, true) == kPianoDpuFlipShown && r.f.current.base % sm::kSlotBytes == 4096);
+  CHECK(r.f.st.cleanInits == 3 && r.f.st.cleanSkips == 14);
+  q.offset = UINT64_MAX - 63;
+  CHECK(r.f.request(q, true) == kPianoDpuFlipSize && r.f.st.cleanSkips == 14);
+
+  // The last backing page is outside the pixel span. It still invalidates the epoch.
+  r.hw.nonWcPage = c.pages.back();
+  CHECK(show(c) == kPianoDpuFlipShown && r.f.st.cleanReasons[unsigned(CleanReason::attributes)] == 1);
+  r.hw.nonWcPage = 0;
+  CHECK(show(c) == kPianoDpuFlipShown && r.f.st.cleanInits == 4);
+  c.cacheMode = 0x700;
+  CHECK(show(c) == kPianoDpuFlipShown && r.f.st.cleanReasons[unsigned(CleanReason::mode)] == 1);
+  c.cacheMode = kSurfaceWriteCombined;
+  CHECK(show(c, false) == kPianoDpuFlipShown && r.f.st.cleanReasons[unsigned(CleanReason::handoff)] == 1);
+  CHECK(show(c) == kPianoDpuFlipShown && r.f.st.cleanInits == 5);
+
+  r.f.cfg.forceFullClean = true;
+  r.hw.cleanEvents.clear();
+  CHECK(show(c) == kPianoDpuFlipShown && r.f.st.cleanReasons[unsigned(CleanReason::forced)] == 1);
+  CHECK(std::count(r.hw.cleanEvents.begin(), r.hw.cleanEvents.end(), "clean") == 1);
+  CHECK(r.f.st.cleanSkips == 14 && !r.f.cleanEpochs[r.f.slots.shown].initialized);
+  r.f.cfg.forceFullClean = false;
+  CHECK(show(c) == kPianoDpuFlipShown && r.f.st.cleanInits == 6);
+  r.hw.failCleanBytes = allocation;   // the required initial clean fails; the scanout-only fallback works
+  CHECK(show(d) == kPianoDpuFlipShown && r.f.st.cleanReasons[unsigned(CleanReason::initialClean)] == 1);
+  CHECK(r.f.st.cleanFailures == 1 && r.f.st.cleanInits == 6 && r.f.st.cleanFull == 5);
+  r.hw.failCleanBytes = UINT64_MAX;
+  CHECK(show(e) == kPianoDpuFlipClean && r.f.st.cleanFailures == 3 && !r.f.st.uncleaned);
+  CHECK(r.f.slots.slot[r.f.slots.shown].key == &d && r.f.st.cleanSkips == 14);
+  CHECK(a.refs == 0 && r.f.st.evictions == 1);
+  r.hw.failCleanBytes = 0;
+  CHECK(show(e) == kPianoDpuFlipShown && r.f.st.cleanInits == 7);
+  CHECK(show(a) == kPianoDpuFlipShown && r.f.st.cleanInits == 8 && a.refs == 1);
+  q = req(&a);
+  q.memory = &q;   // new descriptor for the same surface identity
+  CHECK(r.f.request(q, true) == kPianoDpuFlipShown && r.f.st.cleanInits == 9 && a.refs == 2);
+  CHECK(show(a) == kPianoDpuFlipShown && r.f.st.cleanInits == 10);
+
+  e.mapFails = true;
+  q = req(&e);
+  q.memory = &q;
+  CHECK(r.f.request(q, true) == kPianoDpuFlipMemory && r.f.st.cleanInits == 10);
+  // The failed replacement invalidated e's old epoch. Initialize it again before testing a failed skip.
+  CHECK(show(e) == kPianoDpuFlipShown && r.f.st.cleanInits == 11);
+  r.dpu.latchNever = true;
+  // A successful acquisition clean preceding a failed latch is a pass, but never a shown initialization.
+  c.cacheMode = kSurfaceWriteCombined;
+  CHECK(show(c) == kPianoDpuFlipLatch && r.f.st.cleanInits == 11 && r.f.st.cleanSkips == 14 && r.f.st.cleanFull == 5);
+  CHECK(r.f.st.flips + r.f.st.reshows == r.f.st.cleanInits + r.f.st.cleanSkips + r.f.st.cleanFull);
+}
+
 static void testVariants()
 {
-  {   // VIG1 by its address (+6400), SRC_XY 0
+  {   // VIG1 by its address (+6784), SRC_XY 0
     Rig r(1);
     CHECK(r.ready());
-    FakeSurface a(0x8d0000000ull, 2136ull * 13312);
-    PianoDpuFlipRequest q = req(&a, 13312);
+    FakeSurface a(0x8d0000000ull, 2400ull * 13696);
+    PianoDpuFlipRequest q = req(&a, 13696);
     CHECK(r.f.request(q) == kPianoDpuFlipShown);
-    CHECK(r.dpu.act(1, kSrc0Addr) == sm::slotIova(0) + 6400 && r.dpu.act(0, kSrc0Addr) == sm::slotIova(0));
+    CHECK(r.dpu.act(1, kSrc0Addr) == sm::slotIova(0) + 6784 && r.dpu.act(0, kSrc0Addr) == sm::slotIova(0));
     q = req(nullptr);
-    CHECK(r.f.request(q) == kPianoDpuFlipShown && r.dpu.act(1, kSrc0Addr) == uint32_t(kSplash) + 6400);
+    CHECK(r.f.request(q) == kPianoDpuFlipShown && r.dpu.act(1, kSrc0Addr) == uint32_t(kSplash) + 6784);
   }
   {   // one DMA pipe, multirect: SRC0 and SRC1, both stride halves, the DMA0 flush bit
     Rig r(2);
     CHECK(r.ready() && r.f.path.count == 1 && r.f.path.rects == 2 && r.f.path.flushMask == (1u << 11) && !r.f.path.alpha);
-    FakeSurface a(0x8d0000000ull, 2136ull * 12800);
+    FakeSurface a(0x8d0000000ull, 2400ull * 13568);
     PianoDpuFlipRequest q = req(&a);
     CHECK(r.f.request(q) == kPianoDpuFlipShown);
-    CHECK(r.dpu.act(4, kSrc0Addr) == sm::slotIova(0) && r.dpu.act(4, kSrc1Addr) == sm::slotIova(0) + 6400);
-    CHECK(r.dpu.act(4, kYStride0) == (12800u << 16 | 12800u));
+    CHECK(r.dpu.act(4, kSrc0Addr) == sm::slotIova(0) && r.dpu.act(4, kSrc1Addr) == sm::slotIova(0) + 6784);
+    CHECK(r.dpu.act(4, kYStride0) == (13568u << 16 | 13568u));
     r.hw.advance(9000);
-    CHECK(r.dpu.lastFetch.size() == 4 && r.dpu.lastFetch[2] == a.pages[1] + 6400 % 4096);
+    CHECK(r.dpu.lastFetch.size() == 4 && r.dpu.lastFetch[2] == a.pages[1] + 6784 % 4096);
     q = req(nullptr);
-    CHECK(r.f.request(q) == kPianoDpuFlipShown && r.dpu.act(4, kSrc1Addr) == uint32_t(kSplash) + 6400);
+    CHECK(r.f.request(q) == kPianoDpuFlipShown && r.dpu.act(4, kSrc1Addr) == uint32_t(kSplash) + 6784);
   }
   {   // the flush override
     Rig r;
@@ -1103,8 +1271,8 @@ static void testVariants()
     survey(z.s, [&](uint64_t pa) { return z.dpu.rd(pa); });
     CHECK(!flipPath(z.s, 0).ok);
   }
-  CHECK(rectAddress(6400, Target{0x10000000, 13312, true}) == 0x10000000 + 6400);
-  CHECK(rectAddress(10 * 12800 + 6400, Target{0x10000000, 13312, true}) == 0x10000000 + 10 * 13312 + 6400);
+  CHECK(rectAddress(6784, Target{0x10000000, 13696, true}) == 0x10000000 + 6784);
+  CHECK(rectAddress(10 * 13568 + 6784, Target{0x10000000, 13696, true}) == 0x10000000 + 10 * 13696 + 6784);
 }
 
 static void testSafety()
@@ -1112,7 +1280,7 @@ static void testSafety()
   {   // a flip that never latches: reverted (the revert does not latch either: windows and translation stay), off for the boot
     Rig r;
     CHECK(r.ready());
-    FakeSurface a(0x8d0000000ull, 2136ull * 12800);
+    FakeSurface a(0x8d0000000ull, 2400ull * 13568);
     PianoDpuFlipRequest q = req(&a);
     r.dpu.latchNever = true;
     CHECK(r.f.request(q) == kPianoDpuFlipLatch && r.f.state == State::failed);
@@ -1121,12 +1289,13 @@ static void testSafety()
     q = req(&a);
     CHECK(r.f.request(q) == kPianoDpuFlipOff);
     q = req(nullptr);
-    CHECK(r.f.request(q) == kPianoDpuFlipShown);
+    // Neither flush latched: a copy into the boot buffer cannot be reported as presented.
+    CHECK(r.f.request(q) == kPianoDpuFlipOff && q.latched == 0);
   }
   {   // a missed latch whose revert latches: translation as found, the surfaces let go
     Rig r;
     CHECK(r.ready());
-    FakeSurface a(0x8d0000000ull, 2136ull * 12800), b(0x8e0000000ull, 2136ull * 12800);
+    FakeSurface a(0x8d0000000ull, 2400ull * 13568), b(0x8e0000000ull, 2400ull * 13568);
     PianoDpuFlipRequest q = req(&a);
     CHECK(r.f.request(q) == kPianoDpuFlipShown);
     r.f.cfg.latchMs = 5;   // shorter than a frame: this flip "misses", the revert gets 5 ms too...
@@ -1137,7 +1306,7 @@ static void testSafety()
   {   // an SMMU fault at a flip: reverted, translation back as found, every window let go
     Rig r;
     CHECK(r.ready());
-    FakeSurface a(0x8d0000000ull, 2136ull * 12800), b(0x8e0000000ull, 2136ull * 12800);
+    FakeSurface a(0x8d0000000ull, 2400ull * 13568), b(0x8e0000000ull, 2400ull * 13568);
     PianoDpuFlipRequest q = req(&a);
     CHECK(r.f.request(q) == kPianoDpuFlipShown);
     r.smmu.faultAfter = 1;
@@ -1151,7 +1320,7 @@ static void testSafety()
   {   // an underrun at a flip
     Rig r;
     CHECK(r.ready());
-    FakeSurface a(0x8d0000000ull, 2136ull * 12800);
+    FakeSurface a(0x8d0000000ull, 2400ull * 13568);
     r.dpu.underrunNext = true;
     PianoDpuFlipRequest q = req(&a);
     CHECK(r.f.request(q) == kPianoDpuFlipUnderrun && r.f.state == State::failed && a.refs == 0 && !r.f.smmuOn);
@@ -1159,7 +1328,7 @@ static void testSafety()
   {   // the watch: a fault while a surface is shown
     Rig r;
     CHECK(r.ready());
-    FakeSurface a(0x8d0000000ull, 2136ull * 12800);
+    FakeSurface a(0x8d0000000ull, 2400ull * 13568);
     PianoDpuFlipRequest q = req(&a);
     CHECK(r.f.request(q) == kPianoDpuFlipShown && r.f.watching());
     r.f.watch();
@@ -1173,12 +1342,13 @@ static void testSafety()
   {   // the watch: an underrun the handler cleared (sticky bits)
     Rig r;
     CHECK(r.ready());
-    FakeSurface a(0x8d0000000ull, 2136ull * 12800);
+    r.f.cfg.cleanSkip = true;
+    FakeSurface a(0x8d0000000ull, 2400ull * 13568);
     PianoDpuFlipRequest q = req(&a);
     CHECK(r.f.request(q) == kPianoDpuFlipShown);
     r.hw.sticky |= 1u << 28;
     r.f.watch();
-    CHECK(r.f.state == State::failed && r.hw.said("underrun"));
+    CHECK(r.f.state == State::failed && r.hw.said("underrun") && r.f.st.cleanUnderruns == 1);
   }
 }
 
@@ -1198,7 +1368,7 @@ static void testIrq()
   Rig r;
   CHECK(r.ready());
   r.hw.deliver = false;
-  FakeSurface a(0x8d0000000ull, 2136ull * 12800), b(0x8e0000000ull, 2136ull * 12800);
+  FakeSurface a(0x8d0000000ull, 2400ull * 13568), b(0x8e0000000ull, 2400ull * 13568);
   PianoDpuFlipRequest q = req(&a);
   CHECK(r.f.request(q) == kPianoDpuFlipShown && q.latchUs < 11000);
   for (int i = 0; i < 4 && r.hw.irqLive(); ++i) {
@@ -1235,7 +1405,7 @@ static void testSharedPrepare()
   Rig r;
   CHECK(r.ready());
   CHECK(r.hw.said("prepared with its own direction"));
-  FakeSurface a(0x8d0000000ull, 2136ull * 12800), b(0x8e0000000ull, 2136ull * 12800), c(0x8f0000000ull, 2136ull * 12800);
+  FakeSurface a(0x8d0000000ull, 2400ull * 13568), b(0x8e0000000ull, 2400ull * 13568), c(0x8f0000000ull, 2400ull * 13568);
   for (FakeSurface *s : {&a, &b, &c, &a, &b, &c}) {   // the boot's first frames: each takes a window once, then is shown again
     PianoDpuFlipRequest q = req(s);
     CHECK(r.f.request(q) == kPianoDpuFlipShown);
@@ -1251,18 +1421,18 @@ static void testSharedPrepare()
     s->md.complete();
   }
   // The copy had a surface first (its kept map), then the flip: both shared, the copy's map stays good.
-  FakeSurface d(0x900000000ull + 0x4000000, 2136ull * 12800);
+  FakeSurface d(0x900000000ull + 0x4000000, 2400ull * 13568);
   CHECK(d.md.prepareShared() == pianoPrepareShared);
   PianoDpuFlipRequest q = req(&d);
   CHECK(r.f.request(q) == kPianoDpuFlipShown && d.md.wired == 2 && !d.md.readOnly && r.hw.readOnlyPrepares == 0);
   d.md.complete();
   // Someone else prepared a surface read-only first: the window falls back to read-only (counted), the flip is shown.
-  FakeSurface e(0x910000000ull, 2136ull * 12800);
+  FakeSurface e(0x910000000ull, 2400ull * 13568);
   CHECK(e.md.prepare(true));
   q = req(&e);
   CHECK(r.f.request(q) == kPianoDpuFlipShown && r.hw.readOnlyPrepares == 1 && e.md.wired == 2 && e.md.refusals == 1);
   // A surface whose memory cannot be prepared at all: refused as memory, nothing held.
-  FakeSurface g(0x920000000ull, 2136ull * 12800);
+  FakeSurface g(0x920000000ull, 2400ull * 13568);
   g.md.broken = true;
   q = req(&g);
   CHECK(r.f.request(q) == kPianoDpuFlipMemory && g.refs == 0 && g.md.wired == 0 && r.hw.said("not mapped: prepare failed"));
@@ -1275,8 +1445,8 @@ static void testSharedPrepare()
 static void testCheckSurface()
 {
   PianoDpuFlipRequest q = req(nullptr);
-  CHECK(checkSurface(q).result == kPianoDpuFlipShown && checkSurface(q).bytes == 2135ull * 12800 + 12800);
-  q.rowBytes = 15360;   // the widest row whose 2136 rows still fit a 32 MiB window with the guard
+  CHECK(checkSurface(q).result == kPianoDpuFlipShown && checkSurface(q).bytes == 2399ull * 13568 + 13568);
+  q.rowBytes = 13952;   // the widest row whose 2400 rows still fit a 32 MiB window with the guard
   CHECK(checkSurface(q).result == kPianoDpuFlipShown);
   q.rowBytes = 0xffc0;
   CHECK(checkSurface(q).result == kPianoDpuFlipSize);
@@ -1287,14 +1457,196 @@ static void testCheckSurface()
   // the normalized one ('BGRA' at plane 0's rows, one plane) passes exactly as a plain 'BGRA' frame
   q.format = kFourccBgra;
   q.planes = 1;
-  q.rowBytes = 12800;
+  q.rowBytes = 13568;
   CHECK(checkSurface(q).result == kPianoDpuFlipShown);
-  q.rowBytes = 3200;   // the top-level row flip4 logged for '&BGA': not a pixel pitch, refused as a stride
+  q.rowBytes = 3392;   // the top-level row flip4 logged for '&BGA': not a pixel pitch, refused as a stride
   CHECK(checkSurface(q).result == kPianoDpuFlipStride);
   q = req(nullptr);
   q.size = 8;
   CHECK(checkSurface(q).result == kPianoDpuFlipVersionMismatch);
   CHECK(std::strcmp(pianoDpuFlipResultName(kPianoDpuFlipUnderrun), "underrun") == 0 && std::strcmp(pianoDpuFlipResultName(99), "?") == 0);
+}
+
+
+// piano-dpu-cadence and piano-dpu-clean-threads' portable parts (DpuCadence.h), then the flipper's cadence on the 120 Hz model.
+static void testCadence()
+{
+  Hist h;
+  CHECK(h.pct(500) == 0 && h.n == 0);
+  for (int i = 0; i < 90; ++i) h.add(8333);
+  for (int i = 0; i < 9; ++i) h.add(16666);
+  h.add(70000);   // overflow bucket
+  CHECK(h.n == 100 && h.maxUs == 70000);
+  CHECK(h.pct(500) == 8500 && h.pct(900) == 8500 && h.pct(950) == 16750 && h.pct(990) == 16750 && h.pct(1000) == 70000);
+  uint64_t band[6];
+  h.bands(band);
+  CHECK(band[0] == 90 && band[1] == 0 && band[2] == 9 && band[3] == 0 && band[4] == 0 && band[5] == 1);
+  CHECK(h.atMost(9500) == 90 && h.atMost(8250) == 0 && h.atMost(8333) == 90);
+  Hist edges;
+  for (uint64_t us : {0, 250, 251, 9500, 9501, 50000, 50001}) edges.add(us);
+  edges.bands(band);
+  CHECK(edges.atMost(250) == 2 && edges.atMost(50000) == 6 && edges.atMost(50001) == 7);
+  CHECK(edges.pct(1000) == 50001 && band[0] == 4 && band[1] == 1 && band[5] == 2);
+  Hist full;
+  full.b[0] = UINT32_MAX;
+  full.n = UINT32_MAX;
+  full.add(1);
+  full.add(UINT64_MAX);
+  full.add(251);
+  CHECK(full.atMost(250) == UINT32_MAX && full.n == uint64_t(UINT32_MAX) + 2 && full.sumUs == UINT64_MAX);
+  CHECK(full.pct(1000) == UINT64_MAX);
+  Hist one;
+  one.add(12);
+  CHECK(one.pct(500) == 250 && one.pct(999) == 250);
+  // cleanBand: n bands of whole lines cover [0, bytes) exactly once, in order
+  for (uint64_t bytes : {uint64_t(2400) * 13568, uint64_t(64), uint64_t(65), uint64_t(1) << 20, uint64_t(1000003)})
+    for (unsigned n = 1; n <= 8; ++n) {
+      uint64_t at = 0;
+      bool ok = true;
+      for (unsigned i = 0; i < n; ++i) {
+        const Band b = cleanBand(bytes, i, n, 64);
+        ok = ok && b.begin == at && b.end >= b.begin && (b.begin % 64) == 0 && (i + 1 == n || b.end % 64 == 0);
+        at = b.end;
+      }
+      CHECK(ok && at == bytes);
+    }
+  CHECK(cleanBand(100, 3, 2, 64).end == 0 && cleanBand(100, 0, 0, 64).end == 0);
+  const Band large = cleanBand(UINT64_MAX, UINT32_MAX - 1, UINT32_MAX, 1);
+  CHECK(large.begin == UINT64_MAX - (uint64_t(UINT32_MAX) + 2) && large.end == UINT64_MAX);
+  const Band partial = cleanBand(UINT64_MAX, 7, 8, 64);
+  CHECK(partial.begin == (UINT64_MAX / 8 + 1) * 7 && partial.end == UINT64_MAX);
+  // the flipper: two surfaces in turn, one flip per frame (8333 us), then one flip every 10 ms (each lands a frame later)
+  Rig r;
+  CHECK(r.ready());
+  r.f.cfg.cadenceS = 1;
+  FakeSurface a(0x8d0000000ull, 2400ull * 13568), b(0x8e0000000ull, 2400ull * 13568);
+  for (int i = 0; i < 120; ++i) {
+    PianoDpuFlipRequest q = req(i & 1 ? &b : &a);
+    CHECK(r.f.request(q) == kPianoDpuFlipShown);
+  }
+  CHECK(r.f.cad.flips + r.f.cad.lines > 0);
+  r.f.cadenceReport(true);
+  CHECK(r.hw.said("cadence 1:") || r.hw.said("cadence 2:"));
+  CHECK(r.hw.said("p50 8500 "));
+  CHECK(r.hw.said(" cpu: clean p50 ") && r.hw.said("; arrive p50 "));
+  // each line well under the console's 256-byte line ("PianoDpu: " + the note), the run of gpu-hz120-1 lost the tail of a longer one
+  for (const std::string &n : r.hw.notes)
+    if (n.find("cadence ") != std::string::npos) CHECK(n.size() + 10 < 240);
+  for (int i = 0; i < 60; ++i) {
+    r.hw.advance(10000);
+    PianoDpuFlipRequest q = req(i & 1 ? &b : &a);
+    CHECK(r.f.request(q) == kPianoDpuFlipShown);
+  }
+  r.f.cadenceReport(true);
+  CHECK(r.hw.said("p50 16750 "));
+  // the same surface again is not a new frame: counted as shown again
+  const uint64_t flips = r.f.cad.flips;
+  PianoDpuFlipRequest q = req(r.f.slots.shown == 0 ? &a : &b);
+  r.f.request(q);
+  CHECK(r.f.cad.flips == flips);
+  // off: nothing counted, no line
+  Rig off;
+  CHECK(off.ready());
+  PianoDpuFlipRequest q2 = req(&a);
+  off.f.request(q2);
+  CHECK(off.f.cad.flips == 0 && !off.hw.said("cadence "));
+}
+
+static void testHiDPIValidation()
+{
+  Rig r;
+  CHECK(r.ready());
+  FakeSurface surface(0x8d0000000ull, 2400ull * 13568);
+  auto q = req(&surface);
+  CHECK(r.f.request(q) == kPianoDpuFlipShown);
+  const auto before = r.f.current;
+  const uint64_t length = surface.length;
+  q.size = 16;  // legacy/short ABI: result lies outside the caller's advertised buffer
+  q.result = 0xdecaf;
+  CHECK(r.f.request(q) == kPianoDpuFlipVersionMismatch && q.result == 0xdecaf);
+  q.size = offsetof(PianoDpuFlipRequest, result) + sizeof(q.result);
+  CHECK(r.f.request(q) == kPianoDpuFlipVersionMismatch && q.result == kPianoDpuFlipVersionMismatch);
+  q = req(&surface);
+  surface.length -= 4096;  // cached backing changed, even with the legacy clean policy
+  CHECK(r.f.request(q) == kPianoDpuFlipSize && sameTarget(before, r.f.current));
+  surface.length = length;
+  q.offset = 4096;  // same buffer and geometry; rows no longer fit its backing
+  CHECK(r.f.request(q) == kPianoDpuFlipSize && sameTarget(before, r.f.current));
+  // 150% HiDPI canvas (4522x3200, stride 18112 = 57,958,400 bytes): refused on 2-pipe, shown on Erhai 4-pipe QSEED4.
+  FakeSurface hidpi150(0x960000000ull, 3200ull * 18112);
+  q = req(&hidpi150, 18112);
+  q.width = q.sourceWidth = 4522;
+  q.height = q.sourceHeight = 3200;
+  CHECK(r.f.request(q) == kPianoDpuFlipSize);
+  CHECK(r.f.toBoot(q) == kPianoDpuFlipShown);
+  r.f.revert("validation test cleanup");
+  CHECK(r.hw.liveCookies == 0);
+
+  Rig r4(3);
+  CHECK(r4.ready() && r4.f.scaleReady);
+  q = req(&hidpi150, 18112);
+  q.width = q.sourceWidth = 4522;
+  q.height = q.sourceHeight = 3200;
+  CHECK(r4.f.request(q) == kPianoDpuFlipShown && r4.f.current.sourceWidth == 4522 && r4.f.current.sourceHeight == 3200);
+  r4.hw.advance(9000);
+  CHECK(r4.f.fsr() == 0 && r4.f.underruns() == 0);
+  q = req(nullptr);
+  CHECK(r4.f.toBoot(q) == kPianoDpuFlipShown);
+  r4.f.revert("4-pipe validation cleanup");
+  CHECK(r4.hw.liveCookies == 0);
+}
+
+static void testVblankOffDelay()
+{
+  // Pure VblankGate state machine.
+  VblankGate g;
+  CHECK(!g.wanted() && !g.enabled);
+  CHECK(g.beginFlip(0) && g.enabled && g.wanted());
+  CHECK(g.endFlip() && !g.enabled && !g.wanted());
+
+  // With keep-alive frames: stays enabled after endFlip, turns off after N idle IRQs.
+  CHECK(g.beginFlip(3) && g.enabled && g.idleLeft == 3);
+  CHECK(!g.endFlip() && g.enabled && g.idleLeft == 3);
+  CHECK(!g.onVsyncIrq() && g.enabled && g.idleLeft == 2);
+  CHECK(!g.onVsyncIrq() && g.enabled && g.idleLeft == 1);
+  CHECK(g.onVsyncIrq() && !g.enabled && g.idleLeft == 0);
+  CHECK(!g.onVsyncIrq() && !g.enabled);
+
+  // Activity extends idle window and re-arms if off.
+  CHECK(g.activity(2) && g.enabled && g.idleLeft == 2);
+  CHECK(!g.activity(1) && g.idleLeft == 2);
+  CHECK(g.beginFlip(4) == false && g.enabled && g.idleLeft == 4);  // already enabled: no re-arm needed
+  CHECK(!g.onVsyncIrq() && g.enabled && g.idleLeft == 4);         // flipBusy freezes idle countdown
+  CHECK(!g.endFlip() && g.enabled);
+  CHECK(g.disable() && !g.enabled && g.idleLeft == 0);
+
+  // Full Flipper integration: INTF1 stays enabled across active flips and turns off after idle delay.
+  Rig r;
+  CHECK(r.ready());
+  r.hw.onVsyncIrq = [&] { return r.f.vblank.onVsyncIrq(); };
+  r.f.vblankKeepFrames = 4;
+  FakeSurface a(0x8d0000000ull, 2400ull * 13568), b(0x8e0000000ull, 2400ull * 13568);
+  PianoDpuFlipRequest q = req(&a);
+  CHECK(r.f.request(q) == kPianoDpuFlipShown && q.latched == 1);
+  CHECK(q.latchTimeAbs == r.hw.vsyncAbs && q.latchTimeAbs != 0 && q.latchSeq == r.hw.vsyncSeq);
+  CHECK((r.dpu.en & kVsyncIntf1) != 0);   // kept on after flip completion
+
+  // Second flip does not clear pending vsync IRQ while already enabled and records a strictly newer seq/time.
+  const uint64_t seq1 = q.latchSeq, ts1 = q.latchTimeAbs;
+  q = req(&b);
+  CHECK(r.f.request(q) == kPianoDpuFlipShown && q.latched == 1);
+  CHECK(q.latchSeq > seq1 && q.latchTimeAbs > ts1);
+  CHECK((r.dpu.en & kVsyncIntf1) != 0);
+
+  // Advance 5 frames idle: vsync IRQ turns itself off after 4 idle vsyncs.
+  r.hw.advance(5 * 8333);
+  CHECK((r.dpu.en & kVsyncIntf1) == 0 && !r.f.vblank.enabled);
+
+  // revert() turns vsync off as well.
+  q = req(&a);
+  CHECK(r.f.request(q) == kPianoDpuFlipShown && (r.dpu.en & kVsyncIntf1) != 0);
+  r.f.revert("vblank test");
+  CHECK((r.dpu.en & kVsyncIntf1) == 0 && !r.f.vblank.enabled);
 }
 
 int main(int argc, char **argv)
@@ -1308,29 +1660,34 @@ int main(int argc, char **argv)
     r.f.cfg.minuteMs = 60000;
     r.f.ladder(r.s, r.m, false);
     if (r.f.cfg.level == 4) {
-      FakeSurface a(0x8d0000000ull, 2136ull * 12800);
+      FakeSurface a(0x8d0000000ull, 2400ull * 13568);
       PianoDpuFlipRequest q = req(&a);
       r.f.request(q);
       r.hw.advance(61000000);
       q = req(nullptr);
       r.f.request(q);
-      q = req(&a, 12800, 0x52476841);
+      q = req(&a, 13568, 0x52476841);
       r.f.request(q);
     }
     return 0;
   }
   testTables();
+  testSlotClockWrap();
   testPlan();
   testEnable();
   testBankOn();
   testLadder();
   testService();
   testClean();
+  testConditionalClean();
   testVariants();
   testSafety();
   testIrq();
   testSharedPrepare();
   testCheckSurface();
+  testHiDPIValidation();
+  testCadence();
+  testVblankOffDelay();
   if (failures) {
     std::printf("%d failures\n", failures);
     return 1;

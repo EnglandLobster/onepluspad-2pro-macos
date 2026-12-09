@@ -69,7 +69,6 @@ struct Survey {
   IntfRegs intfs[kIntfCount]{};
   DsiRegs dsi[2]{};
   bool dsiRead[2] = {false, false};   // a controller is read only with its byte and pixel clocks on
-  uint32_t panelIdCfg = 0, panelIdIo = 0;
   unsigned loads = 0;
 };
 
@@ -272,21 +271,10 @@ void surveyDpu(Survey &s, Load load)
 }
 
 template <class Load>
-void surveyPanelId(Survey &s, Load load)
-{
-  const uint64_t page = kTlmm + uint64_t(kPanelIdGpio) * kTlmmStride;
-  s.panelIdCfg = load(page);
-  s.panelIdIo = load(page + 4);
-  s.loads += 2;
-}
-
-// The whole survey: the gate first, the display blocks only behind it, the panel ID pin always.
-template <class Load>
 void survey(Survey &s, Load load)
 {
   s.clocks = surveyClocks(load, &s.loads);
   if (s.clocks.readable) surveyDpu(s, load);
-  surveyPanelId(s, load);
 }
 
 // The frame and line counters of INTF1/INTF2 only (the refresh measurement reads them twice): 4 loads.
@@ -471,8 +459,7 @@ inline LmView viewLm(const LmRegs &l)
 // PCC: S3.15 coefficients in 18 bits (two's complement), 0x8000 = 1.0. In thousandths.
 inline int pccMilli(uint32_t raw)
 {
-  int32_t v = int32_t(raw & 0x3ffffu);
-  if (v & 0x20000) v -= 0x40000;
+  const int32_t v = pccSignedQ15(raw);
   return int((int64_t(v) * 1000 + (v >= 0 ? 16384 : -16384)) / 32768);
 }
 struct PccView {
@@ -571,8 +558,8 @@ inline int matchMode(const DsiTiming &t, bool bonded)
 {
   const unsigned hfp = bonded ? 2 * t.hfp : t.hfp, hsync = bonded ? 2 * t.hsync : t.hsync, hbp = bonded ? 2 * t.hbp : t.hbp;
   for (unsigned i = 0; i < sizeof kModes / sizeof kModes[0]; ++i)
-    if (kModes[i].hfp == hfp && hsync == kHsync && hbp == kHbp && t.vtotal == modeVtotal(kModes[i]) && t.vsync == kVsync &&
-        t.vbp == kVbp && t.vactive == kPanelHeight)
+    if (kModes[i].hfp == hfp && hsync == kModes[i].hsync && hbp == kModes[i].hbp && t.vtotal == modeVtotal(kModes[i]) && t.vsync == kModes[i].vsync &&
+        t.vbp == kModes[i].vbp && t.vactive == kPanelHeight)
       return int(i);
   return -1;
 }
@@ -587,11 +574,6 @@ inline uint64_t refreshMilliHz(uint32_t frames0, uint32_t frames1, uint64_t dtNs
 }
 // The INTF pixel clock the measured refresh implies (VSYNC_PERIOD_F0 clocks per frame), in kHz.
 inline uint64_t intfPixelKHz(uint64_t milliHz, uint32_t vsyncPeriod) { return milliHz * vsyncPeriod / 1000000; }
-
-// The panel module from the ID pin's input level (TLMM IO bit 0).
-inline const char *panelModule(uint32_t io) { return (io & 1u) ? "p81 35-02-0b" : "p81 42-02-0a"; }
-// Its rate-group register order (XML / panel driver): 42-02-0a writes 0xB3 then 0xB2, 35-02-0b 0xB2 then 0xB3.
-inline const char *rateOrder(uint32_t io) { return (io & 1u) ? "B2 then B3" : "B3 then B2"; }
 
 // --------------------------------------------------------------------------------------------- the path, in a few words
 struct Path {

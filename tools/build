@@ -339,16 +339,10 @@ def backlight_version():
     folder = REPO / 'drivers/board/erhai/backlight'
     files = sorted(p for p in folder.rglob('*') if p.is_file() and p.suffix in ('.cpp', '.h', '.py', '.xml', '.json'))
     display_root = REPO / 'drivers/soc/display'
-    display_patches = sorted(display_root.rglob('*.patch'))
-    display_units = sorted(
-        p for p in display_root.rglob('*')
-        if p.is_file() and 'tests' not in p.relative_to(display_root).parts
-        and p.suffix in ('.cpp', '.c', '.h', '.py', '.json')
-    )
-    files += display_units
-    files += [REPO / 'pins/camera.lock.toml', REPO / 'userland/gop-shot/GopShot.h', REPO / 'boards/erhai/gop.toml',
+    files += sorted(p for p in display_root.rglob('*') if p.is_file() and 'tests' not in p.relative_to(display_root).parts)
+    files += [REPO / 'userland/gop-shot/GopShot.h', REPO / 'boards/erhai/gop.toml',
               REPO / 'drivers/soc/frametrace/FrameTrace.h']
-    for path in [*display_patches, *files]:
+    for path in files:
         state.update(path.relative_to(REPO).as_posix().encode() + b'\0' + path.read_bytes() + b'\0')
     return state.hexdigest()
 
@@ -622,18 +616,6 @@ def ensure_driver_groups(output, inputs, groups, versions, persistent=False):
     if 'storage' in missing:
         pin = tomllib.loads((REPO / 'pins/software-aes.lock.toml').read_text())['source']
         checkout('software-aes', pin, inputs, output / 'software-aes-upstream', objects_only=True)
-    if 'backlight' in missing:
-        pin = tomllib.loads((REPO / 'pins/camera.lock.toml').read_text())['source']
-        source = output / 'wifi-upstream'
-        if not (source / '.git').exists() or subprocess.run(['git', '-C', source, 'cat-file', '-e', pin['commit']],
-                                                            stderr=subprocess.DEVNULL).returncode:
-            source = output / 'camera-upstream'
-            checkout('camera', pin, inputs, source, objects_only=True)
-        headers = output / 'display-headers'
-        headers.mkdir(exist_ok=True)
-        for member in ('include/PianoGpuQualificationDisplay.h', 'PianoTouch/PianoTouchClient.h'):
-            (headers / Path(member).name).write_bytes(subprocess.check_output(
-                ['git', '-C', source, 'show', pin['commit'] + ':package/' + member]))
     if 'bluetooth' in missing or 'wifi' in missing:
         wifi['stage'](output, wifi['source'](output, inputs, checkout), True)
         wifi_staged = True

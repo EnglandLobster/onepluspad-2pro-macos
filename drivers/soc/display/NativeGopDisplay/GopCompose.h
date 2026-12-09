@@ -28,12 +28,18 @@
 
 namespace gopcompose {
 
-static constexpr uint32_t kFormatBGRA = 'BGRA', kFormatRGhA = 'RGhA', kFormatB3A8 = 'b3a8';
+constexpr uint32_t fourcc(char a, char b, char c, char d)
+{
+  return (uint32_t(uint8_t(a)) << 24) | (uint32_t(uint8_t(b)) << 16) | (uint32_t(uint8_t(c)) << 8) | uint32_t(uint8_t(d));
+}
+static constexpr uint32_t kFormatBGRA = fourcc('B', 'G', 'R', 'A');
+static constexpr uint32_t kFormatRGhA = fourcc('R', 'G', 'h', 'A');
+static constexpr uint32_t kFormatB3A8 = fourcc('b', '3', 'a', '8');
 // '&BGA': Apple's lossless-compressed spelling of BGRA, one plane. macOS 27.3's WindowServer takes it for its framebuffers on the
 // Mac17,11 identity (2026-11-13, ram-k273-desk-dev-s1b: "a frame surface 3200x2136 format 0x26424741 row 3200 ... is not read").
 // Nothing here compresses: the Metal plugin's frontend renders a planar surface at its plane's address and rows, so plane 0 holds
 // plain BGRA rows (NativeGopDisplay::openSource reads it as such).
-static constexpr uint32_t kFormatBGRALossless = '&BGA';
+static constexpr uint32_t kFormatBGRALossless = fourcc('&', 'B', 'G', 'A');
 
 // The layout a zero-copy flip offers PianoDpu (native-gop-display-flip-lossless=1, docs/drivers/dpu.md §4.1): an '&BGA' surface with
 // one plane of 4-byte elements is offered as plain 'BGRA' at plane 0's offset and rows (the top-level row of such a surface is not its
@@ -91,6 +97,10 @@ inline Rect unite(const Rect &a, const Rect &b)
   if (b.empty()) return a;
   return makeRect(min64(a.x, b.x), min64(a.y, b.y), max64(a.right(), b.right()), max64(a.bottom(), b.bottom()));
 }
+
+struct BaseGeometry {
+  Rect source, destination;
+};
 
 // What a cursor change redraws: where the cursor was drawn and where it is now (both on the panel already). One rectangle when they
 // overlap or their bounding box is at most twice the two, else the two apart (a jump across the screen redraws 2 x 128 x 128 pixels,
@@ -170,6 +180,14 @@ struct Tables {
 };
 inline bool baseFormat(uint32_t format) {return format == kFormatBGRA || format == kFormatRGhA || format == kFormatB3A8;}
 inline unsigned bytesPerPixel(uint32_t format) {return format == kFormatRGhA ? 8 : 4;}
+
+// Only visible bytes of the final row need to be mapped.
+inline bool surfaceRowsFit(uint64_t length, uint64_t offset, uint64_t stride, uint64_t rowBytes, uint64_t height)
+{
+  if (!height || stride < rowBytes || offset > length || rowBytes > length - offset) return false;
+  return height == 1 || stride <= (length - offset - rowBytes) / (height - 1);
+}
+
 // count pixels as read from a base surface into out (0xAARRGGBB). 'BGRA' and 'b3a8' may convert in place (src == out).
 inline void convertSpan(uint32_t format, const void *src, uint32_t *out, uint32_t count, const Tables &t)
 {
@@ -178,9 +196,10 @@ inline void convertSpan(uint32_t format, const void *src, uint32_t *out, uint32_
     return;
   }
   if (format == kFormatB3A8) {   // blue in the low bits, as BGR10A2; alpha (the second plane) is not shown
-    const uint32_t *p = static_cast<const uint32_t *>(src);
+    const uint8_t *p = static_cast<const uint8_t *>(src);
     for (uint32_t x = 0; x < count; x++) {
-      const uint32_t bgr = p[x];
+      uint32_t bgr;
+      memcpy(&bgr, p + size_t(x) * sizeof(bgr), sizeof(bgr));
       out[x] = kBlack | uint32_t(t.xr10[bgr >> 20 & 1023]) << 16 | uint32_t(t.xr10[bgr >> 10 & 1023]) << 8 | t.xr10[bgr & 1023];
     }
     return;
@@ -376,12 +395,14 @@ inline AuditPoints auditPoints(uint32_t &state, uint32_t panelWidth, uint32_t pa
 // cursor); a layer whose bit is clear stays as it is. Layer 1's origin on the panel (+97, +101) is read when bit 1 is set. dirty: the
 // swap's dirty region (above), used for a new frame on layer 0.
 struct SwapLayers {
+  BaseGeometry geometry;
   uint32_t mask = 0;
   const void *surface[kLayers] = {};
   int32_t x1 = 0, y1 = 0;
   DirtyRegion dirty;
 };
-struct LayerState {   // what each layer shows
+struct LayerState {
+  BaseGeometry geometry;   // what each layer shows
   const void *surface[kLayers] = {};
   int32_t x1 = 0, y1 = 0;
 };
@@ -404,6 +425,7 @@ inline LayerChange applySwap(LayerState &state, const SwapLayers &swap)
       c.released[i] = previous;
     }
     if (i == 0) {
+      state.geometry = swap.geometry;
       c.base = next != nullptr;
       c.baseOff = !next && previous;
     } else if (i == 1) {
@@ -423,6 +445,7 @@ inline LayerChange applySwap(LayerState &state, const SwapLayers &swap)
 // --------------------------------------------------------------------------------------------------------------------- the jobs
 // What the copy thread draws: a snapshot of the layers (the caller holds a reference to base and overlay for the job's life).
 struct Job {
+  BaseGeometry geometry;
   enum Kind : uint8_t {kNone = 0, kCursor = 1, kFull = 2};
   Kind kind = kNone;
   bool refresh = false;   // a refresh copy (no swap waits for it)
@@ -440,6 +463,8 @@ struct Job {
   const void *overlay = nullptr;   // layer 1 (nullptr: hidden)
   int32_t x1 = 0, y1 = 0;
   uint64_t serial = 0;    // the order of the jobs: they run in increasing serials
+  uint64_t content = 0;   // unchanged by refresh/retry; one presentation per new swap state
+  uint64_t holdWatermark = 0;   // active GPU display-hold watermark at swap admission (0: none)
 };
 // A waiting job and a newer one: the newer state, the larger kind, a refresh only if both were, the fence of whichever has one, the
 // union of what both had to compose of layer 0 (the frames merged were never drawn, so each one's change is still to show).
@@ -456,6 +481,7 @@ inline Job mergeJobs(const Job &older, const Job &newer)
   j.overlayChanged = older.overlayChanged || newer.overlayChanged;
   j.frameAll = older.frameAll || newer.frameAll;
   j.frameDamage = j.frameAll ? Rect() : unite(older.frameDamage, newer.frameDamage);
+  if (older.holdWatermark > j.holdWatermark) j.holdWatermark = older.holdWatermark;
   return j;
 }
 struct Slot {   // the copy thread's one waiting job (under the caller's lock)
@@ -715,11 +741,39 @@ inline Verdict verdict(const Job &job, bool retired, uint32_t policy, bool cover
   return Verdict::Draw;
 }
 
+// Flip mode returning to the boot framebuffer on Verdict::Unfinished: pure flip mode never composes into the boot framebuffer, so
+// switching the DPU directly back to it exposes the cleared black boot screen (or a stale copy) until the GPU finishes. Before
+// releasing the currently scanned surface and flipping the DPU to nullptr, compose that last completed surface (whole panel, no
+// cursor) into the boot framebuffer when available.
+struct UnfinishedBootBack {
+  bool bootBack = false;  // flip mode was scanning a WindowServer surface: switch DPU back to the boot framebuffer
+  bool preserve = false;  // compose flippedSurface into the boot framebuffer before switching back
+  Plan plan;              // whole-panel plan (no damage, no cursor) when preserve is true
+  Job job;                // full-frame job carrying flippedSurface and its flippedGeometry when preserve is true
+};
+inline UnfinishedBootBack unfinishedBootBack(const PanelState &panel, bool refresh, const void *flippedSurface,
+                                             const BaseGeometry &flippedGeometry, const Rect &whole)
+{
+  UnfinishedBootBack out;
+  if (refresh || !panel.flipped) return out;
+  out.bootBack = true;
+  if (!flippedSurface || whole.empty()) return out;
+  out.preserve = true;
+  out.plan.rect[0] = whole;
+  out.plan.count = 1;
+  out.plan.full = true;
+  out.plan.bootBack = true;
+  out.job.kind = Job::kFull;
+  out.job.geometry = flippedGeometry;
+  out.job.base = flippedSurface;
+  return out;
+}
+
 // ------------------------------------------------------------------------------------------------------- the work loop's side
 // Under the family's gate: the layers as the swaps left them, the jobs they need, the refresh countdown, the swap that waits.
 struct Pipeline {
   LayerState layers;
-  uint64_t serial = 0;
+  uint64_t serial = 0, content = 0;
   unsigned refreshLeft = 0;
   bool pending = false;     // the current swap waits for its completion rule
   uint64_t waitSerial = 0;  // ... the job it waits for (admitSwap)
@@ -728,10 +782,12 @@ struct Pipeline {
 
   void snapshot(Job &job) const
   {
+    job.geometry = layers.geometry;
     job.base = layers.surface[0];
     job.overlay = layers.surface[1];
     job.x1 = layers.x1;
     job.y1 = layers.y1;
+    job.content = content;
   }
   // The job a swap needs (kind kNone: none; it then completes at once) and what it did to the layers. A new frame starts the refresh
   // countdown; layer 0 off ends it. A new frame with a dirty region (and damage on) names what of layer 0 changed; one without, the
@@ -755,6 +811,7 @@ struct Pipeline {
     else if (change->baseOff)
       refreshLeft = 0;
     if (job.kind == Job::kNone) return job;
+    ++content;
     job.overlayChanged = change->overlay;
     job.fenced = fenced;
     job.fence = fence;

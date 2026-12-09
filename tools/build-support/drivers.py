@@ -37,15 +37,6 @@ DRIVER_SPECS = {
             'paged-alias-index', 'error-contract', 'retired-fence-memstore',
         ),
     },
-    'backlight': {
-        'pre_patches': ('gop-brightness.patch',),
-        'patches': (
-            'dpu/erhai-dpu.patch', 'display-smoothness.patch', 'gop-native-scaling.patch',
-            'hidpi-board-limits.patch', 'hidpi-cpu-fallback.patch', 'hidpi-gop-shot.patch',
-            'frame-trace.patch', 'flip-no-black-flash.patch', 'display-hold.patch',
-            'dpu/sleep-scanout-status.patch', 'dpu-sleep-scanout.patch',
-        ),
-    },
     'input': {
         'patches': ('erhai-buttons.patch',),
     },
@@ -277,49 +268,15 @@ def backlight():
     run(sys.executable, panel / 'generate.py', PROJECT / 'boards/erhai/board.toml', INCLUDE / 'ErhaiBacklightBoard.h')
     compile_driver('ErhaiBacklight', [panel / 'Backlight.cpp'], [INCLUDE, PACKAGE / 'PianoBacklight'],
                    descriptor=panel / 'ErhaiBacklight.json')
-    with stage_dir('display') as stage:
-        archive = stage / 'display.tar'
-        run('git', '-C', NATIVE, 'archive', '--output', archive, 'HEAD', 'package/NativeGopDisplay',
-            'package/PianoDpu', 'package/common/PianoIrq.h', 'package/PianoDp/DpFake.h',
-            'package/include', 'package/PianoBacklight/PianoBacklightClient.h', 'package/PianoTouch/PianoTouchClient.h')
-        with tarfile.open(archive) as files:
-            files.extractall(stage, filter='data')
-        for pre in DRIVER_SPECS['backlight']['pre_patches']:
-            run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', stage,
-                '-i', DRIVERS / 'soc/display' / pre)
-        shutil.copyfile(PROJECT / 'userland/gop-shot/GopShot.h', stage / 'package/NativeGopDisplay/GopShot.h')
-        shutil.copyfile('/build/display-headers/PianoGpuQualificationDisplay.h', stage / 'package/include/PianoGpuQualificationDisplay.h')
-        shutil.copyfile('/build/display-headers/PianoTouchClient.h', stage / 'package/PianoTouch/PianoTouchClient.h')
-        adapter = DRIVERS / 'soc/display/dpu'
-        run(sys.executable, adapter / 'board-header.py', PROJECT / 'boards/erhai/board.toml',
-            INCLUDE / 'ErhaiDpuBoard.h')
-        for name in DRIVER_SPECS['backlight']['patches']:
-            run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', stage,
-                '-i', DRIVERS / 'soc/display' / name)
-        for rel, replacements in [
-            ('package/PianoBacklight/PianoBacklightClient.h', [
-                ('"PianoBacklightDisplay"', '"ErhaiBacklightDisplay"', 2),
-                ('"PianoBacklightStep"', '"ErhaiBacklightStep"', 2),
-                ('"PianoBacklightAmbient"', '"ErhaiBacklightAmbient"', 2),
-                ('"PianoBacklight"', '"ErhaiBacklight"', 1),
-            ]),
-            ('package/NativeGopDisplay/NativeGopDisplay.cpp', [
-                ('"PianoBacklightDisplay"', '"ErhaiBacklightDisplay"', 1),
-                ('"PianoBacklightNits"', '"ErhaiBacklightNits"', 1),
-                ('"PianoBacklight"', '"ErhaiBacklight"', 2),
-                ('"piano-backlight"', '"erhai-backlight"', 1),
-            ]),
-        ]:
-            target_file = stage / rel
-            text = target_file.read_text()
-            for old, new, expected in replacements:
-                text = replace_count(text, old, new, expected, f'{rel} {old}')
-            target_file.write_text(text)
-        dpu = stage / 'package/PianoDpu'
-        compile_driver('PianoDpu', [dpu / n for n in ('PianoDpu.cpp', 'DpuFlip.cpp', 'DpuSlices.cpp')],
-                       [INCLUDE, adapter], ['PIANO_DPU_IOSURFACE_CACHE_MODE=1'], descriptor=adapter / 'PianoDpu.json')
-        compile_driver('NativeGopDisplay', [stage / 'package/NativeGopDisplay/NativeGopDisplay.cpp'],
-                       [INCLUDE, DRIVERS / 'soc/display'], ['NATIVE_GOP_IOMFB_ABI=2'])
+    display = DRIVERS / 'soc/display'
+    adapter = display / 'dpu'
+    run(sys.executable, adapter / 'board-header.py', PROJECT / 'boards/erhai/board.toml', INCLUDE / 'ErhaiDpuBoard.h')
+    dpu = display / 'PianoDpu'
+    compile_driver('PianoDpu', [dpu / n for n in ('PianoDpu.cpp', 'DpuFlip.cpp', 'DpuSlices.cpp')],
+                   [INCLUDE, adapter], ['PIANO_DPU_IOSURFACE_CACHE_MODE=1'], descriptor=adapter / 'PianoDpu.json')
+    # GopShot.h, the frame capture layout, is the one of userland/gop-shot.
+    compile_driver('NativeGopDisplay', [display / 'NativeGopDisplay/NativeGopDisplay.cpp'],
+                   [INCLUDE, display, PROJECT / 'userland/gop-shot'], ['NATIVE_GOP_IOMFB_ABI=2'])
 
 
 def storage_driver(persistent=False):

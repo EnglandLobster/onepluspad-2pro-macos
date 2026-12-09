@@ -6,7 +6,7 @@
 // panel XML in the piano UEFI trees ("XML"). docs/drivers/dpu.md has the same facts with their state (verified / inferred /
 // needs-boot). Offsets are from the block's base; the absolute address is base + offset.
 #pragma once
-#include <stdint.h>
+#include "ErhaiDpuBoard.h"
 
 namespace pianodpu {
 
@@ -19,21 +19,14 @@ constexpr uint64_t kVbif = 0x0aeb0000;        // DT "vbif" (len 0x3000): not rea
 constexpr uint64_t kRegDma = 0x0af80000;      // DT "regdma" (len 0x7000): the LUT DMA engine (GC/IGC programming); not read
 constexpr uint64_t kDsi[2] = {0x0ae94000, 0x0ae96000};   // DT dsi@ae94000 (master, qcom,master-dsi) and dsi@ae96000; len 0x400
 constexpr uint32_t kDsiBytes = 0x400;
-constexpr uint64_t kDsiPhy[2] = {0x0ae95000, 0x0ae97000}; // DT phy@ae95000/ae97000 (qcom,sm8750-dsi-phy-3nm): not read
+constexpr uint64_t kDsiPhy[2] = {0x0ae95000, 0x0ae97000}; // DT phy@ae95000/ae97000 (qcom,sm8750-dsi-phy-3nm), dsi_phy resources
+constexpr uint32_t kDsiPhyBytes = 0x200;                 // PHY common only; lane and PLL resources are separate
+constexpr uint64_t kDsiPll[2] = {0x0ae95500, 0x0ae97500}; // DT dsi_pll resources for the same PHYs
+constexpr uint32_t kDsiPllBytes = 0x400;
 constexpr uint64_t kDispCc = 0x0af00000;      // DT clock-controller@af00000 (qcom,sm8750-dispcc, len 0x20000)
 constexpr uint64_t kSmmu = 0x15000000, kSmmuBytes = 0x100000;   // apps SMMU (qcom,sm8750-smmu-500), 1 MiB
 constexpr uint64_t kTlmm = 0x0f100000;        // main TLMM, pin n at + n * 0x1000 (CFG +0, IO +4)
 constexpr uint32_t kTlmmStride = 0x1000;
-constexpr unsigned kPanelIdGpio = 100;        // DT panel id-gpios: low = p81 42-02-0a, high = p81 35-02-0b (panel nt36532_variants)
-
-// The GOP / splash framebuffer the boot loader left scanning out (DT splash_region@fc800000 no-map, chosen/framebuffer
-// x8r8g8b8 3200x2136 stride 0x3200; NativeGopDisplay's PE_state.video).
-constexpr uint64_t kSplash = 0xfc800000, kSplashBytes = 0x2b00000;
-constexpr uint32_t kPanelWidth = 3200, kPanelHeight = 2136, kSplashStride = 12800;
-// XNU's whole DRAM window (dts/piano.dts memory@8c0000000, 13 GiB): every IOSurface lives above 4 GiB, so a 32-bit DPU fetch
-// address (below) can reach a surface only through an SMMU translation.
-constexpr uint64_t kXnuDramBase = 0x8c0000000ull, kXnuDramEnd = 0xc00000000ull;
-
 // The DPU's SMMU streams: DT iommus = <&apps_smmu 0x800 0x2> (so 0x800 and 0x802); the stock overlay adds 0x801 (secure bank).
 constexpr uint16_t kStreamDpu = 0x800, kStreamDpuMask = 0x2, kStreamDpuSecure = 0x801;
 
@@ -86,7 +79,7 @@ constexpr uint32_t kSrcSize = 0x00, kSrcXy = 0x08, kOutSize = 0x0c, kOutXy = 0x1
 // only names the active pipes and LMs (msm dpu_hw_ctl.c, core_major_ver >= 12).
 constexpr uint32_t kCtlBase = 0x15000, kCtlStride = 0x1000;
 constexpr unsigned kCtlCount = 6;
-constexpr uint32_t kCtlTop = 0x014, kCtlFlush = 0x018, kCtlStart = 0x01c, kCtlPrepare = 0x0d0, kCtlMerge3dActive = 0x0e4,
+constexpr uint32_t kCtlTop = 0x014, kCtlFlush = 0x018, kCtlStart = 0x01c, kCtlSwReset = 0x030, kCtlPrepare = 0x0d0, kCtlMerge3dActive = 0x0e4,
                    kCtlDscActive = 0x0e8, kCtlWbActive = 0x0ec, kCtlCwbActive = 0x0f0, kCtlIntfActive = 0x0f4,
                    kCtlCdmActive = 0x0f8, kCtlFetchActive = 0x0fc, kCtlMerge3dFlush = 0x100, kCtlDscFlush = 0x104,
                    kCtlIntfFlush = 0x110, kCtlPeriphFlush = 0x128, kCtlPipeActive = 0x12c, kCtlLayerActive = 0x130,
@@ -108,15 +101,21 @@ constexpr uint32_t lmStage(unsigned s) { return 0x40 + 0x30 * s; }
 constexpr uint32_t kLmBlendOp = 0x0, kLmFgSrcSel = 0x4, kLmConstAlpha = 0x8;
 
 // ------------------------------------------------------------------------------------------------------------------- DSPP
-// DSPP0..3 at 0x54000 + 0x2000 n (len 0x1800). PCC (v6) at +0x1700: enable +0 bit 0; coefficients, S3.15 (0x8000 = 1.0) (msm
-// CONVERT_S3_15): output R from inputs (R,G,B) at +0x10/+0x14/+0x18, G +0x1c/+0x20/+0x24, B +0x28/+0x2c/+0x30 (msm dpu_hw_dspp.c's
-// PCC_<input>_<output>_OFF names with dpu_crtc.c's CTM mapping: cfg->g.r = matrix[1], the output-R/input-G term, goes to
-// PCC_GREEN_R_OFF 0x14). GC (v2) at +0x17c0: enable +0 bit 0, LUT swap +0x1c; its LUT is written through REGDMA's hardware-indexed
-// port (msm dpu_hw_gcv2.c), not read here.
+// DSPP0..3 at 0x54000 + 0x2000 n (len 0x1800). PCC v6 at +0x1700, enable bit 0.
+// Qualcomm SDE groups coefficients by input R, G, B, with outputs R, G, B at +0/+4/+8 in each group.
+// See docs/drivers/dpu-m4-pcc-colour.md for the Linux CTM comparison and the signed 18-bit word evidence.
+// GC v2 at +0x17c0: enable bit 0, LUT swap +0x1c, indexed LUT uploads through REGDMA.
 constexpr uint32_t kDsppBase = 0x54000, kDsppStride = 0x2000;
 constexpr unsigned kDsppCount = 4;
 constexpr uint32_t kPcc = 0x1700, kGc = 0x17c0;
-constexpr uint32_t kPccCoef[3][3] = {{0x10, 0x14, 0x18}, {0x1c, 0x20, 0x24}, {0x28, 0x2c, 0x30}};   // [out][in]
+constexpr uint32_t kPccCoef[3][3] = {{0x10, 0x1c, 0x28}, {0x14, 0x20, 0x2c}, {0x18, 0x24, 0x30}};   // [out][in]
+constexpr uint32_t kPccWordMask = 0x3ffffu;
+
+inline int32_t pccSignedQ15(uint32_t raw)
+{
+  const int32_t word = int32_t(raw & kPccWordMask);
+  return word & 0x20000 ? word - 0x40000 : word;
+}
 
 // ---------------------------------------------------------------------------------------------------------- MERGE_3D, DSC
 constexpr uint32_t kMerge3dBase[4] = {0x4e000, 0x4f000, 0x50000, 0x51000};   // MUX +0, MODE +4 (msm dpu_hw_merge3d.c)
@@ -161,21 +160,7 @@ constexpr uint32_t kDsiHwVersion = 0x000, kDsiCtrl = 0x004, kDsiStatus0 = 0x008,
 constexpr uint32_t kDsiTimingWords[3] = {0x1e4, 0x1e8, 0x1ec};
 
 // ------------------------------------------------------------------------------------------------------- the panel's modes
-// The Ubuntu piano panel driver's modes (panel piano_display_modes; XML: per-DSI HFP 117, HSYNC 16, HBP 16 at 120 Hz): the link
-// runs at a fixed 1197.5 Mbit/s per lane (XML DSIBitClockFrequency, 4 lanes), the horizontal front porch selects 144/120/90 Hz,
-// and lower rates of the 120 Hz group (60, also 50/48/30 in SunUEFI) only lengthen the vertical front porch. Full-panel numbers.
-struct Mode {
-  unsigned hz, hfp, vfp;   // hsync 32, hbp 32, vsync 2, vbp 104 in every mode
-  uint8_t b2, b3;          // the panel's rate-group registers (DCS 0xB2/0xB3 on page 0x10), sent before sleep-out
-};
-constexpr Mode kModes[] = {
-  {144, 42, 68, 0x00, 0x00}, {120, 234, 68, 0x91, 0x40}, {90, 618, 68, 0x00, 0x80}, {60, 234, 68 + 2310, 0x91, 0x40},
-};
-constexpr unsigned kHsync = 32, kHbp = 32, kVsync = 2, kVbp = 104;
-constexpr unsigned modeHtotal(const Mode &m) { return kPanelWidth + m.hfp + kHsync + kHbp; }
-constexpr unsigned modeVtotal(const Mode &m) { return kPanelHeight + m.vfp + kVsync + kVbp; }
-
-// The DDR vote of the boot framebuffer at 120 Hz (DT chosen/framebuffer opp: avg 3 280 896 kB/s, peak 4 257 792 kB/s).
-constexpr uint64_t kSplashAvgKBps = 3280896, kSplashPeakKBps = 4257792;
+constexpr unsigned modeHtotal(const Mode &m) { return kPanelWidth + m.hfp + m.hsync + m.hbp; }
+constexpr unsigned modeVtotal(const Mode &m) { return kPanelHeight + m.vfp + m.vsync + m.vbp; }
 
 }  // namespace pianodpu

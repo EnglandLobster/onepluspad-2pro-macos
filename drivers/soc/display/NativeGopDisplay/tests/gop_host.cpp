@@ -21,7 +21,10 @@
 //     behind the text with black stroke lines through it (the bluish background of 2026-11-12, reproduced).
 //   - the copy's prepare of a surface PianoDpu's window also holds (pianoPrepareSurface against XNU's read-only rule): never refused,
 //     whichever came first and however the other prepared it (the black copies after the first flips of 2026-11-15, reproduced).
-//   c++ -std=c++20 -Wall -Wextra -Werror -I.. gop_host.cpp -o /tmp/gop_host && /tmp/gop_host
+//   - the fixed refresh contract (GopRefresh.h, native-gop-display-120=1): the 32.32 periods against the family's own constants (60 Hz
+//     0x04444444, 24 Hz 0x0aaaaaaa), 120 Hz min = max = 0x02222222 and 8333333 ns, the accepted range, and the VBL tick's absolute
+//     deadlines (phase kept across mid-period re-arms, missed ticks skipped without a burst, a fresh grid after a long stall).
+//   c++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. gop_host.cpp -o /tmp/gop_host && /tmp/gop_host
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -33,6 +36,9 @@
 #include <vector>
 #include "../CopyRows.h"
 #include "GopCompose.h"
+#include "GopFence.h"
+#include "GopRefresh.h"
+#include "GopShotDiagnostics.h"
 #include "../PianoDpu/PianoDpuFlipClient.h"           // pianoPrepareSurface: how the copy's kept maps prepare a surface
 #include "../../PianoDpu/tests/prepare_model.h"       // XNU's read-only prepare rule, modelled
 
@@ -46,13 +52,13 @@ static void testGeometry()
   CHECK(makeRect(0, 0, 0, 5).empty());
   CHECK(makeRect(5, 0, 4, 5).empty());
   CHECK((makeRect(-5, -5, 5, 5) == Rect{-5, -5, 10, 10}));
-  const Rect panel = panelRect(3200, 2136);
-  CHECK((panel == Rect{0, 0, 3200, 2136}));
+  const Rect panel = panelRect(3392, 2400);
+  CHECK((panel == Rect{0, 0, 3392, 2400}));
   CHECK((intersect(makeRect(-10, -10, 20, 20), panel) == Rect{0, 0, 20, 20}));
-  CHECK((intersect(makeRect(3190, 2130, 3300, 2200), panel) == Rect{3190, 2130, 10, 6}));
+  CHECK((intersect(makeRect(3382, 2394, 3492, 2464), panel) == Rect{3382, 2394, 10, 6}));
   CHECK(intersect(makeRect(4000, 0, 4100, 10), panel).empty());
   CHECK(intersect(makeRect(-200, 0, -72, 10), panel).empty());
-  CHECK((intersect(makeRect(-(int64_t(1) << 40), 0, int64_t(1) << 40, 10), panel) == Rect{0, 0, 3200, 10}));   // clamped, no overflow
+  CHECK((intersect(makeRect(-(int64_t(1) << 40), 0, int64_t(1) << 40, 10), panel) == Rect{0, 0, 3392, 10}));   // clamped, no overflow
   CHECK((unite(Rect{}, Rect{1, 2, 3, 4}) == Rect{1, 2, 3, 4}));
   CHECK((unite(Rect{1, 2, 3, 4}, Rect{}) == Rect{1, 2, 3, 4}));
   CHECK((unite(Rect{0, 0, 2, 2}, Rect{10, 10, 2, 2}) == Rect{0, 0, 12, 12}));
@@ -134,42 +140,46 @@ static void testPixels()
   convertSpan(kFormatBGRA, bgra, out, 4, t);
   CHECK(!memcmp(out, bgra, sizeof(out)));
   uint32_t b3a8[3] = {894u << 20 | 384u << 10 | 639u, 0, 1023u << 20 | 1023u << 10 | 1023u};
+  alignas(uint32_t) uint8_t unaligned[sizeof(b3a8) + 1];
+  memcpy(unaligned + 1, b3a8, sizeof(b3a8));
+  convertSpan(kFormatB3A8, unaligned + 1, out, 3, t);
   convertSpan(kFormatB3A8, b3a8, b3a8, 3, t);   // in place
   CHECK(b3a8[0] == 0xffff007f && b3a8[1] == 0xff000000 && b3a8[2] == 0xffffffff);
+  CHECK(!memcmp(out, b3a8, sizeof(b3a8)));
   uint64_t rgha[2] = {0x3c00ull << 48 | 0x0000ull << 32 | 0x3800ull << 16 | 0x3c00ull, 0xbc00ull << 32 | 0x7bffull << 16 | 0x2e66ull};
   convertSpan(kFormatRGhA, rgha, out, 2, t);
   CHECK(out[0] == (0xff000000u | 255u << 16 | uint32_t(t.half[0x3800 >> 2]) << 8 | 0));
   CHECK(out[1] == (0xff000000u | uint32_t(t.half[0x2e66 >> 2]) << 16 | 255u << 8 | 0));
-  CHECK(baseFormat(kFormatBGRA) && baseFormat(kFormatRGhA) && baseFormat(kFormatB3A8) && !baseFormat('420v'));
+  CHECK(baseFormat(kFormatBGRA) && baseFormat(kFormatRGhA) && baseFormat(kFormatB3A8) && !baseFormat(fourcc('4', '2', '0', 'v')));
   CHECK(bytesPerPixel(kFormatRGhA) == 8 && bytesPerPixel(kFormatBGRA) == 4 && bytesPerPixel(kFormatB3A8) == 4);
 }
 
-// native-gop-display-flip-lossless: which layout a flip offers PianoDpu (flip4 2026-11-15: '&BGA' frames, top-level row 3200)
+// native-gop-display-flip-lossless: which layout a flip offers PianoDpu (flip4 2026-11-15: '&BGA' frames, top-level row 3392)
 static void testFlipLayout()
 {
   // enabled, '&BGA' with one plane of 4-byte elements: plane 0's offset and rows, as 'BGRA'
-  FlipLayout l = flipLayout(kFormatBGRALossless, 1, 0, 3200, 0, 12800, 4, true);
-  CHECK(l.format == kFormatBGRA && l.offset == 0 && l.rowBytes == 12800);
-  l = flipLayout(kFormatBGRALossless, 1, 64, 3200, 4096, 12864, 4, true);
-  CHECK(l.format == kFormatBGRA && l.offset == 4096 && l.rowBytes == 12864);
+  FlipLayout l = flipLayout(kFormatBGRALossless, 1, 0, 3392, 0, 13568, 4, true);
+  CHECK(l.format == kFormatBGRA && l.offset == 0 && l.rowBytes == 13568);
+  l = flipLayout(kFormatBGRALossless, 1, 64, 3392, 4096, 13632, 4, true);
+  CHECK(l.format == kFormatBGRA && l.offset == 4096 && l.rowBytes == 13632);
   // disabled: the original layout and format (PianoDpu refuses it by format, the frame is copied)
-  l = flipLayout(kFormatBGRALossless, 1, 0, 3200, 0, 12800, 4, false);
-  CHECK(l.format == kFormatBGRALossless && l.offset == 0 && l.rowBytes == 3200);
+  l = flipLayout(kFormatBGRALossless, 1, 0, 3392, 0, 13568, 4, false);
+  CHECK(l.format == kFormatBGRALossless && l.offset == 0 && l.rowBytes == 3392);
   // no plane, two planes, other element sizes: unchanged
-  l = flipLayout(kFormatBGRALossless, 0, 0, 3200, 0, 0, 0, true);
-  CHECK(l.format == kFormatBGRALossless && l.rowBytes == 3200);
-  l = flipLayout(kFormatBGRALossless, 2, 0, 3200, 0, 12800, 4, true);
-  CHECK(l.format == kFormatBGRALossless && l.rowBytes == 3200);
-  l = flipLayout(kFormatBGRALossless, 1, 0, 3200, 0, 25600, 8, true);
-  CHECK(l.format == kFormatBGRALossless && l.rowBytes == 3200);
+  l = flipLayout(kFormatBGRALossless, 0, 0, 3392, 0, 0, 0, true);
+  CHECK(l.format == kFormatBGRALossless && l.rowBytes == 3392);
+  l = flipLayout(kFormatBGRALossless, 2, 0, 3392, 0, 13568, 4, true);
+  CHECK(l.format == kFormatBGRALossless && l.rowBytes == 3392);
+  l = flipLayout(kFormatBGRALossless, 1, 0, 3392, 0, 27136, 8, true);
+  CHECK(l.format == kFormatBGRALossless && l.rowBytes == 3392);
   // plain 'BGRA' keeps its top-level layout whatever the switch and the plane values
-  l = flipLayout(kFormatBGRA, 1, 128, 12800, 4096, 99, 4, true);
-  CHECK(l.format == kFormatBGRA && l.offset == 128 && l.rowBytes == 12800);
-  l = flipLayout(kFormatBGRA, 0, 0, 12800, 0, 0, 0, false);
-  CHECK(l.format == kFormatBGRA && l.offset == 0 && l.rowBytes == 12800);
+  l = flipLayout(kFormatBGRA, 1, 128, 13568, 4096, 99, 4, true);
+  CHECK(l.format == kFormatBGRA && l.offset == 128 && l.rowBytes == 13568);
+  l = flipLayout(kFormatBGRA, 0, 0, 13568, 0, 0, 0, false);
+  CHECK(l.format == kFormatBGRA && l.offset == 0 && l.rowBytes == 13568);
   // other formats are never renamed
-  l = flipLayout(kFormatRGhA, 1, 0, 25600, 0, 25600, 4, true);
-  CHECK(l.format == kFormatRGhA && l.rowBytes == 25600);
+  l = flipLayout(kFormatRGhA, 1, 0, 27136, 0, 27136, 4, true);
+  CHECK(l.format == kFormatRGhA && l.rowBytes == 27136);
 }
 
 // --------------------------------------------------------------------------------------------------------------------- overlay
@@ -195,39 +205,39 @@ static void testOverlay()
   o.glyph = {0, 0, 128, 128};
   o.x = -10;
   o.y = -20;
-  CHECK((overlayOnPanel(o, 3200, 2136) == Rect{0, 0, 118, 108}));   // the top left corner
-  o.x = 3150;
-  o.y = 2100;
-  CHECK((overlayOnPanel(o, 3200, 2136) == Rect{3150, 2100, 50, 36}));   // the bottom right corner
+  CHECK((overlayOnPanel(o, 3392, 2400) == Rect{0, 0, 118, 108}));   // the top left corner
+  o.x = 3342;
+  o.y = 2364;
+  CHECK((overlayOnPanel(o, 3392, 2400) == Rect{3342, 2364, 50, 36}));   // the bottom right corner
   o.x = -128;
   o.y = 500;
-  CHECK(overlayOnPanel(o, 3200, 2136).empty());   // just off the left edge
-  o.x = 3200;
-  CHECK(overlayOnPanel(o, 3200, 2136).empty());   // just off the right edge
+  CHECK(overlayOnPanel(o, 3392, 2400).empty());   // just off the left edge
+  o.x = 3392;
+  CHECK(overlayOnPanel(o, 3392, 2400).empty());   // just off the right edge
   o.x = 100;
   o.y = -128;
-  CHECK(overlayOnPanel(o, 3200, 2136).empty());   // off the top
-  o.y = 2136;
-  CHECK(overlayOnPanel(o, 3200, 2136).empty());   // off the bottom
+  CHECK(overlayOnPanel(o, 3392, 2400).empty());   // off the top
+  o.y = 2400;
+  CHECK(overlayOnPanel(o, 3392, 2400).empty());   // off the bottom
   o.x = INT32_MIN;
   o.y = INT32_MAX;
-  CHECK(overlayOnPanel(o, 3200, 2136).empty());   // nonsense words: nothing, no overflow
+  CHECK(overlayOnPanel(o, 3392, 2400).empty());   // nonsense words: nothing, no overflow
   o.x = 1000;
   o.y = 600;
   o.glyph = {16, 8, 32, 48};
-  CHECK((overlayOnPanel(o, 3200, 2136) == Rect{1016, 608, 32, 48}));   // only the glyph
+  CHECK((overlayOnPanel(o, 3392, 2400) == Rect{1016, 608, 32, 48}));   // only the glyph
   o.visible = false;
-  CHECK(overlayOnPanel(o, 3200, 2136).empty());
+  CHECK(overlayOnPanel(o, 3392, 2400).empty());
   o.visible = true;
   o.x = -20;
   o.y = 0;
   o.glyph = {0, 0, 64, 64};
-  const Rect on = overlayOnPanel(o, 3200, 2136);
-  Span s = overlaySpan(o, on, 10, 0, 3200);
+  const Rect on = overlayOnPanel(o, 3392, 2400);
+  Span s = overlaySpan(o, on, 10, 0, 3392);
   CHECK(s.from == 0 && s.to == 44 && s.sx == 20 && s.sy == 10);
   s = overlaySpan(o, on, 10, 30, 40);
   CHECK(s.from == 30 && s.to == 40 && s.sx == 50 && s.sy == 10);
-  CHECK(overlaySpan(o, on, 64, 0, 3200).empty() && overlaySpan(o, on, 10, 44, 3200).empty() && overlaySpan(o, Rect{}, 10, 0, 50).empty());
+  CHECK(overlaySpan(o, on, 64, 0, 3392).empty() && overlaySpan(o, on, 10, 44, 3392).empty() && overlaySpan(o, Rect{}, 10, 0, 50).empty());
 }
 
 // A test surface: pixels and its RowSource.
@@ -252,6 +262,14 @@ struct TestSurface {
 // ---------------------------------------------------------------------------------------------------------------- parallel copy rows
 static void testParallelRows()
 {
+  CHECK(gopcopy::sliceCount(INT32_MIN, INT32_MAX, 3) == 3);
+  const gopcopy::RowSlice wide = gopcopy::sliceAt(INT32_MIN, INT32_MAX, 1, 0);
+  CHECK(wide.y0 == INT32_MIN && wide.y1 == INT32_MAX);
+  const gopcopy::RowSlice middle = gopcopy::sliceAt(INT32_MIN, INT32_MAX, 3, 1);
+  CHECK(middle.y0 == -715827883 && middle.y1 == 715827882);
+  const gopcopy::RowSlice last = gopcopy::sliceAt(INT32_MIN, INT32_MAX, 3, 2);
+  CHECK(last.y0 == middle.y1 && last.y1 == INT32_MAX);
+
   // The kernel compositor uses the same half-open slices.  Check every
   // worker count used by the boot A/B (including the invalid/zero setting),
   // that slices are balanced, contiguous and cover each requested rectangle.
@@ -347,6 +365,15 @@ static uint32_t referencePixel(int32_t x, int32_t y, TestSurface *base, TestSurf
 }
 static void testCompose()
 {
+  const uint64_t visible = 3392 * 4, stride = visible + 64, height = 2400, offset = 4096;
+  const uint64_t length = offset + (height - 1) * stride + visible;
+  CHECK(surfaceRowsFit(length, offset, stride, visible, height));
+  CHECK(!surfaceRowsFit(length - 1, offset, stride, visible, height));
+  CHECK(!surfaceRowsFit(length, offset, visible - 1, visible, height));
+  CHECK(surfaceRowsFit(visible, 0, UINT64_MAX, visible, 1));
+  CHECK(!surfaceRowsFit(visible, 0, UINT64_MAX, visible, 2));
+  CHECK(!surfaceRowsFit(visible, UINT64_MAX, visible, visible, 1));
+
   static Tables t;
   t.init();
   std::mt19937 random(7);
@@ -378,7 +405,7 @@ static void testCompose()
     o.visible = scene % 9 != 4;
     o.x = int32_t(random() % (pw + 40)) - 20;
     o.y = int32_t(random() % (ph + 40)) - 20;
-    uint32_t words[6] = {random() % 6, random() % 6, 4 + random() % 14, 4 + random() % 14, 0, 0};
+    uint32_t words[6] = {uint32_t(uint32_t(random() % 6)), uint32_t(uint32_t(random() % 6)), uint32_t(uint32_t(4 + random() % 14)), uint32_t(uint32_t(4 + random() % 14)), 0, 0};
     words[4] = words[0] + 1;
     words[5] = words[1] + 1;
     o.glyph = glyphRect(16, 16, scene % 2 ? words : nullptr);
@@ -404,7 +431,7 @@ static void testCompose()
   CHECK(scenes == 600 && blended > 200);
   // an overlay that is not 'BGRA' is not drawn; one whose geometry runs outside the surface is refused rather than read past
   TestSurface yuv;
-  yuv.make(16, 16, '420v', 0);
+  yuv.make(16, 16, fourcc('4', '2', '0', 'v'), 0);
   Overlay o;
   o.visible = true;
   o.glyph = {0, 0, 16, 16};
@@ -574,7 +601,7 @@ static void testPanel()
 {
   int a, k;
   const void *A = &a, *K = &k;
-  const Rect whole = panelRect(3200, 2136), cursorA{100, 100, 64, 64}, cursorB{110, 104, 64, 64};
+  const Rect whole = panelRect(3392, 2400), cursorA{100, 100, 64, 64}, cursorB{110, 104, 64, 64};
   PanelState p;
   Job j;
   j.kind = Job::kCursor;   // a cursor before any frame: only its rectangle, never the whole panel over the boot console
@@ -728,35 +755,35 @@ static void testRefresh()
 static void testDamage()
 {
   // the swap's dirty region: only with its bit, words that are panel pixels, clipped to the panel
-  const uint32_t ok[4] = {100, 200, 300, 40}, past[4] = {3100, 2100, 300, 100}, empty[4] = {5, 5, 0, 9}, floaty[4] = {0x44480000, 0, 16, 16};
-  CHECK(!dirtyRegion(false, ok, 3200, 2136).known);
-  CHECK(!dirtyRegion(true, nullptr, 3200, 2136).known);
-  DirtyRegion d = dirtyRegion(true, ok, 3200, 2136);
+  const uint32_t ok[4] = {100, 200, 300, 40}, past[4] = {3292, 2364, 300, 100}, empty[4] = {5, 5, 0, 9}, floaty[4] = {0x44480000, 0, 16, 16};
+  CHECK(!dirtyRegion(false, ok, 3392, 2400).known);
+  CHECK(!dirtyRegion(true, nullptr, 3392, 2400).known);
+  DirtyRegion d = dirtyRegion(true, ok, 3392, 2400);
   CHECK(d.known && (d.rect == Rect{100, 200, 300, 40}));
-  d = dirtyRegion(true, past, 3200, 2136);
-  CHECK(d.known && (d.rect == Rect{3100, 2100, 100, 36}));
-  d = dirtyRegion(true, empty, 3200, 2136);
+  d = dirtyRegion(true, past, 3392, 2400);
+  CHECK(d.known && (d.rect == Rect{3292, 2364, 100, 36}));
+  d = dirtyRegion(true, empty, 3392, 2400);
   CHECK(d.known && d.rect.empty());                           // known: nothing of layer 0 changed
-  CHECK(!dirtyRegion(true, floaty, 3200, 2136).known);         // a float or a flag word is no region
+  CHECK(!dirtyRegion(true, floaty, 3392, 2400).known);         // a float or a flag word is no region
   const uint32_t big[4] = {0, 0, 65536, 65536}, bigger[4] = {0, 0, 65537, 10};
-  CHECK(dirtyRegion(true, big, 3200, 2136).known && (dirtyRegion(true, big, 3200, 2136).rect == panelRect(3200, 2136)));
-  CHECK(!dirtyRegion(true, bigger, 3200, 2136).known);
+  CHECK(dirtyRegion(true, big, 3392, 2400).known && (dirtyRegion(true, big, 3392, 2400).rect == panelRect(3392, 2400)));
+  CHECK(!dirtyRegion(true, bigger, 3392, 2400).known);
   // the audit points: never inside an excluded rectangle, on the panel, other points each time, none when all is excluded
   uint32_t state = 1;
-  const Rect ex[3] = {{0, 0, 1600, 2136}, {2000, 100, 128, 128}, {}};
+  const Rect ex[3] = {{0, 0, 1696, 2400}, {2000, 100, 128, 128}, {}};
   bool outside = true, onPanel = true;
   unsigned total = 0;
-  AuditPoints first = auditPoints(state, 3200, 2136, ex, 3);
+  AuditPoints first = auditPoints(state, 3392, 2400, ex, 3);
   for (int round = 0; round < 200; round++) {
-    const AuditPoints p = round ? auditPoints(state, 3200, 2136, ex, 3) : first;
+    const AuditPoints p = round ? auditPoints(state, 3392, 2400, ex, 3) : first;
     total += p.count;
     for (unsigned i = 0; i < p.count; i++) {
       if (inside(ex[0], p.x[i], p.y[i]) || inside(ex[1], p.x[i], p.y[i])) outside = false;
-      if (p.x[i] < 0 || p.x[i] >= 3200 || p.y[i] < 0 || p.y[i] >= 2136) onPanel = false;
+      if (p.x[i] < 0 || p.x[i] >= 3392 || p.y[i] < 0 || p.y[i] >= 2400) onPanel = false;
     }
   }
   CHECK(outside && onPanel && first.count == kAuditPoints && total > 199 * kAuditPoints);
-  const AuditPoints second = auditPoints(state, 3200, 2136, ex, 3);
+  const AuditPoints second = auditPoints(state, 3392, 2400, ex, 3);
   CHECK(second.x[0] != first.x[0] || second.y[0] != first.y[0]);
   const Rect all = panelRect(64, 40);
   CHECK(auditPoints(state, 64, 40, &all, 1).count == 0 && auditPoints(state, 0, 40, nullptr, 0).count == 0);
@@ -769,7 +796,7 @@ static void testDamage()
   SwapLayers w;
   w.mask = 1;
   w.surface[0] = &a;
-  w.dirty = dirtyRegion(true, ok, 3200, 2136);
+  w.dirty = dirtyRegion(true, ok, 3392, 2400);
   LayerChange ch;
   Job j = pipe.swapJob(w, true, 1, false, &ch);
   CHECK(j.kind == Job::kFull && !j.frameAll && (j.frameDamage == Rect{100, 200, 300, 40}));
@@ -779,7 +806,7 @@ static void testDamage()
   CHECK(j.kind == Job::kFull && j.frameAll && j.frameDamage.empty());
   pipe.damage = false;
   w.surface[0] = &a;
-  w.dirty = dirtyRegion(true, ok, 3200, 2136);
+  w.dirty = dirtyRegion(true, ok, 3392, 2400);
   CHECK(pipe.swapJob(w, true, 3, false, &ch).frameAll);
   pipe.damage = true;
   SwapLayers c;
@@ -789,7 +816,7 @@ static void testDamage()
   CHECK(j.kind == Job::kCursor && !j.frameAll && j.frameDamage.empty());
   SwapLayers off;
   off.mask = 1;
-  off.dirty = dirtyRegion(true, ok, 3200, 2136);
+  off.dirty = dirtyRegion(true, ok, 3392, 2400);
   CHECK(pipe.swapJob(off, false, 0, false, &ch).frameAll);   // layer 0 off: black everywhere
   w.surface[0] = &b;
   CHECK(pipe.swapJob(w, true, 4, false, &ch).frameAll);      // the first frame after it: the panel is black, not the frame before
@@ -816,7 +843,7 @@ static void testDamage()
   whole.kind = Job::kFull;
   CHECK(mergeJobs(f1, whole).frameAll && mergeJobs(whole, f2).frameAll && mergeJobs(whole, f2).frameDamage.empty());
   // the plan
-  const Rect panel = panelRect(3200, 2136), cursorA{500, 500, 128, 128}, cursorB{520, 510, 128, 128};
+  const Rect panel = panelRect(3392, 2400), cursorA{500, 500, 128, 128}, cursorB{520, 510, 128, 128};
   PanelState p;
   Job frame;
   frame.kind = Job::kFull;
@@ -855,9 +882,9 @@ static void testDamage()
   plan = planJob(p, nothing, Rect{}, panel, true);
   CHECK(plan.damage && plan.count == 1 && (plan.rect[0] == cursorB));   // the cursor hides: only its rectangle
   Job past2 = frame;
-  past2.frameDamage = {3100, 2100, 500, 500};
+  past2.frameDamage = {3292, 2364, 500, 500};
   plan = planJob(p, past2, cursorB, panel, true);
-  CHECK((plan.frameRect == Rect{3100, 2100, 100, 36}));      // clipped
+  CHECK((plan.frameRect == Rect{3292, 2364, 100, 36}));      // clipped
   Job refresh;
   refresh.kind = Job::kFull;
   refresh.refresh = true;
@@ -1851,7 +1878,7 @@ static void testStartFill()
 }
 
 // 2026-11-15 (zcflip1, zcflip-nc1): after the first flips every copied frame was black, with one "IOMemoryDescriptor ... prepared read
-// only" report per frame from this driver and "cannot map a 3200x2136 surface": PianoDpu's windows had prepared WindowServer's three
+// only" report per frame from this driver and "cannot map a 3392x2400 surface": PianoDpu's windows had prepared WindowServer's three
 // frames read-only first and kept them; the copy's prepare (the memory's own direction) was refused for as long. The copy now prepares
 // by pianoPrepareSurface: its own direction first, read-only when that is refused.
 static void testSharedPrepare()
@@ -1885,8 +1912,306 @@ static void testSharedPrepare()
   CHECK(broken.prepareShared() == pianoPrepareNone && broken.wired == 0);
 }
 
+static void testRefreshContract()
+{
+    using namespace goprefresh;
+    // the family's constants (27.3 get_timing_attributes_gated: movk 0x0444,0x4444 / 0x0aaa,0xaaaa; 1/60 s as 0xfe502a ns)
+    CHECK(periodFixed(60) == 0x04444444ull && periodFixed(24) == 0x0aaaaaaaull && periodNs(60) == 0xfe502aull);
+    CHECK(periodFixed(120) == 0x02222222ull && periodNs(120) == 8333333ull);
+    // 24 MHz timebase (the tablet's): ns * 24 / 1000
+    auto toAbs = [](uint64_t ns) { return ns * 24 / 1000; };
+    uint64_t w[kWords];
+    for (auto &x : w) x = 0xdeadbeef;
+    CHECK(fixedAttributes(120, toAbs, w));
+    CHECK(w[kMinFixed] == 0x02222222ull && w[kMaxFixed] == w[kMinFixed] && w[kMinAbs] == 199999 && w[kMaxAbs] == w[kMinAbs] &&
+          w[kStepFixed] == 0 && w[kStepAbs] == 0);
+    // QuartzCore's heartbeat from displayMinRefreshInterval: value * 2^-32 seconds
+    CHECK(std::fabs(double(w[kMinFixed]) / 4294967296.0 - 1.0 / 120) < 1e-9);
+    CHECK(fixedAttributes(60, toAbs, w) && w[kMinFixed] == 0x04444444ull);
+    for (const unsigned hz : {90u, 144u}) {
+        CHECK(fixedAttributes(hz, toAbs, w));
+        CHECK(std::fabs(double(w[kMinFixed]) / 4294967296.0 - 1.0 / hz) < 1e-9);
+        CHECK(w[kMaxFixed] == w[kMinFixed] && w[kMaxAbs] == w[kMinAbs] && !w[kStepFixed] && !w[kStepAbs]);
+        CHECK(nextDeadline(0, 1000, w[kMinAbs]) == 1000 + toAbs(periodNs(hz)));
+    }
+    CHECK(!fixedAttributes(29, toAbs, w) && !fixedAttributes(241, toAbs, w) && !fixedAttributes(0, toAbs, w));
+    // the VBL tick: P = 200000 ticks (120 Hz at 24 MHz)
+    const uint64_t P = 200000;
+    CHECK(nextDeadline(0, 1000, P) == 1000 + P);                       // none armed
+    CHECK(nextDeadline(5000 + P, 5000 + P / 2, P) == 5000 + P);        // a submission mid-period keeps the phase
+    CHECK(nextDeadline(5000, 5000, P) == 5000 + P);                    // fired on time
+    CHECK(nextDeadline(5000, 5000 + 3000, P) == 5000 + P);             // fired late, same grid
+    CHECK(nextDeadline(5000, 5000 + 3 * P + 7, P) == 5000 + 4 * P);    // three missed: skipped, no burst
+    CHECK(nextDeadline(5000, 5000 + 9 * P, P) == 5000 + 10 * P);       // more than 8 behind: a fresh grid from now (now + P)
+    CHECK(nextDeadline(5000, 5000 + 8 * P, P) == 5000 + 9 * P);        // exactly 8 behind: still the grid
+    CHECK(nextDeadline(7, 7, 0) == 7);
+    // a 10 s run of ticks with a random work-loop latency 0..3 ms: no drift (the 1200th tick at its grid time), never two in a period
+    std::mt19937 rng(120);
+    uint64_t due = nextDeadline(0, 0, P), prev = 0;
+    for (int i = 0; i < 1200; ++i) {
+        const uint64_t fired = due + rng() % 72000;
+        const uint64_t next = nextDeadline(due, fired, P);
+        CHECK(next - due == P && next > fired);
+        prev = due;
+        due = next;
+    }
+    CHECK(prev == P * 1200 && due == P * 1201);
+}
+
+static void testFencePoll()
+{
+    using namespace gopfence;
+    CHECK(deadlineControlAvailable(120, 120, true, true));
+    CHECK(!deadlineControlAvailable(120, 60, true, true));   // mode switch rolled back
+    CHECK(!deadlineControlAvailable(60, 120, true, true));
+    CHECK(!deadlineControlAvailable(0, 120, true, true));    // standalone refresh advertisement
+    CHECK(!deadlineControlAvailable(120, 120, false, true));
+    CHECK(!deadlineControlAvailable(120, 120, true, false));
+
+    for (bool deadline : {false, true}) {
+        uint64_t now = 0;
+        std::vector<uint32_t> sleeps;
+        auto elapsed = [&] { return now; };
+        auto sleep = [&](uint32_t ns) {
+            sleeps.push_back(ns);
+            now += ns;
+        };
+        auto read = [&](uint32_t *retired) {
+            *retired = now >= 2 * kPollNs ? 0 : UINT32_MAX;
+            return true;
+        };
+        auto r = wait(0, 3 * kPollNs, deadline, read, elapsed, sleep);
+        CHECK(r.answered && r.retired && !r.timedOut);
+        CHECK(sleeps == (std::vector<uint32_t>{kPollNs, kPollNs})); // UINT32_MAX precedes 0
+        sleeps.clear();
+        r = wait(UINT32_MAX, 3 * kPollNs, deadline, read, elapsed, sleep);
+        CHECK(r.answered && r.retired && !r.timedOut && sleeps.empty()); // 0 follows UINT32_MAX
+
+        now = 0;
+        r = wait(1, kPollNs + kPollNs / 2, deadline, read, elapsed, sleep);
+        CHECK(r.answered && !r.retired && r.timedOut);
+        CHECK(sleeps == (std::vector<uint32_t>{kPollNs, deadline ? kPollNs / 2 : kPollNs}));
+
+        now = 0;
+        sleeps.clear();
+        auto lost = [](uint32_t *) { return false; };
+        r = wait(1, 3 * kPollNs, deadline, lost, elapsed, sleep);
+        CHECK(!r.answered && !r.retired && !r.timedOut && sleeps.empty());
+        auto stopsAnswering = [&](uint32_t *retired) {
+            *retired = 0;
+            return now == 0;
+        };
+        r = wait(1, 3 * kPollNs, deadline, stopsAnswering, elapsed, sleep);
+        CHECK(r.answered && !r.retired && !r.timedOut && sleeps.size() == 1);
+    }
+}
+
+// The Night Shift observer's helpers (GopColorLog.h): two's-complement S31.32 as QuartzCore sends set_matrix's words, 16.16 corrections.
+#include "../GopColorLog.h"
+static void testColorLog()
+{
+    using namespace gopcolor;
+    CHECK(!nightShiftEnabled(0, false) && !nightShiftEnabled(1, true) && !nightShiftEnabled(2, false));
+    CHECK(nightShiftEnabled(1, false) && kNightShiftLocation == 9);
+    CHECK(s3132ToMilli(0x0000000100000000ull) == 1000);          // 1.0
+    CHECK(s3132ToMilli(0xffffffff00000000ull) == -1000);         // -1.0 (two's complement, not sign-magnitude)
+    CHECK(s3132ToMilli(0x0000000080000000ull) == 500);           // 0.5
+    CHECK(s3132ToMilli(0xffffffffc0000000ull) == -250);          // -0.25
+    CHECK(s3132ToMilli(0) == 0);
+    CHECK(s3132ToMilli(0x00000000d1eb851full) == 820);           // 0.82, rounded
+    CHECK(s3132ToMilli(0x8000000000000000ull) == -2147483648000ll);   // no overflow at the extreme
+    CHECK(u1616ToMilli(0x10000) == 1000 && u1616ToMilli(0x8000) == 500 && u1616ToMilli(0) == 0);
+    const uint64_t I[9] = {1ull << 32, 0, 0, 0, 1ull << 32, 0, 0, 0, 1ull << 32};
+    const uint64_t blank[9] = {};
+    const uint64_t warm[9] = {1ull << 32, 0, 0, 0, 0x00000000d1eb851full, 0, 0, 0, 0x0000000099999999ull};
+    uint64_t gen[9];
+    for (unsigned k = 0; k < 9; ++k) gen[k] = warm[k];
+    gen[1] = 0xfffffffff0000000ull;   // a small negative off-diagonal term (a chromatic-adaptation matrix may have them)
+    CHECK(shape(blank) == Shape::zero && shape(I) == Shape::identity && shape(warm) == Shape::diagonal && shape(gen) == Shape::general);
+    CHECK(matrixHash(9, I) == matrixHash(9, I) && matrixHash(9, I) != matrixHash(8, I) && matrixHash(9, I) != matrixHash(9, warm));
+    CHECK(logged(1) && logged(16) && !logged(17) && logged(100) && !logged(101));
+}
+
+static void testShotBusyDiagnostics()
+{
+    using namespace gopshot;
+    CHECK(dpuBusyReason(PianoDpuScanoutBusy::initialLock) == BusyReason::initialLock);
+    CHECK(dpuBusyReason(PianoDpuScanoutBusy::finalLock) == BusyReason::finalLock);
+    CHECK(dpuBusyReason(PianoDpuScanoutBusy::changed) == BusyReason::scanoutChanged);
+    CHECK(dpuBusyReason(PianoDpuScanoutBusy::none) == BusyReason::dpuBusy);
+    CHECK(!std::strcmp(busyReasonName(BusyReason::oddEpoch), "odd-epoch"));
+    CHECK(!std::strcmp(busyReasonName(BusyReason::finalEpoch), "final-epoch"));
+
+    BusyCounts counts;
+    for (unsigned i = 0; i < unsigned(BusyReason::count); ++i) CHECK(counts.record(BusyReason(i)) == 1);
+    CHECK(counts.record(BusyReason::scanoutChanged) == 2);
+    CHECK(counts.record(BusyReason::initialLock) == 2);
+    CHECK(counts.record(BusyReason::scanoutChanged) == 3);
+    CHECK(counts.byReason[unsigned(BusyReason::finalEpoch)] == 1);
+}
+
+static void testPresentationContent()
+{
+    using namespace gopcompose;
+    Pipeline p;
+    SwapLayers s{};
+    s.mask=1;s.surface[0]=reinterpret_cast<const void *>(0x1000);
+    LayerChange c;
+    const Job first=p.swapJob(s,true,1,true,&c);
+    CHECK(first.content==1);
+    Job refresh;
+    CHECK(p.forcedRefreshJob(&refresh) && refresh.content==first.content);
+    CHECK(p.retryJob(true,&refresh) && refresh.content==first.content);
+    s.surface[0]=reinterpret_cast<const void *>(0x2000);
+    const Job second=p.swapJob(s,true,2,true,&c);
+    CHECK(second.content==2);
+    CHECK(p.forcedRefreshJob(&refresh) && refresh.content==second.content);
+}
+
+static void testVsyncPacing()
+{
+    using namespace goprefresh;
+    // Hardware vsync suppresses software timer when hwIrqLive is active and work or vsync clients are present.
+    auto d = chooseVblSource(true, false, false, true, true, true, 0, false, false, false, true, false, false);
+    CHECK(d.source == VblSource::HardwareVsync && !d.armSoftTimer && d.keepHwVsync && !d.idleStopped);
+
+    // Active VSync clients or timed-held swap keep hardware vsync alive even without queued/waiting swap.
+    d = chooseVblSource(true, false, false, true, true, true, 0, false, false, false, false, true, false);
+    CHECK(d.source == VblSource::HardwareVsync && !d.armSoftTimer && d.keepHwVsync && !d.idleStopped);
+    d = chooseVblSource(true, false, false, true, true, true, 0, false, false, false, false, false, true);
+    CHECK(d.source == VblSource::HardwareVsync && !d.armSoftTimer && d.keepHwVsync && !d.idleStopped);
+
+    // Idle with no activity, no vsync clients, and no timed hold stops hardware vsync cleanly without arming software timer.
+    d = chooseVblSource(true, false, false, true, true, true, 0, false, false, false, false, false, false);
+    CHECK(d.source == VblSource::Stopped && !d.armSoftTimer && !d.keepHwVsync && d.idleStopped);
+
+    // Fallback to software timer when hardware IRQ is unavailable (keeps running for queued swap, vsync clients, or timed hold).
+    d = chooseVblSource(false, false, false, true, true, true, 0, false, false, true, true, false, false);
+    CHECK(d.source == VblSource::SoftwareTimer && d.armSoftTimer);
+    d = chooseVblSource(false, false, false, true, true, true, 0, false, false, false, false, true, false);
+    CHECK(d.source == VblSource::SoftwareTimer && d.armSoftTimer);
+    d = chooseVblSource(false, false, false, true, true, true, 0, false, false, false, false, false, true);
+    CHECK(d.source == VblSource::SoftwareTimer && d.armSoftTimer);
+
+    // Panel off with nothing pending stops both.
+    d = chooseVblSource(true, true, false, true, true, true, 0, false, false, false, false, true, false);
+    CHECK(d.source == VblSource::Stopped && !d.armSoftTimer && d.darkStopped);
+
+    // External D6 display keeps software timer (fVblIdleStop is false on external).
+    d = chooseVblSource(true, false, true, true, false, true, 0, false, false, false, false, false, false);
+    CHECK(d.source == VblSource::SoftwareTimer && d.armSoftTimer);
+
+    // GPU fence deadline projection onto hardware vsync grid (24 MHz ticks: 200000 = 8.333 ms, margin 12000 = 500 us).
+    const uint64_t P = 200000, M = 12000;
+    CHECK(fenceDeadlineAbs(1000000 + 50000, 1000000, P, M) == 1000000 + P - M);
+    CHECK(fenceDeadlineAbs(1000000 + 2 * P + 10, 1000000, P, M) == 1000000 + 3 * P - M);
+    // Stale (>120 periods) or zero lastVsyncAbs falls back to now + P - M.
+    CHECK(fenceDeadlineAbs(500000, 0, P, M) == 500000 + P - M);
+    CHECK(fenceDeadlineAbs(1000000 + 125 * P, 1000000, P, M) == 1000000 + 126 * P - M);
+    CHECK(fenceDeadlineAbs(100, 0, P, P + 5000) == 0);  // no underflow
+
+    // swap_wait packing preserves 16-bit IOReturns, 24-bit swapID, options bits [6:0] and bit 31.
+    const uint32_t b = packSwapWaitB(static_cast<int32_t>(0xe00002d1u), 0);
+    CHECK((b & 0xffffu) == 0x02d1u && (b >> 16) == 0u);
+    const uint32_t c = packSwapWaitC(12345u, 0x80000003u);
+    CHECK((c & 0x00ffffffu) == 12345u && ((c >> 24) & 0x7fu) == 3u && (c & 0x80000000u) != 0);
+}
+
+static void testPeriodTracker()
+{
+    using namespace goprefresh;
+    constexpr uint64_t nominal = 200000;
+    constexpr uint64_t actual = 200128;
+
+    // 64-frame telescoping window cancels +/- intermediate IRQ jitter.
+    VblankPeriodTracker tracker;
+    uint64_t t = 1000000;
+    CHECK(!tracker.record(t, nominal));
+    bool updated = false;
+    for (uint32_t i = 1; i <= VblankPeriodTracker::kCalibrationWindow; ++i) {
+        const int64_t jitter = (i == VblankPeriodTracker::kCalibrationWindow) ? 0 : ((i & 1) ? 4000 : -4000);
+        const uint64_t edge = t + i * actual + static_cast<uint64_t>(jitter);
+        if (tracker.record(edge, nominal))
+            updated = true;
+    }
+    CHECK(updated && tracker.calibrated() && tracker.periodAbs == actual);
+
+    // Out-of-band gap (e.g. idle off) resets run without erasing calibrated periodAbs.
+    const uint64_t afterIdle = t + VblankPeriodTracker::kCalibrationWindow * actual + 5 * nominal;
+    CHECK(!tracker.record(afterIdle, nominal));
+    CHECK(tracker.periodAbs == actual && tracker.steps == 0);
+
+    // Second 64-frame span applies 3:1 EMA smoothing.
+    constexpr uint64_t shifted = 200208;
+    updated = false;
+    for (uint32_t i = 1; i <= VblankPeriodTracker::kCalibrationWindow; ++i) {
+        if (tracker.record(afterIdle + i * shifted, nominal))
+            updated = true;
+    }
+    CHECK(updated && tracker.periodAbs == (actual * 3 + shifted + 2) / 4);
+
+    tracker.reset();
+    CHECK(!tracker.calibrated() && tracker.effective(nominal) == nominal);
+}
+
+static void testTimedPresent()
+{
+    using namespace goprefresh;
+    constexpr uint64_t P = 200000;
+    constexpr uint64_t H = 24000000;
+    const uint64_t now = 100000000;
+
+    // Immediate Due cases: 0 requested, past/near deadline, or beyond 1 s horizon.
+    const PresentQuery base{now, now, now - P / 4, P, H, now - 1000, true};
+    CHECK(evaluatePresent(0, base) == PresentVerdict::Due && presentReady(PresentVerdict::Due));
+    CHECK(evaluatePresent(now + P / 2, base) == PresentVerdict::Due);
+    CHECK(evaluatePresent(now + H + 100, base) == PresentVerdict::Due);
+
+    // Sleep offset invariance: nowCont = nowAbs + asleep.
+    const uint64_t asleep = 500000000ULL;
+    const PresentQuery slept{now, now + asleep, now - P / 4, P, H, now + asleep - 1000, true};
+    const uint64_t nextEdge = (now - P / 4) + P;
+    CHECK(evaluatePresent(nextEdge + asleep + P, slept) == PresentVerdict::HoldUntilEdge);
+    CHECK(!presentReady(PresentVerdict::HoldUntilEdge));
+
+    // Anchor expiration & single-frame unphased pass vs explicit future hold.
+    PresentQuery staleCal = base;
+    staleCal.anchorAbs = now - 120 * P;
+    CHECK(evaluatePresent(now + P + P / 32, staleCal) == PresentVerdict::DueUnphased);
+    CHECK(evaluatePresent(now + 2 * P, staleCal) == PresentVerdict::HoldForPhase);
+
+    PresentQuery staleRaw = base;
+    staleRaw.calibrated = false;
+    staleRaw.anchorAbs = now - 16 * P;
+    CHECK(evaluatePresent(now + 2 * P, staleRaw) == PresentVerdict::HoldForPhase);
+
+    // Explicit 60 fps target (>= nextEdge + P) holds; macOS 27.3 2-frame latch-up stamp (nextEdge + 0.875*P) escapes.
+    CHECK(evaluatePresent(nextEdge + P, base) == PresentVerdict::HoldUntilEdge);
+    CHECK(evaluatePresent(nextEdge + (P * 7) / 8, base) == PresentVerdict::EscapeLatchup);
+    CHECK(presentReady(PresentVerdict::EscapeLatchup));
+
+    // Drift uncertainty band: calibrated age=50 gives drift = 50*(200000/4096)=2400; gap<=drift triggers phase hold/unphased.
+    PresentQuery nearBoundary = base;
+    nearBoundary.anchorAbs = now - 50 * P - 1000;
+    CHECK(evaluatePresent(now + P + P / 32, nearBoundary) == PresentVerdict::DueUnphased);
+    CHECK(evaluatePresent(now + 2 * P, nearBoundary) == PresentVerdict::HoldForPhase);
+
+    // Stale >2 periods anchor does not trigger latch-up escape for 0.875*P.
+    PresentQuery aged = base;
+    aged.anchorAbs = now - 3 * P - P / 4;
+    CHECK(evaluatePresent(nextEdge + (P * 7) / 8, aged) == PresentVerdict::HoldUntilEdge);
+}
+
 int main()
 {
+    testPresentationContent();
+    testShotBusyDiagnostics();
+    testRefreshContract();
+    testVsyncPacing();
+    testPeriodTracker();
+    testTimedPresent();
+    testFencePoll();
+    testColorLog();
   testGeometry();
   testParallelRows();
   testPixels();
