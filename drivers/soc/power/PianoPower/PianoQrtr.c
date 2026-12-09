@@ -34,6 +34,8 @@ static uint32_t gStage, gRequests, gAnswers;
  * is announced, then every indication is acknowledged. gPdState: 0 unknown, else a SERVREG_STATE_* value; gPdUps counts the times it
  * went up (a new generation each: the charger is back on its defaults). Read by PianoPower from another thread. */
 static volatile uint32_t gPdState, gPdUps;
+static uint8_t gChargerChanged;
+extern void erhai_adsp_charger_domain(uint32_t state, uint32_t generation);
 static uint32_t gNotifierNode, gNotifierPort;
 static uint8_t gRegistered;
 static uint16_t gTxn = 1;
@@ -43,6 +45,7 @@ static void pdState(uint32_t state, const char *how)
     const uint32_t was = gPdState;
     __atomic_store_n(&gPdState, state, __ATOMIC_RELEASE);
     if (state == SERVREG_STATE_UP && was != SERVREG_STATE_UP) __atomic_fetch_add(&gPdUps, 1, __ATOMIC_RELEASE);
+    if (state != was) gChargerChanged = 1;
     IOLog("PianoPower: servreg: %s is %s (%#x, %s)\n", SERVREG_CHARGER_PD, servreg_state_name(state), state, how);
 }
 
@@ -173,7 +176,11 @@ static void deliverAndUnlock(IOLock *lock)
     const uint8_t *data = gRx.data;
     gRx.pending = 0;
     gMatchDue = 0;
+    const uint8_t domain_changed = gChargerChanged;
+    const uint32_t domain_state = gPdState, domain_generation = gPdUps;
+    gChargerChanged = 0;
     IOLockUnlock(lock);
+    if (domain_changed) erhai_adsp_charger_domain(domain_state, domain_generation);
     for (unsigned i = 0; i < n; ++i) {
         const QrtrPortEvent *e = &events[i];
         IOLog("PianoPower: qrtr: port %u: its service %s %u:%u (instance %#x, generation %u)\n", e->number, e->up ? "is at" : "left",
@@ -291,7 +298,7 @@ static void linkReceive(void *context, const uint8_t *data, uint32_t length)
 }
 
 /* The IPCRTR receive buffers: 2048 bytes (a sensor attribute report is about 1000 bytes of protobuf plus 50 of headers). */
-enum {kRouterIntent = 2048, kRouterIntents = 8};
+enum {kRouterIntent = 2048, kRouterIntents = 12};
 
 void piano_qrtr_start(void)
 {
