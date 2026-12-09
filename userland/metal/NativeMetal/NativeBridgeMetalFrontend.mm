@@ -149,7 +149,7 @@ static void abortProbe(int signal, siginfo_t *si, void *context) {
 // written to standard error every 20 s (an app the system ends at the end of a test never reaches atexit).
 extern "C" size_t native_bridge_metal_telemetry(char *out,size_t size);
 static void *reportTiming(void *) {
- static char table[6144];
+ static char table[8192];   // the kernel's stderr-log=1 prints a write's first 8192 bytes
  for(;;) {
   sleep(20);
   const size_t length=native_bridge_metal_telemetry(table,sizeof table);
@@ -202,7 +202,9 @@ static Timed gTimeResourceWait;
 static std::atomic<uint64_t> gResourceChecks,gResourceSkipped;
 static Timed gTimeSurfaceFlush;
 static std::atomic<uint64_t> gSurfaceFlushBytes,gSurfaceFlushDuplicates;
-struct EncodedWork {uint32_t passes,draws,dispatches,blits;uint64_t pixels;};
+// The screen-size passes (2 Mpx or more) of a command buffer: how many, those whose draws' scissors reach 90 % of the target, and the
+// last one over an IOSurface: the surface's id, its seed and whether it is in use (by the display) as the pass begins.
+struct EncodedWork {uint32_t passes,draws,dispatches,blits;uint64_t pixels;uint16_t big,whole;uint32_t surface,seed;uint8_t inUse;};
 struct CommitRecord {uint64_t committedUs=0,callbackUs=0,ageUs=0;int64_t scheduledUs=-1;uint32_t index=0;EncodedWork work={};};
 static CommitRecord gCommitRing[32];
 // Where the time between two render commits goes, by how long that interval was: [0] under 11 ms, [1] to 16.7, [2] to 33, [3] to 200 ms
@@ -3167,7 +3169,11 @@ static std::atomic<uint64_t> gAppCommits;
 // the file's first number says (default 20), every draw and blit written, standard error appended to dump-cb.txt in the process's
 // temporary directory from the first change on. A daemon's frame at a moment picked from outside: a gesture held mid-way.
 static std::atomic<uint64_t> gDumpNowFirst,gDumpNowCount;
-static bool dumpNowArmed() {static const bool armed=access("/private/var/ngpu/debug/dump-cb-now",F_OK)==0;return armed;}
+// NATIVE_METAL_DUMP_NOW=1 arms it too, for a process the file was not there for as it started (the file then triggers alone).
+static bool dumpNowArmed() {
+ static const bool armed=access("/private/var/ngpu/debug/dump-cb-now",F_OK)==0 || getenv("NATIVE_METAL_DUMP_NOW")!=nullptr;
+ return armed;
+}
 static std::pair<uint32_t,uint32_t> dumpRange() {
  static const std::pair<uint32_t,uint32_t> range=[]{
   unsigned first=0,count=0;const char *v=getenv("NATIVE_METAL_DUMP_CB");
@@ -3196,6 +3202,8 @@ static void dumpNowPoll() {
  if(FILE *f=fopen("/private/var/ngpu/debug/dump-cb-now","r")){if(fscanf(f,"%u",&count)!=1 || !count)count=20;fclose(f);}
  static std::once_flag redirected;
  std::call_once(redirected,[]{
+  // Under NATIVE_METAL_TIMING standard error is where the timing report goes (the kernel's console for the render server): it stays.
+  if(getenv("NATIVE_METAL_TIMING"))return;
   NSString *path=[NSTemporaryDirectory() stringByAppendingPathComponent:@"dump-cb.txt"];
   if(freopen(path.fileSystemRepresentation,"a",stderr))setvbuf(stderr,nullptr,_IOLBF,0);
  });
@@ -3203,13 +3211,13 @@ static void dumpNowPoll() {
  fprintf(stderr,"native-metal dump-cb-now: command buffers %llu..%llu\n",(unsigned long long)first,(unsigned long long)(first+count-1));
  gDumpNowCount=count;gDumpNowFirst=first;
 }
-// A texture in the dump's lines: its object (t and the address's bits), the IOSurface's id and the rotation of one over a surface,
-// and the texture a view is of.
+// A texture in the dump's lines: its object (t and the address's bits), the IOSurface's id, seed and use (u1: in use) and the rotation
+// of one over a surface, and the texture a view is of.
 static NSString *dumpName(id texture) {
  if(![texture isKindOfClass:[NBTexture class]])return texture?@"foreign":@"nil";
  NBTexture *t=texture;const NmbTextureDescriptor d=t.descriptor;
  NSMutableString *s=[NSMutableString stringWithFormat:@"t%llx",(unsigned long long)(((uintptr_t)(__bridge void *)t>>4)&0xffffff)];
- if(t.surface)[s appendFormat:@" s%u",IOSurfaceGetID(t.surface)];
+ if(t.surface)[s appendFormat:@" s%u q%u u%d",IOSurfaceGetID(t.surface),IOSurfaceGetSeed(t.surface),IOSurfaceIsInUse(t.surface)?1:0];
  if(d.rotation)[s appendFormat:@" rot%llu",(unsigned long long)d.rotation];
  if(d.framebuffer_only)[s appendString:@" fbonly"];
  if(t.parent)[s appendFormat:@" view-of %@",dumpName(t.parent)];
@@ -4022,6 +4030,8 @@ static uint64_t encodeCommandOf(id object) {
   const uint64_t drawn=_drawn[2]>_drawn[0] && _drawn[3]>_drawn[1]?(uint64_t)(_drawn[2]-_drawn[0])*(_drawn[3]-_drawn[1]):0;
   gBigPassesEnded++;gBigPassTargetPixels+=target;gBigPassScissorPixels+=drawn;
   if(!drawn)gBigPassesEmpty++;else if(drawn*10>=target*9)gBigPassesWhole++;
+  EncodedWork &work=self.commandBuffer->encodedWork;
+  work.big++;if(drawn*10>=target*9)work.whole++;
   _targetW=0;
  }
  _cachedPipeline=nil;
@@ -5106,6 +5116,9 @@ static void noteSampleBuffers(id attachments,const char *what) {
   const uint64_t big=t0 && (uint64_t)t0.width*t0.height>=2000000;
   if(big) {
    NBRenderEncoder *encoder=(NBRenderEncoder *)made;
+   if([(id)t0 isKindOfClass:[NBTexture class]])if(IOSurfaceRef surface=((NBTexture *)t0).surface) {
+    encodedWork.surface=IOSurfaceGetID(surface);encodedWork.seed=IOSurfaceGetSeed(surface);encodedWork.inUse=IOSurfaceIsInUse(surface)?1:0;
+   }
    encoder->_targetW=(uint32_t)t0.width;encoder->_targetH=(uint32_t)t0.height;
    encoder->_scissor[0]=encoder->_scissor[1]=0;encoder->_scissor[2]=encoder->_targetW;encoder->_scissor[3]=encoder->_targetH;
   }
@@ -7964,8 +7977,10 @@ extern "C" size_t native_bridge_metal_telemetry(char *out,size_t size) {
   for(uint32_t k=0;k<20 && k<newest;k++) {
    const CommitRecord &r=gCommitRing[(newest-k)%32];
    if(r.index!=newest-k)continue;
-   row("K%u t=%llu.%03llus rp%u dr%u kpx%llu cs%u bl%u ctc=%lluus",r.index,(ull)(r.committedUs/1000000),(ull)((r.committedUs/1000)%1000),
-    r.work.passes,r.work.draws,(ull)(r.work.pixels>>10),r.work.dispatches,r.work.blits,(ull)r.callbackUs);
+   // ... then the screen-size passes, those of them drawn whole, and the last one's IOSurface: id, seed, in use.
+   row("K%u t=%llu.%03llus rp%u dr%u kpx%llu cs%u bl%u ctc=%lluus B%u/%u s%u q%u u%u",r.index,(ull)(r.committedUs/1000000),
+    (ull)((r.committedUs/1000)%1000),r.work.passes,r.work.draws,(ull)(r.work.pixels>>10),r.work.dispatches,r.work.blits,
+    (ull)r.callbackUs,r.work.whole,r.work.big,r.work.surface,r.work.seed,r.work.inUse);
    if(k<4)row("E%u age=%lluus scheduled=%lldus",r.index,(ull)r.ageUs,(long long)r.scheduledUs);
   }
  }
