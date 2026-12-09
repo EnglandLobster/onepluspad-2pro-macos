@@ -741,7 +741,14 @@ public:
     seedText(seedHash, ours);
     unsigned mode = &native_ufs_store_mode ? native_ufs_store_mode() : 0;
     storeTrace("set-up: data-persist=%u, seed %s, %s disk", mode, ours, isBig ? "large" : sparse.pages ? "sparse" : "flat");
-    if (mode && (sparse.pages || isBig) && &native_ufs_store_open && &native_ufs_store_read && &native_ufs_store_write &&
+    // An empty seed is a system disk's: the disk is all in the store the installer wrote (PersistOverlay.h kSystem). The macos
+    // partition holds only that store, so any other seed leaves it closed: no other store is ever made or replaced there.
+    const bool systemSeed = isBig && !big.capacity;
+    if (mode && (sparse.pages || isBig) && !systemSeed) {
+      native_data_persist_state = 4;
+      storeTrace("window not opened: the seed is not a system disk's");
+      IOLog("NativeRamBlock: seed %s is not a system disk's empty seed: the macos partition is not opened; Data is volatile\n", ours);
+    } else if (mode && (sparse.pages || isBig) && &native_ufs_store_open && &native_ufs_store_read && &native_ufs_store_write &&
         &native_ufs_store_sync && &native_ufs_store_gpt_check) {
       uint64_t pages = (isBig ? big.bytes : sparse.bytes) / 4096, first = 0;
       const char *why = "";
@@ -765,8 +772,6 @@ public:
         storeTrace("window open at LBA %llu; opening the store (%s, data-store-replace %#x, sheng-data-reset %d)", first,
                    mode == 1 ? "read only" : "read-write", replaceRequested(), discardRequested() ? 1 : 0);
         const uint64_t bind = bindRequested();
-        // An empty seed is a system disk's: the disk is all in the store the installer wrote (PersistOverlay.h kSystem).
-        const bool systemSeed = isBig && !big.capacity;
         persist::Open result = overlayBits && stage ? overlay.open(ops, pages, seedHash, mode == 1, overlayBits, discardRequested(),
                                                                    replaceRequested(), bind, systemSeed)
                                                     : persist::Open::Failed;
