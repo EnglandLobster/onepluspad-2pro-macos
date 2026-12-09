@@ -383,15 +383,7 @@ def power_version():
     power = REPO / 'drivers/soc/power'
     files = sorted(p for p in power.rglob('*') if p.is_file() and p.suffix in ('.cpp', '.c', '.h', '.json', '.py'))
     state.update(audio_tools()['compiler_inputs']('power'))
-    # The battery publisher and GLINK client compile against headers staged from pins/audio.lock.toml + audio/adsp patches.
-    audio_inputs = [
-        REPO / 'pins/power.lock.toml',
-        REPO / 'pins/audio.lock.toml',
-        REPO / 'tools/build-support/audio.py',
-        REPO / 'drivers/soc/adsp/erhai-adsp.patch',
-        REPO / 'drivers/soc/audio/erhai-audioreach.patch',
-    ]
-    for path in [*audio_inputs, *files]:
+    for path in files:
         state.update(path.relative_to(REPO).as_posix().encode() + b'\0' + path.read_bytes() + b'\0')
     return state.hexdigest()
 
@@ -470,9 +462,8 @@ def extra_version(name):
         state.update(json.dumps(cam_cfg, sort_keys=True).encode())
         files += [REPO / 'pins/camera.lock.toml', REPO / 'drivers/soc/camera/Sm8750Camera.json.license']
     else:
-        # torch and dp include headers staged from pins/audio.lock.toml (/build/audio/source/package/include).
-        files += [REPO / 'pins/audio.lock.toml', REPO / 'tools/build-support/audio.py',
-                  REPO / 'drivers/soc/adsp/erhai-adsp.patch', REPO / 'drivers/soc/audio/erhai-audioreach.patch']
+        # torch and dp include the upstream headers in drivers/soc/power/include.
+        files += sorted((REPO / 'drivers/soc/power/include').rglob('*.h'))
     for root in (REPO / 'drivers/soc' / name, REPO / 'drivers/common/smmu'):
         files += sorted(p for p in root.rglob('*') if p.is_file() and p.suffix in ('.cpp', '.h', '.py', '.json', '.tbl'))
     for path in files:
@@ -610,8 +601,6 @@ def ensure_driver_groups(output, inputs, groups, versions, persistent=False):
         return
 
     ensure_driver_compile_env(output, inputs)
-    if any(g in missing for g in ('audio', 'power', 'torch', 'dp')):
-        audio_tools()['stage'](output, inputs, checkout)
     if 'camera' in missing:
         _stage_camera_source(output, inputs)
 

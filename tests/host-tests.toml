@@ -209,11 +209,11 @@ make -s -C drivers/soc/camera test OUT="$OUT" PACKAGE="$OUT/package" CXX="c++ -f
 
 [[test]]
 name = "audio-output-volume"
-paths = ["drivers/soc/audio/OutputVolume.h", "drivers/soc/audio/ErhaiAudio.cpp", "drivers/soc/audio/tests/", "drivers/soc/audio-output/devices.patch", "drivers/soc/audio-output/compile.py"]
+paths = ["drivers/soc/audio/OutputVolume.h", "drivers/soc/audio/ErhaiAudio.cpp", "drivers/soc/audio/tests/", "drivers/soc/audio/PianoAudio/PianoAudioDevice.cpp", "drivers/soc/audio-output/compile.py"]
 run = '''
 ! grep -q 'int(vol)/100' drivers/soc/audio/ErhaiAudio.cpp
 grep -q 'erhai_output_volume_q15' drivers/soc/audio/ErhaiAudio.cpp
-grep -q 'erhai_output_level_dictionary' drivers/soc/audio-output/devices.patch
+grep -q 'erhai_output_level_dictionary' drivers/soc/audio/PianoAudio/PianoAudioDevice.cpp
 c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/audio drivers/soc/audio/tests/output_volume.cpp -lm -o "$OUT/t"
 "$OUT/t"
 '''
@@ -835,7 +835,7 @@ name = "kernel-ipcc-s2idle"
 paths = [
   "kernel/patches/xnu-12377.121.6/local/arm64-drain-IPCC-doorbell-in-s2idle-without-waking-and-count.patch",
   "drivers/soc/adsp/ErhaiAdsp.cpp",
-  "drivers/soc/adsp/erhai-adsp.patch",
+  "drivers/soc/power/PianoPower/PianoAdsp.cpp",
   "tests/kernel/test_ipcc_s2idle.c",
 ]
 run = '''
@@ -844,7 +844,7 @@ git -C "$OUT/xnu" apply --include=osfmk/arm64/piano_ipcc.h \
   "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-drain-IPCC-doorbell-in-s2idle-without-waking-and-count.patch"
 grep -q 'IOPlatformWakeAction' drivers/soc/adsp/ErhaiAdsp.cpp
 grep -q 'piano_adsp_wake_drain' drivers/soc/adsp/ErhaiAdsp.cpp
-grep -q 'piano_adsp_wake_drain' drivers/soc/adsp/erhai-adsp.patch
+grep -q 'piano_adsp_wake_drain' drivers/soc/power/PianoPower/PianoAdsp.cpp
 cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
   -I"$OUT/xnu/osfmk/arm64" tests/kernel/test_ipcc_s2idle.c -o "$OUT/t"
 "$OUT/t"

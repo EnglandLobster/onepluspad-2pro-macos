@@ -431,7 +431,7 @@ Discontiguous physical memory
   ADT generator accepts multiple physical DDR banks.
 
 UniXNU-xiaomipad8pro (Leo Zhang), revision 3365412ecd7bfe63fd7a7c83e309a25c8bec6119, BSD-2-Clause-Patent
-  The build stages the PianoPower remote processor, metadata, GLINK and QRTR
+  The build takes the PianoPower remote processor, metadata, GLINK and QRTR
   code and PianoAudio's GPR, AudioReach, sequencer and I2C implementation.
   Erhai supplies the ADSP carveouts, firmware transport, six-amp graph,
   local register configuration and an audio-specific runtime IOVA mapping.
@@ -494,8 +494,7 @@ Native battery and USB-C contract reporting
   lenzhang/UniXNU-xiaomipad8pro (Leo Zhang), BSD-2-Clause-Patent,
   3365412ecd7bfe63fd7a7c83e309a25c8bec6119, provides the IOPMPowerSource
   publication pattern (PianoBattery.cpp) and the ChargeContract.h UCSI codec.
-  pins/power.lock.toml records the digests of the two publisher files the
-  build stages from that revision.
+  Both files are in drivers/soc/power/PianoPower, imported from that revision.
 
 Erhai panel backlight
   The software I2C transport, the NativeGopDisplay brightness notification and
@@ -576,7 +575,7 @@ Erhai built-in microphone
   packaging/erhai-audio/tree/usr/share/alsa/ucm2/Qualcomm/sm8750/OnePlus-Pad-2-Pro/HiFi.conf
   in yzddmr6/onepluspad-2pro-mainline
   7b862f9066dbc53f8646e7513188c7adb4400280, BSD-3-Clause. The native AudioReach transport
-  and input frontend come from the audio source named in pins/audio.lock.toml.
+  and input frontend come from drivers/soc/audio/PianoAudio.
 
 Erhai physical buttons (PianoInput)
   drivers/board/erhai/input adapts Leo Zhang's PianoInput (package/PianoInput,
