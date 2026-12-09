@@ -883,11 +883,11 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         nested_source.write_text(orig_nested)
         self.assertEqual(build_mod['backlight_version'](), base_versions['backlight'])
 
-        # (b) Editing one driver's patch list in drivers.py ONLY changes that driver group's version.
+        # (b) Editing one driver's recipe in drivers.py ONLY changes that driver group's version.
         drivers_py = repo / 'tools/build-support/drivers.py'
         orig_drivers_py = drivers_py.read_text()
-        self.assertIn("'policy-hardening.patch',", orig_drivers_py)
-        drivers_py.write_text(orig_drivers_py.replace("'policy-hardening.patch',", "'policy-hardening.patch', 'test-extra-policy-patch',"))
+        self.assertIn("'common/policy/PianoPolicy'", orig_drivers_py)
+        drivers_py.write_text(orig_drivers_py.replace("'common/policy/PianoPolicy'", "'common/policy/PianoPolicyTest'"))
         after_policy_spec = build_mod['driver_versions']()
         self.assertNotEqual(after_policy_spec['policy'], base_versions['policy'])
         self.assertEqual(build_mod['display_abi_version'](), base_display_abi)

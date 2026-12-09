@@ -509,7 +509,7 @@ USB device controller recovery and lid policy hardening
   drivers/soc/usb/PianoDwc3 carries 6c8d15bc (EP0 left with SET STALL, a
   wedged core recovered by a soft reset) and the controller recovery of
   75faca5e in PianoDwc3.cpp. drivers/common/policy/
-  policy-hardening.patch carries PianoPolicy's part of 9cea58ce. Both start
+  PianoPolicy carries PianoPolicy's part of 9cea58ce. Both start
   from 2438556c77c90c22c7b76e57eb8b40c44b35f1af.
   drivers/common/policy holds package/PianoPolicy of that commit unchanged
   without the package/ prefix (drivers/common/policy/ORIGIN.toml).

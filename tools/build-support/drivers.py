@@ -29,9 +29,6 @@ GLUE = K27 / 'NativeKextGlue.cpp'
 os.environ['PIANO_K27_TREE'] = str(WORK)
 
 DRIVER_SPECS = {
-    'policy': {
-        'patches': ('policy-hardening.patch',),
-    },
     'sensors': {
         'patches': ('erhai-sensors.patch', 'service-lifecycle.patch'),
     },
@@ -69,13 +66,6 @@ def stage_common_headers():
 def replace_exact(text, old, new, label):
     if text.count(old) != 1:
         raise ValueError(f'Unexpected {label} source (expected 1 match for {old!r})')
-    return text.replace(old, new)
-
-
-def replace_count(text, old, new, expected, label):
-    found = text.count(old)
-    if found != expected:
-        raise ValueError(f'Unexpected {label} source (expected {expected} match(es) for {old!r}, got {found})')
     return text.replace(old, new)
 
 
@@ -356,21 +346,8 @@ def platform_standin():
 
 
 def policy_driver():
+    policy = DRIVERS / 'common/policy/PianoPolicy'
     with stage_dir('policy') as stage:
-        archive = stage / 'policy.tar'
-        run('git', '-C', NATIVE, 'archive', '--output', archive, 'HEAD', 'package/PianoPolicy')
-        with tarfile.open(archive) as files:
-            files.extractall(stage, filter='data')
-        for patch in DRIVER_SPECS['policy']['patches']:
-            run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-d', stage,
-                '-i', DRIVERS / 'common/policy' / patch)
-        policy = stage / 'package/PianoPolicy'
-        source = policy / 'PianoPolicy.cpp'
-        text = replace_exact(source.read_text(), '"PianoKeyboard", "IOPMPowerSource"',
-                             '"ErhaiKeyboard", "IOPMPowerSource"', 'policy cover service')
-        text = replace_count(text, 'piano_thermal_state', 'sm8750_thermal_state', 4, 'policy thermal symbol')
-        text = replace_count(text, '"PianoThermal"', '"Sm8750Thermal"', 2, 'policy thermal service')
-        source.write_text(text)
         policy_spec = json.loads((K27 / 'kext/PianoPolicy.json').read_text())
         libs = policy_spec.setdefault('libraries', {})
         if 'com.unixnu.driver.PianoThermal' not in libs:
@@ -378,7 +355,7 @@ def policy_driver():
         libs['org.erhai.driver.Sm8750Thermal'] = libs.pop('com.unixnu.driver.PianoThermal')
         staged_spec = stage / 'PianoPolicy.json'
         staged_spec.write_text(json.dumps(policy_spec, indent=2) + '\n')
-        compile_driver('PianoPolicy', [source], [policy, INCLUDE], ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'],
+        compile_driver('PianoPolicy', [policy / 'PianoPolicy.cpp'], [policy, INCLUDE], ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'],
                        descriptor=staged_spec)
 
 
