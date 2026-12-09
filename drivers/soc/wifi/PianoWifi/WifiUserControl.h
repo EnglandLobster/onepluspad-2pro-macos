@@ -10,28 +10,53 @@ namespace pianowifi {
 // Serialized with the profile store. Native control is sticky across radio
 // restarts, while every accepted SET20 grants exactly one station attempt.
 struct WifiJoinRequest {
-  static constexpr uint64_t kTimeoutMs = 9500; // before IO80211's ~10 s poll ends
+  static constexpr uint64_t kTimeoutMs = 9500; // handshake after the worker takes the profile
+  static constexpr uint64_t kAcceptTimeoutMs = 22000; // cold radio startup and scan
   bool nativeOwner = false;
   uint32_t generation = 0;
+  uint32_t radioRestart = 0;
   uint64_t deadline = 0;
   bool consumed = false;
   uint32_t terminal = 2;
 
-  void accept(uint32_t gen, uint64_t now) {
+  void accept(uint32_t gen, uint64_t now, uint32_t restart) {
     nativeOwner = true;
     generation = gen;
-    deadline = now + kTimeoutMs;
+    radioRestart = restart;
+    deadline = now + kAcceptTimeoutMs;
     consumed = false;
     terminal = 0;
   }
   void cancel() { nativeOwner = true; terminal = 2; }
+  // The same request again on the pass that runs it (a wake's restart, a rejoin after the access point
+  // ended the association): its receipt belongs to that pass.
+  void rearm(uint64_t now, uint32_t restart) {
+    if (!nativeOwner || !generation) return;
+    radioRestart = restart;
+    deadline = now + kAcceptTimeoutMs;
+    consumed = false;
+    terminal = 0;
+  }
   uint32_t result(uint64_t now) const { return !terminal && now >= deadline ? 9u : terminal; }
   bool canStart(uint64_t now) const { return !nativeOwner || (!consumed && !result(now)); }
-  void consume() { if (nativeOwner) consumed = true; }
-  bool finish(uint32_t gen, uint32_t status, uint64_t now) {
+  void consume(uint64_t now) {
+    if (nativeOwner) { consumed = true; deadline = now + kTimeoutMs; }
+  }
+  bool finish(uint32_t gen, uint32_t status, uint64_t now, uint32_t restart) {
     if (!gen || gen != generation || terminal) return false;
-    terminal = now >= deadline ? 9u : status;
+    terminal = (status == 1u) ? 1u : (now >= deadline ? 9u : status);
+    // A request queued during a restart belongs to the new pass once it authorizes there.
+    if (terminal == 1) radioRestart = restart;
     return terminal != 0;
+  }
+  uint32_t currentReceipt(uint64_t now, uint32_t restart, uint32_t stationGeneration,
+                          bool stationActive, bool stationAuthorized) const {
+    if (!nativeOwner || radioRestart != restart) return 0;
+    const uint32_t status = result(now);
+    const bool sameStation = consumed && stationGeneration == generation;
+    if (status == 0 && (!consumed || (sameStation && stationActive))) return generation;
+    if (status == 1 && sameStation && stationAuthorized) return generation;
+    return 0;
   }
 };
 
@@ -91,10 +116,13 @@ struct WifiUserControl {
   }
   void stopped(uint32_t w) { __atomic_store_n(&applied, serial(w), __ATOMIC_RELEASE); }
   // Called after WLAN_EN is low and DMA is disabled. A concurrent new off
-  // remains pending if it arrived after this snapshot.
+  // remains pending. ON can change the flags of the same cycle.
   void radioOff(uint32_t w) {
-    uint32_t old = w;
-    (void)__atomic_compare_exchange_n(&word, &old, w & ~kCycle, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    uint32_t current = read();
+    do {
+      if (serial(current) != serial(w)) return;
+    } while (!__atomic_compare_exchange_n(&word, &current, current & ~kCycle, false,
+                                          __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
     stopped(w);
   }
 };

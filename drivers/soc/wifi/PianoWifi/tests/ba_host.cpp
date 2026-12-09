@@ -177,6 +177,45 @@ int main()
   ReoPool empty;
   CHECK(!reoPoolTake(empty, 512, &va, &bus, &wrapped));
 
+  // ---- HE BA256: 256-frame ADDBA, 512-byte REO descriptor (base + 3 ext), WMI setup
+  BaRequest heReq;
+  heReq.dialog = 9;
+  heReq.tid = 0;
+  heReq.immediate = true;
+  heReq.timeout = 0;
+  heReq.ssn = 0x321;
+  heReq.window = 256;
+  CHECK(baDecide(heReq, kBaModeAccept, false).window == 64);
+  CHECK(baDecide(heReq, kBaModeAccept, true).window == 256);
+  heReq.window = 0;
+  CHECK(baDecide(heReq, kBaModeAccept, true).window == 256);
+  heReq.window = 512;
+  CHECK(baDecide(heReq, kBaModeAccept, true).window == 256);
+  heReq.window = 128;
+  CHECK(baDecide(heReq, kBaModeAccept, true).window == 128);
+
+  heReq.window = 256;
+  const BaAnswer heAns = baDecide(heReq, kBaModeAccept, true);
+  uint8_t heResp[kBaFrameSlot];
+  CHECK(baBuildResponse(heResp, sizeof heResp, kOwn, kAp, 99, heReq, heAns) == 33);
+  const uint32_t heParams = uint32_t(heResp[29] | heResp[30] << 8);
+  CHECK(((heParams >> 6) & 0x3ffu) == 256u);
+
+  alignas(512) static uint8_t q256[kReoQueueQosBytes];
+  reoQueueInit(q256, 0, 256, 0x321);
+  CHECK((wmiGet(q256, 0) >> 8) == kReoQueueMagic0);
+  CHECK((wmiGet(q256, 32) >> 8) == kReoQueueMagic1);
+  CHECK((wmiGet(q256, 64) >> 8) == kReoQueueMagic2);
+  CHECK((wmiGet(q256, 96) >> 8) == kReoQueueMagic3);
+  CHECK(((wmiGet(q256, 2) >> kReoQueueBaWindowShift) & kReoQueueBaWindowMask) == 255u);
+  CHECK(((wmiGet(q256, 3) >> kReoQueueSsnShift) & kReoQueueSsnMask) == 0x321u);
+
+  n = assocBuildReorderQueueSetup(w, cmd, sizeof cmd, 0, kAp, 0, 0x12345800ull, 256);
+  CHECK(n > kWmiCmdHeaderBytes);
+  c = wmiFind(cmd + kWmiCmdHeaderBytes, n - kWmiCmdHeaderBytes, kWmiTagReorderQueueSetupCmd, &size);
+  CHECK(c && size >= kWmiReorderQueueSetupWords * 4);
+  if (c) CHECK(wmiGet(c, 8) == 256u);
+
   if (failures) return 1;
   std::printf("ba_host: all checks passed\n");
   return 0;

@@ -33,7 +33,7 @@ static int failures;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++failures; } } while (0)
 
 static constexpr uint64_t kBusBase = 0x20000000;        // the window's bus address, as piano-wifi-iova=1 gives it
-static constexpr uint32_t kWindowBytes = 4u << 20;
+static constexpr uint32_t kWindowBytes = 32u << 20;
 
 static uint32_t get32(const uint8_t *at)
 {
@@ -182,7 +182,13 @@ struct Firmware {
   bool readySent = false, connectSeen = false, setupSeen = false, initSeen = false, vdevSeen = false, scanSeen = false,
        stopSeen = false, deleteSeen = false;
   // the radio's set-up (P22): the hardware mode, the parameters and the channel list
-  bool hwModeSeen = false, chanListSeen = false, answerHwMode = true, sendReg = true, regExtended = false;
+  bool hwModeSeen = false, chanListSeen = false, answerHwMode = true, sendReg = true, regExtended = false, macConfigSeen = false;
+  // The domain it is in, and what it does with a country asked for: an event of that country's domain, a refusal with
+  // refuseCountry's status (its domain kept), or nothing at all; every country asked, in order
+  char regCountry[3] = {'C', 'N', 0};
+  bool answerCountry = true;
+  uint32_t refuseCountry = 0, chanLists = 0;
+  std::vector<std::string> countriesAsked;
   uint32_t hwModeIndex = 0, hwModePdev = 0, hwModeBands = 0, hwModeStatus = 0;
   uint32_t paramsSeen = 0, chanListCount = 0, chanListFlags = 0, chanListPdev = 0;
   std::vector<std::pair<uint32_t, uint32_t>> params;     // (parameter, value) in the order they arrived
@@ -393,14 +399,18 @@ struct Firmware {
 
   // The firmware's regulatory domain, which it sends by itself after the initialisation: fourteen words and then its rules,
   // each an own-header structure of three words (four in the extended form).
-  void sendRegEvent()
+  void sendRegEvent(uint32_t status = 0)
   {
     uint8_t buffer[512] = {};
     const uint32_t words = regExtended ? kRegExtEventWords : kRegEventWords;
     const uint32_t ruleWords = regExtended ? kRegRuleExtWords : kRegRuleWords;
     const uint32_t tag = regExtended ? uint32_t(kWmiTagRegChanListCcExtEvent) : uint32_t(kWmiTagRegChanListCcEvent);
+    // the domain: "CN" (and every other) has the three rules below; "US" a fourth, 5490-5730 MHz with radar detection
+    const bool us = regCountry[0] == 'U' && regCountry[1] == 'S';
+    const uint32_t ruleCount = us ? 4 : 3;
     put32(buffer, (words * 4) | tag << kWmiTlvTagShift);
-    put32(buffer + 4 + 4 * 2, uint32_t('C') | uint32_t('N') << 8);   // the country, two characters
+    put32(buffer + 4, status);                                       // 0: the domain is set
+    put32(buffer + 4 + 4 * 2, uint32_t(uint8_t(regCountry[0])) | uint32_t(uint8_t(regCountry[1])) << 8);   // the country
     put32(buffer + 4 + 4 * 3, 1);                                    // one radio
     put32(buffer + 4 + 4 * 6, 2);                                    // its radar region
     put32(buffer + 4 + 4 * 8, 20);
@@ -408,22 +418,23 @@ struct Firmware {
     put32(buffer + 4 + 4 * 10, 20);
     put32(buffer + 4 + 4 * 11, 80);
     put32(buffer + 4 + 4 * 12, 1);                                   // one rule of the 2.4 GHz band
-    put32(buffer + 4 + 4 * 13, 2);                                   // two of the 5 GHz band
+    put32(buffer + 4 + 4 * 13, ruleCount - 1);                       // the others of the 5 GHz band
     uint32_t length = 4 + words * 4;
     const uint32_t stride = 4 + ruleWords * 4;
-    put32(buffer + length, (3 * stride) | uint32_t(kWmiTagArrayStruct) << kWmiTlvTagShift);
+    put32(buffer + length, (ruleCount * stride) | uint32_t(kWmiTagArrayStruct) << kWmiTlvTagShift);
     length += 4;
     struct Rule { uint32_t start, end, bw, power, flags; };
     // 2412-2472 the whole lower band; 5170-5250 of the upper one; 5250-5330 with radar detection (passive).
-    const Rule rules[3] = {{2402, 2482, 40, 20, 0}, {5170, 5250, 80, 23, 0}, {5250, 5330, 80, 23, kRegRuleFlagRadar}};
-    for (unsigned i = 0; i < 3; ++i) {
+    const Rule rules[4] = {{2402, 2482, 40, 20, 0}, {5170, 5250, 80, 23, 0}, {5250, 5330, 80, 23, kRegRuleFlagRadar},
+                           {5490, 5730, 160, 27, kRegRuleFlagRadar}};
+    for (unsigned i = 0; i < ruleCount; ++i) {
       uint8_t *at = buffer + length + i * stride;
       put32(at, (ruleWords * 4) | uint32_t(regExtended ? kWmiTagRegRuleExt : kWmiTagRegRule) << kWmiTlvTagShift);
       put32(at + 4, rules[i].start | rules[i].end << 16);
       put32(at + 8, rules[i].bw | rules[i].power << 16);
       put32(at + 12, rules[i].flags);
     }
-    length += 3 * stride;
+    length += ruleCount * stride;
     event(regExtended ? kWmiEvtRegChanListCcExt : kWmiEvtRegChanListCc, buffer, length);
   }
 
@@ -550,6 +561,31 @@ struct Firmware {
       event(kWmiEvtPdevSetHwModeResp, buffer, 4 + 6 * 4);
       return;
     }
+    case uint32_t(kWmiCmdPdevSetHwMode) + 1: {   // SET_MAC_CONFIG, after the extended capability (no answer)
+      macConfigSeen = true;
+      uint32_t size = 0;
+      const uint8_t *cmd = wmiFind(tlvs, left, uint32_t(kWmiTagPdevSetHwModeCmd) + 1, &size);
+      CHECK(cmd && size == 3 * 4);
+      return;
+    }
+    case kWmiCmdSetCurrentCountry: {   // The radio and the two characters; answered by a regulatory event
+      uint32_t size = 0;
+      const uint8_t *cmd = wmiFind(tlvs, left, kWmiTagSetCurrentCountryCmd, &size);
+      CHECK(cmd && size == 2 * 4);
+      if (!cmd) return;
+      CHECK(wmiGet(cmd, 0) == kWmiPdevIdSoc && (wmiGet(cmd, 1) >> 16) == 0);
+      const char asked[3] = {char(wmiGet(cmd, 1) & 0xff), char((wmiGet(cmd, 1) >> 8) & 0xff), 0};
+      countriesAsked.push_back(asked);
+      if (!answerCountry) return;
+      if (refuseCountry) {
+        sendRegEvent(refuseCountry);
+        return;
+      }
+      regCountry[0] = asked[0];
+      regCountry[1] = asked[1];
+      sendRegEvent();
+      return;
+    }
     case kWmiCmdPdevSetParam: {
       uint32_t size = 0;
       const uint8_t *cmd = wmiFind(tlvs, left, kWmiTagPdevSetParamCmd, &size);
@@ -589,6 +625,7 @@ struct Firmware {
     }
     case kWmiCmdScanChanList: {
       chanListSeen = true;
+      ++chanLists;
       uint32_t size = 0;
       const uint8_t *cmd = wmiFind(tlvs, left, kWmiTagScanChanListCmd, &size);
       CHECK(cmd && size == 3 * 4);
@@ -790,9 +827,17 @@ struct Host {
   HttRx htt;
   bool hasHtt = false;
   Link link;
+  ScanEntry scanStorage[kScanEntriesMax];   // the list's entries, the owner's as the kext's are
   Firmware firmware;
   uint64_t now = 1000;
   std::vector<std::pair<int, std::string>> steps;
+
+  Host()
+  {
+    link.scan.entries = scanStorage;
+    link.scan.capacity = kScanEntriesMax;
+  }
+  Host(const Host &) = delete;
 
   static void note(void *ctx, int step, const char *what)
   {
@@ -1050,13 +1095,15 @@ static void testRadioSetup()
     CHECK(found5180 && found5260Passive && !found5500);
     // The order the commands went out in: the mode, the parameters, the list, the device, the scan.
     const std::vector<uint32_t> &order = h.firmware.commandOrder;
-    CHECK(order.size() >= 10);
+    // (the MAC configuration follows the mode, the firmware's extended capability having announced one)
+    CHECK(order.size() >= 11);
     CHECK(order[0] == uint32_t(kWmiCmdInit));
     CHECK(order[1] == uint32_t(kWmiCmdPdevSetHwMode));
-    for (unsigned i = 0; i < kPdevParamCount; ++i) CHECK(order[2 + i] == uint32_t(kWmiCmdPdevSetParam));
-    CHECK(order[2 + kPdevParamCount] == uint32_t(kWmiCmdScanChanList));
-    CHECK(order[3 + kPdevParamCount] == uint32_t(kWmiCmdVdevCreate));
-    CHECK(order[4 + kPdevParamCount] == uint32_t(kWmiCmdStartScan));
+    CHECK(order[2] == uint32_t(kWmiCmdPdevSetHwMode) + 1);
+    for (unsigned i = 0; i < kPdevParamCount; ++i) CHECK(order[3 + i] == uint32_t(kWmiCmdPdevSetParam));
+    CHECK(order[3 + kPdevParamCount] == uint32_t(kWmiCmdScanChanList));
+    CHECK(order[4 + kPdevParamCount] == uint32_t(kWmiCmdVdevCreate));
+    CHECK(order[5 + kPdevParamCount] == uint32_t(kWmiCmdStartScan));
     CHECK(h.link.scan.count == 3 && h.link.unexpected == 0 && h.link.unknownEvents == 0);
   }
   {   // the extended regulatory event: the same rules, read through the longer header and the wider rule
@@ -1121,7 +1168,9 @@ static void testRadioSetup()
     h.firmware.sendReady();
     CHECK(h.run(800) == kLinkDone);
     CHECK(!h.firmware.hwModeSeen && h.firmware.paramsSeen == 0 && !h.firmware.chanListSeen);
-    CHECK(h.firmware.commandOrder[1] == uint32_t(kWmiCmdVdevCreate));
+    // (the MAC configuration the extended capability announced goes out whatever bit 0 says)
+    CHECK(h.firmware.commandOrder[1] == uint32_t(kWmiCmdPdevSetHwMode) + 1);
+    CHECK(h.firmware.commandOrder[2] == uint32_t(kWmiCmdVdevCreate));
   }
   {   // bit 6: no scan at all — the device is created, the level holds, then the teardown deletes it
     Host h;
@@ -1373,6 +1422,183 @@ static void testHandOff()
   plain.begin(LinkOptions{});
   plain.firmware.sendReady();
   CHECK(plain.run() == kLinkDone && plain.firmware.deleteSeen);
+}
+
+
+// The country of piano-wifi-country before the channel list (the firmware's domain is "CN" until asked), and level 7's
+// change on the hand-off. The channel list always follows the domain the firmware confirmed; a refusal or silence leaves it.
+static bool chanListHas(const Firmware &f, uint32_t freq)
+{
+  for (const auto &entry : f.chanEntries)
+    if (entry.first == freq) return true;
+  return false;
+}
+
+static void testCountry()
+{
+  {   // asked and confirmed: the command after the regulatory wait, the list built from the new domain
+    Host h;
+    CHECK(h.start());
+    LinkOptions options;
+    std::memcpy(options.country, "US", 3);
+    h.begin(options);
+    h.firmware.sendReady();
+    CHECK(h.run(800) == kLinkDone);
+    CHECK(h.link.countryResult == kCountrySet && std::string(h.link.countryAsked) == "US");
+    CHECK(h.firmware.countriesAsked.size() == 1 && h.firmware.countriesAsked[0] == "US");
+    CHECK(std::string(h.link.reg.alpha2) == "US" && h.link.regAccepted == 2 && h.link.regApplied == 2);
+    CHECK(chanListHas(h.firmware, 5500) && chanListHas(h.firmware, 5720) && h.firmware.chanLists == 1);
+    const std::vector<uint32_t> &order = h.firmware.commandOrder;
+    size_t country = 0, list = 0;
+    for (size_t i = 0; i < order.size(); ++i) {
+      if (order[i] == kWmiCmdSetCurrentCountry) country = i;
+      if (order[i] == uint32_t(kWmiCmdScanChanList)) list = i;
+    }
+    CHECK(country && list == country + 1);
+    bool scansUs = false;   // the scan visits the new domain's channels
+    for (uint32_t freq : h.firmware.channelList) scansUs = scansUs || freq == 5500;
+    CHECK(scansUs);
+  }
+  {   // refused: the firmware keeps "CN", and so do the list and Link::reg
+    Host h;
+    CHECK(h.start());
+    LinkOptions options;
+    std::memcpy(options.country, "US", 3);
+    h.firmware.refuseCountry = 1;
+    h.begin(options);
+    h.firmware.sendReady();
+    CHECK(h.run(800) == kLinkDone);
+    CHECK(h.link.countryResult == kCountryRefused && h.link.countryStatus == 1 && h.link.regRefused == 1);
+    CHECK(std::string(h.link.reg.alpha2) == "CN" && std::string(h.link.regEvent.alpha2) == "CN" && h.link.regEvent.status == 1);
+    CHECK(h.firmware.chanListSeen && !chanListHas(h.firmware, 5500) && chanListHas(h.firmware, 5180));
+  }
+  {   // no answer: the wait runs out and the list is "CN"'s
+    Host h;
+    CHECK(h.start());
+    LinkOptions options;
+    std::memcpy(options.country, "US", 3);
+    options.countryWaitMs = 200;
+    h.firmware.answerCountry = false;
+    h.begin(options);
+    h.firmware.sendReady();
+    CHECK(h.run(800) == kLinkDone);
+    CHECK(h.link.countryResult == kCountryTimeout && std::string(h.link.reg.alpha2) == "CN");
+    CHECK(h.firmware.chanListSeen && !chanListHas(h.firmware, 5500));
+  }
+  {   // already the firmware's domain, or none asked: no command
+    Host h;
+    CHECK(h.start());
+    LinkOptions options;
+    std::memcpy(options.country, "CN", 3);
+    h.begin(options);
+    h.firmware.sendReady();
+    CHECK(h.run(800) == kLinkDone);
+    CHECK(h.link.countryResult == kCountryAlready && h.firmware.countriesAsked.empty());
+    Host none;
+    CHECK(none.start());
+    none.begin(LinkOptions{});
+    none.firmware.sendReady();
+    CHECK(none.run(800) == kLinkDone);
+    CHECK(none.link.countryResult == kCountryNone && none.firmware.countriesAsked.empty());
+  }
+  {   // level 7: a change on the hand-off; done only once the new domain's list went out
+    Host h;
+    CHECK(h.start());
+    LinkOptions options;
+    options.handOff = true;
+    h.begin(options);
+    h.firmware.sendReady();
+    CHECK(h.run() == kLinkHandOff && h.firmware.chanLists == 1);
+    CHECK(!linkSetCountry(h.link, "us", h.now));   // not a country
+    CHECK(linkSetCountry(h.link, "US", h.now) && h.link.countryState == kCountrySend);
+    CHECK(!linkSetCountry(h.link, "DE", h.now));   // one change at a time
+    for (unsigned i = 0; i < 20 && h.link.countryResult == kCountryNone; ++i) h.turn();
+    h.settle();
+    CHECK(h.link.countryResult == kCountrySet && h.link.countryState == kCountryIdle);
+    CHECK(std::string(h.link.reg.alpha2) == "US" && h.firmware.chanLists == 2 && chanListHas(h.firmware, 5500));
+    bool scansUs = false;   // a later scan of level 7 takes the request's channels
+    for (uint32_t i = 0; i < h.link.request.channelCount; ++i) scansUs = scansUs || h.link.request.channels[i] == 5500;
+    CHECK(scansUs && h.link.regApplied == h.link.regAccepted);
+    CHECK(linkSetCountry(h.link, "US", h.now) && h.link.countryResult == kCountryAlready);
+    // refused at level 7: "US" stays, no list
+    h.firmware.refuseCountry = 3;
+    CHECK(linkSetCountry(h.link, "CN", h.now));
+    for (unsigned i = 0; i < 20 && h.link.countryResult == kCountryNone; ++i) h.turn();
+    CHECK(h.link.countryResult == kCountryRefused && h.link.countryStatus == 3 && std::string(h.link.reg.alpha2) == "US");
+    CHECK(h.firmware.chanLists == 2);
+    // silent at level 7: the wait runs out; an answer after it still moves the radio (the list follows any domain set)
+    h.firmware.refuseCountry = 0;
+    h.firmware.answerCountry = false;
+    CHECK(linkSetCountry(h.link, "CN", h.now));
+    for (unsigned i = 0; i < 1000 && h.link.countryResult == kCountryNone; ++i) h.turn();
+    CHECK(h.link.countryResult == kCountryTimeout && std::string(h.link.reg.alpha2) == "US");
+    h.firmware.regCountry[0] = 'C';
+    h.firmware.regCountry[1] = 'N';
+    h.firmware.sendRegEvent();
+    for (unsigned i = 0; i < 6; ++i) h.turn();
+    h.settle();
+    CHECK(std::string(h.link.reg.alpha2) == "CN" && h.firmware.chanLists == 3 && !chanListHas(h.firmware, 5500));
+    CHECK(h.link.step == kLinkHandOff && h.link.error == kLinkErrNone);
+  }
+}
+
+// The list at its size. More networks than places: the strongest stay; the network the station is on gets a place even
+// as the weakest of them all and is never given up or forgotten; two rounds without a network forget it.
+static void testScanCapacity()
+{
+  struct Beacon {
+    uint8_t frame[kDot11HeaderBytes + kDot11BeaconFixedBytes + 2 + 4] = {};
+    WmiMgmtRx rx;
+    Beacon(uint32_t n, int32_t dbm)
+    {
+      frame[0] = uint8_t(kDot11SubtypeBeacon);
+      const uint8_t mac[6] = {0x02, 0x40, 0x00, uint8_t(n >> 16), uint8_t(n >> 8), uint8_t(n)};
+      std::memcpy(frame + 16, mac, 6);
+      frame[kDot11HeaderBytes + kDot11BeaconFixedBytes] = kDot11ElementSsid;
+      frame[kDot11HeaderBytes + kDot11BeaconFixedBytes + 1] = 4;
+      std::memcpy(frame + kDot11HeaderBytes + kDot11BeaconFixedBytes + 2, "many", 4);
+      rx.channel = 36;
+      rx.bytes = uint32_t(sizeof frame);
+      rx.signalDbm = rx.rssi = dbm;
+      rx.frame = frame;
+    }
+  };
+  auto has = [](const ScanList &list, uint32_t n) {
+    for (uint32_t i = 0; i < list.count; ++i)
+      if (list.entries[i].bssid[3] == uint8_t(n >> 16) && list.entries[i].bssid[4] == uint8_t(n >> 8) &&
+          list.entries[i].bssid[5] == uint8_t(n))
+        return true;
+    return false;
+  };
+  CHECK(kScanEntriesMax == 128);
+  static ScanListWith<> list;   // 33 KiB: not on the stack
+  // 200 networks in one round, -30 to -229 dBm in a shuffled order: the 128 strongest are the list
+  for (uint32_t i = 0; i < 200; ++i) {
+    const uint32_t n = (i * 77) % 200;
+    Beacon b(n, -30 - int32_t(n));
+    scanAdd(list, b.rx);
+  }
+  CHECK(list.count == kScanEntriesMax && list.evicted + list.dropped == 200 - kScanEntriesMax);
+  bool strongest = true;
+  for (uint32_t n = 0; n < 200; ++n) strongest = strongest && has(list, n) == (n < kScanEntriesMax);
+  CHECK(strongest);
+  // the station's network, weaker than every one of them: it takes the weakest place, and keeps it
+  Beacon joined(500, -240);
+  std::memcpy(list.keepBssid, joined.frame + 16, 6);
+  list.keepSet = true;
+  CHECK(scanAdd(list, joined.rx) && has(list, 500) && !has(list, kScanEntriesMax - 1) && list.count == kScanEntriesMax);
+  Beacon stronger(600, -20);
+  CHECK(scanAdd(list, stronger.rx) && has(list, 600) && has(list, 500));
+  // two full rounds hear only the first 100: everything else goes but the station's network
+  for (unsigned round = 0; round < 2; ++round) {
+    scanRoundBegin(list);
+    for (uint32_t n = 0; n < 100; ++n) {
+      Beacon b(n, -30 - int32_t(n));
+      scanAdd(list, b.rx);
+    }
+    scanExpire(list, 2, nullptr, list.keepBssid);
+  }
+  CHECK(list.count == 101 && has(list, 500) && has(list, 0) && has(list, 99) && !has(list, 100) && !has(list, 600));
 }
 
 static void testFaults()
@@ -1683,7 +1909,7 @@ static void testCodec()
   cursor += 4 + ((uint32_t(sizeof frame) + 3u) & ~3u);
   CHECK(wmiParseMgmtRx(mgmt, event, cursor));
   CHECK(mgmt.freq == 0 && mgmt.channel == 36 && mgmt.rssi == -61 && mgmt.signalDbm == -61);
-  ScanList list;
+  ScanListWith<> list;
   const ScanEntry *entry = scanAdd(list, mgmt);
   CHECK(entry && list.count == 1);
   // the shorter header gives no frequency: the channel number names it (boot 10a: the frequency is always the channel's)
@@ -1708,7 +1934,7 @@ static void testCodec()
 // scanExpire on a list of its own: the suspect, the network the station is on, an entry of an earlier list, the order kept.
 static void testExpire()
 {
-  ScanList list;
+  ScanListWith<> list;
   auto put = [&](uint8_t last, uint32_t heard) {
     ScanEntry &e = list.entries[list.count++];
     e = ScanEntry{};
@@ -1736,12 +1962,12 @@ static void testExpire()
   CHECK(scanExpire(list, 1, suspect, onNet) == 0 && list.count == 4);
   list.roundFrames = 3;
   CHECK(scanExpire(list, 0, nullptr, onNet) == 0 && list.count == 4);
-  ScanList fresh;
+  ScanListWith<> fresh;
   fresh.count = 1;
   fresh.roundFrames = 1;
   CHECK(scanExpire(fresh, 1, nullptr, nullptr) == 0 && fresh.count == 1);
   // a full list with stale entries frees its places
-  ScanList full;
+  ScanListWith<> full;
   for (uint32_t i = 0; i < kScanEntriesMax; ++i) full.entries[full.count++].heardRound = 0;
   full.round = 2;
   full.roundFrames = 1;
@@ -1770,7 +1996,7 @@ static void testOffice()
       rx.frame = frame;
     }
   };
-  ScanList list;
+  ScanListWith<> list;
   Beacon near(0, 1, -40), farNow(0, 1, -82), better(0, 1, -55);
   CHECK(scanAdd(list, near.rx) && list.entries[0].rssi == -40);
   scanRoundBegin(list);
@@ -1779,7 +2005,7 @@ static void testOffice()
   CHECK(scanAdd(list, farNow.rx) && list.entries[0].rssi == -55);
 
   // a full list of entries from round 1 (the first is the network the station is on); round 2 hears a newcomer
-  ScanList full;
+  ScanListWith<> full;
   full.round = 1;
   for (uint32_t i = 0; i < kScanEntriesMax; ++i) {
     Beacon b(1, uint8_t(i), -60 - int32_t(i % 7));
@@ -1821,6 +2047,8 @@ int main()
   testFaults();
   testExpire();
   testOffice();
+  testCountry();
+  testScanCapacity();
   std::printf(failures ? "wmi_host: %d check(s) failed\n" : "wmi_host: all passed\n", failures);
   return failures ? 1 : 0;
 }

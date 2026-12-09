@@ -42,9 +42,10 @@ enum : int32_t {
   kSsid = 1, kAuthType = 2, kCipherKey = 3, kChannel = 4, kPowerSave = 5, kTxPower = 7, kRate = 8, kBssid = 9, kScanReq = 10,
   kScanResult = 11, kCardCapabilities = 12, kState = 13, kPhyMode = 14, kOpMode = 15, kRssi = 16, kNoise = 17, kPower = 19,
   kAssociate = 20, kAssociateResult = 21, kDisassociate = 22, kStatusDevName = 23, kSupportedChannels = 27, kLocale = 28,
-  kDeauth = 29, kDriverVersion = 43, kHardwareVersion = 44, kRsnIe = 46, kCountryCode = 51, kRadioInfo = 54, kRsnConf = 77,
+  kDeauth = 29, kDriverVersion = 43, kHardwareVersion = 44, kRsnIe = 46, kCountryCode = 51, kRadioInfo = 54,
+  kGuardInterval = 55, kMcs = 57, kRsnConf = 77,
   kPmkCache = 83, kScanReqMultiple = 86, kVirtualIfRole = 96, kScanCacheClear = 90, kCurrentNetwork = 103, kLinkChangedEventData = 156, kOffloadRsn = 177, kChannelsInfo = 207,
-  kHwSupportedChannels = 254, kScanControl = 360, kCurPmk = 376, kRsnXe = 457, kInfraEnumerated = 512, kHeCapability = 570,
+  kHwSupportedChannels = 254, kNss = 353, kScanControl = 360, kCurPmk = 376, kRsnXe = 457, kInfraEnumerated = 512, kHeCapability = 570,
   kSuspendInterface = 606, kAggressiveEdca = 607,
 };
 
@@ -81,6 +82,8 @@ inline const char *requestName(int32_t type)
   case kRsnIe: return "RSN_IE";
   case kCountryCode: return "COUNTRY_CODE";
   case kRadioInfo: return "RADIO_INFO";
+  case kGuardInterval: return "GUARD_INTERVAL";
+  case kMcs: return "MCS";
   case kRsnConf: return "RSN_CONF";
   case kPmkCache: return "PMK_CACHE";
   case kScanReqMultiple: return "SCAN_REQ_MULTIPLE";
@@ -91,6 +94,7 @@ inline const char *requestName(int32_t type)
   case kOffloadRsn: return "OFFLOAD_RSN";
   case kChannelsInfo: return "CHANNELS_INFO";
   case kHwSupportedChannels: return "HW_SUPPORTED_CHANNELS";
+  case kNss: return "NSS";
   case kScanControl: return "SCAN_CONTROL";
   case kCurPmk: return "CUR_PMK";
   case kRsnXe: return "RSN_XE";
@@ -117,6 +121,7 @@ enum : uint32_t {
   kEvLinkChanged = 4,
   kEvAssocDone = 9,
   kEvScanDone = 10,
+  kEvCountryCodeChanged = 11,
   kEvScanCacheUpdated = 15,
   kEvDriverAvailable = 55,
 };
@@ -240,12 +245,14 @@ inline const char *associateProblemName(uint32_t problem)
 // ------------------------------------------------------------------------------------------------------------- the values
 enum : uint32_t { kStateInit = 0, kStateScan = 1, kStateAuth = 2, kStateAssoc = 3, kStateRun = 4 };
 constexpr uint32_t kOpModeStation = 1;
-// PHY modes (bit masks): auto, 11a, 11b, 11g, 11n, 11ac.
-enum : uint32_t { kPhyAuto = 0x1, kPhy11a = 0x2, kPhy11b = 0x4, kPhy11g = 0x8, kPhy11n = 0x10, kPhy11ac = 0x80 };
-constexpr uint32_t kPhySupported = kPhyAuto | kPhy11a | kPhy11b | kPhy11g | kPhy11n | kPhy11ac;
-// Channel flags: 20 MHz, 2.4 GHz, 5 GHz, active (not passive-only). sheng's conservative set (REPORT.md 5: Ventura's menu wanted
-// conservative scan-channel flags).
-enum : uint32_t { kChan20MHz = 0x2, kChan2GHz = 0x8, kChan5GHz = 0x10, kChanActive = 0x80 };
+// PHY modes (bit masks from 27.3 IO80211LinkQualityMonitor::getPhyModeIndex): auto, 11a, 11b, 11g, 11n, 11ac, 11ax.
+enum : uint32_t { kPhyAuto = 0x1, kPhy11a = 0x2, kPhy11b = 0x4, kPhy11g = 0x8, kPhy11n = 0x10, kPhy11ac = 0x80, kPhy11ax = 0x100 };
+constexpr uint32_t kPhySupported = kPhyAuto | kPhy11a | kPhy11b | kPhy11g | kPhy11n | kPhy11ac | kPhy11ax;
+// Channel flags (27.3 ChanSpecConvToApple80211Channel): width, band, 40 MHz extension direction, and active scan bit.
+enum : uint32_t {
+  kChan20MHz = 0x2, kChan40MHz = 0x4, kChan2GHz = 0x8, kChan5GHz = 0x10,
+  kChanActive = 0x80, kChanExtAbv = 0x200, kChan80MHz = 0x400, kChan160MHz = 0x800,
+};
 // Card capabilities, the bit numbers of the bitmap: AES, AES-CCM, power management, short slot, short preamble, WPA2, short
 // guard interval at 20 MHz, TSN — sheng's set (what this station does: WPA2-PSK with CCMP, power save, 11n). 27.3 (host analysis
 // 2026-11-14, docs/drivers/wifi-menu.md section 5.2): a raw 23-byte bitmap from offset 0, no version word, asked by
@@ -421,11 +428,15 @@ inline uint32_t channelOfFreq(uint32_t mhz)
   return 0;
 }
 
-inline void fillChannel(Channel &c, uint32_t mhz, uint32_t channel)
+inline void fillChannel(Channel &c, uint32_t mhz, uint32_t channel, uint32_t bandwidthMhz = 20, bool ht40Above = false)
 {
   c.version = 1;
   c.channel = channel ? channel : channelOfFreq(mhz);
-  c.flags = kChan20MHz | (mhz >= 4900 ? kChan5GHz : kChan2GHz);
+  uint32_t widthFlag = kChan20MHz;
+  if (bandwidthMhz == 160) widthFlag = kChan160MHz;
+  else if (bandwidthMhz == 80) widthFlag = kChan80MHz;
+  else if (bandwidthMhz == 40) widthFlag = kChan40MHz | (ht40Above ? kChanExtAbv : 0u);
+  c.flags = widthFlag | (mhz >= 4900 ? kChan5GHz : kChan2GHz);
 }
 
 // The elements of a scan result, rebuilt from what the list keeps (the list does not keep the frame's elements): SSID (0), the
@@ -552,7 +563,22 @@ struct Association {
   uint32_t result = 0;
   uint32_t generation = 0;
   uint32_t state = kStateInit;
+  uint8_t phyKind = 0;         // 0=legacy, 1=HT, 2=VHT, 3=HE
+  uint8_t bandwidthMhz = 20;
+  uint8_t ht40Above = 0;
+  uint8_t nss = 1;
+  uint8_t mcs = 0;
+  uint16_t guardIntervalNs = 800;
 };
+
+inline uint32_t activePhyMode(const Association &a)
+{
+  if (!a.associated) return 0;
+  if (a.phyKind == 3) return kPhy11ax;
+  if (a.phyKind == 2) return kPhy11ac;
+  if (a.phyKind == 1) return kPhy11n;
+  return a.frequency >= 4900 ? kPhy11a : kPhy11g;
+}
 
 // Event ordering shared by the kernel front end and its host contract.  The
 // custom 802.1X path reports ASSOC_DONE as soon as 802.11 association is
@@ -676,6 +702,7 @@ enum : uint32_t {
   kDoScanStarted = 0x2,    // arm the scan's completion (kEvScanDone after the time a short scan takes)
   kDoDisassociate = 0x8,   // ask the radio worker to tear down and suppress retry
   kDoRefreshScan = 0x4,    // (asked before the handler runs for SCAN_REQ: the kext refreshes the snapshot first)
+  kDoSetCountry = 0x10,    // SET 51 for another country: the kext has the firmware set Answer::country (its answer is the error)
 };
 
 struct Answer {
@@ -695,6 +722,7 @@ struct Answer {
   uint32_t associationCredentialCipher = 0;
   bool associationHeaderValid = false;
   piano_wifi_profile associationProfileData = {};
+  char country[3] = {};            // kDoSetCountry: the country asked for
 };
 
 // The user-space copies (copyin/copyout in the kext, memcpy in the host test); each returns 0 or an errno.
@@ -725,13 +753,15 @@ inline int copyOut(Req &rq, const UserIo &io, const void *src, uint32_t size, An
   if (!e) a.wrote = n;
   return e ? kErrFault : 0;
 }
-// A single value: in req_val when no buffer is given, else {version 1, value} (sheng's answer_value).
+// A single value: in req_val when no buffer is given, raw 32-bit scalar for 4-byte IOUserClient GETs
+// (27.3 IO80211Family getRATE/getMCS/getNSS/getGUARD_INTERVAL), else {version 1, value}.
 inline int value(Req &rq, const UserIo &io, uint32_t v, Answer &a)
 {
   if (rq.length == 0 || !rq.data) {
     rq.value = int32_t(v);
     return 0;
   }
+  if (rq.length == sizeof(uint32_t)) return copyOut(rq, io, &v, sizeof v, a);
   const uint32_t w[2] = {1, v};
   return copyOut(rq, io, w, sizeof w, a);
 }
@@ -976,7 +1006,13 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
         a.error = kErrInval;
         return a;
       }
-      if (country[4] != uint8_t(s.country[0]) || country[5] != uint8_t(s.country[1])) a.error = kErrUnsupported;
+      if (country[4] == uint8_t(s.country[0]) && country[5] == uint8_t(s.country[1])) return a;   // already the domain
+      // Another country is the firmware's to set. The kext asks for it (kDoSetCountry) and its answer is this request's
+      // error; s.country follows the domain the firmware confirms, never the request.
+      a.effects |= kDoSetCountry;
+      a.country[0] = char(country[4]);
+      a.country[1] = char(country[5]);
+      a.country[2] = 0;
       return a;
     }
     case kLocale:
@@ -1078,10 +1114,19 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
     PhyMode *p = reinterpret_cast<PhyMode *>(scratch);
     p->version = 1;
     p->supported = kPhySupported;
-    p->active = s.association.associated ? kPhy11n : 0;
+    p->active = activePhyMode(s.association);
     a.error = copyOut(rq, io, p, sizeof *p, a);
     return a;
   }
+  case kGuardInterval:
+    a.error = value(rq, io, s.association.associated ? s.association.guardIntervalNs : 0u, a);
+    return a;
+  case kMcs:
+    a.error = value(rq, io, s.association.associated ? s.association.mcs : 0u, a);
+    return a;
+  case kNss:
+    a.error = value(rq, io, s.association.associated ? s.association.nss : 0u, a);
+    return a;
   case kNoise: {
     Rssi *r = reinterpret_cast<Rssi *>(scratch);
     r->version = 1;
@@ -1102,7 +1147,8 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
     if (!s.association.associated) { a.error = kErrNotAssociated; return a; }
     if (rq.length == 0 || !rq.data) a.error = value(rq, io, s.association.channel, a);
     else { ChannelAnswer *c = reinterpret_cast<ChannelAnswer *>(scratch); c->version = 1;
-      fillChannel(c->channel, s.association.frequency, s.association.channel);
+      fillChannel(c->channel, s.association.frequency, s.association.channel,
+                  s.association.bandwidthMhz, s.association.ht40Above != 0);
       a.error = copyOut(rq, io, c, sizeof *c, a); }
     return a;
   case kRate:

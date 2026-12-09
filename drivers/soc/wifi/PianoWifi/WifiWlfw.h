@@ -19,10 +19,7 @@
 //   510 the board file             request 0x0025 in 6 KiB segments -> bd_p81.elf (China-region, this unit's own)
 //   511 the PHY microcode          request 0x003c {address, size}   -> phy_ucode20.elf, in our window
 //   512 the auxiliary microcode    request 0x005a {address, size}   -> aux_ucode20.elf, in our window (this chip asks for it)
-//   513 the trace configuration    request 0x0044 in 6 KiB segments -> qdss_trace_config_v2.cfg (this chip does not set the
-//                                                                     "configuration missing" feature bit, so it is sent; a
-//                                                                     refusal, or no such file, is noted and the exchange goes on:
-//                                                                     the trace is a debugging aid, not part of the firmware's start)
+//   513 the trace configuration    request 0x0044 in 6 KiB segments -> qdss_trace_config_v2.cfg; this chip advertises QDSS support.
 //   514 the firmware is ready      indication 0x0038                <- **level 5's gate**
 //   515 the firmware's own options request 0x002f                   -> firmware logging on        (only with piano-wifi-mode=1)
 //   516 the host's configuration   request 0x0023                   -> the copy engine's pipes, the services' pipes, and the
@@ -243,9 +240,6 @@ struct WlfwClient {
   bool outLast = false;
   const char *outFile = nullptr;
   bool timedOutWaiting = false;          // the step that timed out had a request out (its fields above say which)
-  // the trace configuration's outcome: refused (with the codes) or skipped (no file); neither stops the exchange
-  bool qdssRefused = false, qdssSkipped = false, qdssTimedOut = false;
-  uint16_t qdssResult = 0, qdssError = 0;
   // counters for the log
   unsigned requests = 0, responses = 0, indications = 0, segments = 0, unexpected = 0;
   uint32_t shadowCount = 0;
@@ -515,10 +509,6 @@ inline bool wlfwEnter(WlfwClient &c, int step)
   case kWlfwStepAuxUc:
     return byAddress(c, kWlfwAuxUcInfo, kAuxUcName);
   case kWlfwStepQdss:
-    if (!c.io.file_size || !c.io.file_size(c.io.ctx, kQdssName)) {   // no trace configuration: the firmware starts without one
-      c.qdssSkipped = true;
-      return wlfwEnter(c, kWlfwStepFwReady);
-    }
     return startDownload(c, kQdssName, 0, 0);
   case kWlfwStepIni:
     return request(c, kWlfwWlanIni, [](QmiWriter &w) { qmiU8(w, 0x10, 1); });   // the firmware's own log on
@@ -762,15 +752,6 @@ inline int wlfwReceive(WlfwClient &c, const uint8_t *data, uint32_t length)
     wlfwEnter(c, kWlfwStepRegdb);
     return c.step;
   case kWlfwStepQdss:
-    if (qmiResult(m, &c.result, &c.resultError) && c.result != kQmiResultSuccess) {
-      // A refused trace configuration is noted and the rest of the file is not sent: the firmware starts without it.
-      c.qdssRefused = true;
-      c.qdssResult = c.result;
-      c.qdssError = c.resultError;
-      wlfwEnter(c, kWlfwStepFwReady);
-      return c.step;
-    }
-    [[fallthrough]];
   case kWlfwStepRegdb:
   case kWlfwStepBoard:
     if (!resultOk(c, m)) return fail(c, kWlfwErrResult), c.step;
@@ -813,18 +794,6 @@ inline int wlfwTimedOut(WlfwClient &c)
   c.timedOutWaiting = c.waiting;         // the request outstanding stays in pending/pendingMessage/out* for the log
   wlfwdetail::fail(c, kWlfwErrTimeout);
   return c.step;
-}
-
-// The owner's deadline passed during the trace configuration: that step is given up (noted) and the client waits for the
-// firmware's ready indication instead, since the trace is not part of the firmware's start. Returns false in any other step (the
-// owner then times the client out as usual).
-inline bool wlfwQdssGiveUp(WlfwClient &c)
-{
-  if (c.step != kWlfwStepQdss) return false;
-  c.qdssTimedOut = true;
-  c.waiting = false;
-  wlfwEnter(c, kWlfwStepFwReady);
-  return true;
 }
 
 inline bool wlfwFinished(const WlfwClient &c) { return c.step == kWlfwStepDone; }

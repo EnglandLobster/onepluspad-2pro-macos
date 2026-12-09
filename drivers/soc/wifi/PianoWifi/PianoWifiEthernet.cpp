@@ -31,7 +31,7 @@
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
 #include <IOKit/network/IONetworkMedium.h>
-#include <IOKit/network/IOOutputQueue.h>   // kIOReturnOutputDropped
+#include <IOKit/network/IOBasicOutputQueue.h>
 #pragma clang diagnostic pop
 #include "PianoWifiNet.h"
 #include "WifiApple80211.h"   // kSheng*: the UniXNU-sheng binding bits, read where the medium is chosen (below; the class
@@ -58,10 +58,7 @@ class PianoWifiEthernet : public IOEthernetController {
 
   IOEthernetInterface *fInterface = nullptr;
   bool fTakeEn0 = false;   // piano-wifi-en0=1: take over PianoNullEthernet's built-in en0 (its address, primary)
-  // piano-wifi-txerr (boot 10s, default 1): an output refused returns its errno (ENOBUFS when PianoWifi's queue is full,
-  // ENETDOWN, EMSGSIZE). With no output queue the family's if_output returns outputPacket's value to the stack as an errno:
-  // kIOReturnOutputDropped is 2, ENOENT, which TCP does not take for a full queue and hands to the writer (boots 10q and 10r:
-  // every upload's nc ended after 0.1-0.6 s, when the queue first filled); TCP takes ENOBUFS as a full queue and goes on.
+  // Direct output callers take errno; the family queue takes an IOOutputStatus.
   bool fTxErrno = true;
   bool takeOverEn0();
   // A work loop of its own (PianoUsbNet's pattern). Boot 10g: without one the controller had its provider's (IOResources,
@@ -73,14 +70,21 @@ class PianoWifiEthernet : public IOEthernetController {
   // PianoWifi publishes the address the device really took as piano-wifi-mac, which wins.
   IOEthernetAddress fAddress = {{0x02, 0x50, 0x49, 0x41, 0x4e, 0x04}};
   bool fAttached = false;
+  IOBasicOutputQueue *fQueue = nullptr;   // owned by IONetworkController
+  bool fQueueEnabled = false, fQueueLink = false, fQueueRunning = false;  // fWorkLoop only
+  enum class QueueOp : uintptr_t { enable, link, service };
+  static IOReturn queueWorkLoopAction(OSObject *owner, void *arg0, void *arg1, void *, void *);
+  void runQueueOp(QueueOp op, bool value = false);
+  UInt32 sendPacket(mbuf_t packet, bool queued);
+  UInt32 queuedOutput(mbuf_t packet, void *) { return sendPacket(packet, true); }
+  static uint32_t queueAction(void *ctx, piano_wifi_queue_action action);
   UInt64 fTxFrames = 0, fTxDrops = 0, fRxFrames = 0, fRxDrops = 0, fLinkChanges = 0;
   // after boot 10f-c (the port open, en0 "link up", and not one frame of en0's ever handed to PianoWifi): why each output was
   // dropped, whether the stack brought the interface up at all, and the first frames each way (length, type, group bit)
   UInt64 fTxDown = 0, fTxSize = 0, fTxRefused = 0, fEnables = 0, fDisables = 0;
   int fLastRefusal = 0;
-  unsigned fTxLogged = 0, fRxLogged = 0;
+  unsigned fRxLogged = 0;
   void counters(const char *why);
-  uint8_t fTxBuffer[PIANO_WIFI_NET_FRAME_MAX];   // one output at a time (the family serializes outputPacket)
 
   void takeScanList(IOService *wifi);
   static void netInput(void *ctx, const uint8_t *frame, uint32_t length);
@@ -102,6 +106,11 @@ class PianoWifiEthernet : public IOEthernetController {
   bool fMedium11On = false, fLinkUp = false;
 
  protected:   // PianoWifi80211's free() reaches the chain (the medium members above too: applyMedium re-selects them)
+  IOOutputQueue *createOutputQueue() override
+  {
+    fQueue = IOBasicOutputQueue::withTarget(this, static_cast<IOOutputAction>(&PianoWifiEthernet::queuedOutput), 0);
+    return fQueue;
+  }
   bool createWorkLoop() override
   {
     fWorkLoop = IOWorkLoop::workLoop();
@@ -124,18 +133,20 @@ class PianoWifiEthernet : public IOEthernetController {
   }
   IOReturn enable(IONetworkInterface *) override
   {
+    runQueueOp(QueueOp::enable, true);
     ++fEnables;
     note("the interface is brought up (enable %llu): the stack may send now%s", fEnables, fLinkUp ? "" : " (the link is down)");
     return kIOReturnSuccess;
   }
   IOReturn disable(IONetworkInterface *) override
   {
+    runQueueOp(QueueOp::enable, false);
     ++fDisables;
     note("the interface is taken down (disable %llu)", fDisables);
     return kIOReturnSuccess;
   }
   UInt32 getFeatures() const override { return kIONetworkFeatureNoBSDWait; }
-  UInt32 outputPacket(mbuf_t packet, void *) override;
+  UInt32 outputPacket(mbuf_t packet, void *) override { return sendPacket(packet, false); }
   IOReturn setPromiscuousMode(bool) override { return kIOReturnSuccess; }
   IOReturn setMulticastMode(bool) override { return kIOReturnSuccess; }
   IOReturn setMulticastList(IOEthernetAddress *, UInt32) override { return kIOReturnSuccess; }
@@ -175,10 +186,10 @@ void PianoWifiEthernet::counters(const char *why)
   const uint32_t flags = ifp ? uint32_t(ifnet_flags(ifp)) : 0;
   OSString *name = fInterface ? OSDynamicCast(OSString, fInterface->getProperty(kIOBSDNameKey)) : nullptr;
   note("%s: %s (%s), interface flags %#x (up %u, running %u), enables %llu; out %llu sent, dropped %llu (link down %llu, "
-       "size %llu, refused %llu, last %d); in %llu, dropped %llu",
+       "size %llu, refused %llu, last %d); family queue dropped %u; in %llu, dropped %llu",
        why, name ? name->getCStringNoCopy() : "no BSD name yet", ifp ? "attached to the network stack" : "not attached",
        flags, (flags & IFF_UP) ? 1u : 0u, (flags & IFF_RUNNING) ? 1u : 0u, fEnables, fTxFrames, fTxDrops, fTxDown, fTxSize,
-       fTxRefused, fLastRefusal, fRxFrames, fRxDrops);
+       fTxRefused, fLastRefusal, fQueue ? fQueue->IOBasicOutputQueue::getDropCount() : 0, fRxFrames, fRxDrops);
 }
 
 // A received frame, on PianoWifi's thread (one at a time): into an mbuf of the family's and up the stack.
@@ -197,13 +208,16 @@ void PianoWifiEthernet::netInput(void *ctx, const uint8_t *frame, uint32_t lengt
     return;
   }
   self->fInterface->inputPacket(m, length);
+  if (ifnet_t ifp = self->fInterface->getIfnet()) {
+    if (ifnet_capabilities_supported(ifp) & IFCAP_SKYWALK)
+      ifnet_stat_increment_in(ifp, 1, length, 0);
+  }
   ++self->fRxFrames;
   if (self->fRxLogged < 6) {
     ++self->fRxLogged;
     note("in: frame %llu, %u bytes, type %#06x, %s", self->fRxFrames, length, unsigned(frame[12] << 8 | frame[13]),
          (frame[0] & 1) ? "group addressed" : "to us");
   }
-  if ((self->fRxFrames & 255) == 0) self->counters("every 256 frames in");
 }
 
 // The link's state, on PianoWifi's thread (and once from the attach).
@@ -218,6 +232,7 @@ void PianoWifiEthernet::netLink(void *ctx, int up, const uint8_t *mac)
     if (!same) note("the station's address is not the interface's: its frames would carry the wrong source (the interface "
                     "keeps its own; docs §13.7)");
   }
+  self->runQueueOp(QueueOp::link, now);
   if (now == self->fLinkUp) { self->syncRunning(now); return; }
   self->fLinkUp = now;
   ++self->fLinkChanges;
@@ -245,38 +260,81 @@ void PianoWifiEthernet::syncRunning(bool authorized, bool force)
   }
 }
 
-UInt32 PianoWifiEthernet::outputPacket(mbuf_t packet, void *)
+void PianoWifiEthernet::runQueueOp(QueueOp op, bool value)
+{
+  if (!fWorkLoop || !fQueue) return;
+  fWorkLoop->runAction(&PianoWifiEthernet::queueWorkLoopAction, this,
+                       reinterpret_cast<void *>(static_cast<uintptr_t>(op)), value ? this : nullptr);
+}
+
+// All IOBasicOutputQueue control calls (setCapacity/start/stop/flush/service) run
+// under fWorkLoop per IOBasicOutputQueue.h, matching PianoUsbNet's serialization.
+IOReturn PianoWifiEthernet::queueWorkLoopAction(OSObject *owner, void *arg0, void *arg1, void *, void *)
+{
+  auto *self = static_cast<PianoWifiEthernet *>(owner);
+  const auto op = static_cast<QueueOp>(reinterpret_cast<uintptr_t>(arg0));
+  const bool value = arg1 != nullptr;
+  if (!self->fQueue) return kIOReturnSuccess;
+  if (op == QueueOp::service) {
+    if (self->fQueueRunning) self->fQueue->IOBasicOutputQueue::service(IOBasicOutputQueue::kServiceAsync);
+    return kIOReturnSuccess;
+  }
+  if (op == QueueOp::link) self->fQueueLink = value;
+  else self->fQueueEnabled = value;
+  const bool run = self->fQueueEnabled && self->fQueueLink;
+  if (run != self->fQueueRunning) {
+    // Direct calls to the concrete k27 family implementations (same pattern as PianoUsbNet).
+    self->fQueue->IOBasicOutputQueue::setCapacity(run ? PIANO_WIFI_NET_QUEUE_SLOTS : 0);
+    if (run) self->fQueue->IOBasicOutputQueue::start();
+    else {
+      self->fQueue->IOBasicOutputQueue::stop();  // waits for an in-flight output callback
+      self->fQueue->IOBasicOutputQueue::flush();
+    }
+    self->fQueueRunning = run;
+  }
+  return kIOReturnSuccess;
+}
+
+UInt32 PianoWifiEthernet::sendPacket(mbuf_t packet, bool queued)
 {
   const size_t length = mbuf_pkthdr_len(packet);
-  int rc = EMSGSIZE;
-  if (fLinkUp && length >= 14 && length <= sizeof fTxBuffer && mbuf_copydata(packet, 0, length, fTxBuffer) == 0)
-    rc = piano_wifi_net_send(fTxBuffer, uint32_t(length));
-  else if (!fLinkUp)
-    rc = ENETDOWN;
+  const int rc = length <= PIANO_WIFI_NET_FRAME_MAX ? piano_wifi_net_send_mbuf(this, packet, uint32_t(length), queued) : EMSGSIZE;
+  if (queued && rc == EAGAIN) return kIOReturnOutputStall;  // only the family owns this mbuf
   freePacket(packet);
-  if (fTxLogged < 6 && length >= 14) {
-    ++fTxLogged;
-    note("out: frame %llu, %zu bytes, type %#06x, %s: %s (%d)", fTxFrames + fTxDrops + 1, length,
-         unsigned(fTxBuffer[12] << 8 | fTxBuffer[13]), (fTxBuffer[0] & 1) ? "group addressed" : "unicast",
-         rc ? "dropped" : "handed to PianoWifi", rc);
+  if (!rc) {
+    if (ifnet_t ifp = fInterface ? fInterface->getIfnet() : nullptr) {
+      if (ifnet_capabilities_supported(ifp) & IFCAP_SKYWALK)
+        ifnet_stat_increment_out(ifp, 1, 0, 0);
+    }
+    ++fTxFrames;
+    return kIOReturnOutputSuccess;
   }
-  if (rc) {
-    ++fTxDrops;
-    if (!fLinkUp) ++fTxDown;
-    else if (rc == EMSGSIZE) ++fTxSize;
-    else ++fTxRefused;
-    fLastRefusal = rc;
-    return fTxErrno ? UInt32(rc) : kIOReturnOutputDropped;
+  ++fTxDrops;
+  if (rc == ENETDOWN) ++fTxDown;
+  else if (rc == EMSGSIZE) ++fTxSize;
+  else ++fTxRefused;
+  fLastRefusal = rc;
+  return !queued && fTxErrno ? UInt32(rc) : kIOReturnOutputDropped;
+}
+
+uint32_t PianoWifiEthernet::queueAction(void *ctx, piano_wifi_queue_action action)
+{
+  auto *self = static_cast<PianoWifiEthernet *>(ctx);
+  switch (action) {
+  case PIANO_WIFI_TX_RESUME:
+    self->runQueueOp(QueueOp::service);
+    return 0;
+  case PIANO_WIFI_TX_DROP_COUNT:
+    return self->fQueue ? self->fQueue->IOBasicOutputQueue::getDropCount() : 0;
   }
-  ++fTxFrames;
-  if ((fTxFrames & 255) == 0) counters("every 256 frames out");
-  return kIOReturnOutputSuccess;
+  return 0;
 }
 
 // piano-wifi-en0=1: the Wi-Fi interface becomes the built-in en0. PianoNullEthernet publishes en0 at boot (TimeSync takes
 // its clock identifier from a built-in interface's address once, at its start, and WindowServer waits for that); once level
 // 6 is up and this driver starts, PianoNullEthernet is terminated, its interface leaves the network stack, and this one
-// registers with the same address (02:50:49:41:4e:01, which PianoWifi then gives the firmware's virtual device too), built
+// registers with the same address (/chosen/mac-address-wifi0, the tablet's own, else 02:50:49:41:4e:01; PianoWifi gives the
+// firmware's virtual device that address and publishes it as piano-wifi-mac, which this driver takes), built
 // in and primary — so configd's saved naming gives it en0 again. Off by default: the interface takes its own address and the
 // next free unit (boot 10i). Returns true once no interface is named en0 any more.
 // The stack's own view of en0: an ifnet of that name (ifnet_find_by_name), and an interface in the registry that carries it.
@@ -401,6 +459,10 @@ bool PianoWifiEthernet::takeOverEn0()
 bool PianoWifiEthernet::start(IOService *provider)
 {
   if (!IOEthernetController::start(provider)) return false;
+  if (!fQueue || getOutputQueue() != fQueue) {
+    note("cannot install the family output queue");
+    return false;
+  }
   // piano-wifi-en0: by default at level 8 (piano-wifi=8, since boot 10o-en0) this interface takes en0 over from
   // PianoNullEthernet; the same default as PianoWifi's, whose station takes the null's address for it.
   uint32_t level = 0, takeEn0 = 0;
@@ -492,7 +554,7 @@ bool PianoWifiEthernet::start(IOService *provider)
   client.ctx = this;
   client.input = &PianoWifiEthernet::netInput;
   client.link = &PianoWifiEthernet::netLink;
-  const int rc = piano_wifi_net_attach(&client);
+  const int rc = piano_wifi_net_attach_queue(&client, &PianoWifiEthernet::queueAction);
   fAttached = rc == 0;
   // Without the preassignment bit the BSD name comes later, from configd (the counters' lines carry it): getUnitNumber() is 0
   // until then, which is why boot 10a's "en0 published" was taken for the BSD name it never had.
@@ -509,6 +571,7 @@ void PianoWifiEthernet::stop(IOService *provider)
 {
   if (fAttached) piano_wifi_net_detach(this);   // returns when no callback of ours runs
   fAttached = false;
+  runQueueOp(QueueOp::link, false);
   counters("at the stop");
   if (fInterface) {
     detachInterface(fInterface);

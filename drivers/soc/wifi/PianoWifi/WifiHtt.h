@@ -12,9 +12,9 @@
 // channel visited, no management frame at all).
 //
 // The rings (all in the 32-bit window; every pointer in host memory, because they belong to the radio's own units):
-//   refill        host -> firmware, 512 buffers of 2 KiB: the host writes the head, the firmware the tail
-//   radio 0, 1    firmware -> receive DMA, 512 entries each, empty: the firmware fills them from the refill ring
-//   errors        receive DMA -> host, 128 entries: the host moves its tail up to the hardware's head every turn (nothing of
+//   refill        host -> firmware, empty data buffers of 2 KiB: the host writes the head, the firmware the tail
+//   radio 0, 1    firmware -> receive DMA, empty: the firmware fills them from the refill ring
+//   errors        receive DMA -> host: the host moves its tail up to the hardware's head every turn (nothing of
 //                 it is read at this level)
 //   status 0, 1   host -> receive DMA, 63 buffers each: the hardware writes its per-PPDU status into them; every buffer it
 //                 has taken is given back on the next turn (nothing of it is read at this level either)
@@ -58,6 +58,10 @@ struct HttRx {
   // the buffers: the refill ring's, then each status ring's
   uint64_t refillBus[kRxRefillEntries] = {};
   uint8_t *refillVa[kRxRefillEntries] = {};   // level 8 reads the received frames out of them
+  static_assert(kRxRefillEntries - 1 <= UINT16_MAX && kRxRefillEntries - 1 <= kRxBufCookieMask);
+  uint16_t returned[kRxRefillEntries] = {};
+  bool held[kRxRefillEntries] = {};
+  uint32_t returnFirst = 0, returnCount = 0;
   uint64_t statusBus[kRxRadios][kRxMonStatusEntries] = {};
   uint32_t statusSlotBuffer[kRxRadios][kRxMonStatusEntries] = {};   // status ring slot -> which of its buffers sits there
   uint32_t rbm = kRxBufRbmFw;
@@ -68,6 +72,41 @@ struct HttRx {
   uint32_t refillPosted = 0, refillTaken = 0, statusRecycled = 0, errorsSeen = 0, macBufFilled[kRxRadios] = {};
   uint32_t announced = 0;
 };
+
+// Linux ath12k/hal.c SRNG pointer barriers on ARM64: dma_rmb() after reading head/tail, dma_wmb() before writing LMAC
+// SRNG head, dma_mb() before writing LMAC DST tail, and mb() (dsb sy) before non-LMAC DST MMIO tail writes.
+inline void dmaRmb()
+{
+#if defined(__aarch64__)
+  __asm__ volatile("dmb oshld" ::: "memory");
+#else
+  __atomic_thread_fence(__ATOMIC_ACQUIRE);
+#endif
+}
+inline void dmaWmb()
+{
+#if defined(__aarch64__)
+  __asm__ volatile("dmb oshst" ::: "memory");
+#else
+  __atomic_thread_fence(__ATOMIC_RELEASE);
+#endif
+}
+inline void dmaMb()
+{
+#if defined(__aarch64__)
+  __asm__ volatile("dmb osh" ::: "memory");
+#else
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+}
+inline void mb()
+{
+#if defined(__aarch64__)
+  __asm__ volatile("dsb sy" ::: "memory");
+#else
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+}
 
 namespace httdetail {
 
@@ -81,7 +120,13 @@ inline uint32_t get32(const uint8_t *at)
   for (unsigned i = 0; i < 4; ++i) v |= uint32_t(at[i]) << (8 * i);
   return v;
 }
-inline uint32_t load(volatile uint32_t *p) { return p ? *p : 0; }
+inline uint32_t load(volatile uint32_t *p)
+{
+  if (!p) return 0;
+  const uint32_t v = *p;
+  dmaRmb();
+  return v;
+}
 inline void store(volatile uint32_t *p, uint32_t v)
 {
   if (p) *p = v;
@@ -171,6 +216,7 @@ inline void httFill(HttRx &rx)
     ++rx.refillPosted;
   }
   refill.ours = refill.entries - 1;
+  dmaWmb();
   store(refill.head, refill.ours * refill.entryWords);
   for (uint32_t radio = 0; radio < kRxRadios; ++radio) {
     HttRing &status = rx.ring[kHttStatus0 + radio];
@@ -180,6 +226,7 @@ inline void httFill(HttRx &rx)
       rx.statusSlotBuffer[radio][i] = i;
     }
     status.ours = status.entries - 1;
+    dmaWmb();
     store(status.head, status.ours * status.entryWords);
   }
 }
@@ -275,18 +322,41 @@ inline uint32_t httRefillFree(const HttRx &rx)
   return r.entries - 1 - used;
 }
 
-// Buffer `buffer` (its cookie) into the refill ring again; false when it is not one of the refill ring's or there is no room.
-inline bool httRefillPost(HttRx &rx, uint32_t buffer)
+// Retain completed DMA buffers until the firmware has refill ring room, matching
+// ath12k/dp_rx.c ath12k_dp_rx_bufs_replenish() / rx_desc_free_list.
+inline bool httRefillReturn(HttRx &rx, uint32_t cookie, uint64_t bus)
+{
+  if (cookie + 1 >= kRxRefillEntries || !bus || bus != rx.refillBus[cookie] || rx.held[cookie]) return false;
+  rx.held[cookie] = true;
+  rx.returned[(rx.returnFirst + rx.returnCount++) % kRxRefillEntries] = uint16_t(cookie);
+  return true;
+}
+
+// Sample firmware refill tail once and publish the entire batch with one DMA write barrier.
+inline uint32_t httRefillFlush(HttRx &rx, bool *deferred = nullptr)
 {
   using namespace httdetail;
+  if (deferred) *deferred = false;
+  if (!rx.returnCount) return 0;
   HttRing &r = rx.ring[kHttRefill];
-  if (buffer + 1 >= kRxRefillEntries || !r.planned) return false;
-  if (!httRefillFree(rx)) return false;
-  putBuffer(r.va + r.ours * r.entryWords * 4, rx.refillBus[buffer], rx.rbm, buffer);
-  r.ours = (r.ours + 1) % r.entries;
-  store(r.head, r.ours * r.entryWords);
-  ++rx.refillPosted;
-  return true;
+  if (!r.planned) return 0;
+  const uint32_t free = httRefillFree(rx);
+  if (deferred && rx.returnCount > free) *deferred = true;
+  const uint32_t count = rx.returnCount < free ? rx.returnCount : free;
+  for (uint32_t i = 0; i < count; ++i) {
+    const uint16_t cookie = rx.returned[rx.returnFirst];
+    rx.returnFirst = (rx.returnFirst + 1) % kRxRefillEntries;
+    rx.held[cookie] = false;
+    putBuffer(r.va + r.ours * r.entryWords * 4, rx.refillBus[cookie], rx.rbm, cookie);
+    r.ours = (r.ours + 1) % r.entries;
+  }
+  if (count) {
+    dmaWmb();
+    store(r.head, r.ours * r.entryWords);
+    rx.refillPosted += count;
+    rx.returnCount -= count;
+  }
+  return count;
 }
 
 // The newest peer map for an address and a device, or null.
@@ -332,6 +402,7 @@ inline void httTurn(HttRx &rx)
       if (moved == status.entries) break;
     }
     if (moved) {
+      dmaWmb();
       store(status.head, status.ours * status.entryWords);
       rx.statusRecycled += moved;
     }
@@ -342,6 +413,7 @@ inline void httTurn(HttRx &rx)
     if (head != errors.ours) {
       rx.errorsSeen += (head + errors.entries - errors.ours) % errors.entries;
       errors.ours = head;
+      dmaMb();
       store(errors.tail, errors.ours * errors.entryWords);
     }
   }

@@ -90,17 +90,22 @@ static std::vector<uint8_t> ethFrame(uint16_t type, uint32_t payload, uint8_t fi
 int main()
 {
   // ---- the window: one arena, as the kext's (bus addresses above 4 GiB, to see the high bits carried)
-  const uint32_t bytes = 8u << 20;
+  const uint32_t bytes = 32u << 20;
   uint8_t *window = static_cast<uint8_t *>(std::aligned_alloc(1u << 20, bytes));
   Arena arena;
   arenaInit(arena, window, 0x1'2340'0000ull, bytes);
   HttRx rx;
   CHECK(httPlan(rx, arena, true));
+  const uint32_t httUsed = arena.used;
   httFill(rx);
   CHECK(rx.rbm == kRxBufRbmSw1);
   for (uint32_t i = 0; i + 1 < kRxRefillEntries; ++i) CHECK(rx.refillVa[i] && rx.refillVa[i] == window + (rx.refillBus[i] - arena.bus));
   Dp dp;
   CHECK(dpPlan(dp, arena, &rx));
+  CHECK(kRxRefillEntries == 8192 && kRxMacBufEntries == 4096 && kRxErrDstEntries == 1024);
+  CHECK(kDpTclEntries == 512 && kDpTxCompEntries == 1024 && kDpReoEntries == 2048);
+  CHECK(kDpReoExcEntries == 128 && kDpRelEntries == 16384 && kDpIdleEntries == 32768 && kDpTxBuffers == 1023);
+  CHECK(httUsed == 17264640u && arena.used == 27260928u && arena.used < kDmaWindowBytesL5);
   CHECK(dp.planned && dp.linkDescs == kDpIdleEntries - 1);
   CHECK((dp.linkBus & 127) == 0);
   Chip chip;
@@ -129,6 +134,7 @@ int main()
   CHECK(chip.regs[kDpReo2Sw0R0 + kDstRingHpAddrLo] == uint32_t(dp.reoExc.theirsBus));
   // the receive error release ring at its stride (WBM2SW3 at +3 * 0x78, ring 131); WBM2SW1 is never touched
   CHECK(chip.regs[kDpWbm2Sw0R0 + 3 * 0x78 + kRingId] == (8u | 131u << kRingIdRingIdShift));
+  CHECK(chip.regs[kDpWbm2Sw0R0 + 3 * 0x78 + kRingBaseMsb] == (uint32_t(dp.rel3.bus >> 32) | (kDpRelEntries * 8) << kRingBaseMsbSizeShift));
   for (uint32_t off = 0; off < 0x78; off += 4) CHECK(!written(chip, kDpWbm2Sw0R0 + 0x78 + off));
   CHECK(!written(chip, kDpWbm2Sw0R2 + 8) && !written(chip, kDpWbm2Sw0R2 + 12));
   CHECK(written(chip, kDpWbm2Sw0R2 + 3 * 8) && written(chip, kDpWbm2Sw0R2 + 3 * 8 + 4));
@@ -138,6 +144,7 @@ int main()
   for (unsigned i = 0; i < 6; ++i)
     for (unsigned k = i + 1; k < 6; ++k) CHECK(ptrs[i] != ptrs[k]);
   // the idle link ring: no ring identifier check, no tail address, every link descriptor in it, its head after the last one
+  CHECK(chip.regs[kDpIdleLinkR0 + kRingBaseMsb] == (uint32_t(dp.idle.bus >> 32) | (kDpIdleEntries * 2) << kRingBaseMsbSizeShift));
   CHECK(chip.regs[kDpIdleLinkR0 + kRingMisc] == (kRingMiscEnable | kRingMiscLoopCountDisable | kRingMiscNoRingId));
   CHECK(!written(chip, kDpIdleLinkR0 + kSrcRingTpAddrLo) && !written(chip, kDpIdleLinkR0 + kSrcRingTpAddrHi));
   CHECK(chip.regs[kDpIdleLinkR0 + kRingId] == 2);
@@ -201,10 +208,14 @@ int main()
     std::vector<uint8_t> bytes;
   };
   std::vector<Got> got;
+  const uint32_t postedBefore = rx.refillPosted;
   auto deliver = [&](uint32_t kind, const uint8_t *frame, uint32_t length) {
     got.push_back({kind, length, std::vector<uint8_t>(frame, frame + length)});
   };
-  CHECK(dpPoll(dp, io, deliver) == 2);
+  CHECK(dpPoll(dp, io, [&](uint32_t kind, const uint8_t *frame, uint32_t length) {
+    CHECK(rx.refillPosted == postedBefore && *refill.head == refillBefore * refill.entryWords);
+    deliver(kind, frame, length);
+  }) == 2);
   CHECK(got.size() == 2);
   CHECK(got[0].kind == kDpRxEapol && got[0].length == 99 && got[0].bytes == eapol);
   CHECK(got[1].kind == kDpRxEthernet && got[1].length == ip.size() && got[1].bytes == ip);
@@ -242,7 +253,7 @@ int main()
   // the refill ring full: a buffer that comes back while there is no room is counted
   *refill.tail = refill.ours * refill.entryWords;       // the firmware has taken everything up to our head: all free
   CHECK(httRefillFree(rx) == refill.entries - 1);
-  // the reorder ring wraps: entries 255 and 0 read in one turn
+  // the reorder ring wraps: the last entry and entry 0 read in one turn
   {
     got.clear();
     dp.reo.ours = kDpReoEntries - 1;
@@ -255,17 +266,19 @@ int main()
     CHECK(got.size() == 2 && got[0].kind == kDpRxEthernet && got[1].kind == kDpRxEapol && dp.st.rxEapol == 2);
     CHECK(dp.reo.ours == 1 && chip.regs[kDpReo2Sw1R2 + 4] == 8);
   }
-  // no room in the refill ring: the buffer is counted, not posted
+  // no room in the refill ring: the buffer is retained and published once firmware advances tail
   {
     *refill.tail = ((refill.ours + 1) % refill.entries) * refill.entryWords;   // the firmware has taken nothing new
     CHECK(httRefillFree(rx) == 0);
     fillRx(rx, 16, ip, 0);
     reoEntry(dp, 1, rx.refillBus[16], 16, uint32_t(ip.size()));
     *dp.reo.theirs = 2 * dp.reo.words;
-    const uint32_t full = dp.st.rxRecycleFull;
+    const uint32_t full = dp.st.rxRecycleFull, posted = rx.refillPosted;
     CHECK(dpPoll(dp, io, deliver) == 1);
-    CHECK(dp.st.rxRecycleFull == full + 1);
+    CHECK(dp.st.rxRecycleFull == full + 1 && rx.returnCount == 1 && rx.held[16] && rx.refillPosted == posted);
+    CHECK(!httRefillReturn(rx, 16, rx.refillBus[16]));
     *refill.tail = refill.ours * refill.entryWords;
+    CHECK(dpPoll(dp, io, deliver) == 0 && rx.refillPosted == posted + 1 && !rx.returnCount && !rx.held[16]);
   }
 
   // ---- the release rings: a receive buffer back on WBM2SW3 is posted again; an unknown one is only counted
@@ -433,25 +446,58 @@ int main()
     CHECK(!dpSend(dp, io, big.data(), uint32_t(big.size())) && dp.st.txTooLong == 2);
   }
   uint32_t sent = 0;
-  while (dpSend(dp, io, out.data(), uint32_t(out.size()))) ++sent;
+  while (true) {
+    *dp.tcl.theirs = dp.tcl.ours * dp.tcl.words;
+    if (!dpSend(dp, io, out.data(), uint32_t(out.size()))) break;
+    ++sent;
+  }
   CHECK(sent == kDpTxBuffers && dp.st.txNoBuffer == 1);
-  // the TCL ring full before the buffers run out (the chip has read nothing: its tail stays where it was)
+  // inline reap inside dpSend frees a completed cookie without waiting for dpPoll
   {
-    for (DpTxBuf &b : dp.tx) b.busy = false;
+    *dp.tcl.theirs = dp.tcl.ours * dp.tcl.words;
+    const uint32_t compSlot = dp.txComp.ours;
+    uint8_t *e = dp.txComp.va + compSlot * dp.txComp.words * 4;
+    put32(e, uint32_t(dp.tx[42].bus));
+    put32(e + 4, (uint32_t(dp.tx[42].bus >> 32) & 0xffu) | 5u << 8 | 42u << 12);
+    put32(e + 8, kDpRelSrcTqm);
+    *dp.txComp.theirs = ((compSlot + 1) % dp.txComp.entries) * dp.txComp.words;
+    CHECK(dpSend(dp, io, out.data(), uint32_t(out.size())));
+    CHECK(dp.tx[42].busy && dp.freeTx == kDpTxBuffers);
+  }
+  // stale/duplicate completions cannot corrupt the free list; full reverse-order wrap returns all kDpTxBuffers cookies
+  {
+    const uint32_t badBefore = dp.st.txBadCookie;
+    uint32_t head = dp.txComp.ours;
+    auto pushComp = [&](uint64_t bus, uint32_t cookie) {
+      uint8_t *e = dp.txComp.va + head * dp.txComp.words * 4;
+      put32(e, uint32_t(bus));
+      put32(e + 4, (uint32_t(bus >> 32) & 0xffu) | 5u << 8 | cookie << 12);
+      put32(e + 8, kDpRelSrcTqm);
+      head = (head + 1) % dp.txComp.entries;
+    };
+    pushComp(dp.tx[1].bus + 4096, 1);
+    *dp.txComp.theirs = head * dp.txComp.words;
+    CHECK(dpPoll(dp, io, deliver) == 1 && dp.st.txBadCookie == badBefore + 1 && dp.tx[1].busy);
+    for (uint32_t i = kDpTxBuffers; i != 0; --i) pushComp(dp.tx[i - 1].bus, i - 1);
+    *dp.txComp.theirs = head * dp.txComp.words;
+    CHECK(dpPoll(dp, io, deliver) == kDpTxBuffers);
+    for (const DpTxBuf &b : dp.tx) CHECK(!b.busy);
+    pushComp(dp.tx[1].bus, 1);
+    *dp.txComp.theirs = head * dp.txComp.words;
+    CHECK(dpPoll(dp, io, deliver) == 1 && dp.st.txBadCookie == badBefore + 2 && !dp.tx[1].busy);
+  }
+  // the TCL ring full before the buffers run out (full ring must not pop a free cookie)
+  {
     *dp.tcl.theirs = dp.tcl.ours * dp.tcl.words;   // everything so far read
     uint32_t more = 0;
-    for (uint32_t i = 0; i < 2 * kDpTclEntries && more < kDpTclEntries; ++i) {
-      const uint32_t noBuffer = dp.st.txNoBuffer;
-      if (!dpSend(dp, io, out.data(), uint32_t(out.size()))) {
-        if (dp.st.txNoBuffer != noBuffer) {   // the buffers ran out first: the chip "completed" them all
-          for (DpTxBuf &b : dp.tx) b.busy = false;
-          continue;
-        }
-        break;
-      }
-      ++more;
-    }
+    while (dpSend(dp, io, out.data(), uint32_t(out.size()))) ++more;
     CHECK(more == kDpTclEntries - 1 && dp.st.txRingFull == 1);
+    const uint32_t headBefore = dp.freeTx;
+    CHECK(headBefore < kDpTxBuffers && !dp.tx[headBefore].busy);
+    CHECK(!dpSend(dp, io, out.data(), uint32_t(out.size())));
+    CHECK(dp.st.txRingFull == 2 && dp.freeTx == headBefore && !dp.tx[headBefore].busy);
+    *dp.tcl.theirs = ((dp.tcl.ours + 2) % dp.tcl.entries) * dp.tcl.words;
+    CHECK(dpSend(dp, io, out.data(), uint32_t(out.size())) && dp.tx[headBefore].busy);
   }
   dpTxStop(dp);
   CHECK(!dpSend(dp, io, out.data(), uint32_t(out.size())));
@@ -459,8 +505,8 @@ int main()
   // ---- block by block (boot 10c's reset): the trace comes before each block's first access, and the owner may stop early
   {
     Arena a2;
-    uint8_t *w2 = static_cast<uint8_t *>(std::aligned_alloc(1u << 20, 4u << 20));
-    arenaInit(a2, w2, 0x2000'0000ull, 4u << 20);
+    uint8_t *w2 = static_cast<uint8_t *>(std::aligned_alloc(1u << 20, 32u << 20));
+    arenaInit(a2, w2, 0x2000'0000ull, 32u << 20);
     Dp d2;
     CHECK(dpPlan(d2, a2, &rx));
     Chip c2;
@@ -497,6 +543,50 @@ int main()
     Dp none;
     CHECK(!dpPlan(none, tiny, &rx) && !none.planned);
   }
+  // ---- NAPI budget (64 entries per poll) and dpTrafficPending across full-ring bursts
+  {
+    arena.used = 0;
+    CHECK(httPlan(rx, arena, true) && dpPlan(dp, arena, &rx));
+    httFill(rx);
+    dpProgram(dp, io);
+    HttRing &burstRefill = rx.ring[kHttRefill];
+    burstRefill.announced = true;
+    uint32_t produced = 0, delivered = 0;
+    for (unsigned burst : {200u, 2047u}) {
+      const uint32_t postedBefore = rx.refillPosted;
+      unsigned head = dp.reo.ours;
+      for (unsigned i = 0; i < burst; ++i) {
+        const unsigned tail = *burstRefill.tail / burstRefill.entryWords;
+        CHECK(tail != burstRefill.ours && (head + 1) % dp.reo.entries != dp.reo.ours);
+        const uint8_t *entry = burstRefill.va + tail * burstRefill.entryWords * 4;
+        const uint32_t cookie = dpdetail::cookieOf(entry);
+        put32(ip.data() + 14, produced++);
+        fillRx(rx, cookie, ip, 0);
+        reoEntry(dp, head, rx.refillBus[cookie], cookie, uint32_t(ip.size()));
+        head = (head + 1) % dp.reo.entries;
+        *burstRefill.tail = ((tail + 1) % burstRefill.entries) * burstRefill.entryWords;
+      }
+      *dp.reo.theirs = head * dp.reo.words;
+      for (unsigned remaining = burst; remaining;) {
+        const unsigned slice = remaining < kDpRxBudget ? remaining : kDpRxBudget;
+        CHECK(dpTrafficPending(dp));
+        const uint32_t before = rx.refillPosted;
+        CHECK(dpPoll(dp, io, [&](uint32_t kind, const uint8_t *f, uint32_t length) {
+          CHECK(kind == kDpRxEthernet && length == ip.size() && get32(f + 14) == delivered);
+          ++delivered;
+        }) == slice);
+        CHECK(rx.refillPosted == before + slice && !rx.returnCount);
+        remaining -= slice;
+      }
+      CHECK(!dpTrafficPending(dp) && delivered == produced && rx.refillPosted == postedBefore + burst);
+    }
+    // Deferred refill credit also wakes dpTrafficPending once firmware advances tail.
+    *burstRefill.tail = ((burstRefill.ours + 1) % burstRefill.entries) * burstRefill.entryWords;
+    CHECK(httRefillReturn(rx, 0, rx.refillBus[0]) && !dpTrafficPending(dp));
+    *burstRefill.tail = burstRefill.ours * burstRefill.entryWords;
+    CHECK(dpTrafficPending(dp) && dpPoll(dp, io, deliver) == 0 && !dpTrafficPending(dp));
+  }
+
   std::free(window);
   if (failures) {
     std::printf("dp_host: %d failure(s)\n", failures);

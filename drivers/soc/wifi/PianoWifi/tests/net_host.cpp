@@ -220,7 +220,12 @@ int main()
   // ---- the frame queue
   {
     static NetQueue q;
+    static NetFrame slots[kNetQueueSlots];
     uint8_t frame[100] = {};
+    CHECK(!netQueuePut(q, frame, sizeof frame, false) && q.full == 1 && !netQueuePeek(q) && !netQueueCount(q));   // no slots
+    q.full = 0;
+    q.slot = slots;
+    q.slots = kNetQueueSlots;
     CHECK(!netQueuePut(q, frame, 10, false));
     CHECK(!netQueuePut(q, frame, PIANO_WIFI_NET_FRAME_MAX + 1, false));
     uint32_t put = 0;

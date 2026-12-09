@@ -115,6 +115,7 @@ struct AssocRequest {
   uint8_t firstChannel = 36, channelCount = 0;
   // boot 10r: this station's HT and VHT capability elements and WMM's information element (what WifiHtVht.h chose)
   bool ht = false, vht = false, wmm = false;
+  const HeCaps *he = nullptr;
 };
 
 // The capability field a station sends: an ESS station, privacy when the network has it, short preamble and short slot time
@@ -140,7 +141,7 @@ inline uint32_t dot11BuildAssocRequest(uint8_t *f, uint32_t capacity, const Asso
   const bool spectrum = r.band5 && (r.net->capability & kDot11CapSpectrumMgmt) && r.channelCount;
   uint32_t bytes = kDot11HeaderBytes + 4 + 2 + r.ssidLength + 2 + supported + (extended ? 2 + extended : 0) +
                    (r.rsn ? 2 + 20 : 0) + (spectrum ? 4 + 4 : 0) + (r.ht ? 2 + kDot11HtCapBytes : 0) +
-                   (r.vht ? 2 + kDot11VhtCapBytes : 0) + (r.wmm ? 2 + 7 : 0);
+                   (r.vht ? 2 + kDot11VhtCapBytes : 0) + (r.wmm ? 2 + 7 : 0) + (r.he ? 2 + heIeSize(*r.he) : 0);
   if (capacity < bytes) return 0;
   header(f, kDot11AssocRequest, r.bssid, r.own, r.bssid, r.seq);
   uint32_t at = kDot11HeaderBytes;
@@ -216,6 +217,12 @@ inline uint32_t dot11BuildAssocRequest(uint8_t *f, uint32_t capacity, const Asso
     put16(body + 10, 0);
     at += kDot11VhtCapBytes;
   }
+  if (r.he) {
+    f[at++] = kHeExtensionId;
+    f[at++] = uint8_t(heIeSize(*r.he));
+    heWriteCap(f + at, *r.he);
+    at += heIeSize(*r.he);
+  }
   if (r.wmm) {
     const uint8_t wmm[9] = {uint8_t(kDot11ElementVendor), 7, 0x00, 0x50, 0xf2, 0x02, 0x00, 0x01, 0x00};   // version 1, no U-APSD
     for (uint8_t b : wmm) f[at++] = b;
@@ -235,6 +242,10 @@ struct Dot11Answer {
   uint8_t rates[16] = {};
   uint8_t rateCount = 0;
   bool qos = false;     // the answer carries a WMM element (we never ask for QoS, so this is noted only)
+  uint8_t htOp[2] = {}, vhtOp[3] = {};
+  bool htOpSeen = false, vhtOpSeen = false;
+  HeCaps he;
+  HeOperation heOp;
 };
 
 // A management frame the firmware passed up while a join runs: which of the join's answers it is, if any, and whether it
@@ -276,7 +287,17 @@ inline Dot11Answer dot11Classify(const uint8_t *f, uint32_t length, const uint8_
       if (at + 2 + bytes > bodyBytes) break;
       if (id == kDot11ElementRates || id == kDot11ElementExtRates)
         for (uint32_t i = 0; i < bytes && a.rateCount < sizeof a.rates; ++i) a.rates[a.rateCount++] = body[at + 2 + i];
-      else if (id == kDot11ElementVendor && bytes >= 4 && body[at + 2] == 0x00 && body[at + 3] == 0x50 &&
+      else if (id == kDot11ElementHtOperation && bytes >= 2) {
+        a.htOp[0] = body[at + 2];
+        a.htOp[1] = body[at + 3];
+        a.htOpSeen = true;
+      } else if (id == kDot11ElementVhtOperation && bytes >= 3) {
+        for (unsigned i = 0; i < 3; ++i) a.vhtOp[i] = body[at + 2 + i];
+        a.vhtOpSeen = true;
+      } else if (id == kHeExtensionId && bytes) {
+        if (body[at + 2] == kHeExtCapId) heParseCap(a.he, body + at + 2, bytes);
+        else if (body[at + 2] == kHeExtOpId) heParseOp(a.heOp, body + at + 2, bytes);
+      } else if (id == kDot11ElementVendor && bytes >= 4 && body[at + 2] == 0x00 && body[at + 3] == 0x50 &&
                body[at + 4] == 0xf2 && body[at + 5] == 0x02)
         a.qos = true;
       at += 2 + bytes;

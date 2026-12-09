@@ -26,6 +26,7 @@
 #pragma once
 #include <stdint.h>
 #include "WifiHw.h"
+#include "WifiHe.h"
 
 namespace pianowifi {
 
@@ -136,7 +137,11 @@ struct WmiServiceReady {
   uint32_t fwBuild = 0, phyCapability = 0, rfChains = 0, htCaps = 0, vhtCaps = 0, sysCaps = 0, memRequests = 0,
            scanChannels = 0, boardId = 0, supportedMacs = 0, dbsHwModes = 0, chainMask = 0, defaultHwMode = 0;
   uint32_t serviceBitmap[4] = {};
-  bool bitmapSeen = false;
+  bool bitmapSeen = false, heBitmapSeen = false, he = false;
+  HeRadio heRadio;
+  uint32_t hwMode = 0, phyMap = 0, hwModeConfig = 0;
+  uint32_t regCap1 = 0, regCap2 = 0, regModes = 0;
+  bool regCapsSeen = false;
 };
 
 // The fields this level needs, read by their place in the structure (a firmware that sends a shorter one is not a failure: what
@@ -162,11 +167,130 @@ inline bool wmiParseServiceReady(WmiServiceReady &out, const uint8_t *payload, u
   if (size >= 4 * 31) out.defaultHwMode = wmiGet(ev, 30);
   uint32_t bitmapSize = 0;
   const uint8_t *bitmap = wmiFind(payload, length, kWmiTagArrayUint32, &bitmapSize);
+  // WMI_SERVICE_READY encodes 4 bits per 32-bit word (ath12k_wmi_service_bitmap_copy, wmi.c:679).
+  out.heBitmapSeen = bitmap && bitmapSize >= 32 * 4;
+  out.he = out.heBitmapSeen && (wmiGet(bitmap, kWmiSvc11ax / 4) & (1u << (kWmiSvc11ax % 4)));
   if (bitmap && bitmapSize >= 16) {
     for (unsigned i = 0; i < 4; ++i) out.serviceBitmap[i] = wmiGet(bitmap, i);
     out.bitmapSeen = true;
   }
   return true;
+}
+
+// Parses WMI_SERVICE_READY_EXT_EVENT topology, 5 GHz MAC/PHY HE capabilities and matching HAL reg bounds
+// (ath12k_wmi_svc_rdy_ext_parse, wmi.c:4889-5042). Returns nullptr on valid HE radio or a short diagnostic token.
+inline const char *wmiParseServiceReadyExt(WmiServiceReady &out, const uint8_t *payload, uint32_t length)
+{
+  out.heRadio = {};
+  out.hwMode = out.phyMap = out.hwModeConfig = 0;
+  out.regCap1 = out.regCap2 = out.regModes = 0;
+  out.regCapsSeen = false;
+
+  WmiTlvRef fixed, modesTlv, regTlv, arrays[3];
+  uint32_t arrayCount = 0;
+  const uint8_t *p = payload;
+  uint32_t left = length;
+  WmiTlvRef t;
+  while (wmiNext(p, left, t)) {
+    if (t.tag == kWmiTagArrayStruct) {
+      if (arrayCount < 3) arrays[arrayCount] = t;
+      ++arrayCount;
+    } else if (t.tag == kWmiTagServiceReadyExtEvent) {
+      if (fixed.value) return "duplicate_header";
+      fixed = t;
+    } else if (t.tag == kWmiTagSocMacPhyHwModeCaps) {
+      if (modesTlv.value) return "duplicate_header";
+      modesTlv = t;
+    } else if (t.tag == kWmiTagSocHalRegCapabilities) {
+      if (regTlv.value) return "duplicate_header";
+      regTlv = t;
+    }
+  }
+  if (left || !fixed.value || fixed.length < 8 || (fixed.length & 3u)) return "bad_ext";
+  if (!modesTlv.value || !regTlv.value || arrayCount < 3) return "no_topology";
+  if (modesTlv.length < 8 || regTlv.length < 4 || ((modesTlv.length | regTlv.length) & 3u)) return "bad_topology";
+
+  const uint32_t modes = wmiGet(modesTlv.value, 0);
+  const uint32_t phys = wmiGet(regTlv.value, 0);
+  if (!phys || phys > 32) return "physical_count";
+
+  // Mode selection priority matches ath12k_hw_mode_pri_map (wmi.c:228-237): SINGLE, DBS, SBS_PASSIVE, SBS, DBS_SBS, DBS_OR_SBS.
+  constexpr unsigned kRank[] = {5, 1, 4, 3, 0, 2};
+  unsigned best = sizeof kRank / sizeof kRank[0];
+  uint32_t modeRows = 0, totalMacs = 0, knownModes = 0;
+  const uint8_t *ap = arrays[0].value;
+  uint32_t al = arrays[0].length;
+  WmiTlvRef row;
+  while (wmiNext(ap, al, row)) {
+    if (row.tag != kWmiTagHwModeCapabilities || (row.length & 3u) || row.length < 12) return "mode_row";
+    ++modeRows;
+    const uint32_t map = wmiGet(row.value, 1);
+    if (!map) return "empty_phy_map";
+    totalMacs += unsigned(__builtin_popcount(map));
+    const uint32_t id = wmiGet(row.value, 0);
+    if (id < sizeof kRank / sizeof kRank[0]) {
+      if (knownModes & (1u << id)) return "duplicate_mode";
+      knownModes |= 1u << id;
+      if (kRank[id] < best) {
+        best = kRank[id];
+        out.hwMode = id;
+        out.phyMap = map;
+        out.hwModeConfig = wmiGet(row.value, 2);
+      }
+    }
+  }
+  if (al || modeRows != modes || !out.phyMap) return "mode_count";
+
+  WmiTlvRef candidate;
+  PhyFreqRange candidateRange;
+  uint32_t macRows = 0, seenPhys = 0, bestPhy = 0;
+  ap = arrays[1].value;
+  al = arrays[1].length;
+  while (wmiNext(ap, al, row)) {
+    if (row.tag != kWmiTagMacPhyCapabilities || (row.length & 3u) || row.length < 5 * 4) return "mac_row";
+    ++macRows;
+    if (wmiGet(row.value, 0) != out.hwMode) continue;
+    const uint32_t id = wmiGet(row.value, 2);
+    if (id >= phys || !(out.phyMap & (1u << id)) || (seenPhys & (1u << id))) return "mac_phy_id";
+    seenPhys |= 1u << id;
+    if (!(wmiGet(row.value, 4) & 2u)) continue;  // WMI_HOST_WLAN_5GHZ_CAP = BIT(1)
+    const PhyFreqRange range{row.length >= 57 * 4 ? wmiGet(row.value, 56) : 0,
+                             row.length >= 58 * 4 ? wmiGet(row.value, 57) : 0};
+    if (range.high && range.low > range.high) return "mac_range";
+    // Exclude 6 GHz-only physical MACs sharing the 5 GHz band flag.
+    if (range.low > 5920 || (range.high && range.high < 4900)) continue;
+    if (!candidate.value || id > bestPhy) {
+      bestPhy = id;
+      candidate = row;
+      candidateRange = range;
+    }
+  }
+  if (al || macRows != totalMacs || seenPhys != out.phyMap) return "mac_count";
+  if (!candidate.value) return "no_5g";
+
+  WmiTlvRef reg;
+  uint32_t regRows = 0, regSeen = 0;
+  ap = arrays[2].value;
+  al = arrays[2].length;
+  while (wmiNext(ap, al, row)) {
+    if (row.tag != kWmiTagHalRegCapabilitiesExt || (row.length & 3u) || row.length < 10 * 4) return "reg_row";
+    ++regRows;
+    const uint32_t id = wmiGet(row.value, 0);
+    if (id >= phys || (regSeen & (1u << id))) return "reg_phy_id";
+    regSeen |= 1u << id;
+    if (id == bestPhy) reg = row;
+  }
+  if (al || regRows != phys) return "reg_count";
+  if (!reg.value) return "no_matching_reg";
+
+  out.regCap1 = wmiGet(reg.value, 3);
+  out.regCap2 = wmiGet(reg.value, 4);
+  out.regModes = wmiGet(reg.value, 5);
+  out.regCapsSeen = true;
+  const char *err = wmiHeRadioCaps(out.heRadio, candidate.value, candidate.length);
+  out.heRadio.macRange = candidateRange;
+  out.heRadio.halRange = {wmiGet(reg.value, 8), wmiGet(reg.value, 9)};
+  return err;
 }
 
 // ------------------------------------------------------------------------------------- 602: the host's initialisation
@@ -473,11 +597,16 @@ struct ScanEntry {
   // first two bytes, the VHT operation's first three), and whether the network speaks WMM (QoS: HT needs it)
   uint8_t htCap[26] = {}, htOp[2] = {}, vhtCap[12] = {}, vhtOp[3] = {};
   bool htCapSeen = false, htOpSeen = false, vhtCapSeen = false, vhtOpSeen = false, wmm = false;
+  HeCaps he;
+  HeOperation heOp;
   uint32_t heardRound = 0;          // the list's round when a frame of the network last came (scanExpire)
 };
 
 struct ScanList {
-  ScanEntry entries[kScanEntriesMax];
+  // The entries are the owner's: the kext allocates them once at its start (its static data is placed in the few gaps the
+  // kernel collection's own data leaves, which every native kext shares), up to kScanEntriesMax of them. None: nothing kept.
+  ScanEntry *entries = nullptr;
+  uint32_t capacity = 0;
   uint32_t count = 0;
   // 2026-11-23 (scanExpire): the full scan rounds since the list began, and the frames the current round put in
   uint32_t round = 0, roundFrames = 0;
@@ -637,6 +766,9 @@ inline bool wmiParseBeacon(ScanEntry &out, const uint8_t *frame, uint32_t length
     } else if (id == kDot11ElementVhtOperation && bytes >= 3) {
       for (uint32_t i = 0; i < 3; ++i) out.vhtOp[i] = body[i];
       out.vhtOpSeen = true;
+    } else if (id == kHeExtensionId && bytes) {
+      if (body[0] == kHeExtCapId) heParseCap(out.he, body, bytes);
+      else if (body[0] == kHeExtOpId) heParseOp(out.heOp, body, bytes);
     } else if (id == kDot11ElementVendor && bytes >= 4 && body[0] == 0x00 && body[1] == 0x50 && body[2] == 0xf2 &&
                body[3] == 0x01) {
       out.security.wpa1 = true;
@@ -652,6 +784,18 @@ inline bool wmiParseBeacon(ScanEntry &out, const uint8_t *frame, uint32_t length
 // A frame into the list: a network already there is updated (the strongest signal and the counters), a new one is added while
 // there is room. Returns the entry, or null when the list is full, the frame did not pass the firmware's own checks, or it is
 // not a scan result.
+// A list with storage of its own (the host tests'; the kext's storage is an allocation of its own).
+template <uint32_t N = kScanEntriesMax>
+struct ScanListWith : ScanList {
+  ScanEntry storage[N];
+  ScanListWith()
+  {
+    entries = storage;
+    capacity = N;
+  }
+  ScanListWith(const ScanListWith &) = delete;
+};
+
 inline ScanEntry *scanAdd(ScanList &list, const WmiMgmtRx &rx)
 {
   ++list.frames;
@@ -738,11 +882,14 @@ inline ScanEntry *scanAdd(ScanList &list, const WmiMgmtRx &rx)
     return &have;
   }
   ScanEntry *slot = nullptr;
-  if (list.count == kScanEntriesMax) {
+  if (list.count >= list.capacity) {
     // T-18 (office: more than 32 networks in the air): a full list gives up its stalest entry (heard in the oldest round,
     // then the weakest) for a network heard now, when that entry was not heard in this round or is weaker than the new one;
-    // the network the station is on is never given up. Before, a full list dropped every newer network for good, so the
-    // access point next to the tablet could be missing from every rejoin.
+    // the network the station is on is never given up, and always gets a place (on a list full of stronger networks
+    // heard now, it takes the weakest one's). Before, a full list dropped every newer network for good, so the access point
+    // next to the tablet could be missing from every rejoin.
+    bool joined = list.keepSet;
+    for (unsigned k = 0; joined && k < 6; ++k) joined = found.bssid[k] == list.keepBssid[k];
     ScanEntry *victim = nullptr;
     for (uint32_t i = 0; i < list.count; ++i) {
       ScanEntry &e = list.entries[i];
@@ -751,7 +898,7 @@ inline ScanEntry *scanAdd(ScanList &list, const WmiMgmtRx &rx)
       if (keep) continue;
       if (!victim || e.heardRound < victim->heardRound || (e.heardRound == victim->heardRound && e.rssi < victim->rssi)) victim = &e;
     }
-    if (!victim || (victim->heardRound >= list.round && victim->rssi >= found.rssi)) {
+    if (!victim || (!joined && victim->heardRound >= list.round && victim->rssi >= found.rssi)) {
       ++list.dropped;
       return nullptr;
     }

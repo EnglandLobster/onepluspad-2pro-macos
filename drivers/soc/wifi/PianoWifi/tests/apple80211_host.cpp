@@ -6,6 +6,7 @@
 // request, the scan list's address parse and the rebuilt elements, and the log's one-line-per-kind table.
 //   c++ -std=c++20 -Wall -Wextra -Werror -I.. apple80211_host.cpp -o /tmp/apple80211_host && /tmp/apple80211_host
 #include "WifiApple80211.h"
+#include "WifiHtVht.h"
 #include "PianoWifiUcTransport.h"
 #include "WifiUserControl.h"
 #include <cerrno>
@@ -574,14 +575,17 @@ int main()
     CHECK(r.associate().error == 0);
     CHECK(r.ask(true, kCipherKey, 148).error == 0);
     CHECK(r.ask(false, 9999, 16).error == kErrUnsupported);
-    // Country SET has a version word; an unsupported change must not succeed.
+    // Country SET has a version word. The country already set is done; another is the firmware's to set: the kext is asked
+    // (kDoSetCountry) and the state keeps the old country until the firmware's domain changes.
     std::memset(r.user.mem.data(), 0, 8);
     r.put32(0, 1);
     r.user.mem[4] = 'X'; r.user.mem[5] = 'X';
-    CHECK(r.ask(true, kCountryCode, 8).error == 0);
+    Answer same = r.ask(true, kCountryCode, 8);
+    CHECK(same.error == 0 && !(same.effects & kDoSetCountry));
     CHECK(r.ask(true, kCountryCode, 3).error == kErrInval);
     r.user.mem[4] = 'U'; r.user.mem[5] = 'S';
-    CHECK(r.ask(true, kCountryCode, 8).error == kErrUnsupported);
+    Answer change = r.ask(true, kCountryCode, 8);
+    CHECK(change.error == 0 && (change.effects & kDoSetCountry) && std::memcmp(change.country, "US", 3) == 0);
     CHECK(r.st.country[0] == 'X' && r.st.country[1] == 'X');
     r.user.mem[6] = 'A';
     CHECK(r.ask(true, kCountryCode, 8).error == kErrInval);
@@ -860,10 +864,11 @@ int main()
 
   // ---- the front end's memory: three fixed allocations at its start (the state, the scratch buffer, the kind table), none per
   // request (the handler has no allocator: every answer is built in the scratch buffer). wm3's boot failed for kernel memory
-  // (decmpfs ENOMEM); this bounds what PianoWifi80211 can have taken: under 16 KiB for the whole boot, whatever airportd asks.
+  // (decmpfs ENOMEM); this bounds what PianoWifi80211 can have taken: under 32 KiB for the whole boot, whatever airportd asks
+  // (the scan snapshot of kScanEntriesMax networks is most of it).
   {
     const size_t total = sizeof(State) + kScratchBytes + sizeof(Seen);
-    CHECK(total < 16 * 1024);
+    CHECK(total < 32 * 1024);
     Rig r;
     r.st.scan.bss[0] = network(1, "a", 2412, -50, false);
     r.st.scan.count = 1;
@@ -897,6 +902,98 @@ int main()
     CHECK(shengKernelBuffer(base + 64, 0, buf, sizeof buf, offset) && offset == 64);     // an empty copy at the end is inside
     CHECK(!shengKernelBuffer(base + 64, 0, buf, 0, offset));                             // an empty range matches nothing
     CHECK(!shengKernelBuffer(0, 0, nullptr, 0, offset));                                  // null is never a kernel buffer
+  }
+
+  // ---- Real PHY mode, width flags, MCS/NSS/GI and 4-byte scalar IOUserClient GET path
+  {
+    Rig r;
+    r.st.association.associated = true;
+    r.st.association.authorized = true;
+    r.st.association.channel = 36;
+    r.st.association.frequency = 5180;
+    r.st.association.phyKind = 3;         // HE
+    r.st.association.bandwidthMhz = 160;
+    r.st.association.nss = 2;
+    r.st.association.mcs = 11;
+    r.st.association.guardIntervalNs = 800;
+    r.st.association.rate = 2402;
+    CHECK(r.ask(false, kPhyMode, 12).error == 0 && r.u32(4) == kPhySupported && r.u32(8) == kPhy11ax);
+    CHECK(r.ask(false, kChannel, 16).error == 0 && r.u32(12) == (kChan160MHz | kChan5GHz));
+    // 4-byte scalar buffer (IOUserClient path) must return exact value, not version 1:
+    CHECK(r.ask(false, kRate, 4).error == 0 && r.rq.length == 4 && r.u32(0) == 2402u);
+    CHECK(r.ask(false, kMcs, 4).error == 0 && r.rq.length == 4 && r.u32(0) == 11u);
+    CHECK(r.ask(false, kNss, 4).error == 0 && r.rq.length == 4 && r.u32(0) == 2u);
+    CHECK(r.ask(false, kGuardInterval, 4).error == 0 && r.rq.length == 4 && r.u32(0) == 800u);
+    // 8-byte {version, value} and val-only paths still work:
+    CHECK(r.ask(false, kRate, 8).error == 0 && r.u32(0) == 1u && r.u32(4) == 2402u);
+    CHECK(r.ask(false, kMcs, 0, false).error == 0 && r.rq.value == 11);
+    CHECK(r.ask(false, kNss, 0, false).error == 0 && r.rq.value == 2);
+    CHECK(r.ask(false, kGuardInterval, 0, false).error == 0 && r.rq.value == 800);
+
+    // VHT 80 MHz
+    r.st.association.phyKind = 2;
+    r.st.association.bandwidthMhz = 80;
+    r.st.association.mcs = 9;
+    r.st.association.guardIntervalNs = 400;
+    r.st.association.rate = 867;
+    CHECK(r.ask(false, kPhyMode, 12).error == 0 && r.u32(8) == kPhy11ac);
+    CHECK(r.ask(false, kChannel, 16).error == 0 && r.u32(12) == (kChan80MHz | kChan5GHz));
+    CHECK(r.ask(false, kRate, 4).error == 0 && r.u32(0) == 867u);
+
+    // HT 40 MHz above and below
+    r.st.association.phyKind = 1;
+    r.st.association.bandwidthMhz = 40;
+    r.st.association.ht40Above = 1;
+    CHECK(r.ask(false, kPhyMode, 12).error == 0 && r.u32(8) == kPhy11n);
+    CHECK(r.ask(false, kChannel, 16).error == 0 && r.u32(12) == (kChan40MHz | kChanExtAbv | kChan5GHz));
+    r.st.association.ht40Above = 0;
+    CHECK(r.ask(false, kChannel, 16).error == 0 && r.u32(12) == (kChan40MHz | kChan5GHz));
+
+    // Legacy 5 GHz vs 2.4 GHz
+    r.st.association.phyKind = 0;
+    r.st.association.bandwidthMhz = 20;
+    CHECK(r.ask(false, kPhyMode, 12).error == 0 && r.u32(8) == kPhy11a);
+    r.st.association.frequency = 2437;
+    r.st.association.channel = 6;
+    CHECK(r.ask(false, kPhyMode, 12).error == 0 && r.u32(8) == kPhy11g);
+    CHECK(r.ask(false, kChannel, 16).error == 0 && r.u32(12) == (kChan20MHz | kChan2GHz));
+
+    // phyMetrics() IEEE 802.11n/ac/ax golden rates
+    ScanEntry se;
+    se.rateCount = 1;
+    se.rates[0] = 0x6c;  // 54 Mbps legacy
+    PhyChoice he160;
+    he160.kind = kPhyHe; he160.bw80 = true; he160.bw160 = true; he160.nss = 2; he160.wideNss = 2;
+    he160.peerHe.rx[1] = he160.peerHe.tx[1] = 0xfffau;  // MCS 0-11 on 2 SS
+    const PhyMetrics mHe160 = phyMetrics(he160, se);
+    CHECK(mHe160.bandwidthMhz == 160 && mHe160.nss == 2 && mHe160.mcs == 11 &&
+          mHe160.guardIntervalNs == 800 && mHe160.rateMbps == 2402u);
+
+    PhyChoice he80;
+    he80.kind = kPhyHe; he80.bw80 = true; he80.nss = 2;
+    he80.peerHe.rx[0] = he80.peerHe.tx[0] = 0xfffau;
+    const PhyMetrics mHe80 = phyMetrics(he80, se);
+    CHECK(mHe80.bandwidthMhz == 80 && mHe80.nss == 2 && mHe80.mcs == 11 && mHe80.rateMbps == 1201u);
+
+    PhyChoice vht80;
+    vht80.kind = kPhyVht; vht80.bw80 = true; vht80.nss = 2;
+    vht80.vhtCaps = kDot11VhtCapSgi80;
+    vht80.vhtRxMcs = vht80.vhtTxMcs = 0xfffau;  // MCS 0-9 on 2 SS
+    const PhyMetrics mVht80 = phyMetrics(vht80, se);
+    CHECK(mVht80.bandwidthMhz == 80 && mVht80.nss == 2 && mVht80.mcs == 9 &&
+          mVht80.guardIntervalNs == 400 && mVht80.rateMbps == 867u);
+
+    PhyChoice ht40;
+    ht40.kind = kPhyHt; ht40.bw40 = true; ht40.nss = 2; ht40.rateCaps = kWmiRcSgi;
+    ht40.htRateCount = 16;
+    for (uint8_t i = 0; i < 16; ++i) ht40.htRates[i] = i;
+    const PhyMetrics mHt40 = phyMetrics(ht40, se);
+    CHECK(mHt40.bandwidthMhz == 40 && mHt40.nss == 2 && mHt40.mcs == 15 &&
+          mHt40.guardIntervalNs == 400 && mHt40.rateMbps == 300u);
+
+    PhyChoice leg;
+    const PhyMetrics mLeg = phyMetrics(leg, se);
+    CHECK(mLeg.bandwidthMhz == 20 && mLeg.nss == 1 && mLeg.mcs == 0 && mLeg.rateMbps == 54u);
   }
 
   if (failures) {

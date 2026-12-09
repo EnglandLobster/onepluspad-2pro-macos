@@ -37,6 +37,7 @@ extern "C" {
  * 802.1X client sends PIANO_WIFI_8021X_AUTHORIZE), `link(ctx, 0, mac)` when the association ends. */
 #define PIANO_WIFI_NET_VERSION 1u
 #define PIANO_WIFI_NET_FRAME_MAX 1600u
+#define PIANO_WIFI_NET_QUEUE_SLOTS 128u
 
 struct piano_wifi_net_client {
   uint32_t version;                                                   /* PIANO_WIFI_NET_VERSION */
@@ -48,6 +49,13 @@ struct piano_wifi_net_client {
 /* 0, or EBUSY (a client is attached already), EINVAL (a field missing, another version). The client is called as soon as
  * this returns (the link callback first, with the state at that moment). */
 int piano_wifi_net_attach(const struct piano_wifi_net_client *client);
+/* Queue-aware clients receive these calls under the same detach barrier as input/link. */
+enum piano_wifi_queue_action { PIANO_WIFI_TX_RESUME, PIANO_WIFI_TX_DROP_COUNT };
+typedef uint32_t (*piano_wifi_queue_handler)(void *ctx, enum piano_wifi_queue_action action);
+int piano_wifi_net_attach_queue(const struct piano_wifi_net_client *client, piano_wifi_queue_handler handler);
+struct __mbuf;
+/* Copies the mbuf without consuming it. EAGAIN lets IOBasicOutputQueue retain and retry it. */
+int piano_wifi_net_send_mbuf(void *ctx, struct __mbuf *packet, uint32_t length, int can_retry);
 /* Returns when no callback of the client runs and none will start. Never call it from inside a callback. */
 void piano_wifi_net_detach(void *ctx);
 /* 0 queued, ENETDOWN (no link), ENOBUFS (the queue is full: the frame is dropped), EMSGSIZE (shorter than 14 bytes or longer

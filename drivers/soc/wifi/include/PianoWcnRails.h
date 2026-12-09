@@ -89,18 +89,14 @@ typedef struct PianoWcnRail {
     const char *supply, *regulator, *cmd_db;
     uint8_t sid, smps, ldo, order;
     uint16_t min_mv, max_mv;
+    uint8_t min_mode;
 } PianoWcnRail;
 enum { PIANO_WCN_RAIL_COUNT = 8, PIANO_WCN_VOTED_RAILS = 6 };
-static const PianoWcnRail piano_wcn_rail_table[PIANO_WCN_RAIL_COUNT] = {
-    {"pmu vddio", "vreg_l3f_1p8", "ldof3", 5, 0, 3, 1, 1800, 1800},
-    {"pmu vddio1p2", "vreg_l2f_1p2", "ldof2", 5, 0, 2, 2, 1200, 1200},
-    {"pmu vddaon", "vreg_s5f_0p88", "smpf5", 5, 5, 0, 3, 876, 1000},
-    {"pmu vdddig", "vreg_s4d_0p88", "smpd4", 3, 4, 0, 4, 876, 1036},
-    {"pmu vddrfa1p2", "vreg_s7i_1p31", "smpi7", 8, 7, 0, 5, 1312, 1340},
-    {"pmu vddrfa1p8", "vreg_s3g_1p86", "smpg3", 6, 3, 0, 6, 1864, 2000},
-    {"phy vdda-phy", "vreg_l1f_0p88", "ldof1", 5, 0, 1, 0, 880, 920},
-    {"phy vdda-pll", "vreg_l3g_1p2", "ldog3", 6, 0, 3, 0, 1200, 1256},
-};
+#include "ErhaiWifiBoard.h"
+#define WCN_RAIL(supply, label, resource, sid, smps, ldo, order, lo, hi, mode) \
+    {supply, label, resource, sid, smps, ldo, order, lo, hi, mode},
+static const PianoWcnRail piano_wcn_rail_table[PIANO_WCN_RAIL_COUNT] = { ERHAI_WIFI_RAILS(WCN_RAIL) };
+#undef WCN_RAIL
 static inline uint8_t piano_wcn_smps_page(unsigned n) { return (uint8_t)(0x9b + 3 * (n - 1)); }
 static inline uint8_t piano_wcn_ldo_page(unsigned n) { return (uint8_t)(0xc0 + n); }
 static inline uint8_t piano_wcn_ldo_page_alt(unsigned n) { return (uint8_t)(0x40 + n - 1); }
@@ -169,6 +165,9 @@ typedef struct PianoWcnRails {
     uint32_t takes, contended, busy, lost, unbalanced, max_wait_ms;
     // Counts: gets answered by a read-back alone, gets that voted, puts, puts of a client that was not an owner.
     uint32_t verifies, votes, puts, put_unbalanced;
+    // Shared DRV clients retain minimum votes. The backend reports which
+    // V/E/M commands actually completed after its locked aggregate recheck.
+    const uint32_t *retained_vote_fields;
 } PianoWcnRails;
 
 static inline int piano_wcn_valid(const PianoWcnRails *r)
@@ -292,7 +291,8 @@ static inline int piano_wcn_rails_verify(PianoWcnRails *r, unsigned *bad)
         piano_wcn_rail_read(r, i, 0);
         r->rail[i].read_after = 0;
         if (!piano_wcn_rail_table[i].order) continue;
-        if (!r->rail[i].read || !(r->rail[i].enable & 0x80u)) {
+        if (!r->rail[i].read || !(r->rail[i].enable & 0x80u) || r->rail[i].millivolts < piano_wcn_rail_table[i].min_mv ||
+            r->rail[i].mode < piano_wcn_rail_table[i].min_mode) {
             *bad = i;
             return 0;
         }
@@ -339,29 +339,36 @@ static inline int piano_wcn_rails_vote(PianoWcnRails *r, uint32_t *added)
         if (i == PIANO_WCN_RAIL_COUNT) continue;
         const PianoWcnRail *t = &piano_wcn_rail_table[i];
         PianoWcnRailRecord *x = &r->rail[i];
-        uint32_t mv = t->min_mv;
-        int voltage = 1;
-        if (x->read && x->millivolts > mv) {
-            if (x->millivolts <= t->max_mv) mv = x->millivolts;   // keep what it has
-            else voltage = 0;                                     // above the range: not ours to lower, and not a value to send
-        }
+        const int enabled = (x->enable & 0x80u) != 0;
+        const int voltage = x->millivolts < t->min_mv;
         PianoWcnVrmCmd cmds[3];
         unsigned n = 0;
-        cmds[n].reg = PianoWcnVrmMode;
-        cmds[n++].value = PianoWcnVrmModeNpm;
+        if (x->mode < t->min_mode) {
+            cmds[n].reg = PianoWcnVrmMode;
+            cmds[n++].value = t->min_mode;
+        }
         if (voltage) {
             cmds[n].reg = PianoWcnVrmVoltage;
-            cmds[n++].value = mv;
+            cmds[n++].value = t->min_mv;
         }
-        cmds[n].reg = PianoWcnVrmEnable;
-        cmds[n++].value = 1;
-        x->rc = r->ops->vrm(r->ops->context, t->cmd_db, cmds, n);
-        x->voted = voltage ? (uint16_t)mv : 0;
+        if (!enabled) {
+            cmds[n].reg = PianoWcnVrmEnable;
+            cmds[n++].value = 1;
+        }
+        x->rc = n ? r->ops->vrm(r->ops->context, t->cmd_db, cmds, n) : 0;
+        x->voted = voltage ? t->min_mv : 0;
         x->kept_voltage = (uint8_t)!voltage;
-        x->sent_enable = (uint8_t)(x->rc == 0);
+        x->sent_enable = (uint8_t)(!enabled && x->rc == 0);
         x->added = (uint8_t)(x->rc == 0 && x->read && !(x->enable & 0x80u));
+        if (r->retained_vote_fields) {
+            const uint32_t sent = n && !x->rc ? *r->retained_vote_fields : 0;
+            x->sent_enable = (sent & (1u << 1)) != 0;
+            x->added = x->sent_enable && !enabled;
+            x->voted = (sent & 1u) ? t->min_mv : 0;
+            x->kept_voltage = !x->voted;
+        }
         if (x->added) *added |= 1u << i;
-        if (voltage) r->voted++;
+        if (x->voted) r->voted++;
         else r->kept++;
         if (x->rc) {
             r->step = -PianoWcnStepVote;
@@ -373,8 +380,10 @@ static inline int piano_wcn_rails_vote(PianoWcnRails *r, uint32_t *added)
     for (unsigned i = 0; i < PIANO_WCN_RAIL_COUNT; ++i) piano_wcn_rail_read(r, i, 1);
     for (unsigned i = 0; i < PIANO_WCN_RAIL_COUNT; ++i) {
         const PianoWcnRailRecord *x = &r->rail[i];
-        if (!x->read || !x->read_after) continue;
-        if (x->millivolts_after < x->millivolts || ((x->enable & 0x80u) && !(x->enable_after & 0x80u))) {
+        const PianoWcnRail *t = &piano_wcn_rail_table[i];
+        if (!t->order) continue;
+        if (!x->read_after || !(x->enable_after & 0x80u) ||
+            x->millivolts_after < t->min_mv || x->mode_after < t->min_mode) {
             r->step = -PianoWcnStepCheck;
             return r->error = PianoWcnRailDropped;
         }
@@ -412,7 +421,7 @@ static inline int piano_wcn_rails_get(PianoWcnRails *r, unsigned client)
     if (rc) {
         // Back to what was found: the enables this attempt added are withdrawn unless an owner still runs on the rails (then they
         // are recorded, for the last owner's release). The rails are no longer known to be up either way.
-        if (!(s & PIANO_WCN_CLIENTS)) {
+        if (!r->retained_vote_fields && !(s & PIANO_WCN_CLIENTS)) {
             if (added) piano_wcn_rails_withdraw(r, added);
         } else {
             s |= added << PIANO_WCN_ADDED_SHIFT;
@@ -522,7 +531,7 @@ static inline void piano_wcn_kernel_report(void *c, uint32_t event, uint32_t a, 
 }
 #define PIANO_WCN_KERNEL_RAILS(name, tag, label, vrm, pmic, pmic_type)                                                           \
     PianoWcnKernelRails name = {{&piano_wcn_rails_state, &piano_wcn_pmu_owner, (tag), 0, &name.ops, 0, {}, {}, 0, 0, 0, 0, 0, 0,  \
-                                 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},                                                                   \
+                                 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, nullptr},                                                                   \
                                 {&name, (vrm), (pmic), (pmic_type), piano_wcn_kernel_sleep, piano_wcn_kernel_mutex_lock,            \
                                  piano_wcn_kernel_mutex_unlock, piano_wcn_kernel_report},                                         \
                                 nullptr, (label)}

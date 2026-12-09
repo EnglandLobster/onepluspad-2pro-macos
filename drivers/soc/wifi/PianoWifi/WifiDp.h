@@ -28,9 +28,17 @@
 
 namespace pianowifi {
 
-constexpr uint32_t kDpTclEntries = 64, kDpTxCompEntries = 64, kDpReoEntries = 256, kDpReoExcEntries = 128,
-                   kDpRelEntries = 256, kDpIdleEntries = 1024;
-constexpr uint32_t kDpTxBuffers = 32, kDpTxBufferBytes = 2048;
+// WCN7860 data-path ring sizes from Linux ath12k (erhai-v1.0.2, ATH12K_QMI_MEMORY_MODE_DEFAULT per wifi7/pci.c:168):
+// DP_TCL_DATA_RING_SIZE=512 (dp.h:205, dp.c:464), DP_REO_DST_RING_SIZE=2048 (dp.h:209, dp_rx.c:314),
+// DP_REO_EXCEPTION_RING_SIZE=128 (dp.h:211, dp.c:498), WBM2SW3 rx_release_ring_size=16384 (core.c:56, dp.c:489-491),
+// WBM idle link=32768 (dp.c:709-734, dp.h:188-194, hal.h:45-48: 2730+227+4681+10922=18560 rounded up to power of 2;
+// direct ring since 32768*8=256 KiB < 2 MiB threshold at dp.c:788-793). TX copies frames into DMA-window buffers rather than
+// Linux's 32768-entry pool (core.c:51,54, dp.c:473), sized to firmware MSDU descriptors kWmiCfgNumMsduDesc=0x400 (wifi7/wmi.c:92).
+constexpr uint32_t kDpTclEntries = 512, kDpTxCompEntries = kWmiCfgNumMsduDesc, kDpReoEntries = 2048, kDpReoExcEntries = 128,
+                   kDpRelEntries = 16384, kDpIdleEntries = 32768;
+constexpr uint32_t kDpTxBuffers = kDpTxCompEntries - 1, kDpTxBufferBytes = 2048;
+// Linux ath12k/pci.c netif_napi_add (NAPI_POLL_WEIGHT=64) and wifi7/dp_rx.c:785.
+constexpr uint32_t kDpRxBudget = 64;
 constexpr uint32_t kDpReoErrQueueAddrZero = 0;   // the reorder unit's error 0: no queue descriptor for the frame's TID
 constexpr uint32_t kDpLinkDescBytes = 128;
 // An MSDU link descriptor (the exception ring's entries name these): a 4-byte header, the next descriptor's address info (8),
@@ -57,6 +65,7 @@ struct DpTxBuf {
   uint8_t *va = nullptr;
   uint64_t bus = 0;
   uint32_t length = 0;
+  uint16_t nextFree = 0;
   bool busy = false;
 };
 
@@ -91,6 +100,8 @@ struct Dp {
   uint64_t linkBus = 0;
   uint32_t linkDescs = 0;
   DpTxBuf tx[kDpTxBuffers];
+  static_assert(kDpTxBuffers <= UINT16_MAX);
+  uint32_t freeTx = 0;             // index of first free TX cookie, kDpTxBuffers ends the list
   HttRx *rx = nullptr;             // the refill ring the receive buffers go back into
   bool planned = false, programmed = false, txReady = false;
   uint32_t vdevId = 0, pdevId = 0, bank = 0, tclMetadata = 0, searchIndex = 0, cacheSet = 0, tid = 0;
@@ -114,16 +125,6 @@ inline uint32_t get32(const uint8_t *at)
   return v;
 }
 inline uint32_t get16(const uint8_t *at) { return uint32_t(at[0] | at[1] << 8); }
-
-// The stores into the window (a descriptor, a buffer) are seen by the chip before the pointer write that publishes them.
-inline void publishBarrier()
-{
-#if defined(__aarch64__)
-  __asm__ volatile("dmb oshst" ::: "memory");
-#else
-  __atomic_thread_fence(__ATOMIC_RELEASE);
-#endif
-}
 
 inline void write(Dp &dp, const ChipIo &io, uint32_t address, uint32_t value)
 {
@@ -190,8 +191,21 @@ inline uint32_t load(const volatile uint32_t *at)
 {
   if (!at) return 0;
   const uint32_t v = *at;
-  __atomic_thread_fence(__ATOMIC_ACQUIRE);
+  dmaRmb();
   return v;
+}
+
+// Linux ath12k/hal.c ath12k_hal_srng_access_end: mb() completes DMA reads before releasing destination slots via MMIO.
+inline void publishTail(Dp &dp, const ChipIo &io, CeRing &r)
+{
+  mb();
+  write(dp, io, r.r2 + 4, r.ours * r.words);
+}
+
+inline uint32_t pending(const CeRing &r)
+{
+  const uint32_t head = slotOf(r, load(r.theirs));
+  return head >= r.ours ? head - r.ours : r.entries - r.ours + head;
 }
 
 // The cookie of a buffer address info (bits 31:12 of its second word), and its address.
@@ -224,10 +238,13 @@ inline bool dpPlan(Dp &dp, Arena &arena, HttRx *rx)
   dp.linkDescs = kDpIdleEntries - 1;
   dp.linkVa = arenaAlloc(arena, dp.linkDescs * kDpLinkDescBytes, &dp.linkBus);   // 128-byte aligned (the arena's rule)
   if (!dp.linkVa) return false;
-  for (DpTxBuf &b : dp.tx) {
+  for (uint32_t i = 0; i < kDpTxBuffers; ++i) {
+    DpTxBuf &b = dp.tx[i];
+    b.nextFree = uint16_t(i + 1);
     b.va = arenaAlloc(arena, kDpTxBufferBytes, &b.bus);
     if (!b.va) return false;
   }
+  dp.freeTx = 0;
   dp.planned = true;
   return true;
 }
@@ -319,7 +336,7 @@ inline void dpProgramBlocks(Dp &dp, const ChipIo &io, uint32_t lastBlock, Trace 
         put32(e + 4, uint32_t((bus >> 32) & 0xffu) | kDpRbmIdleDescDev0 << 8 | (i & 0xfffffu) << 12);
       }
       dp.idle.ours = dp.linkDescs;
-      publishBarrier();
+      dmaWmb();
       write(dp, io, dp.idle.r2, dp.idle.ours * dp.idle.words);
       break;
     }
@@ -403,6 +420,43 @@ inline uint32_t httBuildRxSelection(uint8_t *at, uint32_t capacity, uint32_t rad
   return bytes;
 }
 
+// Reap WBM2SW0 transmit completions and push freed cookies onto dp.freeTx,
+// matching ath12k/dp_tx.c ath12k_dp_tx_release_txbuf().
+inline uint32_t dpReapTx(Dp &dp, const ChipIo &io)
+{
+  using namespace dpdetail;
+  uint32_t seen = 0;
+  CeRing &r = dp.txComp;
+  const uint32_t head = slotOf(r, load(r.theirs));
+  bool moved = false;
+  while (r.ours != head) {
+    const uint8_t *e = r.va + r.ours * r.words * 4;
+    const uint32_t cookie = cookieOf(e), info0 = get32(e + 8);
+    const uint32_t source = info0 & kDpRelSrcMask, reason = (info0 >> kDpTqmReasonShift) & kDpTqmReasonMask;
+    ++dp.st.txCompletions;
+    dp.st.lastTxSource = source;
+    dp.st.lastTxReason = reason;
+    if (source == kDpRelSrcTqm) {
+      if (reason == 0) ++dp.st.txAcked;
+      else ++dp.st.txNotAcked;
+    } else if (source == kDpRelSrcFw) {
+      ++dp.st.txFwReleased;
+    } else {
+      ++dp.st.txOtherRelease;
+    }
+    if (cookie < kDpTxBuffers && dp.tx[cookie].busy && addrOf(e) == dp.tx[cookie].bus) {
+      dp.tx[cookie].busy = false;
+      dp.tx[cookie].nextFree = uint16_t(dp.freeTx);
+      dp.freeTx = cookie;
+    } else ++dp.st.txBadCookie;
+    r.ours = (r.ours + 1) % r.entries;
+    moved = true;
+    ++seen;
+  }
+  if (moved) publishTail(dp, io, r);
+  return seen;
+}
+
 // An 802.3 frame out: a transmit buffer, the descriptor, the TCL ring's head. False when the station is not up, the frame does
 // not fit, every buffer is in flight or the ring is full (the caller keeps the frame for a later turn or drops it).
 inline bool dpSend(Dp &dp, const ChipIo &io, const uint8_t *frame, uint32_t length)
@@ -416,13 +470,9 @@ inline bool dpSend(Dp &dp, const ChipIo &io, const uint8_t *frame, uint32_t leng
     ++dp.st.txTooLong;
     return false;
   }
-  int buffer = -1;
-  for (uint32_t i = 0; i < kDpTxBuffers; ++i)
-    if (!dp.tx[i].busy) {
-      buffer = int(i);
-      break;
-    }
-  if (buffer < 0) {
+  if (dp.freeTx == kDpTxBuffers) dpReapTx(dp, io);
+  const uint32_t buffer = dp.freeTx;
+  if (buffer == kDpTxBuffers) {
     ++dp.st.txNoBuffer;
     return false;
   }
@@ -433,7 +483,8 @@ inline bool dpSend(Dp &dp, const ChipIo &io, const uint8_t *frame, uint32_t leng
     return false;
   }
   DpTxBuf &b = dp.tx[buffer];
-  for (uint32_t i = 0; i < length; ++i) b.va[i] = frame[i];
+  dp.freeTx = b.nextFree;
+  __builtin_memcpy(b.va, frame, length);
   b.length = length;
   b.busy = true;
   uint8_t *e = r.va + r.ours * r.words * 4;
@@ -446,7 +497,7 @@ inline bool dpSend(Dp &dp, const ChipIo &io, const uint8_t *frame, uint32_t leng
   put32(e + 24, dp.searchIndex | dp.cacheSet << kDpTclCacheSetShift);
   put32(e + 28, 0);
   r.ours = (r.ours + 1) % r.entries;
-  publishBarrier();
+  dmaWmb();
   write(dp, io, r.r2, r.ours * r.words);
   ++dp.st.txFrames;
   dp.st.txBytes += length;
@@ -499,6 +550,15 @@ inline bool deliverBuffer(Dp &dp, const uint8_t *va, bool first, bool last, bool
 }
 }  // namespace dpdetail
 
+// Recheck hardware ring heads and deferred refill credit before sleeping,
+// matching ath12k/pci.c ath12k_pci_ext_grp_napi_poll (work_done < budget).
+inline bool dpTrafficPending(const Dp &dp)
+{
+  if (!dp.programmed) return false;
+  return dpdetail::pending(dp.reo) || dpdetail::pending(dp.txComp) || dpdetail::pending(dp.reoExc) ||
+         dpdetail::pending(dp.rel3) || (dp.rx && dp.rx->returnCount && httRefillFree(*dp.rx));
+}
+
 // One turn: the transmit completions, the received MSDUs (each delivered and its buffer posted again), the release rings'
 // buffers posted again, the exception ring passed over. `deliver(kind, frame, length)` gets each frame; the frame lives in the
 // receive buffer only until deliver returns. Returns how many entries were seen.
@@ -509,39 +569,14 @@ inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver)
   uint32_t seen = 0;
   if (!dp.programmed) return 0;
   // ---- transmit completions
-  {
-    CeRing &r = dp.txComp;
-    const uint32_t head = slotOf(r, load(r.theirs));
-    bool moved = false;
-    while (r.ours != head) {
-      const uint8_t *e = r.va + r.ours * r.words * 4;
-      const uint32_t cookie = cookieOf(e), info0 = get32(e + 8);
-      const uint32_t source = info0 & kDpRelSrcMask, reason = (info0 >> kDpTqmReasonShift) & kDpTqmReasonMask;
-      ++dp.st.txCompletions;
-      dp.st.lastTxSource = source;
-      dp.st.lastTxReason = reason;
-      if (source == kDpRelSrcTqm) {
-        if (reason == 0) ++dp.st.txAcked;
-        else ++dp.st.txNotAcked;
-      } else if (source == kDpRelSrcFw) {
-        ++dp.st.txFwReleased;
-      } else {
-        ++dp.st.txOtherRelease;
-      }
-      if (cookie < kDpTxBuffers && dp.tx[cookie].busy && addrOf(e) == dp.tx[cookie].bus) dp.tx[cookie].busy = false;
-      else ++dp.st.txBadCookie;
-      r.ours = (r.ours + 1) % r.entries;
-      moved = true;
-      ++seen;
-    }
-    if (moved) write(dp, io, r.r2 + 4, r.ours * r.words);
-  }
+  seen += dpReapTx(dp, io);
   // ---- received MSDUs
   {
     CeRing &r = dp.reo;
-    const uint32_t head = slotOf(r, load(r.theirs));
+    const uint32_t available = pending(r);
+    const uint32_t budget = available < kDpRxBudget ? available : kDpRxBudget;
     bool moved = false;
-    while (r.ours != head) {
+    for (uint32_t i = 0; i < budget; ++i) {
       const uint8_t *e = r.va + r.ours * r.words * 4;
       r.ours = (r.ours + 1) % r.entries;
       moved = true;
@@ -561,14 +596,10 @@ inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver)
       const uint8_t *va = rx->refillVa[cookie];
       if (va)
         deliverBuffer(dp, va, (msdu & kDpMsduFirst) != 0, (msdu & kDpMsduLast) != 0, (msdu & kDpMsduContinuation) != 0, deliver);
-      // the buffer goes back into the refill ring whatever its frame was
-      if (httRefillPost(*rx, cookie)) ++dp.st.rxRecycled;
-      else ++dp.st.rxRecycleFull;
+      // Retain completed buffers until all synchronous deliver callbacks finish; flush once at end of poll.
+      if (httRefillReturn(*rx, cookie, rx->refillBus[cookie])) ++dp.st.rxRecycled;
     }
-    if (moved) {
-      publishBarrier();
-      write(dp, io, r.r2 + 4, r.ours * r.words);
-    }
+    if (moved) publishTail(dp, io, r);
   }
   // ---- the reorder unit's exceptions (2026-11-20, WIFI-RX-STALL.md): the frames are dropped, their receive buffers are not.
   // An entry names an MSDU link descriptor (one of ours: its cookie is its index in the bank, its address that slot's) whose MSDU
@@ -578,9 +609,10 @@ inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver)
   // next level 6 (a radio restart).
   {
     CeRing &r = dp.reoExc;
-    const uint32_t head = slotOf(r, load(r.theirs));
+    const uint32_t available = pending(r);
+    const uint32_t budget = available < kDpRxBudget ? available : kDpRxBudget;
     bool moved = false;
-    while (r.ours != head) {
+    for (uint32_t i = 0; i < budget; ++i) {
       const uint8_t *e = r.va + r.ours * r.words * 4;
       const uint32_t info0 = get32(e + 28);
       dp.st.lastPushReason = (info0 >> kDpReoPushShift) & 0x3u;
@@ -593,7 +625,7 @@ inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver)
       auto takeBack = [&](const uint8_t *info) {
         const uint64_t bus = addrOf(info);
         const uint32_t cookie = cookieOf(info);
-        if (rx && bus && cookie + 1 < kRxRefillEntries && bus == rx->refillBus[cookie] && httRefillPost(*rx, cookie))
+        if (rx && httRefillReturn(*rx, cookie, bus))
           ++dp.st.excBufRecycled;
         else if (bus)
           ++dp.st.excBufOther;
@@ -615,14 +647,15 @@ inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver)
         takeBack(info);
       }
     }
-    if (moved) write(dp, io, r.r2 + 4, r.ours * r.words);
+    if (moved) publishTail(dp, io, r);
   }
   // ---- released receive buffers (ring 3, this chip's host's receive error ring)
   {
     CeRing &r = dp.rel3;
-    const uint32_t head = slotOf(r, load(r.theirs));
+    const uint32_t available = pending(r);
+    const uint32_t budget = available < kDpRxBudget ? available : kDpRxBudget;
     bool moved = false;
-    while (r.ours != head) {
+    for (uint32_t i = 0; i < budget; ++i) {
       const uint8_t *e = r.va + r.ours * r.words * 4;
       const uint32_t cookie = cookieOf(e);
       r.ours = (r.ours + 1) % r.entries;
@@ -668,15 +701,17 @@ inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver)
         if (deliverBuffer(dp, va, (info5 & kRxDescFirstMsdu) != 0, (info5 & kRxDescLastMsdu) != 0, false, deliver))
           ++dp.st.relDelivered;
       }
-      if (ours && httRefillPost(*rx, cookie))
+      if (ours && httRefillReturn(*rx, cookie, rx->refillBus[cookie]))
         ++dp.st.relRecycled;
       else
         ++dp.st.relOther;
     }
-    if (moved) {
-      publishBarrier();
-      write(dp, io, r.r2 + 4, r.ours * r.words);
-    }
+    if (moved) publishTail(dp, io, r);
+  }
+  if (dp.rx && dp.rx->returnCount) {
+    bool deferred = false;
+    httRefillFlush(*dp.rx, &deferred);
+    if (deferred) ++dp.st.rxRecycleFull;
   }
   return seen;
 }

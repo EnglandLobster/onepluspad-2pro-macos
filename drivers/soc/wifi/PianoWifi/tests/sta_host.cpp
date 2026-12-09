@@ -102,7 +102,7 @@ static void testFrames()
   CHECK(dot11BuildAuth(f, 20, kOwn, kAp5, 1) == 0);   // no room: nothing
 
   // The association request on a 5 GHz WPA2 network that asks for spectrum management.
-  ScanList list;
+  ScanListWith<> list;
   addToList(list, beacon(kAp5, kName, sizeof kName, true, true, kDot11CapEss | kDot11CapPrivacy | kDot11CapSpectrumMgmt), 5200, -40);
   const ScanEntry &net = list.entries[0];
   CHECK(net.ssidLength == sizeof kName && std::memcmp(net.ssidRaw, kName, sizeof kName) == 0);
@@ -154,7 +154,7 @@ static void testFrames()
   CHECK(rsnSeen == rsnWant);
 
   // 2.4 GHz, open, twelve rates: eight supported, four extended; no spectrum pair, no RSN; short slot and preamble kept.
-  ScanList list24;
+  ScanListWith<> list24;
   addToList(list24, beacon(kAp24, kName, sizeof kName, false, false,
                            kDot11CapEss | kDot11CapShortPreamble | kDot11CapShortSlot | kDot11CapSpectrumMgmt), 2437, -50);
   AssocRequest r24 = r;
@@ -365,7 +365,7 @@ static Sta chooser(const ScanList &list, const RegDomain *reg, uint32_t flags = 
 
 static void testChoice()
 {
-  ScanList list;
+  ScanListWith<> list;
   const uint16_t cap = kDot11CapEss | kDot11CapPrivacy;
   addToList(list, beacon(kOther, (const uint8_t *)"neighbour", 9, true, true, cap), 5180, -30);   // another name
   addToList(list, beacon(kAp24, kName, sizeof kName, true, false, cap), 2417, -45);
@@ -409,8 +409,16 @@ static void testChoice()
   Sta rOk = chooser(list, &reg);
   c = stadetail::choose(rOk);
   CHECK(c.found && c.index == 2 && c.radar && c.passive && c.powerDbm == 23);
+  // A domain without that channel at all: it is never chosen, whatever the signal (a country's law)
+  RegDomain only24;
+  only24.seen = true;
+  only24.ruleCount = 1;
+  only24.rule[0] = RegRule{2402, 2482, 40, 20, 0};
+  Sta dom = chooser(list, &only24);
+  c = stadetail::choose(dom);
+  CHECK(c.found && c.index == 1 && c.excludedDomain == 1 && c.candidates == 2);
   // nothing of the name
-  ScanList empty;
+  ScanListWith<> empty;
   Sta e = chooser(empty, nullptr);
   CHECK(!stadetail::choose(e).found);
   // the security check
@@ -432,7 +440,7 @@ static void testChoice()
 // gives — events of the message interface, the data interface's peer map, management frames from the access point.
 struct Model {
   Sta sta;
-  ScanList list;
+  ScanListWith<> list;
   RegDomain reg;
   ChanList chanList;
   HttRx htt;

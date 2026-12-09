@@ -106,6 +106,31 @@ inline bool regParse(RegDomain &out, const uint8_t *payload, uint32_t length, bo
   return true;
 }
 
+// A country as the firmware's database names it: two capital letters (ISO 3166-1 alpha-2).
+inline bool countryValid(const char *alpha2)
+{
+  return alpha2 && alpha2[0] >= 'A' && alpha2[0] <= 'Z' && alpha2[1] >= 'A' && alpha2[1] <= 'Z';
+}
+
+// The domain the event describes is that country's.
+inline bool regIsCountry(const RegDomain &reg, const char *alpha2)
+{
+  return reg.seen && countryValid(alpha2) && reg.alpha2[0] == alpha2[0] && reg.alpha2[1] == alpha2[1];
+}
+
+// WMI_SET_CURRENT_COUNTRY: the radio and the two characters, the first in the lowest byte of the word.
+inline uint32_t assocBuildSetCountry(WmiWriter &w, uint8_t *buffer, uint32_t capacity, const char *alpha2)
+{
+  if (!countryValid(alpha2)) return 0;
+  wmiBegin(w, buffer, capacity, kWmiCmdSetCurrentCountry);
+  uint8_t *cmd = wmiStruct(w, kWmiTagSetCurrentCountryCmd, 2);
+  if (cmd) {
+    wmiPut(cmd, 0, kWmiPdevIdSoc);
+    wmiPut(cmd, 1, uint32_t(uint8_t(alpha2[0])) | uint32_t(uint8_t(alpha2[1])) << 8);
+  }
+  return wmiEnd(w);
+}
+
 // A channel the regulatory event allows, and how: the rule that covers it (its whole 20 MHz, start to end) decides. Returns
 // false when no rule covers it, which is how a channel is left out of the list.
 struct RegChannel {
@@ -134,6 +159,45 @@ inline bool regChannel(const RegDomain &reg, uint32_t freq, RegChannel &out)
     return true;
   }
   return false;
+}
+
+// Firmware 5 GHz regulatory rules may split one contiguous band at a DFS boundary
+// (ath12k/reg.c): validate every 20 MHz subchannel and enforce bandwidth/radiation flags.
+inline bool regBondedBand(const RegDomain &reg, unsigned center, unsigned width, bool allowRadar,
+                          RegChannel &limits, bool ofdm = true)
+{
+  const uint32_t maximum = center >= 4900 ? reg.maxBw5 : reg.maxBw24;
+  if (!center || !reg.seen || reg.rulesDropped || (maximum < width && (maximum || width > 20))) return false;
+  RegChannel result;
+  result.freq = center;
+  result.powerDbm = 127;
+  const unsigned low = center - width / 2, high = center + width / 2;
+  const unsigned forbidden = kRegRuleFlagDisabled | (ofdm ? kRegRuleFlagNoOfdm : 0u) |
+                             (width >= 40 ? kRegRuleFlagNoHt40 : 0u) |
+                             (width >= 80 ? kRegRuleFlagNo80Mhz : 0u) |
+                             kRegRuleFlagNo20Mhz |
+                             (width == 160 ? kRegRuleFlagNo160Mhz : 0u);
+  for (unsigned freq = low + 10; freq < high; freq += 20) {
+    bool covered = false;
+    for (uint32_t i = 0; i < reg.ruleCount; ++i) {
+      const RegRule &r = reg.rule[i];
+      if (r.startKhz > freq - 10 || r.endKhz < freq + 10) continue;
+      const unsigned start = r.startKhz > low ? r.startKhz : low;
+      const unsigned end = r.endKhz < high ? r.endKhz : high;
+      if (r.maxBwMhz < end - start) return false;
+      if ((r.flags & forbidden) || (!allowRadar && (r.flags & kRegRuleFlagRadar))) return false;
+      result.passive = result.passive || (r.flags & (kRegRuleFlagRadar | kRegRuleFlagNoIr)) != 0;
+      result.radar = result.radar || (r.flags & kRegRuleFlagRadar) != 0;
+      if (r.powerDbm < result.powerDbm) result.powerDbm = r.powerDbm;
+      covered = true;
+      break;
+    }
+    if (!covered) return false;
+  }
+  result.allowed = true;
+  result.maxBwMhz = width;
+  limits = result;
+  return true;
 }
 
 // ------------------------------------------------------------------------------------------------- 702: the channel list
@@ -307,7 +371,8 @@ inline void chanListFallback(ChanList &list, bool with5GHz)
 struct VdevStart {
   uint32_t vdevId = 0, freq = 0, mode = kWmiModeLegacy5;
   uint32_t centerFreq = 0;                 // boot 10r: the operating width's centre (0: the channel's own)
-  bool allowHt = false, allowVht = false, ht40Above = false;
+  uint32_t centerFreq2 = 0, heOps = 0;
+  bool allowHt = false, allowVht = false, allowHe = false, ht40Above = false;
   uint32_t beaconIntervalTu = 100, dtimPeriod = 1;
   uint32_t txStreams = 1, rxStreams = 1;
   int32_t maxPowerDbm = 20;
@@ -326,6 +391,7 @@ inline uint32_t assocBuildVdevStart(WmiWriter &w, uint8_t *buffer, uint32_t capa
     wmiPut(cmd, 5, 0);                     // a station sends no network name here
     wmiPut(cmd, 18, start.txStreams);
     wmiPut(cmd, 19, start.rxStreams);
+    wmiPut(cmd, 20, start.heOps);
     wmiPut(cmd, 24, kWmiMbssidNonMbssidAp);
     // The puncturing bitmap goes out as the complement of the device's own, which is all ones for an unpunctured channel:
     // the bytes this firmware's own host sends.
@@ -339,11 +405,12 @@ inline uint32_t assocBuildVdevStart(WmiWriter &w, uint8_t *buffer, uint32_t capa
     if (start.radar) info |= kWmiChanInfoDfs;
     if (start.allowHt) info |= kWmiChanInfoAllowHt;
     if (start.allowVht) info |= kWmiChanInfoAllowVht;
+    if (start.allowHe) info |= kWmiChanInfoAllowHe;
     if (start.ht40Above && (start.mode == kWmiModeHt40 || start.mode == kWmiModeHt40G)) info |= kWmiChanInfoHt40Plus;
     const uint32_t power = uint32_t(uint8_t(start.maxPowerDbm));
     wmiPut(channel, 0, start.freq);
     wmiPut(channel, 1, start.centerFreq ? start.centerFreq : start.freq);
-    wmiPut(channel, 2, 0);
+    wmiPut(channel, 2, start.centerFreq2);
     wmiPut(channel, 3, info);
     wmiPut(channel, 4, power << 8 | power << 16);   // a started device's powers are whole dBm
     wmiPut(channel, 5, power << 8);
@@ -555,6 +622,10 @@ struct PeerAssoc {
   uint32_t htRateCount = 0;
   bool vht = false;
   uint32_t vhtRxMaxRate = 0, vhtRxMcs = 0, vhtTxMaxRate = 0, vhtTxMcs = 0;
+  bool he = false;
+  uint32_t bwRxNssOverride = 0, ppetNssM1 = 0, ppetRuMask = 0, ppet[8] = {};
+  uint32_t heCapInfo = 0, heOps = 0, heCapPhy[3] = {}, heMcsCount = 0, heCapInfoExt = 0;
+  uint32_t heRxMcs[2] = {}, heTxMcs[2] = {};
 };
 
 // The command: the fixed structure, the legacy rates as bytes, an empty HT rate array, the VHT rate set structure (all zero
@@ -591,6 +662,17 @@ inline uint32_t assocBuildPeerAssoc(WmiWriter &w, uint8_t *buffer, uint32_t capa
     wmiPut(cmd, 14, assoc.phyMode);
     wmiPut(cmd, 17, assoc.legacyRateCount);
     wmiPut(cmd, 18, assoc.htRateCount);
+    if (assoc.qos && assoc.he) {
+      wmiPut(cmd, 19, assoc.bwRxNssOverride);
+      wmiPut(cmd, 20, assoc.ppetNssM1);
+      wmiPut(cmd, 21, assoc.ppetRuMask);
+      for (unsigned i = 0; i < 8; ++i) wmiPut(cmd, 22 + i, assoc.ppet[i]);
+      wmiPut(cmd, 30, assoc.heCapInfo);
+      wmiPut(cmd, 31, assoc.heOps);
+      for (unsigned i = 0; i < 3; ++i) wmiPut(cmd, 32 + i, assoc.heCapPhy[i]);
+      wmiPut(cmd, 35, assoc.heMcsCount <= 2 ? assoc.heMcsCount : 2u);
+      wmiPut(cmd, 36, assoc.heCapInfoExt);
+    }
   }
   const uint32_t padded = (assoc.legacyRateCount + 3u) & ~3u;
   uint8_t *rates = wmiTlv(w, kWmiTagArrayByte, padded);
@@ -606,7 +688,13 @@ inline uint32_t assocBuildPeerAssoc(WmiWriter &w, uint8_t *buffer, uint32_t capa
     wmiPut(vht, 2, assoc.vhtTxMaxRate);
     wmiPut(vht, 3, assoc.vhtTxMcs);
   }
-  (void)wmiTlv(w, kWmiTagArrayStruct, 0);                            // no HE rate sets
+  const uint32_t heMaps = (assoc.qos && assoc.he) ? (assoc.heMcsCount <= 2 ? assoc.heMcsCount : 2u) : 0u;
+  uint8_t *heSets = wmiTlv(w, kWmiTagArrayStruct, 12u * heMaps);
+  for (uint32_t i = 0; heSets && i < heMaps; ++i) {
+    wmiPut(heSets, 3u * i + 0, (uint32_t(kWmiTagHeRateSet) << kWmiTlvTagShift) | 8u);
+    wmiPut(heSets, 3u * i + 1, assoc.heRxMcs[i]);
+    wmiPut(heSets, 3u * i + 2, assoc.heTxMcs[i]);
+  }
   (void)wmiTlv(w, kWmiTagArrayStruct, 0);                            // no multi-link parameters
   (void)wmiTlv(w, kWmiTagArrayStruct, 0);                            // no EHT rate sets
   (void)wmiTlv(w, kWmiTagArrayStruct, 0);                            // no multi-link partners

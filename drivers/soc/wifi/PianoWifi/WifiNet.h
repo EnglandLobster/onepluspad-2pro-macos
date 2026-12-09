@@ -254,33 +254,71 @@ inline const char *netEapolMessageName(uint32_t message)
 // Frames handed in by other threads (en0's output, the 802.1X port's EAPOL_TX) for the ladder's thread to send; a fixed ring
 // of copies. EAPOL frames may go out before the port is open; the others only after. (Boot 10s: 128 slots, 32 up to 10r; boot
 // 10r's uploads filled 32 at once: 3627 frames refused.)
-constexpr uint32_t kNetQueueSlots = 128;
+constexpr uint32_t kNetQueueSlots = PIANO_WIFI_NET_QUEUE_SLOTS;
 struct NetFrame {
   uint16_t length = 0;
   bool eapol = false;
   uint8_t bytes[PIANO_WIFI_NET_FRAME_MAX];
 };
 struct NetQueue {
-  NetFrame slot[kNetQueueSlots];
+  // The slots are the owner's: the kext allocates them once at its start, up to kNetQueueSlots (200 KiB: not in its static
+  // data, which the kernel collection places in the few gaps its own data leaves). None: every frame is refused as "full".
+  NetFrame *slot = nullptr;
+  uint32_t slots = 0;
   uint32_t head = 0, tail = 0;   // head: the next slot written; tail: the next one sent
+  bool stalled = false;          // a family-owned mbuf awaits space
+  uint32_t highWater = 0, dataCount = 0;
   uint32_t queued = 0, full = 0, sent = 0, dropped = 0;
 };
 
-inline uint32_t netQueueCount(const NetQueue &q) { return (q.head + kNetQueueSlots - q.tail) % kNetQueueSlots; }
+inline uint32_t netQueueCount(const NetQueue &q) { return q.slots ? (q.head + q.slots - q.tail) % q.slots : 0; }
+
+// Leave one usable slot for the supplicant during a group rekey under load.
+inline uint32_t netDataCapacity(const NetQueue &q)
+{
+  return q.slots > 2 ? q.slots - 2 : uint32_t(q.slots == 2);
+}
+
+enum class NetOffer { queued, down, full, retry, badFrame };
+
+template <class Copy>
+inline NetOffer netOffer(NetQueue &q, bool open, bool control, bool canRetry, uint32_t length, Copy copy)
+{
+  if (!open) return NetOffer::down;
+  if (length < 14 || length > PIANO_WIFI_NET_FRAME_MAX) return NetOffer::badFrame;
+  if (q.slots < 2 || netQueueCount(q) == q.slots - 1 || (!control && q.dataCount >= netDataCapacity(q))) {
+    ++q.full;
+    if (!canRetry || q.slots < 2) return NetOffer::full;
+    q.stalled = true;
+    return NetOffer::retry;
+  }
+  NetFrame &f = q.slot[q.head];
+  if (!copy(f)) return NetOffer::badFrame;
+  if (!control) ++q.dataCount;
+  f.eapol = control;
+  f.length = uint16_t(length);
+  q.head = (q.head + 1) % q.slots;
+  const uint32_t used = netQueueCount(q);
+  if (used > q.highWater) q.highWater = used;
+  ++q.queued;
+  return NetOffer::queued;
+}
 
 inline bool netQueuePut(NetQueue &q, const uint8_t *frame, uint32_t length, bool eapol)
 {
-  if (!frame || length < 14 || length > PIANO_WIFI_NET_FRAME_MAX) return false;
-  if ((q.head + 1) % kNetQueueSlots == q.tail) {
-    ++q.full;
-    return false;
-  }
-  NetFrame &f = q.slot[q.head];
-  netdetail::copy(f.bytes, frame, length);
-  f.length = uint16_t(length);
-  f.eapol = eapol;
-  q.head = (q.head + 1) % kNetQueueSlots;
-  ++q.queued;
+  return frame && netOffer(q, true, eapol, false, length, [&](NetFrame &f) {
+    netdetail::copy(f.bytes, frame, length);
+    return true;
+  }) == NetOffer::queued;
+}
+
+inline bool netQueueWake(const NetQueue &q, bool waiting) { return waiting && netQueueCount(q) == 1; }
+
+// Resume once the software ring has drained to half the usable data quota (matches PianoUsbNet's size / 2 low-water mark).
+inline bool netQueueResume(NetQueue &q)
+{
+  if (!q.stalled || netQueueCount(q) > netDataCapacity(q) / 2) return false;
+  q.stalled = false;
   return true;
 }
 
@@ -289,16 +327,34 @@ inline const NetFrame *netQueuePeek(const NetQueue &q) { return q.head == q.tail
 inline void netQueuePop(NetQueue &q, bool sent)
 {
   if (q.head == q.tail) return;
+  if (!q.slot[q.tail].eapol) --q.dataCount;
   q.slot[q.tail].length = 0;
-  q.tail = (q.tail + 1) % kNetQueueSlots;
+  q.tail = (q.tail + 1) % q.slots;
   if (sent) ++q.sent;
   else ++q.dropped;
 }
 
 inline void netQueueClear(NetQueue &q)
 {
+  q.stalled = false;
   while (q.head != q.tail) netQueuePop(q, false);
 }
+
+// The owner returns to RX, completions and station control between slices. A blocked head
+// waits for the next hardware poll even when producers continue to fill the tail.
+enum class TxStep { empty, advanced, blocked };
+enum class TxSlice { empty, budget, blocked };
+template <class Step> inline TxSlice netDrain(unsigned budget, Step step)
+{
+  for (unsigned i = 0; i < budget; ++i) {
+    const TxStep result = step();
+    if (result == TxStep::empty) return TxSlice::empty;
+    if (result == TxStep::blocked) return TxSlice::blocked;
+  }
+  return TxSlice::budget;
+}
+
+inline bool netShouldWait(const NetQueue &q, bool blocked) { return blocked || q.head == q.tail; }
 
 // ----------------------------------------------------------------------------------------------------- the keys
 // The firmware of this chip family installs a group key only after the pairwise one: a group key that comes first waits here

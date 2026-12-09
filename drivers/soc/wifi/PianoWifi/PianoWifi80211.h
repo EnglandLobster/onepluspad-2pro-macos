@@ -194,6 +194,10 @@ class PianoWifi80211 : public IO80211Controller {
   uint32_t gapMode();
   void setGapMode(uint32_t mode, const char *why);
   void refreshRegulatoryCountry();
+  void countryChanged(bool force);
+  // The country generation (piano_wifi_country) COUNTRY_CODE_CHANGED was last posted for; guarded by fLock
+  uint32_t fCountryPosted = 0;
+  bool fCountryPostedValid = false;
 };
 
 // (A subclass of IOEthernetInterface named IO80211Interface was tried for wm2-diag's Rank 2 and cannot be built: the 27.3
@@ -687,6 +691,20 @@ errno_t PianoWifi80211::apple80211(bool set, pianowifi::a80211::Req &rq, const p
       }
     }
   }
+  if (a.effects & kDoSetCountry) {
+    // The firmware sets the country; the request returns once its regulatory event confirmed it (or with why not), outside
+    // every lock, and the front end then takes the new country and tells airportd (COUNTRY_CODE_CHANGED).
+    char was[3] = {};
+    IOLockLock(fLock);
+    memcpy(was, fState->country, sizeof was);
+    IOLockUnlock(fLock);
+    a.error = piano_wifi_set_country(a.country);
+    if (!a.error) countryChanged(true);
+    note80211("%s: PianoWifiCountryV1 SET51 %s (was %s) -> %d (%s)", fIfName, a.country, was, a.error,
+              !a.error ? "the firmware's regulatory event confirmed it" : a.error == EINVAL ? "the firmware refused it"
+              : a.error == ETIMEDOUT ? "no answer in time: the radio keeps its domain" : a.error == ENXIO ? "the radio is not up"
+              : "another change runs");
+  }
   if (a.effects & (kDoPowerChanged | kDoDisassociate)) {
     a.error = piano_wifi_user_control((a.effects & kDoDisassociate) ? PIANO_WIFI_USER_LEAVE :
                                      a.powerOn ? PIANO_WIFI_USER_ON : PIANO_WIFI_USER_OFF);
@@ -892,6 +910,7 @@ void PianoWifi80211::syncDriverAvailable(bool force, const char *why)
 // the station is authorized, failed, superseded or powered off (bounded) lets the next request find the network current.
 void PianoWifi80211::waitAssociationOutcome()
 {
+  const unsigned waitMs = piano_wifi_assoc_radio_usable() ? kAssociateWaitMs : 20000;
   struct piano_wifi_assoc_snapshot raw = {};
   if (piano_wifi_assoc_snapshot(&raw) != 0 || raw.version != PIANO_WIFI_ASSOC_SNAPSHOT_VERSION) return;
   const uint32_t generation = raw.join_generation;
@@ -908,7 +927,7 @@ void PianoWifi80211::waitAssociationOutcome()
     if (!raw.power) { outcome = "power off"; break; }
     if (raw.authorized) { outcome = "authorized"; break; }
     if (raw.associate_result == 2 || raw.associate_result == 9) { outcome = raw.associate_result == 9 ? "timed out" : "failed"; break; }
-    if (elapsedNs >= uint64_t(kAssociateWaitMs) * 1000000ull) { outcome = raw.associated ? "associated, not yet authorized" : "timeout"; break; }
+    if (elapsedNs >= uint64_t(waitMs) * 1000000ull) { outcome = raw.associated ? "associated, not yet authorized" : "timeout"; break; }
   }
   note80211("%s: PianoWifiAssociateWaitV1 generation %u: %s after %llu ms", fIfName, unsigned(generation), outcome,
             (unsigned long long)(elapsedNs / 1000000ull));
@@ -1113,6 +1132,12 @@ void PianoWifi80211::syncAssociation(bool emit, bool powerSetAccepted)
   next.result = raw.associate_result;
   next.generation = raw.join_generation;
   next.state = raw.state;
+  next.phyKind = raw.phy_kind;
+  next.bandwidthMhz = raw.bandwidth_mhz ? raw.bandwidth_mhz : 20;
+  next.ht40Above = raw.ht40_above;
+  next.nss = raw.nss ? raw.nss : 1;
+  next.mcs = raw.mcs;
+  next.guardIntervalNs = raw.guard_interval_ns ? raw.guard_interval_ns : 800;
   Association old = {};
   bool powerChanged = false;
   bool changed = false, associatedChanged = false, authorizedChanged = false, resultChanged = false, bssidChanged = false,
@@ -1134,7 +1159,8 @@ void PianoWifi80211::syncAssociation(bool emit, bool powerSetAccepted)
   ssidChanged = old.ssidLength != next.ssidLength || memcmp(old.ssid, next.ssid, pianowifi::kSsidMax) != 0;
   changed = associatedChanged || authorizedChanged || resultChanged || old.generation != next.generation ||
             stateChanged || bssidChanged || ssidChanged ||
-            old.channel != next.channel || old.rssi != next.rssi;
+            old.channel != next.channel || old.rssi != next.rssi ||
+            old.phyKind != next.phyKind || old.bandwidthMhz != next.bandwidthMhz || old.rate != next.rate;
   IOLockUnlock(fLock);
   if (!emit) { IOLockUnlock(fSyncLock); return; }
   // The initial idle state has no authorization edge. Reconcile after BSD
@@ -1148,9 +1174,10 @@ void PianoWifi80211::syncAssociation(bool emit, bool powerSetAccepted)
   // waits for AUTHORIZE so configd cannot start DHCP early.
   const auto events = associationEvents(old, next, raw.user_stop);
   for (unsigned i = 0; i < events.count; ++i) postEvent(events.codes[i], link);
-  note80211("%s: association state %s (channel %u, rssi %d, rate %u; events emitted)", fIfName,
-            next.associated ? (next.authorized ? "authorized" : "associated") : "idle", unsigned(next.channel), int(next.rssi),
-            unsigned(next.rate));
+  note80211("%s: association state %s (channel %u, %u MHz, phy %u, mcs %u, nss %u, rssi %d, rate %u; events emitted)",
+            fIfName, next.associated ? (next.authorized ? "authorized" : "associated") : "idle",
+            unsigned(next.channel), unsigned(next.bandwidthMhz), unsigned(next.phyKind), unsigned(next.mcs),
+            unsigned(next.nss), int(next.rssi), unsigned(next.rate));
   IOLockUnlock(fSyncLock);
 }
 
@@ -1160,6 +1187,7 @@ void PianoWifi80211::associationTick(thread_call_param_t p, thread_call_param_t)
   Tick tick(self);
   if (!tick.run) return;
   self->syncAssociation(true);
+  self->countryChanged(false);
   self->arm(self->fAssociationCall, kAssociationTickMs);
 }
 
@@ -1262,18 +1290,33 @@ void PianoWifi80211::setGapMode(uint32_t mode, const char *why)
 // service. XX remains the explicit fallback until that event has appeared.
 void PianoWifi80211::refreshRegulatoryCountry()
 {
-  if (!fWifi) return;
-  OSString *country = OSDynamicCast(OSString, fWifi->copyProperty("piano-wifi-regulatory-country"));
-  if (!country) return;
-  const char *text = country->getCStringNoCopy();
-  if (text && country->getLength() >= 2 && text[0] >= 'A' && text[0] <= 'Z' && text[1] >= 'A' && text[1] <= 'Z') {
-    IOLockLock(fLock);
-    fState->country[0] = text[0];
-    fState->country[1] = text[1];
-    fState->country[2] = 0;
-    IOLockUnlock(fLock);
-  }
-  country->release();
+  char text[3] = {};
+  if (piano_wifi_country(text, nullptr) || text[0] < 'A' || text[0] > 'Z' || text[1] < 'A' || text[1] > 'Z') return;
+  IOLockLock(fLock);
+  fState->country[0] = text[0];
+  fState->country[1] = text[1];
+  fState->country[2] = 0;
+  IOLockUnlock(fLock);
+}
+
+// The country of the firmware's domain changed (a SET 51 confirmed, `force`; or seen by the association tick: a radio
+// restart whose firmware kept another domain, an answer after its request's wait): GET 51 answers the new one, and airportd is
+// told once per change with COUNTRY_CODE_CHANGED (it clears its scan cache and reads the country again). The tick's first look
+// only takes the generation: the country airportd read at its start is no change.
+void PianoWifi80211::countryChanged(bool force)
+{
+  char text[3] = {};
+  uint32_t generation = 0;
+  if (piano_wifi_country(text, &generation)) return;
+  IOLockLock(fLock);
+  const bool post = (force || fCountryPostedValid) && generation != fCountryPosted;
+  fCountryPosted = generation;
+  fCountryPostedValid = true;
+  IOLockUnlock(fLock);
+  if (!post) return;
+  refreshRegulatoryCountry();
+  postEvent(pianowifi::a80211::kEvCountryCodeChanged);
+  note80211("%s: PianoWifiCountryV1 the regulatory domain is %s's now: COUNTRY_CODE_CHANGED posted", fIfName, text);
 }
 
 // Every open logged, whoever asks and whatever it asks for: that is the question wm3 answers.

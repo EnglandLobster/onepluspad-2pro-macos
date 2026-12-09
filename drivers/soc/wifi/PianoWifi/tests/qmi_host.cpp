@@ -34,9 +34,9 @@
 //             the configuration (nine pipes, fourteen services, the shadow list with piano-wifi-shadow=1) and the mode;
 //   its faults: a refused request, a missing file, a region larger than the window (the "ask again smaller" form, and the smaller
 //             request answered), a response with the wrong transaction, an indication in the wrong step, and a timeout; the
-//             trace configuration refused, unanswered (given up by the owner) or absent, each going on to the ready indication;
+//             required trace configuration refused, unanswered or absent, each reported at its download step;
 //   the board: the file identifier is the chip capability's board (0xff without one, the radio capability's only noted), the
-//             board file's kind from its own magic, bd_p81.elf for 0xff; every answer reaches the owner with its codes;
+//             board file's kind from its own magic, bdwlan.elf for 0xff; every answer reaches the owner with its codes;
 //   the window: the plan's choice of group and bank, the table's descriptors and the translation of every block, the apply order
 //             with its read-backs, and each refusal (no free bank, a masked group, a 32-bit output size).
 //   c++ -std=c++20 -Wall -Wextra -Werror -I.. qmi_host.cpp ../WifiQrtr.c -o /tmp/qmi_host && /tmp/qmi_host
@@ -918,8 +918,8 @@ struct Host {
     firmware.device = side;
     qcom_qrtr_init(&router, kQrtrLocalNode, &Host::send, this);
     CHECK(qcom_qrtr_add_client(&router, kQrtrClientPort, &Host::receive, this) == 0);
-    files["regdb_xiaomi.bin"] = std::string(13000, 'r');      // three segments
-    files["bd_p81.elf"] = std::string(6144, 'b');             // exactly one segment
+    files["regdb.bin"] = std::string(13000, 'r');      // three segments
+    files["bdwlan.elf"] = std::string(6144, 'b');             // exactly one segment
     files["phy_ucode20.elf"] = std::string(2048, 'm');
     files["aux_ucode20.elf"] = std::string(1024, 'a');
     files["qdss_trace_config_v2.cfg"] = std::string(100, 'q');
@@ -1379,8 +1379,8 @@ static void testClient()
   CHECK(h.client.regionGiven == (1u << 20) + (512u << 10) + (64u << 10));   // the board-file region is not ours to answer
   CHECK(h.client.regions[3].address == 0 && h.client.regions[3].type == kMemBdf);
   // The downloads: the whole files, in segments of at most 6 KiB, and nothing else.
-  CHECK(h.firmware.regdb == h.files["regdb_xiaomi.bin"] && h.firmware.regdbSegments == 3);
-  CHECK(h.firmware.board == h.files["bd_p81.elf"] && h.firmware.boardSegments == 1);
+  CHECK(h.firmware.regdb == h.files["regdb.bin"] && h.firmware.regdbSegments == 3);
+  CHECK(h.firmware.board == h.files["bdwlan.elf"] && h.firmware.boardSegments == 1);
   CHECK(h.firmware.boardType == kBdfTypeBin);   // no ELF magic: the binary kind
   CHECK(h.firmware.qdss == h.files["qdss_trace_config_v2.cfg"] && h.firmware.qdssSegments == 1);
   CHECK(h.firmware.m3Bytes == h.files["phy_ucode20.elf"].size());
@@ -1431,10 +1431,10 @@ static void testClient()
 // timed out. A link that loses every answer reproduces exactly that; the fixed answer takes the exchange to the firmware's ready.
 static void stockFiles(Host &h)
 {
-  h.files["regdb_xiaomi.bin"] = std::string(24278, 'r');        // 4 segments, the last 5846 bytes
+  h.files["regdb.bin"] = std::string(24278, 'r');        // 4 segments, the last 5846 bytes
   std::string board(125272, 'b');                               // 21 segments, an ELF as the stock one
   board[0] = 0x7f, board[1] = 'E', board[2] = 'L', board[3] = 'F';
-  h.files["bd_p81.elf"] = board;
+  h.files["bdwlan.elf"] = board;
   h.files["phy_ucode20.elf"] = std::string(290816, 'm');
   h.files["aux_ucode20.elf"] = std::string(61440, 'a');
   h.files["qdss_trace_config_v2.cfg"] = std::string(6241, 'q');  // 2 segments
@@ -1492,7 +1492,7 @@ static void testFlowControl()
     CHECK(h.client.error == kWlfwErrNone && h.resumeRefusals == 1 && !h.router.resume_owed);
     CHECK(h.firmware.regdbSegments == 4 && h.firmware.boardSegments == 21 && h.firmware.qdssSegments == 2);
     CHECK(h.firmware.boardType == kBdfTypeElf);   // the ELF kind, from the file's own magic
-    CHECK(h.firmware.regdb == h.files["regdb_xiaomi.bin"] && h.firmware.board == h.files["bd_p81.elf"]);
+    CHECK(h.firmware.regdb == h.files["regdb.bin"] && h.firmware.board == h.files["bdwlan.elf"]);
     for (unsigned i = 0; i < 4; ++i) h.turn();   // the last answer reaches the firmware's model
     CHECK(h.firmware.confirmsAsked == h.firmware.resumes && h.firmware.misaddressedResumes == 0 && h.firmware.held.empty());
     CHECK(h.firmware.dataSent == h.client.responses + h.client.indications);
@@ -1508,7 +1508,7 @@ static void testFlowControl()
     CHECK(h.run(512) == kWlfwStepDone);
     CHECK(h.client.boardId == 0xff && h.firmware.lastFileId == 0xff && h.client.phyBoardId == 0xff);
     const char *why = nullptr;
-    CHECK(std::strcmp(wlfwBoardFile(h.client.boardId, &why), "bd_p81.elf") == 0 && why && std::strstr(why, "0xff"));
+    CHECK(std::strcmp(wlfwBoardFile(h.client.boardId, &why), "bdwlan.elf") == 0 && why && std::strstr(why, "0xff"));
     gSimPhyBoard = gSimBoard = 0x21;
   }
   {   // a chip capability without board information: 0xff, whatever the radio's capability said (it is only logged)
@@ -1521,38 +1521,31 @@ static void testFlowControl()
     CHECK(h.firmware.lastFileId == kBoardIdDefault);
     gSimCapBoard = true;
   }
-  {   // the trace configuration refused: noted, the rest of it not sent, and the firmware's ready still awaited and taken
+  {   // A refusal leaves the firmware result visible even if a ready indication follows.
     Host h;
     h.bring();
     stockFiles(h);
     h.firmware.refuseQdss = true;
     CHECK(wlfwStart(h.client, ioOf(h), 0, 0));
-    CHECK(h.run(512) == kWlfwStepDone);
-    CHECK(h.client.qdssRefused && h.client.qdssResult == 1 && h.client.qdssError == 0x2f && h.firmware.qdssSegments == 1);
+    CHECK(h.run(512) == kWlfwStepStopped && h.client.failedStep == kWlfwStepQdss);
+    CHECK(h.client.error == kWlfwErrResult && h.client.resultError == 0x2f && h.firmware.qdssSegments == 1);
   }
-  {   // the trace configuration never answered: the owner's deadline gives that step up, the ready indication is still taken;
-      // in any other step the same give-up is refused (the owner then times the client out)
+  {   // Every required download uses the normal per-request deadline.
     Host h;
     h.bring();
     h.firmware.ignoreQdss = true;
     CHECK(wlfwStart(h.client, ioOf(h), 0, 0));
-    CHECK(!wlfwQdssGiveUp(h.client));
     CHECK(h.run(256) == kWlfwStepQdss && h.client.waiting);
-    CHECK(wlfwQdssGiveUp(h.client) && h.client.qdssTimedOut && h.client.step == kWlfwStepFwReady);
-    h.firmware.indicate(kWlfwFwReadyInd);
-    CHECK(h.run() == kWlfwStepDone && h.client.error == kWlfwErrNone);
+    CHECK(wlfwTimedOut(h.client) == kWlfwStepStopped && h.client.failedStep == kWlfwStepQdss);
+    CHECK(h.client.error == kWlfwErrTimeout && h.client.pendingMessage == kWlfwQdssDownload);
   }
-  {   // no trace configuration on the partition: skipped
+  {
     Host h;
     h.bring();
-    h.files.erase("qdss_trace_config_v2.cfg");
-    h.firmware.earlyFwReady = false;
+    h.files.erase(kQdssName);
     CHECK(wlfwStart(h.client, ioOf(h), 0, 0));
-    // the simulated firmware says "ready" after the trace configuration's last segment; without one it never would: say it here
-    for (unsigned i = 0; i < 256 && h.client.step != kWlfwStepFwReady && h.client.step != kWlfwStepStopped; ++i) h.turn();
-    CHECK(h.client.step == kWlfwStepFwReady && h.client.qdssSkipped && h.firmware.qdssSegments == 0);
-    h.firmware.indicate(kWlfwFwReadyInd);
-    CHECK(h.run() == kWlfwStepDone);
+    CHECK(h.run(256) == kWlfwStepStopped && h.client.failedStep == kWlfwStepQdss);
+    CHECK(h.client.error == kWlfwErrFile && h.firmware.qdssSegments == 0);
   }
 }
 

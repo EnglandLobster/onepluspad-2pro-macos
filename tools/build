@@ -453,9 +453,8 @@ def bluetooth_version():
     bt_dir = REPO / 'drivers/soc/bluetooth'
     files = sorted(p for p in bt_dir.rglob('*')
                    if p.is_file() and 'tests' not in p.relative_to(bt_dir).parts and p.suffix != '.license')
-    for path in [REPO / 'pins/kernel.lock.toml', REPO / 'pins/wifi.lock.toml',
-                 REPO / 'drivers/soc/wifi/erhai-wifi.patch',
-                 REPO / 'drivers/soc/wifi/board-header.py', *files]:
+    wcn = sorted(p for p in (REPO / 'drivers/soc/wifi/include').iterdir() if p.is_file())
+    for path in [REPO / 'pins/kernel.lock.toml', *wcn, REPO / 'drivers/soc/wifi/board-header.py', *files]:
         state.update(path.relative_to(REPO).as_posix().encode() + b'\0' + path.read_bytes() + b'\0')
     return state.hexdigest()
 
@@ -610,14 +609,9 @@ def ensure_driver_groups(output, inputs, groups, versions, persistent=False):
         return
 
     ensure_driver_compile_env(output, inputs)
-    wifi = wifi_tools()
-    wifi_staged = False
     if 'storage' in missing:
         pin = tomllib.loads((REPO / 'pins/software-aes.lock.toml').read_text())['source']
         checkout('software-aes', pin, inputs, output / 'software-aes-upstream', objects_only=True)
-    if 'bluetooth' in missing or 'wifi' in missing:
-        wifi['stage'](output, wifi['source'](output, inputs, checkout), True)
-        wifi_staged = True
     if 'sensors' in missing:
         source = tomllib.loads((REPO / 'pins/sensors.lock.toml').read_text())['source']
         checkout('sensors', source, inputs, output / 'sensors-upstream', objects_only=True)
@@ -636,8 +630,6 @@ def ensure_driver_groups(output, inputs, groups, versions, persistent=False):
     if drivers_py_groups:
         in_container(output, inputs, image, 'drivers.py', '--groups', ','.join(drivers_py_groups))
     if 'wifi' in missing:
-        if not wifi_staged:
-            wifi['stage'](output, wifi['source'](output, inputs, checkout), True)
         in_container(output, inputs, image, 'wifi-kexts.py')
     if 'keyboard' in missing:
         in_container(output, inputs, image, '/project/drivers/board/erhai/keyboard/compile.py')

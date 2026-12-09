@@ -411,9 +411,7 @@ def bluetooth_driver():
     archive.unlink()
     board_header = Path('/build/bluetooth/ErhaiWifiBoard.h')
     run(sys.executable, DRIVERS / 'soc/wifi/board-header.py', PROJECT / 'boards/erhai/board.toml', board_header)
-    wcn_inc = Path('/build/wifi/kernel-source/package/include')
-    if not (wcn_inc / 'PianoWcnRails.h').is_file():
-        raise FileNotFoundError(f'Missing staged PianoWcnRails.h at {wcn_inc}')
+    wcn_inc = DRIVERS / 'soc/wifi/include'
     includes = ['/build/bluetooth', bt, wcn_inc, stage / 'package/PianoPower',
                 stage / 'package/PianoKeyboard', stage / 'package/include', INCLUDE]
     sources = [bt / 'Sm8750Bluetooth.cpp', bt / 'BtFirmware.c', bt / 'QbtTty.c',

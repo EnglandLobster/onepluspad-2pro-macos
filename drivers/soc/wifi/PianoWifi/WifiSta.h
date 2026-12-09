@@ -203,6 +203,8 @@ struct StaEnv {
   const uint8_t *ownMac = nullptr;
   const ScanList *scan = nullptr;
   const RegDomain *reg = nullptr;
+  const HeRadio *heRadio = nullptr;
+  bool svc11ax = false;
   const ChanList *chanList = nullptr;
   const HttRx *htt = nullptr;           // null: the data interface is not connected (no peer map to wait for)
   StaDma frame[kAssocFrameBuffers];
@@ -211,7 +213,7 @@ struct StaEnv {
 
 struct StaChoice {
   bool found = false;
-  uint32_t index = 0, candidates = 0, excludedRadar = 0;
+  uint32_t index = 0, candidates = 0, excludedRadar = 0, excludedDomain = 0;
   uint32_t freq = 0, channel = 0;
   int32_t rssi = 0;
   bool band5 = false, passive = false, radar = false;
@@ -256,7 +258,7 @@ struct Sta {
   uint32_t tries = 0, descId = 0, lastFrameCheck = 0;
   uint16_t seq = 0;
   bool frameOut = false;                // the current frame went out (its answer is waited for)
-  bool authAnswered = false, assocAnswered = false, peerAssocConf = false;
+  bool authAnswered = false, assocAnswered = false, heMuSent = false, peerAssocSent = false, peerAssocConf = false;
   uint16_t authStatus = 0, assocStatus = 0, aid = 0, assocCapability = 0;
   Dot11Answer assocAnswer;
   uint32_t authMs = 0, assocMs = 0;
@@ -334,7 +336,8 @@ inline bool post(Sta &s, Build build)
 }
 
 // The band, the channel and its regulatory facts of a frequency.
-inline void channelFacts(const Sta &s, StaChoice &c)
+// Returns false for a channel the firmware's domain does not allow (a country's law, never transmitted on).
+inline bool channelFacts(const Sta &s, StaChoice &c)
 {
   c.band5 = c.freq >= 4900;
   c.channel = c.band5 ? (c.freq - 5000) / 5 : (c.freq == 2484 ? 14u : (c.freq - 2407) / 5);
@@ -343,16 +346,16 @@ inline void channelFacts(const Sta &s, StaChoice &c)
   c.powerDbm = 20;
   if (s.env.reg && s.env.reg->seen) {
     RegChannel rc;
-    if (regChannel(*s.env.reg, c.freq, rc) && rc.allowed) {
-      c.passive = rc.passive;
-      c.radar = rc.radar;
-      c.powerDbm = rc.powerDbm > 0 ? rc.powerDbm : 20;
-      return;
-    }
+    if (!regChannel(*s.env.reg, c.freq, rc) || !rc.allowed) return false;
+    c.passive = rc.passive;
+    c.radar = rc.radar;
+    c.powerDbm = rc.powerDbm > 0 ? rc.powerDbm : 20;
+    return true;
   }
   // no regulatory word on it: the 5 GHz radar range is treated as a radar channel, as the fallback channel list does
   c.radar = c.band5 && c.freq >= 5260 && c.freq <= 5700;
   c.passive = c.radar;
+  return true;
 }
 
 // The class a candidate is tried in (StaClass): a 5 GHz one weaker than minRssi5 goes after the 2.4 GHz ones.
@@ -371,6 +374,7 @@ inline uint32_t classOf(const Sta &s, const StaChoice &c)
 inline uint32_t chooseAll(const Sta &s, StaChoice *out, uint32_t capacity, uint32_t &total, uint32_t &radar, uint32_t &hidden)
 {
   total = radar = hidden = 0;
+  uint32_t outside = 0;
   if (!s.env.scan || !out || !capacity) return 0;
   const ScanList &list = *s.env.scan;
   uint32_t kept = 0;
@@ -392,7 +396,10 @@ inline uint32_t chooseAll(const Sta &s, StaChoice *out, uint32_t capacity, uint3
     c.freq = e.freq;
     c.rssi = e.rssi;
     c.net = e;
-    channelFacts(s, c);
+    if (!channelFacts(s, c)) {
+      ++outside;
+      continue;
+    }
     if (c.radar && !(s.options.flags & kStaFlagRadarOk)) {
       ++radar;
       continue;
@@ -416,6 +423,7 @@ inline uint32_t chooseAll(const Sta &s, StaChoice *out, uint32_t capacity, uint3
   for (uint32_t i = 0; i < kept; ++i) {
     out[i].candidates = total;
     out[i].excludedRadar = radar;
+    out[i].excludedDomain = outside;
   }
   return kept;
 }
@@ -566,7 +574,8 @@ inline bool postAssoc(Sta &s)
   r.firstChannel = uint8_t(s.choice.channel >= 149 ? 149 : s.choice.channel >= 100 ? 100 : s.choice.channel >= 52 ? 52 : 36);
   r.channelCount = uint8_t(s.choice.channel >= 149 ? 5 : s.choice.channel >= 100 ? 12 : 4);
   r.ht = s.phy.kind != kPhyLegacy;
-  r.vht = s.phy.kind == kPhyVht;
+  r.vht = s.phy.kind >= kPhyVht && s.choice.net.vhtCapSeen;
+  r.he = s.phy.kind == kPhyHe ? &s.phy.ownHe : nullptr;
   r.wmm = s.phy.qos;
   const uint32_t length = dot11BuildAssocRequest(d.va, d.bytes, r);
   return length && postFrame(s, kStaFrameAssoc, length, kDot11AssocRequest);
@@ -611,11 +620,37 @@ inline bool postPeerAssoc(Sta &s)
     a.vhtCaps = s.phy.vhtCaps;
     for (uint32_t i = 0; i < s.phy.htRateCount && i < sizeof a.htRates; ++i) a.htRates[i] = s.phy.htRates[i];
     a.htRateCount = s.phy.htRateCount;
-    a.vht = s.phy.kind == kPhyVht;
+    a.vht = s.phy.kind >= kPhyVht && s.choice.net.vhtCapSeen;
     a.vhtRxMaxRate = s.phy.vhtRxMaxRate;
     a.vhtRxMcs = s.phy.vhtRxMcs;
     a.vhtTxMaxRate = s.phy.vhtTxMaxRate;
     a.vhtTxMcs = s.phy.vhtTxMcs;
+    if (s.phy.kind == kPhyHe) {
+      HeCaps peer = s.phy.peerHe;
+      if (s.assocAnswer.he.seen) {
+        peer = s.assocAnswer.he;
+        for (unsigned i = 0; i < 2; ++i) {
+          peer.rx[i] = phydetail::vhtLimit(peer.rx[i], s.phy.ownHe.tx[i]);
+          peer.tx[i] = phydetail::vhtLimit(peer.tx[i], s.phy.ownHe.rx[i]);
+        }
+        peer.phy[0] &= ~kHePhyCap0Bw80p80;
+        if (!s.phy.bw160) peer.phy[0] &= ~kHePhyCap0Bw160;
+      }
+      a.he = true;
+      a.bwRxNssOverride = s.phy.heBwRxNssOverride;
+      hePpeToWmi(peer.ppe, peer.ppeBytes, a.ppetNssM1, a.ppetRuMask, a.ppet);
+      a.heCapInfo = heGet32(peer.mac);
+      a.heCapInfoExt = heGet16(peer.mac + 4);
+      a.heOps = (s.assocAnswer.heOp.seen ? s.assocAnswer.heOp.params : s.phy.heOpParams) & 0x00ffffffu;
+      a.heCapPhy[0] = heGet32(peer.phy);
+      a.heCapPhy[1] = heGet32(peer.phy + 4);
+      a.heCapPhy[2] = uint32_t(peer.phy[8]) | uint32_t(peer.phy[9]) << 8 | uint32_t(peer.phy[10]) << 16;
+      a.heMcsCount = s.phy.peerHeMcsCount;
+      for (unsigned i = 0; i < a.heMcsCount && i < 2; ++i) {
+        a.heRxMcs[i] = peer.rx[i];
+        a.heTxMcs[i] = peer.tx[i];
+      }
+    }
   }
   a.needPtk4Way = s.rsn;
   a.needGtk2Way = false;
@@ -627,14 +662,18 @@ inline bool postPeerAssoc(Sta &s)
 inline bool postVdevStart(Sta &s)
 {
   // boot 10r: the candidate's HT/VHT choice, made here (its first use) and kept for the association and the peer's
-  s.phy = phyChoose(s.choice.net, s.options.phy, s.options.chains, s.choice.band5, s.choice.freq);
+  s.phy = phyChoose(s.choice.net, s.options.phy, s.options.chains, s.choice.band5, s.choice.freq,
+                    s.env.heRadio, s.env.svc11ax, s.env.reg, (s.options.flags & kStaFlagRadarOk) != 0);
   VdevStart v;
   v.vdevId = s.options.vdevId;
   v.freq = s.choice.freq;
   v.mode = phyMode(s);
   v.centerFreq = s.phy.centerFreq;
+  v.centerFreq2 = s.phy.centerFreq2;
+  v.heOps = s.phy.heOpParams;
   v.allowHt = s.phy.kind != kPhyLegacy;
-  v.allowVht = s.phy.kind == kPhyVht;
+  v.allowVht = s.phy.kind >= kPhyVht && s.choice.net.vhtCapSeen;
+  v.allowHe = s.phy.kind == kPhyHe;
   v.ht40Above = s.phy.ht40Above;
   v.beaconIntervalTu = s.choice.net.beaconInterval ? s.choice.net.beaconInterval : 100;
   v.dtimPeriod = s.choice.net.dtimPeriod ? s.choice.net.dtimPeriod : 1;
@@ -672,7 +711,7 @@ inline void resetJoin(Sta &s)
   renew(s.startResp);
   s.tries = 0;
   s.frameOut = false;
-  s.authAnswered = s.assocAnswered = s.peerAssocConf = false;
+  s.authAnswered = s.assocAnswered = s.heMuSent = s.peerAssocSent = s.peerAssocConf = false;
   s.authStatus = s.assocStatus = s.aid = s.assocCapability = 0;
   renew(s.assocAnswer);
   s.authMs = s.assocMs = 0;
@@ -934,11 +973,30 @@ inline bool staOnEvent(Sta &s, uint32_t id, const uint8_t *payload, uint32_t len
       s.aid = a.aid;
       s.assocCapability = a.capability;
       enter(s, kStaPeerAssoc, nowMs, s.options.stepMs);
-      if (!postPeerAssoc(s)) fail(s, kStaErrBuild, nowMs);
+      if (s.phy.kind == kPhyHe) {
+        // Set HE MU mode before WMI_PEER_ASSOC (ath12k_bss_assoc, mac.c:3728-3787, 3988-3995).
+        s.heMuSent = true;
+        s.peerAssocSent = false;
+        const uint32_t vdev = s.options.vdevId, mu = s.phy.heMuMode;
+        if (!post(s, [&](WmiWriter &w, uint8_t *b, uint32_t c) {
+              return assocBuildVdevSetParam(w, b, c, vdev, kWmiVdevParamSetHeMuMode, mu);
+            }))
+          fail(s, kStaErrBuild, nowMs);
+      } else {
+        s.peerAssocSent = true;
+        if (!postPeerAssoc(s)) fail(s, kStaErrBuild, nowMs);
+      }
       return true;
     }
     if ((a.kind == kDot11AnsDeauth || a.kind == kDot11AnsDisassoc) && (a.toUs || a.broadcast)) {
       ++s.mgmtOurs;
+      if ((s.step == kStaAuth || s.step == kStaAssoc) && s.tries < s.options.frameTries) {
+        s.frameOut = false;
+        s.authAnswered = false;
+        s.pace = nowMs + 120;
+        if (s.step == kStaAssoc) enter(s, kStaAuth, nowMs, s.options.frameWaitMs);
+        return true;
+      }
       if (s.disconnect) return true;
       s.disconnect = a.kind == kDot11AnsDeauth ? kStaDiscDeauth : kStaDiscDisassoc;
       s.disconnectReason = a.reason;
@@ -1210,6 +1268,12 @@ inline int staRun(Sta &s, uint64_t nowMs)
     break;
   }
   case kStaPeerAssoc:
+    if (!s.peerAssocSent) {
+      if (!paced) break;
+      s.peerAssocSent = true;
+      if (!postPeerAssoc(s)) fail(s, kStaErrBuild, nowMs);
+      break;
+    }
     if (s.peerAssocConf || nowMs > s.deadline) {
       if (!s.peerAssocConf) say(s, kStaRepPeerAssocConf, 0, uint32_t(nowMs - s.sentAt));
       enter(s, kStaVdevUp, nowMs, s.options.stepMs);

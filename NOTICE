@@ -371,8 +371,8 @@ WCN7860 Wi-Fi and macOS network services
   drivers/soc/wifi adapts board resources, power, firmware delivery and
   WLAN configuration. userland/wifi-services/erhai-interface.patch
   discovers the actual BSD interface and waits for its publication.
-  erhai-wifi.patch and erhai-interface.patch also carry the later upstream
-  commits 84efb729 (join receipts scoped to the current association) and
+  The local changes in drivers/soc/wifi and erhai-interface.patch also carry
+  the later upstream commits 84efb729 (join receipts scoped to the current association) and
   fb0c440f (radio OFF acknowledgements across a same-cycle ON).
   Trust cache assembly calls the pinned stage-soft-metal.py helpers.
   The six WCN7860 firmware files are stock inputs listed below.

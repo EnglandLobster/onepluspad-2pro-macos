@@ -45,6 +45,9 @@ enum LinkStep : int {
   // Level 7 (WifiSta.h): the scan is done and the virtual device is kept; the transport keeps running and every event goes to
   // the owner's hook first. The level's teardown is then the owner's, after its join.
   kLinkHandOff = 629,
+  // The country of piano-wifi-country: after the regulatory wait and before the channel list, which is then built from the
+  // domain the firmware confirmed (its number is above the ladder's; afterPre places it).
+  kLinkCountry = 630,
 };
 
 enum LinkError : int {
@@ -54,10 +57,29 @@ enum LinkError : int {
 
 // What the machine still has to send. One at a time: the firmware answers each before the next is due.
 enum LinkPending : uint32_t {
-  kLinkSendNothing = 0, kLinkSendConnect, kLinkSendSetup, kLinkSendInit, kLinkSendVdev, kLinkSendScan, kLinkSendStopScan,
+  kLinkSendNothing = 0, kLinkSendMacConfig, kLinkSendConnect, kLinkSendSetup, kLinkSendInit, kLinkSendVdev, kLinkSendScan, kLinkSendStopScan,
   kLinkSendDeleteVdev, kLinkSendHwMode, kLinkSendPdevParam, kLinkSendChanList, kLinkSendConnectHtt, kLinkSendStats,
-  kLinkSendHttVersion, kLinkSendSrng,
+  kLinkSendHttVersion, kLinkSendSrng, kLinkSendCountry,
 };
+
+// The country: where a change stands, and how it ended. A change is done only when the firmware's regulatory event says
+// the domain is that country's and the channel list of that domain went out; a refusal, or no answer, leaves the radio in the
+// domain the firmware last confirmed (Link::reg), whose channel list is the one the firmware has.
+enum LinkCountryState : uint32_t { kCountryIdle = 0, kCountrySend, kCountryWait, kCountryList };
+enum LinkCountryResult : int {
+  kCountryNone = 0, kCountrySet = 1, kCountryAlready = 2, kCountryRefused = -1, kCountryTimeout = -2,
+};
+
+inline const char *linkCountryResultName(int result)
+{
+  switch (result) {
+  case kCountrySet: return "confirmed by the firmware's regulatory event";
+  case kCountryAlready: return "already the firmware's domain";
+  case kCountryRefused: return "refused by the firmware";
+  case kCountryTimeout: return "not answered in time";
+  default: return "not asked";
+  }
+}
 
 inline const char *linkStepName(int step)
 {
@@ -84,6 +106,7 @@ inline const char *linkStepName(int step)
   case kLinkHttVersion: return "the data interface's version";
   case kLinkRxRings: return "the receive rings";
   case kLinkHandOff: return "the scan is done: the virtual device stays for level 7";
+  case kLinkCountry: return "setting the country (piano-wifi-country)";
   default: return "stopped";
   }
 }
@@ -132,6 +155,11 @@ struct LinkOptions {
   // other source, and en1 takes the same.
   bool ownMacSet = false;
   uint8_t ownMac[6] = {};
+  const char *ownMacFrom = "the join profile's address";
+  // The country the radio is put in before its channel list (two capital letters; none keeps the firmware's own domain),
+  // and how long the firmware's answer is waited for (here and for level 7's changes).
+  char country[3] = {};
+  uint32_t countryWaitMs = kCountryWaitMsDefault;
 };
 
 // One channel visit as the firmware's channel-information event ends it.
@@ -175,11 +203,20 @@ struct Link {
   int endpoint = -1;                               // the endpoint the firmware's message interface got
   uint32_t pending = kLinkSendNothing;
   uint64_t deadline = 0, settle = 0, extSettle = 0, began = 0;
+  bool macConfigSeen = false, macConfigSent = false;
+  uint32_t concurrentScanConfig = 0, firmwareModeConfig = 0;
   bool ext2Seen = false;          // the second extended capability event: the last the firmware sends before it waits
   bool scanStarted = false, scanCompleted = false, scanTimedOut = false, stopped = false, deleted = false;
   uint32_t scanReason = 0, scanChannels = 0, scanEventsSeen = 0;
-  // the radio's set-up (P22, §10.27)
-  RegDomain reg;
+  // the radio's set-up (P22, §10.27). reg: the last regulatory event whose status says the domain is set (the firmware's domain
+  // now); regEvent: the last one as it came, a refusal included. regApplied: the accepted events the channel list sent covers.
+  RegDomain reg, regEvent;
+  uint32_t regEvents = 0, regAccepted = 0, regRefused = 0, regApplied = 0, chanListsSent = 0;
+  // The country asked for (piano-wifi-country at step 630, or level 7's linkSetCountry), the firmware's status of a refusal
+  char countryAsked[3] = {};
+  uint32_t countryState = kCountryIdle, countryStatus = 0, countryMark = 0;
+  int countryResult = kCountryNone;
+  uint64_t countryDeadline = 0, countrySentAt = 0, countryDoneAt = 0;
   ChanList chanList;
   uint32_t paramsSent = 0, hwModeStatus = 0, chanListChannels = 0;
   bool hwModeSent = false, hwModeAnswered = false, chanListSent = false, chanListFromEvent = false;
@@ -238,6 +275,7 @@ inline void enter(Link &link, int step, uint64_t nowMs)
   link.step = step;
   link.deadline = nowMs + (step == kLinkScanning ? link.options.scanWaitMs
                            : step == kLinkRegWait ? link.options.regWaitMs + link.options.timeoutMs
+                           : step == kLinkCountry ? link.options.countryWaitMs + link.options.timeoutMs
                            : step == kLinkHold    ? link.options.holdMs + link.options.timeoutMs
                                                   : link.options.timeoutMs);
   if (link.note) link.note(link.noteCtx, step, linkStepName(step));
@@ -252,7 +290,7 @@ inline void chooseVdevMac(Link &link)
   const uint8_t *from = nullptr;
   if (link.options.ownMacSet && wmiMacUsable(link.options.ownMac)) {
     from = link.options.ownMac;
-    link.vdevMacFrom = "the join profile's address";
+    link.vdevMacFrom = link.options.ownMacFrom;
   } else if (wmiMacUsable(link.ready.mac)) {
     from = link.ready.mac;
     link.vdevMacFrom = "the firmware's ready event";
@@ -327,6 +365,69 @@ inline int send(Link &link, uint8_t endpoint, Build build)
   return 1;
 }
 
+// WMI_SET_CURRENT_COUNTRY for the country asked; once it is out, the firmware's next regulatory events are what answers it.
+inline int sendCountry(Link &link, uint64_t nowMs)
+{
+  const char *alpha2 = link.countryAsked;
+  const int rc = send(link, uint8_t(link.endpoint), [&](uint8_t *at, uint32_t capacity) {
+    WmiWriter w;
+    return assocBuildSetCountry(w, at, capacity, alpha2);
+  });
+  if (rc == 1) {
+    link.countryState = kCountryWait;
+    link.countryMark = link.regEvents;
+    link.countrySentAt = nowMs;
+    link.countryDeadline = nowMs + link.options.countryWaitMs;
+  }
+  return rc;
+}
+
+// The answer to a country sent: a refusal ends the change (the firmware keeps its domain, Link::reg); an accepted event of the
+// country asked confirms it (kCountryList: its channel list goes out next); an accepted event of another country (an earlier
+// domain's, arriving late) is not the answer, and the wait goes on until its deadline.
+inline void countryCheck(Link &link, uint64_t nowMs)
+{
+  if (link.countryState != kCountryWait) return;
+  if (link.regEvents != link.countryMark) {
+    link.countryMark = link.regEvents;
+    if (link.regEvent.status != kRegStatusPass) {
+      link.countryStatus = link.regEvent.status;
+      link.countryResult = kCountryRefused;
+      link.countryState = kCountryIdle;
+      link.countryDoneAt = nowMs;
+      return;
+    }
+    if (regIsCountry(link.reg, link.countryAsked)) {
+      link.countryState = kCountryList;
+      return;
+    }
+  }
+  if (nowMs >= link.countryDeadline) {
+    link.countryResult = kCountryTimeout;
+    link.countryState = kCountryIdle;
+    link.countryDoneAt = nowMs;
+  }
+}
+
+// The channel list of the firmware's domain (Link::reg), or this driver's static one when the firmware has said none; with the
+// domain's own list the scans visit every channel it allows (P23b).
+inline void chanListFromReg(Link &link)
+{
+  link.chanListFromEvent = false;
+  if (link.reg.seen) chanListBuild(link.chanList, link.reg, link.options.with5GHz);
+  if (link.reg.seen && link.chanList.count) link.chanListFromEvent = true;
+  else chanListFallback(link.chanList, link.options.with5GHz);
+  link.chanListChannels = link.chanList.count;
+  // P23b: the scan visits every channel the firmware's own domain allows — its radar channels too, which a passive scan may
+  // listen on (the 10:40 boot missed a network the static 22 left out) — instead of the static table. Only a list that came
+  // from the regulatory event is used this way: the fallback names channels the domain may not allow.
+  if (link.chanListFromEvent && link.chanList.count) {
+    link.request.channelCount = 0;
+    for (uint32_t i = 0; i < link.chanList.count && i < sizeof link.request.channels / sizeof link.request.channels[0]; ++i)
+      link.request.channels[link.request.channelCount++] = link.chanList.entry[i].freq;
+  }
+}
+
 // The one command outstanding, if the turn can send it. Returns true when it went out.
 inline bool sendPending(Link &link, uint64_t nowMs)
 {
@@ -345,6 +446,24 @@ inline bool sendPending(Link &link, uint64_t nowMs)
     rc = send(link, 0, [](uint8_t *at, uint32_t capacity) { return htcBuildSetupComplete(at, capacity); });
     if (rc == 1) enter(link, kLinkCapability, nowMs);
     break;
+  case kLinkSendMacConfig:
+    rc = send(link, uint8_t(link.endpoint), [&](uint8_t *at, uint32_t capacity) {
+      WmiWriter w;
+      // SET_MAC_CONFIG directly follows SET_HW_MODE in the WCN7860 command and tag tables.
+      wmiBegin(w, at, capacity, kWmiCmdPdevSetHwMode + 1);
+      auto *cmd = wmiStruct(w, kWmiTagPdevSetHwModeCmd + 1, 3);
+      if (cmd) {
+        wmiPut(cmd, 0, kWmiPdevIdSoc);
+        wmiPut(cmd, 1, link.concurrentScanConfig);
+        wmiPut(cmd, 2, link.firmwareModeConfig & ~(1u << 26));  // ASYNC_SBS
+      }
+      return wmiEnd(w);
+    });
+    if (rc != 1) return false;
+    link.macConfigSent = true;
+    link.pending = kLinkSendNothing;
+    afterPre(link, kLinkHwMode, nowMs);
+    return true;
   case kLinkSendInit: {
     const uint32_t chains = chainMaskOf(link.caps.rfChains);
     rc = send(link, uint8_t(link.endpoint), [&](uint8_t *at, uint32_t capacity) {
@@ -456,6 +575,7 @@ inline bool sendPending(Link &link, uint64_t nowMs)
     });
     if (rc == 1) {
       link.chanListSent = true;
+      ++link.chanListsSent;
       link.pace = nowMs + link.options.paceMs;
     }
     break;
@@ -466,6 +586,9 @@ inline bool sendPending(Link &link, uint64_t nowMs)
       return wmiBuildStartScan(w, at, capacity, request);
     });
     if (rc == 1) enter(link, kLinkScanning, nowMs);
+    break;
+  case kLinkSendCountry:
+    rc = sendCountry(link, nowMs);
     break;
   case kLinkSendStopScan:
     rc = send(link, uint8_t(link.endpoint), [&](uint8_t *at, uint32_t capacity) {
@@ -497,6 +620,15 @@ inline void afterPre(Link &link, int from, uint64_t nowMs)
 {
   const uint32_t pre = link.options.pre;
   link.pace = 0;
+  // The country (630) runs between the regulatory wait (622) and the channel list (623): after it the ladder goes on as after
+  // the wait, the country left out.
+  const bool pastCountry = from == kLinkCountry;
+  if (pastCountry) from = kLinkRegWait;
+  // ath12k configures DBS first, then applies the firmware's MAC policy.
+  if (from == kLinkHwMode && link.macConfigSeen && !link.macConfigSent) {
+    link.pending = kLinkSendMacConfig;
+    return;
+  }
   if (from < kLinkPdevParams && (pre & kPrePdevParams)) {
     enter(link, kLinkPdevParams, nowMs);
     link.pending = kLinkSendPdevParam;
@@ -507,20 +639,25 @@ inline void afterPre(Link &link, int from, uint64_t nowMs)
     link.regDeadline = nowMs + link.options.regWaitMs;
     return;
   }
+  // The country of piano-wifi-country, unless the firmware's domain already is that country's. Whatever its answer, the
+  // channel list below is built from the domain the firmware last confirmed.
+  if (!pastCountry && from < kLinkChanList && (pre & kPreChanList) && countryValid(link.options.country)) {
+    link.countryAsked[0] = link.options.country[0];
+    link.countryAsked[1] = link.options.country[1];
+    link.countryAsked[2] = 0;
+    if (regIsCountry(link.reg, link.countryAsked)) {
+      link.countryResult = kCountryAlready;
+    } else {
+      enter(link, kLinkCountry, nowMs);
+      link.countryState = kCountrySend;
+      link.pending = kLinkSendCountry;
+      return;
+    }
+  }
   if (from < kLinkChanList && (pre & kPreChanList)) {
     // The firmware's own domain when its event arrived, and the static list of WifiHw.h when it did not.
-    if (link.reg.seen) chanListBuild(link.chanList, link.reg, link.options.with5GHz);
-    if (link.reg.seen && link.chanList.count) link.chanListFromEvent = true;
-    else chanListFallback(link.chanList, link.options.with5GHz);
-    link.chanListChannels = link.chanList.count;
-    // P23b: the scan visits every channel the firmware's own domain allows — its radar channels too, which a passive scan may
-    // listen on (the 10:40 boot missed a network the static 22 left out) — instead of the static table. Only a list that came
-    // from the regulatory event is used this way: the fallback names channels the domain may not allow.
-    if (link.chanListFromEvent && link.chanList.count) {
-      link.request.channelCount = 0;
-      for (uint32_t i = 0; i < link.chanList.count && i < sizeof link.request.channels / sizeof link.request.channels[0]; ++i)
-        link.request.channels[link.request.channelCount++] = link.chanList.entry[i].freq;
-    }
+    chanListFromReg(link);
+    link.regApplied = link.regAccepted;
     enter(link, kLinkChanList, nowMs);
     link.pending = kLinkSendChanList;
     return;
@@ -819,7 +956,17 @@ inline void onEvent(Link &link, const uint8_t *message, uint32_t length, uint64_
     (void)scanAdd(link.scan, rx);
     return;
   }
-  case kWmiEvtServiceReadyExt:
+  case kWmiEvtServiceReadyExt: {
+    uint32_t size = 0;
+    const auto *ext = wmiFind(payload, payloadLength, kWmiTagServiceReadyExtEvent, &size);
+    if (!ext || size < 8) { fail(link, kLinkErrMessage); return; }
+    link.concurrentScanConfig = wmiGet(ext, 0);
+    link.firmwareModeConfig = wmiGet(ext, 1);
+    link.macConfigSeen = true;
+    (void)wmiParseServiceReadyExt(link.caps, payload, payloadLength);
+    ++link.extEvents;
+    return;
+  }
   case kWmiEvtServiceReadyExt2:
     ++link.extEvents;
     if (id == uint32_t(kWmiEvtServiceReadyExt2)) link.ext2Seen = true;
@@ -827,8 +974,19 @@ inline void onEvent(Link &link, const uint8_t *message, uint32_t length, uint64_
   case kWmiEvtRegChanListCc:
   case kWmiEvtRegChanListCcExt:
     // The firmware sends its regulatory domain by itself after the initialisation: it is what the channel list is built from
-    // (P22, §10.27). A second one replaces the first, as a domain change would.
-    if (!regParse(link.reg, payload, payloadLength, id == uint32_t(kWmiEvtRegChanListCcExt))) ++link.badMessages;
+    // (P22, §10.27). A later one replaces it when its status says the domain is set (a country change, ours or the firmware's);
+    // one that refuses a change describes no domain the firmware is in, and only answers that change (countryCheck).
+    if (!regParse(link.regEvent, payload, payloadLength, id == uint32_t(kWmiEvtRegChanListCcExt))) {
+      ++link.badMessages;
+      return;
+    }
+    ++link.regEvents;
+    if (link.regEvent.status == kRegStatusPass) {
+      link.reg = link.regEvent;
+      ++link.regAccepted;
+    } else {
+      ++link.regRefused;
+    }
     return;
   case kWmiEvtPdevSetHwModeResp: {
     link.hwModeAnswered = true;
@@ -857,13 +1015,23 @@ inline void onEvent(Link &link, const uint8_t *message, uint32_t length, uint64_
 
 // The ladder begins: the copy engine's rings must already run (the owner planned and programmed them, and posted the receive
 // buffers), and the firmware speaks first, so this only sets the step and its deadline.
+// A link made fresh, all but the scan list's storage, which is the owner's (WifiWmi.h ScanList).
+inline void linkReset(Link &link)
+{
+  ScanEntry *const entries = link.scan.entries;
+  const uint32_t capacity = link.scan.capacity;
+  renew(link);
+  link.scan.entries = entries;
+  link.scan.capacity = capacity;
+}
+
 inline void linkBegin(Link &link, Ce &ce, const ChipIo &io, const LinkOptions &options, uint64_t nowMs)
 {
   const auto note = link.note;
   void *const ctx = link.noteCtx;
   const auto hook = link.hook;
   void *const hookCtx = link.hookCtx;
-  renew(link);
+  linkReset(link);
   link.ce = &ce;
   link.io = io;
   link.options = options;
@@ -952,6 +1120,58 @@ inline int linkSendHtt(Link &link, const uint8_t *message, uint32_t length)
   return rc;
 }
 
+// Level 7's share of the ladder, each hand-off turn: a country asked (linkSetCountry) goes out and its answer is read;
+// and whenever the firmware has set a domain whose channel list it does not have yet — the country asked, or one it changed
+// to by itself, or an answer that came after its wait — that list goes out, and the scans' channels follow it. A change is
+// confirmed (kCountrySet) only once its list is out.
+inline void handOffTurn(Link &link, uint64_t nowMs)
+{
+  using namespace linkdetail;
+  if (link.countryState == kCountrySend && sendCountry(link, nowMs) < 0) return;   // a refused send stopped the link
+  countryCheck(link, nowMs);
+  const bool lists = (link.options.pre & kPreChanList) != 0;
+  if (lists && link.regAccepted != link.regApplied) {
+    const uint32_t accepted = link.regAccepted;
+    chanListFromReg(link);
+    const ChanList *list = &link.chanList;
+    const int rc = send(link, uint8_t(link.endpoint), [&](uint8_t *at, uint32_t capacity) {
+      WmiWriter w;
+      return assocBuildChanList(w, at, capacity, *list, false);
+    });
+    if (rc < 0) return;
+    if (rc == 1) {
+      link.regApplied = accepted;
+      link.chanListSent = true;
+      ++link.chanListsSent;
+    }
+  }
+  if (link.countryState == kCountryList && (!lists || link.regApplied == link.regAccepted)) {
+    link.countryResult = kCountrySet;
+    link.countryState = kCountryIdle;
+    link.countryDoneAt = nowMs;
+  }
+}
+
+// A country change at level 7: taken only on the hand-off and when no other change runs. Returns false when not taken;
+// a country that already is the firmware's domain is done at once (kCountryAlready). The result is Link::countryResult.
+inline bool linkSetCountry(Link &link, const char *alpha2, uint64_t nowMs)
+{
+  if (link.step != kLinkHandOff || !countryValid(alpha2) || link.countryState != kCountryIdle) return false;
+  link.countryAsked[0] = alpha2[0];
+  link.countryAsked[1] = alpha2[1];
+  link.countryAsked[2] = 0;
+  link.countryResult = kCountryNone;
+  link.countryStatus = 0;
+  link.countrySentAt = link.countryDoneAt = 0;
+  if (regIsCountry(link.reg, alpha2)) {
+    link.countryResult = kCountryAlready;
+    link.countryDoneAt = nowMs;
+    return true;
+  }
+  link.countryState = kCountrySend;   // the next hand-off turn sends it
+  return true;
+}
+
 // One turn of the ladder: the copy engine's events, the buffers given back, the one command outstanding if it can go out, the
 // steps that move by themselves (the scan after its settle time, the teardown), then the step's deadline. Returns the step.
 inline int linkRun(Link &link, uint64_t nowMs)
@@ -959,7 +1179,10 @@ inline int linkRun(Link &link, uint64_t nowMs)
   using namespace linkdetail;
   if (!link.ce || link.step == kLinkDone || link.step == kLinkStopped) return link.step;
   linkPump(link, nowMs);
-  if (link.step == kLinkHandOff) return link.step;   // level 7's: the transport only
+  if (link.step == kLinkHandOff) {   // level 7's: the transport, and a country change or a new domain's channel list
+    handOffTurn(link, nowMs);
+    return link.step;
+  }
   if (link.step == kLinkDone || link.step == kLinkStopped) return link.step;
   if (link.pending != kLinkSendNothing) {
     sendPending(link, nowMs);
@@ -1018,6 +1241,18 @@ inline int linkRun(Link &link, uint64_t nowMs)
   if (link.step == kLinkRegWait && link.pending == kLinkSendNothing && (link.reg.seen || nowMs >= link.regDeadline)) {
     afterPre(link, kLinkRegWait, nowMs);
     sendPending(link, nowMs);
+    return link.step;
+  }
+  // The firmware's answer to the country, or its wait running out; the channel list follows either way.
+  if (link.step == kLinkCountry && link.pending == kLinkSendNothing) {
+    countryCheck(link, nowMs);
+    if (link.countryState == kCountryList) link.countryResult = kCountrySet;   // the list is the next step
+    if (link.countryResult != kCountryNone) {
+      link.countryState = kCountryIdle;
+      if (!link.countryDoneAt) link.countryDoneAt = nowMs;
+      afterPre(link, kLinkCountry, nowMs);
+      sendPending(link, nowMs);
+    }
     return link.step;
   }
   // The scan follows the virtual device once the settle time has passed — or, with piano-wifi-l6pre bit 6, the level holds

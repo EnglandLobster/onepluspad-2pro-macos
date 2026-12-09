@@ -9,7 +9,7 @@
 extern "C" {
 #endif
 
-#define PIANO_WIFI_ASSOC_SNAPSHOT_VERSION 2u
+#define PIANO_WIFI_ASSOC_SNAPSHOT_VERSION 3u
 #define PIANO_WIFI_ASSOC_SSID_MAX 32u
 
 struct piano_wifi_assoc_snapshot {
@@ -33,6 +33,13 @@ struct piano_wifi_assoc_snapshot {
   uint32_t associate_result;
   uint32_t user_stop;  // public link hidden during user stop/replacement; local leave is voluntary
   uint32_t join_generation;  // accepted SET20 serial, zero for kernel-only diagnostic joins
+  uint8_t phy_kind;          // WifiHtVht.h PhyKind: 0=legacy, 1=HT, 2=VHT, 3=HE
+  uint8_t bandwidth_mhz;     // 20, 40, 80, 160
+  uint8_t ht40_above;        // 1 when 40 MHz secondary channel is above primary
+  uint8_t nss;               // negotiated spatial streams
+  uint8_t mcs;               // negotiated max MCS index
+  uint8_t reserved_phy;
+  uint16_t guard_interval_ns;  // 400, 800, 1600, 3200
 };
 
 // Returns 0 and fills a current-version snapshot. The function is safe before the
@@ -47,6 +54,14 @@ enum { PIANO_WIFI_USER_OFF = 0, PIANO_WIFI_USER_ON = 1, PIANO_WIFI_USER_LEAVE = 
 // Leave and ON publish intent. OFF waits for bounded hardware confirmation
 // from the radio worker, which owns WMI, DMA and physical power.
 int piano_wifi_user_control(uint32_t operation);
+
+// The regulatory country. piano_wifi_country: the country of the domain the firmware set (two capital letters and a
+// NUL in alpha2[3]) and a generation that moves with every change of it; ENOENT before the firmware's first regulatory event.
+// piano_wifi_set_country: asks the firmware for another country and returns 0 only once the firmware's regulatory event
+// confirmed it and that domain's channel list went out; EINVAL when refused, ETIMEDOUT without an answer in time (the radio
+// then keeps the domain piano_wifi_country names), ENXIO while the radio is not up, EBUSY while another change runs.
+int piano_wifi_country(char *alpha2, uint32_t *generation);
+int piano_wifi_set_country(const char *alpha2);
 
 #ifdef __cplusplus
 }

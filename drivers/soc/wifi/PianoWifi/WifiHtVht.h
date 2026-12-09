@@ -13,6 +13,7 @@
 #include <stdint.h>
 #include "WifiHw.h"
 #include "WifiWmi.h"
+#include "WifiAssoc.h"
 
 namespace pianowifi {
 
@@ -25,7 +26,7 @@ constexpr uint8_t kOwnAmpduParams = 0x03;   // the largest A-MPDU 2^(13+3)-1 byt
 constexpr uint32_t kOwnVhtCap = kDot11VhtCapRxLdpc | kDot11VhtCapSgi80 | kDot11VhtCapRxStbc1 | (3u << kDot11VhtCapAmpduShift);
 constexpr uint16_t kOwnVhtMcsMap = 0xfffa;  // streams 1 and 2: MCS 0-9; 3-8: none
 
-enum PhyKind : uint32_t { kPhyLegacy = 0, kPhyHt = 1, kPhyVht = 2 };
+enum PhyKind : uint32_t { kPhyLegacy = 0, kPhyHt = 1, kPhyVht = 2, kPhyHe = 3 };
 
 struct PhyChoice {
   uint32_t kind = kPhyLegacy;       // what is used (the wish limited by the network and the band)
@@ -37,6 +38,11 @@ struct PhyChoice {
   uint32_t htRateCount = 0;
   // the VHT rate set as the firmware reads it (its "receive" is the peer's transmit: the field names are the wire's)
   uint32_t vhtRxMaxRate = 0, vhtRxMcs = 0, vhtTxMaxRate = 0, vhtTxMcs = 0;
+  // HE negotiation (level 7 piano-wifi-phy=3)
+  bool bw160 = false;
+  uint32_t centerFreq2 = 0, heOpParams = 0, heMuMode = 0, heBwRxNssOverride = 0;
+  uint32_t peerHeMcsCount = 0, wideNss = 0;
+  HeCaps ownHe, peerHe;
   const char *why = "";             // why the wish was cut down (the log says it)
 };
 
@@ -171,6 +177,230 @@ inline PhyChoice phyChoose(const ScanEntry &net, uint32_t wish, uint32_t chains,
   return c;
 }
 
-inline const char *phyKindName(uint32_t kind) { return kind == kPhyVht ? "VHT" : kind == kPhyHt ? "HT" : "legacy"; }
+inline const char *phyKindName(uint32_t kind)
+{
+  return kind == kPhyHe ? "HE" : kind == kPhyVht ? "VHT" : kind == kPhyHt ? "HT" : "legacy";
+}
+
+inline unsigned heCommonNss(uint16_t rx, uint16_t tx)
+{
+  unsigned n = 0;
+  while (n < 8 && ((rx >> (2 * n)) & 3u) != 3u && ((tx >> (2 * n)) & 3u) != 3u) ++n;
+  return n;
+}
+
+// Negotiates 5 GHz HE80/HE160 (or HE40/HE20 when narrower) on top of HT/VHT choice, falling back to VHT/HT/legacy
+// when wish < kPhyHe, firmware lacks 11ax/EXT caps, regulatory forbids 11ax, or the AP does not speak HE.
+inline PhyChoice phyChoose(const ScanEntry &net, uint32_t wish, uint32_t chains, bool band5, uint32_t freq,
+                           const HeRadio *heRadio, bool svc11ax, const RegDomain *reg, bool allowRadar)
+{
+  PhyChoice c = phyChoose(net, wish, chains, band5, freq);
+  if (wish < kPhyHe || !band5 || !svc11ax || !heRadio || !heRadio->caps.seen || !c.qos) return c;
+  if (!net.he.seen || !net.heOp.seen) {
+    c.why = "the network sends no HE capability or operation element";
+    return c;
+  }
+  if (reg && reg->seen && (reg->phyBitmap & kRegPhyBitmapNo11ax)) {
+    c.why = "the regulatory domain disables 11ax";
+    return c;
+  }
+  const uint32_t primaryCh = (freq >= 5000) ? (freq - 5000) / 5 : 0;
+  if (net.htPrimary && net.htPrimary != primaryCh) {
+    c.why = "AP HT primary channel disagrees with BSS frequency";
+    return c;
+  }
+
+  HeCenters centers = net.vhtOpSeen ? heCenters(freq, net.vhtOp) : HeCenters{};
+  if (net.heOp.params & (1u << 14)) {
+    const HeCenters emb = heCenters(freq, net.heOp.vht);
+    if (!net.vhtOpSeen) centers = emb;
+    else if (centers.primary80 != emb.primary80 || centers.wide != emb.wide) {
+      c.why = "HE and VHT operation centres disagree";
+      return c;
+    }
+  }
+
+  const uint32_t streams = chains >= 2 ? 2 : 1;
+  HeCaps own = heRadio->caps;
+  own.rx[0] = wmiHeMcs(own.rx[0], streams);
+  own.tx[0] = wmiHeMcs(own.tx[0], streams);
+  own.rx[1] = wmiHeMcs(own.rx[1], streams);
+  own.tx[1] = wmiHeMcs(own.tx[1], streams);
+
+  HeCaps peer = net.he;
+  for (unsigned i = 0; i < 2; ++i) {
+    peer.rx[i] = phydetail::vhtLimit(peer.rx[i], own.tx[i]);
+    peer.tx[i] = phydetail::vhtLimit(peer.tx[i], own.rx[i]);
+  }
+  // Verify BSS Basic HE-MCS and NSS Set in both directions (IEEE 802.11ax 27.1).
+  for (unsigned i = 0; i < 8; ++i) {
+    const unsigned req = (net.heOp.basic >> (2 * i)) & 3u;
+    const unsigned rx = (peer.rx[0] >> (2 * i)) & 3u, tx = (peer.tx[0] >> (2 * i)) & 3u;
+    if (req != 3u && (rx == 3u || tx == 3u || rx < req || tx < req)) {
+      c.why = "station does not meet BSS basic HE MCS";
+      return c;
+    }
+  }
+  const uint32_t nss80 = heCommonNss(peer.rx[0], peer.tx[0]);
+  if (!nss80) {
+    c.why = "no common HE MCS streams";
+    return c;
+  }
+
+  RegChannel regLim;
+  auto regOk = [&](unsigned center, unsigned width) {
+    return !reg || !reg->seen || regBondedBand(*reg, center, width, allowRadar, regLim);
+  };
+
+  // Preserve 40 MHz center from HT op before narrowing if 80/160 MHz is selected or unavailable.
+  const uint32_t ht40Center = c.bw40 ? (c.ht40Above ? freq + 10 : freq - 10) : 0;
+  const uint32_t wideNss = heCommonNss(peer.rx[1], peer.tx[1]);
+  const bool htPairOk = !c.bw80 || (c.bw40 && ht40Center == (freq < centers.primary80 ? centers.primary80 - 20 : centers.primary80 + 20));
+  bool picked = false;
+  if (c.bw80 && centers.primary80 && htPairOk && centers.wide && wideNss &&
+      (own.phy[0] & peer.phy[0] & kHePhyCap0Bw160) &&
+      heRadio->covers(centers.wide, 160) && regOk(centers.wide, 160)) {
+    c.bw160 = true;
+    c.phyMode = kWmiModeHe160;
+    c.centerFreq = centers.primary80;
+    c.centerFreq2 = centers.wide;
+    c.peerFlags |= kWmiPeerFlagHe | kWmiPeerFlag80 | kWmiPeerFlag160Mhz;
+    c.wideNss = wideNss;
+    c.peerHeMcsCount = 2;
+    c.heBwRxNssOverride = (1u << 31) | ((wideNss - 1u) & 7u);
+    picked = true;
+  } else if (c.bw80 && centers.primary80 && htPairOk && (own.phy[0] & peer.phy[0] & kHePhyCap0Bw80) &&
+             heRadio->covers(centers.primary80, 80) && regOk(centers.primary80, 80)) {
+    c.bw160 = false;
+    c.phyMode = kWmiModeHe80;
+    c.centerFreq = centers.primary80;
+    c.centerFreq2 = 0;
+    c.peerFlags |= kWmiPeerFlagHe | kWmiPeerFlag80;
+    c.peerHeMcsCount = 1;
+    picked = true;
+  } else if (c.bw40 && ht40Center && heRadio->covers(ht40Center, 40) && regOk(ht40Center, 40)) {
+    c.bw80 = false;
+    c.bw160 = false;
+    c.peerFlags = (c.peerFlags & ~kWmiPeerFlag80) | kWmiPeerFlagHe;
+    c.phyMode = kWmiModeHe40;
+    c.centerFreq = ht40Center;
+    c.centerFreq2 = 0;
+    c.peerHeMcsCount = 1;
+    picked = true;
+  } else if (heRadio->covers(freq, 20) && regOk(freq, 20)) {
+    c.bw40 = false;
+    c.bw80 = false;
+    c.bw160 = false;
+    c.peerFlags = (c.peerFlags & ~(kWmiPeerFlag40 | kWmiPeerFlag80)) | kWmiPeerFlagHe;
+    c.phyMode = kWmiModeHe20;
+    c.centerFreq = 0;
+    c.centerFreq2 = 0;
+    c.peerHeMcsCount = 1;
+    picked = true;
+  }
+  if (!picked) {
+    c.why = "radio or regulatory domain excludes 5 GHz HE channels";
+    return c;
+  }
+
+  c.kind = kPhyHe;
+  c.nss = nss80;
+  // ath12k/mac.c:2714-2724: Max A-MPDU Exponent Extension scales above VHT (20+ext) or HT (16+ext).
+  const uint32_t ext = (peer.mac[3] >> 3) & 3u;
+  if (ext) c.maxMpdu = (1u << ((net.vhtCapSeen ? 20u : 16u) + ext)) - 1u;
+
+  peer.phy[0] &= ~kHePhyCap0Bw80p80;
+  own.phy[0] &= ~kHePhyCap0Bw80p80;
+  if (!c.bw160) {
+    peer.phy[0] &= ~kHePhyCap0Bw160;
+    own.phy[0] &= ~kHePhyCap0Bw160;
+  }
+  c.heOpParams = net.heOp.params & 0x00ffffffu;
+  c.heMuMode = heComputeMuMode(own.phy, peer.phy);
+  c.ownHe = own;
+  c.peerHe = peer;
+  return c;
+}
+
+struct PhyMetrics {
+  uint8_t bandwidthMhz = 20;
+  uint8_t nss = 1;
+  uint8_t mcs = 0;
+  uint16_t guardIntervalNs = 800;
+  uint32_t rateMbps = 0;
+};
+
+namespace phydetail {
+// IEEE 802.11n/ac/ax rate in Mbps from data subcarriers N_SD, coding scale (N_BPSC * R * 12), streams, and symbol duration in 0.1 us.
+inline uint32_t ofdmRateMbps(uint32_t nsd, uint32_t mcs, uint32_t nss, uint32_t symTenthsUs)
+{
+  static constexpr uint8_t kScale12[12] = {6, 12, 18, 24, 36, 48, 54, 60, 72, 80, 90, 100};
+  if (mcs >= 12 || !nss || !symTenthsUs) return 0;
+  const uint64_t num = uint64_t(nsd) * kScale12[mcs] * nss * 10ull;
+  const uint64_t den = uint64_t(symTenthsUs) * 12ull;
+  return uint32_t((num + den / 2) / den);
+}
+
+inline int vhtMaxMcsForNss(uint16_t mcsMap, unsigned nss)
+{
+  if (!nss || nss > 8) return -1;
+  const unsigned code = (mcsMap >> ((nss - 1) * 2)) & 3u;
+  return code == 0 ? 7 : code == 1 ? 8 : code == 2 ? 9 : -1;
+}
+}  // namespace phydetail
+
+// Computes negotiated link width, spatial streams, max MCS, guard interval, and PHY rate (Mbps)
+// directly from the station's active PhyChoice and scan entry (IEEE 802.11n/ac/ax MCS tables).
+inline PhyMetrics phyMetrics(const PhyChoice &c, const ScanEntry &net)
+{
+  PhyMetrics m;
+  m.bandwidthMhz = c.bw160 ? 160 : c.bw80 ? 80 : c.bw40 ? 40 : 20;
+  if (c.kind == kPhyHe) {
+    m.nss = uint8_t(c.bw160 && c.wideNss ? c.wideNss : (c.nss ? c.nss : 1));
+    const unsigned idx = c.bw160 ? 1u : 0u;
+    const int rxM = heMaxMcsForNss(c.peerHe.rx[idx], m.nss);
+    const int txM = heMaxMcsForNss(c.peerHe.tx[idx], m.nss);
+    int best = (rxM >= 0 && txM >= 0) ? (rxM < txM ? rxM : txM) : (rxM >= 0 ? rxM : txM);
+    if (best < 0) best = 7;
+    m.mcs = uint8_t(best);
+    m.guardIntervalNs = 800;
+    const uint32_t nsd = c.bw160 ? 1960u : c.bw80 ? 980u : c.bw40 ? 468u : 234u;
+    m.rateMbps = phydetail::ofdmRateMbps(nsd, m.mcs, m.nss, 136u);  // 12.8 us + 0.8 us GI
+    return m;
+  }
+  if (c.kind == kPhyVht) {
+    m.nss = uint8_t(c.nss ? c.nss : 1);
+    const int rxM = phydetail::vhtMaxMcsForNss(uint16_t(c.vhtTxMcs), m.nss);
+    const int txM = phydetail::vhtMaxMcsForNss(uint16_t(c.vhtRxMcs), m.nss);
+    int best = (rxM >= 0 && txM >= 0) ? (rxM < txM ? rxM : txM) : (rxM >= 0 ? rxM : txM);
+    if (best < 0) best = 7;
+    if (m.bandwidthMhz == 20 && m.nss < 3 && best == 9) best = 8;  // VHT20 1/2-SS omits MCS 9
+    m.mcs = uint8_t(best);
+    const bool sgi = c.bw80 ? ((c.vhtCaps & kDot11VhtCapSgi80) != 0) : ((c.rateCaps & kWmiRcSgi) != 0);
+    m.guardIntervalNs = sgi ? 400 : 800;
+    const uint32_t nsd = c.bw80 ? 234u : c.bw40 ? 108u : 52u;
+    m.rateMbps = phydetail::ofdmRateMbps(nsd, m.mcs, m.nss, sgi ? 36u : 40u);
+    return m;
+  }
+  if (c.kind == kPhyHt) {
+    m.nss = uint8_t(c.nss ? c.nss : 1);
+    uint8_t top = 7;
+    if (c.htRateCount) {
+      top = 0;
+      for (uint32_t i = 0; i < c.htRateCount; ++i)
+        if (c.htRates[i] > top) top = c.htRates[i];
+    }
+    m.mcs = top;
+    const bool sgi = (c.rateCaps & kWmiRcSgi) != 0;
+    m.guardIntervalNs = sgi ? 400 : 800;
+    m.rateMbps = phydetail::ofdmRateMbps(c.bw40 ? 108u : 52u, uint32_t(top % 8), m.nss, sgi ? 36u : 40u);
+    return m;
+  }
+  m.nss = 1;
+  m.mcs = 0;
+  m.guardIntervalNs = 800;
+  m.rateMbps = net.rateCount ? uint32_t(net.rates[net.rateCount - 1] & 0x7f) / 2u : 6u;
+  return m;
+}
 
 }  // namespace pianowifi
