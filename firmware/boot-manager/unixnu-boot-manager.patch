@@ -792,7 +792,7 @@ index e3e4619..a950272 100644
 +  KeyEvent          = 0;
 +  TouchDown         = FALSE;
 +  HasInput          = (CountInputDevices (Picker) > 0);
-+  FeedWatchdog      = !IsTools;
++  FeedWatchdog      = TRUE;
 +  CountdownTarget   = Config->DefaultIndex;
 +  CountdownTerminal = FALSE;
 +  IdleLimitMs       = ((Config->FallbackTimeout > 0) ? Config->FallbackTimeout : 1) * 1000;
