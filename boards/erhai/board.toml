@@ -444,9 +444,10 @@ sdam_offset = 0xbc
 # How the last macOS session ended (piano-reset-cause-sdam, osfmk/arm64/piano_reset_cause.h): the high half of the sleep
 # forensics' wake-reason byte, [sleep] sdam_poll_offset + 6 (tools/build passes it), whose low half is the wake reason (0..9).
 # SDAM2 keeps the forensics across every reset. A byte of its own would first need a write, a restart and a read back: 0x7d,
-# zero in every reading, read 00 after a restart that followed a write of 0xa5. Recorded once a run on the device reads the
-# causes back.
-cause_record = false
+# zero in every reading, read 00 after a restart that followed a write of 0xa5. On the device (2026-12-10) the boot after a
+# plain restart read 0x10, after a deliberate panic 0x70, after a panic during a restart 0xf0, and Ubuntu read the byte as
+# 0xf6 after the last of those.
+cause_record = true
 # The panic string and the console before it, kept across the reset (piano-panic-record, osfmk/arm64/piano_panic_record.h): 0x1f800
 # bytes from this offset of pins/firmware.lock.toml's ramoops_base, Linux's ramoops dmesg zone 1 (record-size 0x20000) past
 # the 12-byte header Linux rewrites. Linux writes zone 1's data only on a second oops in one boot; the boot chain's own writes
