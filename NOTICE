@@ -161,6 +161,10 @@ Native build inputs
   metadata declares MIT and the LICENSE it carries is BSD-2-Clause.
 
   UniXNU-xiaomipad8pro (Leo Zhang), 2438556c77c90c22c7b76e57eb8b40c44b35f1af:
+  drivers/soc/usb holds package/PianoDwc3, package/PianoUsbHost/SmmuIdentity.h,
+  package/common/PianoIrq.h and package/PianoBacklight/PianoBacklightClient.h
+  of this revision, imported unchanged without the package/ prefix
+  (drivers/soc/usb/ORIGIN.toml); later commits carry the local changes.
   drivers/soc/usb/patches/erhai-usb.patch (BSD-2-Clause-Patent) adapts the
   retained console reader and USB repeater tuning in package/PianoDwc3;
   usb-host-repeater.patch sets the repeater's host mode and the board's
@@ -586,7 +590,11 @@ USB host controller and Type-C observations
   UniXNU-xiaomipad8pro (Leo Zhang), BSD-2-Clause-Patent. The USB host and
   xHCI driver packages, build descriptors, mac17j ABI fixture and generator
   come from https://github.com/lenzhang/UniXNU-xiaomipad8pro
-  at 3365412ecd7bfe63fd7a7c83e309a25c8bec6119 (pins/usb-host.lock.toml). Board patches select the
+  at 3365412ecd7bfe63fd7a7c83e309a25c8bec6119 (pins/usb-host.lock.toml).
+  drivers/soc/usb/host holds the files the build takes at this revision,
+  imported unchanged without the package/ prefix: PianoUsbHost, PianoXhciHost,
+  PianoDwc3, PianoPower, include, common, data/usb-xhci and the ABI tooling
+  (drivers/soc/usb/host/ORIGIN.toml). Board patches select the
   SBU switch, serialize SMMU setup and borrow the gadget's domain;
   nub-interrupt.patch keeps the nub's interrupt deliverable when Apple's
   driver registers it again. stack-a2-match.patch carries the storage and
