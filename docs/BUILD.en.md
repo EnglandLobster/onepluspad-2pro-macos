@@ -9,9 +9,11 @@ Run `tools/build` from the clone on x86_64 Linux. The host needs Python 3.12+, G
 
 ## Apple Silicon build host
 
+Building on a Mac is a second, community-contributed method. The maintainers build releases and run regression tests on x86_64 Linux hosts; the Mac path relies on community testing.
+
 Install Python 3.12 or newer, Xcode Command Line Tools, and Docker Desktop with `linux/amd64` execution enabled. Allocate at least 8 CPUs and 14 GiB of RAM to its VM. Reserve 75 GiB for a fresh output on a local APFS volume outside the repository, plus space for inputs and Docker images. The same `tools/build bundle` command and SDK pins apply on both hosts. For IPSW downloads install Python `cryptography`; macOS supplies the LZFSE decoder through its Compression library.
 
-Compilers still run in the pinned Linux image. For graphics links on Mac, the offline compiler sends requests over Docker stdio to a sandboxed `ld-classic` extracted from the pinned CLTools package. Native APFS staging and inventory use `sudo`; build from a trusted checkout and run the main command as your own user. The two APFS producers have distinct system-volume input identities. Build in-place updates on the same backend as the installed system.
+Compilers still run in the pinned Linux image. For graphics links on Mac, the offline compiler sends requests over Docker stdio to a sandboxed `ld-classic` extracted from the pinned CLTools package. Native APFS staging and inventory use `sudo`; build from a trusted checkout and run the main command as your own user. System volumes assembled on the two hosts record different input identities, so bundles built on one host are not guaranteed to upgrade an installation built on the other: build updates on the same kind of host as the installation, and reinstall after switching hosts.
 
 ## Target memory map
 

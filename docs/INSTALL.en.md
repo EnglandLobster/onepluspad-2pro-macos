@@ -122,7 +122,7 @@ The installer decides from the installed `VERSION` whether an upgrade applies; i
 
 - `boot_a` must already carry unified Stage 0 (legacy direct-boot or stock `boot_a` images are still refused with a prompt to reinstall); when `stage0` or `uefi-esp` changes on a unified install, `update` automatically re-hooks and verifies `boot_a` in place without reinstalling.
 - The new bundle's system volume and Data capacity must match the installed ones. The installer checks the system volume's code identity (the code-signing hashes of all its programs), its build inputs (the Apple system images, the files on the volume and the scripts that assemble it) and the Data length, not the image bytes, so a fresh clone or a rebuild in another directory still upgrades in place. Changing the system volume or the Data capacity needs a new installation.
-- Build the update with the same APFS backend as the installed system. The Linux and macOS builders record different system-volume input identities.
+- Build updates on the same kind of host (Linux or Mac) as the installation. Bundles built on the two hosts are not guaranteed to upgrade each other; reinstall after switching hosts.
 - Without a recognizable `VERSION` on the ESP it refuses rather than guess compatibility.
 
 Build the new version's bundle as in [preparation](#preparation), with the installed layout; put the tablet in fastboot, preview, then execute:

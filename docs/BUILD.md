@@ -9,9 +9,11 @@
 
 ## Apple Silicon 构建主机
 
+在 Mac 上构建是社区贡献的第二种方式。维护者的发布和回归都在 x86_64 Linux 主机上进行，Mac 上的构建路径依靠社区测试。
+
 安装 Python 3.12 或更新版本、Xcode 命令行工具和可运行 `linux/amd64` 镜像的 Docker Desktop。为 Docker 虚拟机分配至少 8 个 CPU 和 14 GiB 内存。在仓外本地 APFS 卷为新输出预留 75 GiB，输入和 Docker 镜像另计。两种主机使用同一条 `tools/build bundle` 命令和同一套锁定 SDK。下载 IPSW 成员需要 Python 的 `cryptography` 包，LZFSE 解码由 macOS Compression 库提供。
 
-编译器仍运行在锁定的 Linux 镜像中。在 Mac 上，离线图形编译容器经 Docker 标准输入输出请求沙箱中的 `ld-classic`，链接器从锁定的 CLTools 包提取。原生 APFS 组装和扫描用到 `sudo`，请从可信的源码副本以普通用户运行主命令。两种 APFS 组装方式生成不同的系统卷输入身份。原地升级请使用与已安装系统相同的构建方式。
+编译器仍运行在锁定的 Linux 镜像中。在 Mac 上，离线图形编译容器经 Docker 标准输入输出请求沙箱中的 `ld-classic`，链接器从锁定的 CLTools 包提取。原生 APFS 组装和扫描用到 `sudo`，请从可信的源码副本以普通用户运行主命令。两种主机组装的系统卷记录不同的输入身份，构建出的安装包不保证能互相升级：升级包请在安装时所用的同一种主机上构建，换用另一种主机后重新安装。
 
 ## 目标平板的内存表
 
