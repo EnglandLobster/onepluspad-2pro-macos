@@ -1337,6 +1337,7 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
         args += f' piano-rtc=1 piano-rtc-sdam-offset={rtc_off:#x}'
         if board['reset']['cause_record']:
             args += f' piano-reset-cause-sdam={board["sleep"]["sdam_poll_offset"] + 6:#x}'   # the wake-reason byte's high half
+        args += f' piano-panic-record={config["ramoops_base"] + board["reset"]["panic_record_offset"]:#x}'
         # piano-gpu-cohtest=1: the GPU self-test proves cached IO coherence (the Adreno SMMU is dma-coherent in Linux's
         # sm8750.dtsi) and then maps GPU-writable shared buffers cached and coherent instead of uncached.
         # Sleep defaults aligned with Linux sm8750.dtsi (domain_ss3 0x0200c354: 7.2 ms entry+exit, 10.15 ms min-residency;

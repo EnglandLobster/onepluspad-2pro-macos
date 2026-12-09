@@ -447,6 +447,11 @@ sdam_offset = 0xbc
 # zero in every reading, read 00 after a restart that followed a write of 0xa5. Recorded once a run on the device reads the
 # causes back.
 cause_record = false
+# The panic string and the console before it, kept across the reset (piano-panic-record, osfmk/arm64/piano_panic_record.h): 0x1f800
+# bytes from this offset of pins/firmware.lock.toml's ramoops_base, Linux's ramoops dmesg zone 1 (record-size 0x20000) past
+# the 12-byte header Linux rewrites. Linux writes zone 1's data only on a second oops in one boot; the boot chain's own writes
+# stay in the console zone.
+panic_record_offset = 0x20100
 
 [sleep]
 # Linux sm8750-erhai.dts: switch-lid gpio97, pogo_kb_detect gpio96.
