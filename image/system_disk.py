@@ -227,6 +227,9 @@ def store_image(disk, destination, partition_bytes):
                 bitmap[i >> 3] |= 1 << (i & 7)
 
         for start, end in data_ranges(src, logical):
+            # Each range starts in a page after the last one written (the data ranges of a file on a 4 KiB block filesystem).
+            if first_page + start // PAGE < cursor:
+                raise ValueError(f'{disk}: data at byte {start} shares a page with the data before it')
             src.seek(start // PAGE * PAGE)
             index = start // PAGE
             run, run_start = [], None

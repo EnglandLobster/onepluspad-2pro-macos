@@ -105,14 +105,17 @@ def inspect(path):
 
 def data_ranges(stream, logical):
     """(start, end) of the regions of the file that hold data, skipping holes (a sparse raw image of a large disk is mostly holes)."""
+    import errno
     import os
     fd = stream.fileno()
     position = 0
     while position < logical:
         try:
             start = os.lseek(fd, position, os.SEEK_DATA)
-        except OSError:
-            return
+        except OSError as error:
+            if error.errno == errno.ENXIO:   # lseek(2): no data at or after the position
+                return
+            raise
         end = min(os.lseek(fd, start, os.SEEK_HOLE), logical)
         yield start, end
         position = end

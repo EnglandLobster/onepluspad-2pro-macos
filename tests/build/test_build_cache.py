@@ -242,6 +242,33 @@ class SystemDiskStoreTest(unittest.TestCase):
             system_disk.store_image(disk, self.root / 'partial.sparse', 4 << 20)
         self.assertFalse((self.root / 'short.sparse').exists() or (self.root / 'partial.sparse').exists())
 
+    def test_data_in_a_page_already_written_is_refused(self):
+        disk = self.root / 'disk.img'
+        with disk.open('wb') as stream:
+            stream.write(b'\x11' * 8192)
+            stream.truncate(1 << 20)
+        # Two data ranges in one page (a filesystem with blocks under 4 KiB): the second would land on a page already written.
+        with patch.object(system_disk, 'data_ranges', return_value=iter([(0, 100), (200, 8192)])), \
+             self.assertRaisesRegex(ValueError, 'shares a page with the data before it'):
+            system_disk.store_image(disk, self.root / 'shared.sparse', 2 << 20)
+        with patch.object(system_disk, 'data_ranges', return_value=iter([(0, 4096), (4096, 8192)])):
+            self.assertEqual(system_disk.store_image(disk, self.root / 'adjacent.sparse', 2 << 20)[:2], (256, 2))
+
+    def test_data_ranges_end_only_when_no_data_follows(self):
+        import errno
+        import packed_ramdisk
+        disk = self.root / 'disk.img'
+        with disk.open('wb') as stream:
+            stream.truncate(1 << 20)
+            stream.seek(4096)
+            stream.write(b'\x11' * 4096)
+        with disk.open('rb') as stream:
+            ranges = list(packed_ramdisk.data_ranges(stream, 1 << 20))   # holes as the filesystem reports them
+            self.assertTrue(ranges and any(start <= 4096 and 8192 <= end for start, end in ranges))
+            # Any other error (an I/O error, an unsupported seek) is the caller's, not the end of the data.
+            with patch('os.lseek', side_effect=OSError(errno.EIO, 'I/O error')), self.assertRaises(OSError):
+                list(packed_ramdisk.data_ranges(stream, 1 << 20))
+
     def test_store_pages_is_the_largest_whole_mib_disk_that_fits(self):
         for partition in (237271756800, 106255253504, 70 << 30):
             with self.subTest(partition=partition):
