@@ -59,6 +59,7 @@
 #include <miscfs/devfs/devfs.h>
 #include <IOKit/hid/IOHIDDevice.h>
 #include <stdarg.h>
+#include <LogLine.h>
 #include "PianoUsbHw.h"
 #include "Dwc3Gadget.h"
 #include "SmmuStream.h"
@@ -207,12 +208,10 @@ bool mapRegion(Region &r, uint64_t pa, uint64_t bytes, IOOptionBits cache = kIOM
 void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void note(const char *fmt, ...)
 {
-  char line[256];
   va_list ap;
   va_start(ap, fmt);
-  vsnprintf(line, sizeof line, fmt, ap);
+  erhai_log::vlogf("PianoDwc3: ", fmt, ap);
   va_end(ap);
-  IOLog("PianoDwc3: %s\n", line);
 }
 
 void stage(int32_t value, const char *what)
@@ -336,7 +335,7 @@ bool ringAlloc(Ring &r, uint32_t size)
 // milliseconds, longer than the host allows for parts of a control transfer (SET_ADDRESS: 50 ms).
 void noteLater(const char *line)
 {
-  if (!gNotes.buf) { IOLog("PianoDwc3: %s\n", line); return; }
+  if (!gNotes.buf) { erhai_log::logLine("PianoDwc3: ", line); return; }
   const uint32_t n = uint32_t(strlen(line));
   IOLockLock(gLock);
   if (gNotes.space() > n) {
@@ -361,7 +360,7 @@ void noteThread(void *, wait_result_t)
       if (n + 1 < sizeof line) line[n++] = char(c);
     IOLockUnlock(gLock);
     line[n] = 0;
-    IOLog("PianoDwc3: %s\n", line);
+    erhai_log::logLine("PianoDwc3: ", line);
   }
 }
 
@@ -1663,12 +1662,10 @@ struct ColdHal {
   void cold(int step) { piano_dwc3_cold = step; }
   __attribute__((format(printf, 2, 3))) void note(const char *fmt, ...)
   {
-    char line[640];
     va_list ap;
     va_start(ap, fmt);
-    vsnprintf(line, sizeof line, fmt, ap);
+    erhai_log::vlogf("PianoDwc3: ", fmt, ap);
     va_end(ap);
-    IOLog("PianoDwc3: %s\n", line);
   }
 };
 
