@@ -559,6 +559,9 @@ Erhai physical buttons (PianoInput)
   drivers/board/erhai/input adapts Leo Zhang's PianoInput (package/PianoInput,
   BSD-2-Clause-Patent) at the pinned native driver revision to read the board's
   PON (KPDPWR/RESIN) and PM8550 GPIO6 button mapping from boards/erhai/board.toml.
+  drivers/board/erhai/input holds package/PianoInput, package/common/PianoIrq.h
+  and the three package/include headers it uses unchanged without the
+  package/ prefix (drivers/board/erhai/input/ORIGIN.toml).
 
 Native DPU and display interface
   Copyright (c) 2026, Leo Zhang. BSD-2-Clause-Patent.
