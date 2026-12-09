@@ -914,6 +914,7 @@ cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize
 name = "kernel-pm-wake-cancel"
 paths = [
   "kernel/patches/xnu-12377.121.6/local/arm64-harden-s2idle-pon-kbd-wake-and-lid-reopen-cancel.patch",
+  "kernel/patches/xnu-12377.121.6/local/arm64-feed-the-s2idle-watchdog-from-the-PMIC-RTC-alarm.patch",
   "tests/kernel/test_pm_wake_and_cancel.c",
 ]
 run = '''
@@ -928,6 +929,7 @@ grep -q 'piano_kbd_status\[3\] = 0u' \
   "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-harden-s2idle-pon-kbd-wake-and-lid-reopen-cancel.patch"
 grep -q 'cover reopened before lid sleep' \
   "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-harden-s2idle-pon-kbd-wake-and-lid-reopen-cancel.patch"
+git -C "$OUT/xnu" apply --include=osfmk/arm64/piano_s2idle_policy.h "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-feed-the-s2idle-watchdog-from-the-PMIC-RTC-alarm.patch"
 cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
   -I"$OUT/xnu/osfmk/arm64" tests/kernel/test_pm_wake_and_cancel.c -o "$OUT/t"
 "$OUT/t"

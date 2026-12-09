@@ -135,3 +135,4 @@ local/arm64-keep-the-panic-string-and-the-console-before-it-across.patch
 local/vfs-keep-the-SystemOS-and-Data-mounts-until-shutdown.patch
 local/bsd-mount-the-Preboot-volume-before-launchd-instead-of-a-Sys.patch
 local/arm64-withdraw-boot-chain-and-unused-HLOS-BCMs-in-the-sleep-.patch
+local/arm64-feed-the-s2idle-watchdog-from-the-PMIC-RTC-alarm.patch

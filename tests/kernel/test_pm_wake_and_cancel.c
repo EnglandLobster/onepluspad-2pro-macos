@@ -68,11 +68,31 @@ test_lid_reopen_cancel_and_consume(void)
 	piano_cancel_close(&c);
 }
 
+/* The suspend's RTC alarm: the 10 s feed while the watchdog is on, the final wake of piano-sleep-max first if sooner. */
+static void
+test_rtc_feed_and_final_wake(void)
+{
+	/* piano-sleep-max=60 from second 1000, the watchdog on: feeds at 1010..1050, then the final wake at 1060. */
+	assert(piano_s2idle_rtc_target(1000u, 1060u, true, 10u) == 1010u);
+	assert(piano_s2idle_rtc_target(1055u, 1060u, true, 10u) == 1060u);
+	assert(piano_s2idle_rtc_is_feed(1010u, 1060u, true));
+	assert(!piano_s2idle_rtc_is_feed(1060u, 1060u, true));
+	assert(!piano_s2idle_rtc_is_feed(1061u, 1060u, true));
+	/* No piano-sleep-max (the installed system): feeds only, never a final wake. */
+	assert(piano_s2idle_rtc_target(1000u, 0u, true, 10u) == 1010u);
+	assert(piano_s2idle_rtc_is_feed(5000u, 0u, true));
+	/* The watchdog off: the final wake only, or nothing to arm. */
+	assert(piano_s2idle_rtc_target(1000u, 1060u, false, 10u) == 1060u);
+	assert(piano_s2idle_rtc_target(1000u, 0u, false, 10u) == 0u);
+	assert(!piano_s2idle_rtc_is_feed(1010u, 1060u, false));
+}
+
 int
 main(void)
 {
 	test_pon_known_and_kbd_latch_wake();
 	test_lid_reopen_cancel_and_consume();
+	test_rtc_feed_and_final_wake();
 	puts("test_pm_wake_and_cancel: OK");
 	return 0;
 }
