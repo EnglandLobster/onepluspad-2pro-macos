@@ -248,6 +248,8 @@ tools/build bundle --inputs /path/to/inputs --output /path/to/build \
 
 默认构建已包含 USB NCM 网络与内核日志；`--development` 额外开启无认证 USB root shell、远程 HID / 触控 / 键盘注入并打入 `erhai-bt-probe`，仅用于开发者调试测试机，日常使用不要打开，完整边界见[安全说明](../SECURITY.md)。
 
+开发构建的 `boot` 与 `desktop` 还接受 `--boot-arg NAME[=VALUE]`（可重复）：追加一个内核启动参数，与默认参数同名时替换默认值。
+
 安装包可能很大，且含 Apple 文件和本机输入，始终留在本地。使用方法见[安装](INSTALL.md#安装)。离线回归不触碰设备：
 
 ```sh

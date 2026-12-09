@@ -7,6 +7,7 @@ import functools
 import hashlib
 import json
 import os
+import re
 import runpy
 from pathlib import Path
 import shlex
@@ -1225,8 +1226,25 @@ def publish_boot(stage, output, filename, esp):
     return output / filename
 
 
+BOOT_ARG = re.compile(r'-?[A-Za-z0-9_.-]+(=[!#-&(-~]+)?')   # name or name=value: printable, no space or quote
+
+
+def merge_boot_args(args, extra):
+    """ARGS with each EXTRA token in place of the one of the same name (the kernel reads the first), else appended."""
+    tokens = args.split()
+    for token in extra:
+        name = token.split('=', 1)[0]
+        at = next((i for i, t in enumerate(tokens) if t.split('=', 1)[0] == name), None)
+        print(f'boot argument {token}' + (f' (replaces {tokens[at]})' if at is not None else ''))
+        if at is None:
+            tokens.append(token)
+        else:
+            tokens[at] = token
+    return ' '.join(tokens)
+
+
 def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_after=300, memory_map=None, development=False, root_image=None,
-              project=None):
+              project=None, boot_args=()):
     ensure_native_checkout(output, inputs)
     directory = output / 'boot-inputs'
     directory.mkdir(exist_ok=True)
@@ -1347,6 +1365,8 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
         args += f' piano-reset-after={reset_after}'
     else:
         args += ' piano-boot-guard=180 piano-boot-guard-exec=WindowServer piano-reset-to=normal'
+    if boot_args:
+        args = merge_boot_args(args, boot_args)
     command += ['--boot-args', args]
     jobs = build_jobs()
     revision = runpy.run_path(str(REPO / 'tools/project_identity.py'))['revision']()
@@ -1714,6 +1734,9 @@ def main():
     parser.add_argument('--reset-after', type=int, metavar='SECONDS',
                         help='reset after SECONDS (default: 300); 0 enables guarded continuous operation')
     parser.add_argument('--development', action='store_true', help='enable the unauthenticated USB root shell and remote HID input (boot, desktop, bundle): for a test device only')
+    parser.add_argument('--boot-arg', action='append', default=[], metavar='NAME[=VALUE]',
+                        help='development boot or desktop: add a kernel boot argument, or replace the default of the same name '
+                             '(repeatable)')
     parser.add_argument('--esp', action='store_true', help='load the separate BOOT.BIN from the ESP at boot')
     parser.add_argument('--persistent-data', action='store_true', help='enable persistent APFS Data on the dedicated partition')
     parser.add_argument('--data-seed', type=Path, help='packed desktop RAM Data image for boot')
@@ -1747,6 +1770,11 @@ def main():
         parser.error('--reset-after requires boot or desktop and an unsigned 32-bit number of seconds')
     if args.development and args.target not in ('boot', 'desktop', 'bundle'):
         parser.error('--development requires boot, desktop or bundle')
+    if args.boot_arg and (not args.development or args.target not in ('boot', 'desktop')):
+        parser.error('--boot-arg requires --development and boot or desktop')
+    for token in args.boot_arg:
+        if not BOOT_ARG.fullmatch(token):
+            parser.error(f'--boot-arg {token!r}: NAME or NAME=VALUE, printable, without spaces or quotes')
     if args.esp and args.target not in ('boot', 'desktop', 'firmware'):
         parser.error('--esp requires firmware, boot or desktop')
     if args.recipe and args.target not in ('volumes', 'desktop', 'bundle'):
@@ -1840,6 +1868,7 @@ def _dispatch(args, output, inputs, mode, data_size, memory_map):
         work = module['build'](output, inputs, args.recipe, data_size, development=args.development)
         run(sys.executable, __file__, 'boot', '--inputs', inputs, '--output', output, *mode,
             *(['--esp'] if args.esp else []), *(['--development'] if args.development else []), '--reset-after', args.reset_after,
+            *[a for token in args.boot_arg for a in ('--boot-arg', token)],
             '--memory-map', memory_map, '--data-seed', work / 'scratch-data.img', '--trust-cache', work / 'graphics.trustcache',
             '--project-image', work / 'scratch-project.img')
         return
@@ -1880,7 +1909,7 @@ def _dispatch(args, output, inputs, mode, data_size, memory_map):
             collection(output, inputs, args.persistent_data)
         firmware(output, inputs, args.esp, memory_map=memory_map)
         pack_boot(output, inputs, args.data_seed, args.trust_cache, args.persistent_data, args.esp, args.reset_after, memory_map, args.development, args.root_image,
-                  args.project_image)
+                  args.project_image, args.boot_arg)
         return
     if args.target == 'kernel' and kernel.is_file():
         print(kernel)

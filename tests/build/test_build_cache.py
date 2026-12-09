@@ -528,6 +528,15 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertFalse(destination.with_name('Lib.partial').exists())
         build_mod['checkout']('Lib', dict(unreachable, url=f'file://{upstream}'), inputs, destination)
 
+    def test_boot_arg_replaces_a_default_or_appends(self):
+        build_mod = runpy.run_path(str(REPO / 'tools/build'))
+        merge, valid = build_mod['merge_boot_args'], build_mod['BOOT_ARG'].fullmatch
+        with patch('sys.stdout', io.StringIO()):
+            self.assertEqual(merge('-v piano-reset-after=900 a=1', ['piano-reset-after=600', 'piano-panic-test=1', '-v']),
+                             '-v piano-reset-after=600 a=1 piano-panic-test=1')
+        self.assertTrue(valid('piano-reset-cause-sdam=0x6e') and valid('-v') and valid('a=b,c/d:e'))
+        self.assertFalse(valid('a b') or valid('a="b"') or valid("a='b'") or valid('') or valid('a='))
+
     def test_ensure_native_checkout_checks_head_when_git_exists(self):
         build_mod = runpy.run_path(str(REPO / 'tools/build'))
         out = self.root / 'out'

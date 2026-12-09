@@ -248,6 +248,8 @@ In an output directory where `desktop` has already run, the kernel, drivers, fir
 
 Default builds already include USB NCM networking and kernel logs; `--development` additionally enables the unauthenticated USB root shell, remote HID / touch / keyboard injection and stages `erhai-bt-probe`, for developers debugging a test device only. Leave it off on devices in daily use; see [Security](../SECURITY.en.md) for the exact boundaries.
 
+A development `boot` or `desktop` build also accepts `--boot-arg NAME[=VALUE]` (repeatable): it adds a kernel boot argument, or replaces the default of the same name.
+
 Bundles can be large and contain Apple files and device inputs; keep them local. See [installation](INSTALL.en.md#installation). Offline regressions do not touch devices:
 
 ```sh
