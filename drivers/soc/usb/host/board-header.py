@@ -20,7 +20,7 @@ def main():
     taken = {
         "boot mailbox": (stage0["sdam_offset"], 8),
         "boot stage": (stage0["sdam_stage_offset"], 2),
-        "sleep forensics": (board["sleep"]["sdam_poll_offset"], 8),
+        "sleep forensics": (board["sleep"]["sdam_poll_offset"], 8),   # the reset cause shares its byte +6
         "RTC offset": (board["rtc"]["sdam_offset"], 4),
         "restart reason": (board["boot"]["menu"]["reboot_reason_offset"], 1),
     }

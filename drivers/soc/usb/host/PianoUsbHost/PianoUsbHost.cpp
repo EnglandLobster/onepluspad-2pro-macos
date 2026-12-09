@@ -90,6 +90,8 @@ volatile int32_t piano_usbhost_stage = 0;
 // The kernel's serialized PMIC SDAM access (the boot stages and the sleep forensics use it too).
 int piano_sdam_read8(uint16_t ppid, uint8_t reg, uint8_t *val);
 int piano_sdam_write8(uint16_t ppid, uint8_t reg, uint8_t val);
+// The same write for the panic flow: it gives up when the SPMI lock stays taken for 2 ms (a CPU the panic stopped holds it).
+int piano_sdam_write8_now(uint16_t ppid, uint8_t reg, uint8_t val);
 }
 
 namespace {
@@ -1074,9 +1076,12 @@ unsigned usbDevices(uint32_t *vidPid)
 // ---- the hand-off's trace across a reset (HostTrace.h): PMIC SDAM2, the PMIC's PON log, the next boot's report
 constexpr const char *kPanicAction = "IOPlatformPanicAction", *kHaltRestartAction = "IOPlatformHaltRestartAction";
 struct TraceStore {
+  bool panicking = false;   // set by the panic action: from then on a write never waits on the SPMI lock past 2 ms
   void operator()(unsigned off, uint8_t v) const
   {
-    (void)piano_sdam_write8(erhaiusb::traceSdamPpid, uint8_t(erhaiusb::traceSdamOffset + off), v);
+    const uint8_t reg = uint8_t(erhaiusb::traceSdamOffset + off);
+    if (__atomic_load_n(&panicking, __ATOMIC_ACQUIRE)) (void)piano_sdam_write8_now(erhaiusb::traceSdamPpid, reg, v);
+    else (void)piano_sdam_write8(erhaiusb::traceSdamPpid, reg, v);
   }
 };
 trace::Writer<TraceStore> gTrace;
@@ -2080,6 +2085,7 @@ IOReturn PianoUsbHost::callPlatformFunction(const OSSymbol *functionName, bool w
                                             void *param3, void *param4)
 {
   if (functionName && functionName->isEqualTo(kPanicAction)) {
+    __atomic_store_n(&gTrace.write.panicking, true, __ATOMIC_RELEASE);
     gTrace.mark(trace::kPanicked);
     return kIOReturnSuccess;
   }

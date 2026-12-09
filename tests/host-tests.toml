@@ -1393,6 +1393,21 @@ cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize
 '''
 
 [[test]]
+name = "kernel-reset-cause"
+paths = [
+  "kernel/patches/xnu-12377.121.6/local/arm64-record-how-the-last-session-ended-in-a-PMIC-SDAM-byte.patch",
+  "tests/kernel/test_reset_cause.c",
+]
+run = '''
+git init -q "$OUT/xnu"
+git -C "$OUT/xnu" apply --include=osfmk/arm64/piano_reset_cause.h \
+  "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-record-how-the-last-session-ended-in-a-PMIC-SDAM-byte.patch"
+cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$OUT/xnu/osfmk/arm64" tests/kernel/test_reset_cause.c -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "kernel-orderly-reboot"
 paths = [
   "kernel/patches/xnu-12377.121.6/sm8750/k27/0069-k27-piano-psci-halt-restart-and-power-off-through-PSCI-the-guard-keeps-a-started-restart-s-reason.patch",
