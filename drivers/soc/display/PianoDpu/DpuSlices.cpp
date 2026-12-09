@@ -1263,6 +1263,23 @@ int coldMmcx(bool sleepOff, uint32_t *held)
   return rc;
 }
 
+// What the DISPCC PLLs read (at start, or a refused capture's): which PLL the MDP and AHB sources take, and each PLL's words.
+void coldCcNote(const char *tag)
+{
+  static const char *const kSource[] = {"pll0", "pll1", "xo", "no parent of its map"};
+  const cold::Snapshot &s = *gColdSnap;
+  note("%s: DISPCC mdp source cfg %08x (%s), ahb source cfg %08x (%s): PLLs in use%s%s%s", tag, s.rcgCfg[cold::kRcgMdp],
+       kSource[cold::ccPllOf(true, s.rcgCfg[cold::kRcgMdp])], s.rcgCfg[cold::kRcgAhb],
+       kSource[cold::ccPllOf(false, s.rcgCfg[cold::kRcgAhb])], s.ccUse & 1u ? " pll0" : "", s.ccUse & 2u ? " pll1" : "",
+       s.ccUse ? "" : " none");
+  for (unsigned p = 0; p < 2; ++p) {
+    const uint32_t *w = s.pll[p];   // cold::kPllWords' order: L, ALPHA, CONFIG_CTL, _U, _U1, USER_CTL, _U, TEST_CTL, _U
+    note("%s: DISPCC pll%u (%s, %s): mode %08x opmode %08x user %08x %08x l %08x alpha %08x config %08x %08x %08x test %08x %08x",
+         tag, p, s.ccUse & (1u << p) ? "in use" : "unused", cold::pllRunning(s.ccMode[p], s.ccOpmode[p]) ? "running" : "not running",
+         s.ccMode[p], s.ccOpmode[p], w[5], w[6], w[0], w[1], w[2], w[3], w[4], w[7], w[8]);
+  }
+}
+
 // At start, with interrupts on: the maps, cmd-db's two resources, the display's MMCX need (so DRV-2's vote is in the cache).
 void coldInit()
 {
@@ -1322,6 +1339,11 @@ void coldInit()
   gColdDepth = gColdConfigured;
   note("cold: piano-dpu-cold=%u: vddio %s at %#x, mmcx.lvl at %#x (%u levels); a sleep with the internal display off powers it "
        "down to depth %u", gColdDepth, kPanelVddio, gColdLdo, gColdMmcx.addr, gColdMmcx.count, gColdDepth);
+  // The PLLs depth 3 stops and rebuilds, as the boot left them (loads only: DISPCC is in MMCX, up while the display runs).
+  if (gColdDepth >= cold::kMdssDepth) {
+    cold::readCcPlls(gColdIo, *gColdSnap);
+    coldCcNote("cold");
+  }
 }
 
 // Sleep entry, both engines stopped (the gate was open for that).
@@ -1331,7 +1353,17 @@ void coldSleep(unsigned seq)
   if (!gColdDepth) return;
   const char *why = "";
   if (!cold::capture(gColdIo, gColdDepth, *gColdSnap, &why)) {
-    note("cold #%u: kept (%s): the panel keeps its power", seq, why);
+    const cold::Snapshot &s = *gColdSnap;
+    if (s.ccRefused >= 0)
+      note("cold #%u: kept (%s: pll%d, mode %08x opmode %08x user %08x): the panel keeps its power", seq, why, s.ccRefused,
+           s.ccMode[s.ccRefused], s.ccOpmode[s.ccRefused], s.pll[s.ccRefused][cold::kPllUserCtlWord]);
+    else
+      note("cold #%u: kept (%s): the panel keeps its power", seq, why);
+    if (s.ccRead) {
+      char tag[16];
+      snprintf(tag, sizeof tag, "cold #%u", seq);
+      coldCcNote(tag);
+    }
     return;
   }
   const cold::Report off = cold::powerOff(gColdIo, *gColdSnap);
@@ -1350,8 +1382,9 @@ void coldSleep(unsigned seq)
     const int rc = coldMmcx(true, &held);
     gColdSleepVote = rc == PianoMmOk;
     vote = rc == PianoMmOk ? "0 (held level " : rc == PianoMmBusy ? "kept: another client needs it (" : "kept: FAILED (";
-    note("cold #%u: off to depth %u in %llu ms (%u stores, DCS %u); MMCX sleep vote %s%u)", seq, gColdSnap->depth,
-         (unsigned long long)(off.us / 1000), off.stores, off.dcsSent, vote, held);
+    note("cold #%u: off to depth %u in %llu ms (%u stores, DCS %u, DISPCC PLLs%s%s%s); MMCX sleep vote %s%u)", seq,
+         gColdSnap->depth, (unsigned long long)(off.us / 1000), off.stores, off.dcsSent, gColdSnap->ccUse & 1u ? " pll0" : "",
+         gColdSnap->ccUse & 2u ? " pll1" : "", gColdSnap->ccUse ? "" : " none", vote, held);
     return;
   }
   note("cold #%u: off to depth %u in %llu ms (%u stores, DCS %u); MMCX %s", seq, gColdSnap->depth,

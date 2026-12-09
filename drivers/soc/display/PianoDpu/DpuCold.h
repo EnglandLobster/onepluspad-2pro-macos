@@ -10,9 +10,10 @@
 //   2 link   + off: both hosts' link clocks, the DSI PLL and both PHYs (msm_dsi_host_power_off, dsi_pll_7nm_vco_unprepare,
 //            dsi_7nm_phy_disable). On: both PHYs, the PLL, the link clocks, the hosts, the PHY retime FIFOs and the bonded
 //            controller reset, before the panel.
-//   3 mdss   + off: VBIF's AXI port halted, the DPU and MDSS clocks off or parked, GCC's display AXI clock, the MDSS GDSC and both
-//            DISPCC PLLs (dpu_runtime_suspend, msm_mdss_disable, gdsc_disable). The caller then lets MMCX go in sleep. On: the PLLs,
-//            the GDSC, the clocks, MDSS's UBWC words, VBIF and, after the panel is up, the DPU's configuration and its flush.
+//   3 mdss   + off: VBIF's AXI port halted, the DPU and MDSS clocks off or parked, GCC's display AXI clock, the MDSS GDSC and the
+//            DISPCC PLLs the MDP and AHB sources run on (dpu_runtime_suspend, msm_mdss_disable, gdsc_disable). The caller then lets
+//            MMCX go in sleep. On: those PLLs, the GDSC, the clocks, MDSS's UBWC words, VBIF and, after the panel is up, the DPU's
+//            configuration and its flush.
 // Linux is read as the specification only: drm/msm dsi_manager.c, dsi_host.c, phy/dsi_phy_7nm.c (the 3 nm V7.2 PHY), disp/dpu1
 // (dpu_kms.c, dpu_hw_ctl.c, dpu_hw_vbif.c), msm_mdss.c, clk/qcom dispcc-sm8750.c, clk-alpha-pll.c (TAYCAN_ELU: the Lucid EVO enable
 // and disable), clk-rcg2.c, clk-branch.c, gdsc.c, and panel-novatek-nt36536.c. The values are the boot chain's, read from the running
@@ -41,7 +42,7 @@ enum : unsigned { kHosts = 0, kPanel = 1, kLink = 2, kMdssDepth = 3 };   // kHos
 // ------------------------------------------------------------------------------------------------------------ the facts
 // DISPCC PLLs (dispcc-sm8750.c disp_cc_pll0 / _pll1, CLK_ALPHA_PLL_TYPE_TAYCAN_ELU): MODE bit 0 OUTCTRL, 2 RESET_N, 8 PCAL_NOT_DONE,
 // 31 LOCK_DET; OPMODE 0 standby, 1 run; USER_CTL bits 2:0 the outputs, bit 25 FSM voting.
-constexpr uint32_t kCcPll[2] = {0x0000, 0x1000};   // pll0: the MDP source (1725 MHz / 3), pll1: the AHB source
+constexpr uint32_t kCcPll[2] = {0x0000, 0x1000};   // pll0, pll1 (their .offset); pll2 (0x2000, the sleep clock's) is not the display's
 constexpr uint32_t kPllMode = 0x00, kPllOpmode = 0x04, kPllUserCtl = 0x18;
 constexpr uint32_t kPllOutctrl = 1u << 0, kPllResetN = 1u << 2, kPllPcalNotDone = 1u << 8, kPllLockDet = 1u << 31;
 constexpr uint32_t kPllRun = 1u, kPllOutputs = 7u, kPllVote = 1u << 25;
@@ -54,6 +55,24 @@ static_assert(kPllWords[kPllUserCtlWord] == kPllUserCtl, "USER_CTL's place");
 enum Rcg : unsigned { kRcgMdp, kRcgAhb, kRcgEsc0, kRcgEsc1, kRcgVsync, kRcgByte0, kRcgByte1, kRcgPclk0, kRcgPclk1, kRcgCount };
 constexpr uint32_t kRcgCmd[kRcgCount] = {0x8150, 0x8360, 0x81b8, 0x81d0, 0x8168, 0x8180, 0x819c, 0x8108, 0x8120};
 constexpr uint32_t kRcgUpdate = 1u << 0, kRcgRootEn = 1u << 1, kRcgRootOff = 1u << 31;
+constexpr uint32_t kRcgSrcShift = 8, kRcgSrcMask = 7u << kRcgSrcShift;   // CFG SRC_SEL (clk-rcg2.c CFG_SRC_SEL_SHIFT)
+constexpr unsigned rcgSource(uint32_t cfg) { return (cfg & kRcgSrcMask) >> kRcgSrcShift; }
+// The DISPCC PLLs this display runs on are the ones its MDP and AHB sources select: they are the only RCGs here with a DISPCC PLL
+// among their parents (dispcc-sm8750.c disp_cc_parent_map_9 for MDP: 0 XO, 1 PLL0, 4 PLL1 main, 6 PLL1 even; _7 for AHB: 0 XO,
+// 4 PLL1 main, 6 PLL1 even). The escape, vsync, byte and pixel sources take XO or the DSI PHY's PLL. A PLL neither selects is not
+// checked, stopped or restored.
+enum : unsigned { kCcXo = 2, kCcOutside = 3 };
+constexpr unsigned ccPllOf(bool mdp, uint32_t cfg)   // 0 or 1 (the PLL), kCcXo, kCcOutside (no parent of that source)
+{
+  return rcgSource(cfg) == 0 ? kCcXo : rcgSource(cfg) == 1 ? (mdp ? 0u : kCcOutside)
+         : rcgSource(cfg) == 4 || rcgSource(cfg) == 6 ? 1u : kCcOutside;
+}
+// Running: trion_pll_is_enabled (OPMODE RUN and MODE OUTCTRL, what Linux's alpha_pll_lucid_evo_enable and clk_lucid_evo_pll_configure
+// test) and locked.
+constexpr bool pllRunning(uint32_t mode, uint32_t opmode)
+{
+  return (opmode & kPllRun) && (mode & (kPllLockDet | kPllOutctrl)) == (kPllLockDet | kPllOutctrl);
+}
 constexpr uint32_t kCcByteDiv[2] = {0x8198, 0x81b4};   // byte0_div / byte1_div, the byte_intf dividers
 // Branches (bit 0 enable, bit 31 CLK_OFF; pianodpu::kCbcrEnable). mdss_mdp is clk_branch2_aon: Linux never turns it off.
 constexpr uint32_t kCcMdpLut = 0x8020, kCcEsc1 = 0x8048;
@@ -241,6 +260,10 @@ struct Snapshot {
   uint32_t dsi[2][kDsiWordCount] = {};
   PhyRegs phy[2] = {};
   uint32_t pll[2][kPllWordCount] = {}, rcgCfg[kRcgCount] = {}, rcgMnd[kRcgCount][3] = {}, byteDiv[2] = {};
+  bool ccRead = false;                          // the MDP and AHB sources and both DISPCC PLLs were read (readCcPlls)
+  unsigned ccUse = 0;                           // bit p: DISPCC PLL p feeds the MDP or AHB source
+  uint32_t ccMode[2] = {}, ccOpmode[2] = {};    // each PLL's MODE and OPMODE as read
+  int ccRefused = -1;                           // the PLL in use the gate refused
   uint32_t gdscr = 0, aon[kCcAonCount] = {}, gccAxi = 0, mdp = 0, vsync = 0, mdpLut = 0;
   uint32_t vbifClkOn = 0, vbif[kVbifWords] = {};
   uint32_t dpu[kDpu.n] = {}, intrEn = 0, intr2En = 0;
@@ -248,6 +271,24 @@ struct Snapshot {
 };
 inline uint32_t phyWord(const PhyRegs &p, uint32_t off) { return p.cmn[wordIndex(kPhyCmnWords, off)]; }
 inline uint32_t pllWord(const PhyRegs &p, uint32_t off) { return p.pll[wordIndex(kPhyPllWords, off)]; }
+
+// The MDP and AHB sources' CFG and both DISPCC PLLs' words: loads only, DISPCC is in MMCX (up while awake). False when a source
+// selects something its parent map does not have.
+template <class Io>
+bool readCcPlls(Io &io, Snapshot &s)
+{
+  s.rcgCfg[kRcgMdp] = io.rd(kDispCc + kRcgCmd[kRcgMdp] + 4);
+  s.rcgCfg[kRcgAhb] = io.rd(kDispCc + kRcgCmd[kRcgAhb] + 4);
+  for (unsigned p = 0; p < 2; ++p) {
+    s.ccMode[p] = io.rd(kDispCc + kCcPll[p] + kPllMode);
+    s.ccOpmode[p] = io.rd(kDispCc + kCcPll[p] + kPllOpmode);
+    for (unsigned k = 0; k < kPllWordCount; ++k) s.pll[p][k] = io.rd(kDispCc + kCcPll[p] + kPllWords[k]);
+  }
+  s.ccRead = true;
+  const unsigned mdp = ccPllOf(true, s.rcgCfg[kRcgMdp]), ahb = ccPllOf(false, s.rcgCfg[kRcgAhb]);
+  s.ccUse = (mdp < 2 ? 1u << mdp : 0u) | (ahb < 2 ? 1u << ahb : 0u);
+  return mdp != kCcOutside && ahb != kCcOutside;
+}
 
 // Loads only, all with the display running and both engines stopped: TLMM is always on; DISPCC and GCC are in MMCX (up while
 // awake); the PHYs need the GDSC and the MDSS AHB clock (the caller's gate, SleepScanout.h clockGateOpen); a DSI host is loaded only
@@ -287,11 +328,13 @@ bool capture(Io &io, unsigned depth, Snapshot &s, const char **why)
     for (unsigned l = 0; l < 2; ++l) s.byteDiv[l] = io.rd(kDispCc + kCcByteDiv[l]);
   }
   if (depth >= kMdssDepth) {
+    if (!readCcPlls(io, s)) return *why = "the MDP or AHB source selects no parent dispcc-sm8750 gives it", false;
     for (unsigned p = 0; p < 2; ++p) {
-      for (unsigned k = 0; k < kPllWordCount; ++k) s.pll[p][k] = io.rd(kDispCc + kCcPll[p] + kPllWords[k]);
-      const uint32_t mode = io.rd(kDispCc + kCcPll[p] + kPllMode);
-      if ((mode & (kPllLockDet | kPllOutctrl)) != (kPllLockDet | kPllOutctrl)) return *why = "a DISPCC PLL is not locked and on", false;
-      if (s.pll[p][kPllUserCtlWord] & kPllVote) return *why = "a DISPCC PLL is in FSM voting mode", false;
+      if (!(s.ccUse & (1u << p))) continue;
+      s.ccRefused = int(p);
+      if (!pllRunning(s.ccMode[p], s.ccOpmode[p])) return *why = "a DISPCC PLL in use is not running and locked", false;
+      if (s.pll[p][kPllUserCtlWord] & kPllVote) return *why = "a DISPCC PLL in use is in FSM voting mode", false;
+      s.ccRefused = -1;
     }
     s.gdscr = io.rd(kDispCc + kCcMdssGdsc);
     for (unsigned k = 0; k < kCcAonCount; ++k) s.aon[k] = io.rd(kDispCc + kCcAon[k]);
@@ -653,13 +696,19 @@ struct Run {
     set(b + kPllMode, kPllOutctrl);
     return r.ok;
   }
+  // A PLL in use (Snapshot::ccUse), as dispcc-sm8750's probe and the MDP or AHB source's prepare bring it up:
+  // clk_lucid_evo_pll_configure (skipped while it runs: an MMCX that did not collapse; else the words, output off, standby, out of
+  // reset), the calibration alpha_pll_lucid_evo_prepare runs when PCAL_NOT_DONE reads set, then the enable. The words are the
+  // boot's for this PLL (its rate's L and ALPHA, which Linux's set_rate would write over the probe's, and the CONFIG_CTL words
+  // it ran with).
   bool pllOn(unsigned p)
   {
     const uint64_t b = kDispCc + kCcPll[p];
-    if ((io.rd(b + kPllMode) & (kPllLockDet | kPllOutctrl)) == (kPllLockDet | kPllOutctrl)) return true;   // never went off
-    // clk_lucid_evo_pll_configure (an MMCX collapse lost the words; the same words again when it did not), the calibration
-    // alpha_pll_lucid_evo_prepare runs when PCAL_NOT_DONE reads set, then the enable.
+    if (pllRunning(io.rd(b + kPllMode), io.rd(b + kPllOpmode))) return true;
     for (unsigned k = 0; k < kPllWordCount; ++k) wr(b + kPllWords[k], k == kPllUserCtlWord ? s.pll[p][k] & ~kPllOutputs : s.pll[p][k]);
+    clear(b + kPllMode, kPllOutctrl);
+    wr(b + kPllOpmode, 0);
+    set(b + kPllMode, kPllResetN);
     if (io.rd(b + kPllMode) & kPllPcalNotDone) {
       if (!pllEnable(p)) return false;
       pllOff(p);
@@ -672,7 +721,8 @@ struct Run {
     at("MDSS off");
     r.reached = kMdssDepth;
     // VBIF's AXI port halted, then dpu_runtime_suspend's clocks (vsync, LUT; MDP is aon, its source parked), msm_mdss's (GCC's
-    // display AXI, the MDSS AHB, its source parked), the escape sources, the GDSC, the DISPCC PLLs to standby.
+    // display AXI, the MDSS AHB, its source parked), the escape sources, the GDSC, the DISPCC PLLs in use to standby (both sources
+    // are on XO by then).
     set(kVbif + kVbifClkOn, 1);
     wr(kVbif + kVbifAxiHalt0, 1);
     if (!poll(kVbif + kVbifAxiHalt1, 1, 1, 100, 4000, "VBIF's AXI port did not halt")) return false;
@@ -688,8 +738,8 @@ struct Run {
     }
     set(g, kGdscCollapse);
     if (!poll(kDispCc + kCcGdscCfg, kGdscCfgDown, kGdscCfgDown, 1, 2000, "the MDSS GDSC did not power down")) return false;
-    pllOff(0);
-    pllOff(1);
+    for (unsigned p = 0; p < 2; ++p)
+      if (s.ccUse & (1u << p)) pllOff(p);
     return r.ok;
   }
 
@@ -697,7 +747,8 @@ struct Run {
   {
     at("MDSS on");
     for (unsigned k = 0; k < kCcAonCount; ++k) wr(kDispCc + kCcAon[k], s.aon[k]);
-    if (!pllOn(1) || !pllOn(0)) return false;
+    for (unsigned p = 0; p < 2; ++p)   // before the sources leave XO for them
+      if ((s.ccUse & (1u << p)) && !pllOn(p)) return false;
     const uint64_t g = kDispCc + kCcMdssGdsc;
     wr(g, s.gdscr & ~kGdscCollapse);
     if (!poll(kDispCc + kCcGdscCfg, kGdscCfgUp, kGdscCfgUp, 1, 2000, "the MDSS GDSC did not power up")) return false;

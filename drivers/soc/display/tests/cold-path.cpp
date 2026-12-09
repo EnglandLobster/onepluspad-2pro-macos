@@ -2,8 +2,12 @@
 // Host tests for DpuCold.h against a register model of the display's power: DISPCC and the display blocks answer only while MMCX
 // is up, MDSS / DPU / VBIF / DSI / PHY only with the MDSS GDSC and AHB clock on, a DSI host only with its link clocks on, a DSI PLL
 // only with its PHY's bias on (every other access is a violation, the hardware's bus hang). The model's PLLs lock, GDSC, RCGs and
-// branches switch, VBIF acknowledges its halt, the command FIFO decodes each DCS packet; an MMCX collapse resets every word.
-// The boot words are the tablet's (the PHY, PLL and DSI words of a boot readout) where they matter, a pattern elsewhere.
+// branches switch, VBIF acknowledges its halt, the command FIFO decodes each DCS packet; an MMCX collapse resets every word. The
+// MDP and AHB sources switch, and their branches run, only with the DISPCC PLL they select running; stopping a PLL a source still
+// selects is a violation.
+// The boot words are the tablet's (the PHY, PLL and DSI words of a boot readout, the MDP source's CFG) where they matter, a pattern
+// elsewhere. The tablet's MDP source is on PLL0; its AHB source's parent was never read, so both XO (PLL1 unused and off) and PLL1
+// are run.
 #include "DpuCold.h"
 
 #include <cstdio>
@@ -40,6 +44,13 @@ struct Model {
     bool on;
   };
   std::vector<Event> events;
+  std::vector<uint64_t> stored;
+  unsigned storesIn(uint64_t lo, uint64_t hi) const
+  {
+    unsigned n = 0;
+    for (uint64_t pa : stored) n += pa >= lo && pa < hi;
+    return n;
+  }
 
   uint32_t get(uint64_t pa) const
   {
@@ -93,6 +104,7 @@ struct Model {
       return false;
     }
     check(pa, "store");
+    stored.push_back(pa);
     store(pa, v);
     return true;
   }
@@ -161,12 +173,21 @@ struct Model {
     dcs[l].push_back(b);
     reg[d + kDsiIntrCtrl] |= 1u;   // CMD_DMA_DONE
   }
+  bool pllRuns(unsigned p) const { return pllRunning(get(kDispCc + kCcPll[p] + kPllMode), get(kDispCc + kCcPll[p] + kPllOpmode)); }
+  // The MDP and AHB sources' DISPCC PLL, when they select one (any other source's parent is not modelled: it runs).
+  bool sourceRuns(unsigned r) const
+  {
+    if (r != kRcgMdp && r != kRcgAhb) return true;
+    const unsigned p = ccPllOf(r == kRcgMdp, get(kDispCc + kRcgCmd[r] + 4));
+    return p == kCcXo || (p < 2 && pllRuns(p));
+  }
   void storeCc(uint32_t o, uint32_t v)
   {
     const uint64_t pa = kDispCc + o;
-    for (uint32_t c : kRcgCmd)
-      if (o == c) {
+    for (unsigned r = 0; r < kRcgCount; ++r)
+      if (o == kRcgCmd[r]) {
         reg[pa] = (v & ~kRcgUpdate & ~kRcgRootOff) | ((v & kRcgRootEn) ? 0 : (get(pa) & kRcgRootOff));
+        if ((v & kRcgUpdate) && !sourceRuns(r)) reg[pa] |= kRcgUpdate;   // the switch waits for its new source
         return;
       }
     if (o == kCcMdssGdsc) {
@@ -182,6 +203,13 @@ struct Model {
         const uint32_t mode = get(kDispCc + p + kPllMode);
         const bool lock = get(kDispCc + p + kPllOpmode) == kPllRun && (mode & kPllResetN) && (get(kDispCc + p + 0x10) & 0xffffu);
         reg[kDispCc + p + kPllMode] = (mode & ~kPllLockDet & ~(lock ? kPllPcalNotDone : 0u)) | (lock ? kPllLockDet : 0u);
+        const unsigned n = p ? 1 : 0;
+        if (!pllRuns(n) && (ccPllOf(true, get(kDispCc + kRcgCmd[kRcgMdp] + 4)) == n ||
+                            ccPllOf(false, get(kDispCc + kRcgCmd[kRcgAhb] + 4)) == n)) {
+          char what[80];
+          std::snprintf(what, sizeof what, "DISPCC PLL%u stopped under the MDP or AHB source", n);
+          violations.push_back(what);
+        }
         return;
       }
     // A branch: CLK_OFF follows its enable.
@@ -189,7 +217,8 @@ struct Model {
                                  kCcByteIntf[0], kCcByteIntf[1], kCcPclk[0], kCcPclk[1]};
     for (uint32_t b : branches)
       if (o == b) {
-        reg[pa] = (v & ~kCbcrOff) | ((v & kCbcrEnable) ? 0 : kCbcrOff);
+        const bool runs = (v & kCbcrEnable) && (b == kCcMdp ? sourceRuns(kRcgMdp) : b == kCcAhb ? sourceRuns(kRcgAhb) : true);
+        reg[pa] = (v & ~kCbcrOff) | (runs ? 0 : kCbcrOff);
         return;
       }
     reg[pa] = v;
@@ -246,27 +275,36 @@ static const uint32_t kLane[5][7] = {{0, 0, 0x0a, 0, 0, 3, 0x40}, {0, 0, 0x0a, 0
                                      {0, 0, 0x0a, 0, 0, 0, 0x46}, {0, 0, 0x8a, 0, 0, 0, 0x41}};
 constexpr uint32_t kCtrlVideo = 0x1f7;
 
-static Boot boot(Model &m)
+constexpr uint32_t kMdpCfg = 0x00100105;                    // the boot readout's: PLL0, divider 3
+constexpr uint32_t kAhbOnXo = 0x00000000, kAhbOnPll1 = 0x41f;   // XO; PLL1 main / 16 (dispcc-sm8750's 37.5 MHz)
+
+static Boot boot(Model &m, uint32_t ahbCfg = kAhbOnXo)
 {
   Boot b;
+  const bool pll1 = ccPllOf(false, ahbCfg) == 1;
   for (unsigned g : kPins) {
     m.reg[pinCfg(g)] = kPinOe | 0x1c0u;   // GPIO, output, 16 mA
     b.set(m, pinIo(g), kPinOut);
   }
-  // DISPCC: PLLs locked and on, the sources configured, every branch running, the GDSC on, the always-on words.
+  // DISPCC: the PLLs the sources select locked and on (an unused PLL1 off, its words not the rebuild's), the sources configured,
+  // every branch running, the GDSC on, the always-on words.
   for (unsigned p = 0; p < 2; ++p) {
-    for (unsigned k = 0; k < kPllWordCount; ++k)
-      b.set(m, kDispCc + kCcPll[p] + kPllWords[k], k == kPllUserCtlWord ? kPllOutputs : pattern(kDispCc + kCcPll[p] + kPllWords[k]));
-    m.reg[kDispCc + kCcPll[p] + 0x10] = 0x00440059u + p;   // L with CAL_L
-    b.words[kDispCc + kCcPll[p] + 0x10] = 0x00440059u + p;
-    m.reg[kDispCc + kCcPll[p] + kPllOpmode] = kPllRun;
-    m.reg[kDispCc + kCcPll[p] + kPllMode] = kPllLockDet | kPllResetN | 2u | kPllOutctrl;
+    const bool used = !p || pll1;
+    for (unsigned k = 0; k < kPllWordCount; ++k) {
+      const uint64_t pa = kDispCc + kCcPll[p] + kPllWords[k];
+      m.reg[pa] = k == kPllUserCtlWord ? (used ? kPllOutputs : 0u) : k == 0 ? 0x00440059u + p : pattern(pa);   // L with CAL_L
+      if (used) b.words[pa] = m.reg[pa];
+    }
+    m.reg[kDispCc + kCcPll[p] + kPllOpmode] = used ? kPllRun : 0;
+    m.reg[kDispCc + kCcPll[p] + kPllMode] = used ? kPllLockDet | kPllResetN | 2u | kPllOutctrl : kPllPcalNotDone;
   }
   for (unsigned r = 0; r < kRcgCount; ++r) {   // the parked (shared) sources have no M/N/D the rebuild writes
     m.reg[kDispCc + kRcgCmd[r]] = 0;
     for (unsigned k = 1; k <= (r < kRcgVsync ? 1u : 4u); ++k)
       b.set(m, kDispCc + kRcgCmd[r] + 4 * k, pattern(kDispCc + kRcgCmd[r] + 4 * k) & 0xffffu);
   }
+  b.set(m, kDispCc + kRcgCmd[kRcgMdp] + 4, kMdpCfg);
+  b.set(m, kDispCc + kRcgCmd[kRcgAhb] + 4, ahbCfg);
   for (uint32_t d : kCcByteDiv) b.set(m, kDispCc + d, 1);
   for (uint32_t br : {kCcAhb, kCcMdp, kCcMdpLut, kCcVsync, kCcEsc[0], kCcEsc[1], kCcByte[0], kCcByte[1], kCcByteIntf[0],
                       kCcByteIntf[1], kCcPclk[0], kCcPclk[1]})
@@ -378,13 +416,15 @@ static void guard()
   CHECK(storeAllowed(kDsiPll[1] + kPllSystemMuxes) && storeAllowed(kDsiPhy[1] + kDsiPhyLanes + 4 * kDsiPhyLaneStride + 0x18));
 }
 
-static void cycle(unsigned depth)
+static void cycle(unsigned depth, uint32_t ahbCfg = kAhbOnXo)
 {
   Model m;
-  const Boot b = boot(m);
+  const Boot b = boot(m, ahbCfg);
+  const bool pll1 = ahbCfg != kAhbOnXo;
   Snapshot s;
   const char *why = "";
   CHECK(capture(m, depth, s, &why) && s.valid);
+  if (depth >= kMdssDepth) CHECK(s.ccUse == (pll1 ? 3u : 1u) && s.ccRefused < 0);
   const Report off = powerOff(m, s);
   CHECK(off.ok && off.reached == depth && !off.refused);
   CHECK(!m.vddioOn);
@@ -416,6 +456,9 @@ static void cycle(unsigned depth)
           up[5].us - up[4].us >= 5000);
   }
   if (depth >= kMdssDepth) {
+    CHECK(m.pllRuns(0) && m.pllRuns(1) == pll1);
+    // An unused PLL is neither stopped nor rebuilt.
+    if (!pll1) CHECK(m.storesIn(kDispCc + kCcPll[1], kDispCc + kCcPll[1] + 0x40) == 0);
     CHECK(m.get(kMdp + kCtlBase + kCtlFlush) == 0xa04603c7u);
     CHECK(m.get(kMdp + kCtlBase + kCtlIntfFlush) == slices::kIntfFlushDsi && m.get(kMdp + kCtlBase + kCtlDscFlush) == 3);
   }
@@ -500,6 +543,33 @@ static void refusals()
     CHECK(!capture(m, kPanel, s, &why) && std::string(why) == "a DSI link clock is off");
     noViolations(m);
   }
+  // The DISPCC PLL gate: only the PLLs the MDP and AHB sources select, and their words kept for the log.
+  {
+    Model m;   // the tablet's sleep entries: PLL1 off, the AHB source on XO
+    boot(m);
+    CHECK(capture(m, kMdssDepth, s, &why) && s.ccUse == 1u && !m.pllRuns(1) && s.ccMode[1] == kPllPcalNotDone);
+  }
+  {
+    Model m;
+    boot(m);
+    m.reg[kDispCc + kCcPll[0] + kPllOpmode] = 0;
+    CHECK(!capture(m, kMdssDepth, s, &why) && std::string(why) == "a DISPCC PLL in use is not running and locked");
+    CHECK(s.ccRefused == 0 && s.ccRead && s.ccOpmode[0] == 0 && s.ccMode[0] == (kPllLockDet | kPllResetN | 2u | kPllOutctrl));
+    CHECK(capture(m, kLink, s, &why));   // the link alone does not need it
+  }
+  {
+    Model m;
+    boot(m, kAhbOnPll1);
+    m.reg[kDispCc + kCcPll[1] + kPllUserCtl] |= kPllVote;
+    CHECK(!capture(m, kMdssDepth, s, &why) && std::string(why) == "a DISPCC PLL in use is in FSM voting mode" && s.ccRefused == 1);
+  }
+  {
+    Model m;
+    boot(m);
+    m.reg[kDispCc + kRcgCmd[kRcgMdp] + 4] = 0x00100205;   // source 2: not a parent of the MDP source
+    CHECK(!capture(m, kMdssDepth, s, &why) && std::string(why) == "the MDP or AHB source selects no parent dispcc-sm8750 gives it");
+    noViolations(m);
+  }
   {
     Model m;
     boot(m);
@@ -513,6 +583,7 @@ int main()
   packets();
   guard();
   for (unsigned depth : {kPanel, kLink, kMdssDepth}) cycle(depth);
+  cycle(kMdssDepth, kAhbOnPll1);
   pllFails();
   offFailsUndo();
   dcsFailsUndo();
