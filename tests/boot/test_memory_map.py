@@ -82,5 +82,13 @@ class MemoryMapTest(unittest.TestCase):
             self.assertTrue(holders and holders <= FIRMWARE_OWNED, f'{a:#x}..{b:#x} withheld by {holders or "no row"}')
 
 
+    def test_board_dts_holds_stock_no_map_regions(self):
+        # The memory map is usually collected in Ubuntu, whose device tree lacks some stock no-map nodes;
+        # boards/erhai/erhai.dts alone must still hold every no-map region of the stock live tree.
+        live = MEMORY['extract'](LIVE)
+        bare = MEMORY['physical_layout'](live['banks'], live['granted'], [])
+        for a, b in live['reserved']:
+            self.assertEqual(MEMORY['subtract']([[a, b]], bare['reserved']), [], f'{a:#x}..{b:#x} is handed to the OS')
+
 if __name__ == '__main__':
     unittest.main()
