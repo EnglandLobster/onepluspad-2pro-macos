@@ -1566,13 +1566,16 @@ def stage0(output, inputs):
     print(target)
 
 
-def data_capacity(layout):
+def data_capacity(layout, disk_sectors=None, android_gib=None, linux_gib=None):
     """The Data capacity in MiB that fills the macOS share of an install layout, as a function of root.img."""
-    capacity = runpy.run_path(str(REPO / 'tools/installer/layout.py'))['data_capacity_mib']
-    return lambda root: capacity(layout, root.stat().st_size)
+    mod = runpy.run_path(str(REPO / 'tools/installer/layout.py'))
+    capacity = mod['data_capacity_mib']
+    return lambda root: capacity(layout, root.stat().st_size,
+                                 disk_sectors=disk_sectors, android_gib=android_gib, linux_gib=linux_gib)
 
 
-def bundle(output, inputs, layout, memory_map, serial=None, recipe=None, esp_files=None, dry_run=False, development=False):
+def bundle(output, inputs, layout, memory_map, serial=None, recipe=None, esp_files=None, dry_run=False, development=False,
+           disk_gib=512, disk_sectors=None, android_gib=None, linux_gib=None):
     """Build everything tools/install takes for one layout. The desktop step reuses the products the
     output directory already holds; the steps after it take minutes and are always redone."""
     work = output / 'bundle-work'
@@ -1616,12 +1619,16 @@ def bundle(output, inputs, layout, memory_map, serial=None, recipe=None, esp_fil
         step('Memory map, read from the tablet in bootloader fastboot (read-only RAM session)',
              python, REPO / 'tools/install', 'inspect', '--serial', serial or 'SERIAL',
              '--installer-image', installer / 'installer.img', '--memory-output', memory_map)
+    sectors = disk_sectors or _layout_names()['DISK_PRESETS'][disk_gib]
+    size_args = (['--disk-sectors', str(sectors)] +
+                 (['--android-gib', str(android_gib)] if android_gib is not None else []) +
+                 (['--linux-gib', str(linux_gib)] if linux_gib is not None else []))
     step(f'Desktop with Data sized for the {layout} layout; up-to-date products are reused',
          python, __file__, 'desktop', '--inputs', inputs, '--output', output, '--esp', '--persistent-data',
-         '--reset-after', 0, '--layout', layout, '--memory-map', memory_map, *(['--recipe', recipe] if recipe else []),
-         *(['--development'] if development else []))
+         '--reset-after', 0, '--layout', layout, '--memory-map', memory_map, *size_args,
+         *(['--recipe', recipe] if recipe else []), *(['--development'] if development else []))
     root = volumes / 'root.img'
-    size = data_capacity(layout)(root) if root.is_file() else 'MIB'
+    size = data_capacity(layout, disk_sectors=sectors, android_gib=android_gib, linux_gib=linux_gib)(root) if root.is_file() else 'MIB'
     if dry_run and root.is_file():
         data = volumes / 'data.img'
         seed = data.stat().st_size >> 20 if data.is_file() else None
@@ -1640,6 +1647,7 @@ def bundle(output, inputs, layout, memory_map, serial=None, recipe=None, esp_fil
     step('Install bundle', python, REPO / 'tools/installer-pack', '--inputs', inputs,
          '--installer-image', installer / 'installer.img', '--root', root, '--payload', output / 'BOOT.BIN',
          '--stage0', output / 'stage0.bin', '--uefi-esp', loader, '--layout', layout, '--data-size-mib', size,
+         *size_args,
          '--memory-map', memory_map,
          '--version', (REPO / 'VERSION').read_text().strip(), '--esp-files', esp_stage,
          '--output', work / 'bundle')
@@ -1654,7 +1662,9 @@ def bundle(output, inputs, layout, memory_map, serial=None, recipe=None, esp_fil
 
 
 def main():
-    layouts = _layout_names()['LAYOUTS']
+    layout_mod = _layout_names()
+    layouts = layout_mod['LAYOUTS']
+    presets = sorted(layout_mod['DISK_PRESETS'])
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('target', choices=['kernel', 'collection', 'firmware', 'stage0', 'boot', 'volumes', 'metal', 'turnip-source', 'turnip', 'graphics', 'desktop', 'wifi', 'rotate', 'kernel-update', 'utilities', 'torch', 'dp', 'camera', 'bundle'])
     parser.add_argument('--output', type=Path, required=True, help='new or empty build directory')
@@ -1672,6 +1682,14 @@ def main():
     parser.add_argument('--data-size-mib', type=int, help='APFS Data capacity in MiB (default: 51200)')
     parser.add_argument('--layout', choices=layouts,
                         help='size Data to fill the macOS share of this install layout (desktop, volumes); bundle for it')
+    parser.add_argument('--disk-gib', type=int, choices=presets, default=512,
+                        help='target UFS SKU in GB for layout Data sizing (256 or 512, default: 512)')
+    parser.add_argument('--disk-sectors', type=int,
+                        help='exact 4096-byte disk sectors from target GPT (overrides --disk-gib)')
+    parser.add_argument('--android-gib', type=int,
+                        help='Android userdata allocation in GiB (default: board minimum)')
+    parser.add_argument('--linux-gib', type=int,
+                        help='total Linux (linux_rootfs + linux_data) allocation in GiB (default: 50/50 split)')
     parser.add_argument('--memory-map', type=Path, help='target ABL/DDR map from tools/erhai-memory.py')
     parser.add_argument('--serial', help='bundle: read a missing memory map from this tablet in bootloader fastboot')
     parser.add_argument('--esp-files', type=Path, help='bundle: extra shared ESP file tree')
@@ -1705,7 +1723,9 @@ def main():
         parser.error('--layout sizes Data from the root image; omit --data-size-mib')
     if args.target != 'bundle' and (args.serial or args.esp_files or args.dry_run):
         parser.error('--serial, --esp-files and --dry-run require bundle')
-    data_size = data_capacity(args.layout) if args.layout else args.data_size_mib or 51200
+    sectors = args.disk_sectors or layout_mod['DISK_PRESETS'][args.disk_gib]
+    data_size = (data_capacity(args.layout, disk_sectors=sectors, android_gib=args.android_gib,
+                               linux_gib=args.linux_gib) if args.layout else args.data_size_mib or 51200)
     output = args.output.resolve()
     if output.is_relative_to(REPO):
         parser.error('Build outside the source repository to keep Apple and stock files local')
@@ -1724,7 +1744,9 @@ def main():
 def _dispatch(args, output, inputs, mode, data_size, memory_map):
     if args.target == 'bundle':
         bundle(output, inputs, args.layout, memory_map.resolve(), args.serial, args.recipe and args.recipe.resolve(),
-               args.esp_files and args.esp_files.resolve(), args.dry_run, args.development)
+               args.esp_files and args.esp_files.resolve(), args.dry_run, args.development,
+               disk_gib=args.disk_gib, disk_sectors=args.disk_sectors,
+               android_gib=args.android_gib, linux_gib=args.linux_gib)
         return
     kernel = output / 'builder/out/k27/kernel.macho'
     if args.target == 'kernel-update':
