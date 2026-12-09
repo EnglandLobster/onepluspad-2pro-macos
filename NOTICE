@@ -206,7 +206,12 @@ Native build inputs
   that NativeMetal revision (bridge/patches/0063; NativeMetal contributors)
   and the eight metal2vulkan patches of Droid-VM/macOS-DroidVM
   854aac22da246ae8ddacf253e19ad9b04c37d2dd (patches/metal2vulkan-macos;
-  lateautumn233). The Metal patches
+  lateautumn233). userland/metal/NativeMetal holds the frontend and bridge
+  sources of that NativeMetal revision (MIT, NativeMetal contributors) and
+  userland/metal/macOS-DroidVM the plugin source
+  overlay/metal/NativeAdrenoMetalPlugin.mm of that macOS-DroidVM revision
+  (BSD-2-Clause-Patent), each at its upstream path and named in its
+  ORIGIN.toml. The Metal patches
   metal-command-buffer-monitor-deadlock, metal-compositor-worker-scheduling
   and metal-runtime-worker-start port UniXNU/AdrenoMetal (MIT)
   545f65bf3395ad80407faffc13aec7bf98e458d9 and
