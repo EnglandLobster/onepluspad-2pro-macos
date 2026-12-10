@@ -6,6 +6,7 @@
 #include "Hardware.h"
 #include "ErhaiAudioBoard.h"
 #include "AwRegisters.h"
+#include "AwSysst.h"
 #include "AwProfile.h"
 #include "BitI2c.h"
 namespace erhai {
@@ -129,8 +130,7 @@ bool status(unsigned n,bool settling) {
     unsigned value=0;
     for(unsigned i=0; i<(settling?10u:1u); ++i) {
         if(!read(n,AW88261_SYSST_REG,value)) return false;
-        if(value & ((1u<<14)|(1u<<11)|(1u<<3)|(1u<<1))) break;
-        if((value&(AW88261_BIT_PLL_CHECK|(1u<<5)))==AW88261_BIT_PLL_CHECK) return true;
+        if(aw88261_sysst_ready(value)) return true;
         if(settling) IOSleep(2);
     }
     IOLog("ErhaiAudio: amp %u SYSST %#x\n",erhai_amp_channels[n],value);
