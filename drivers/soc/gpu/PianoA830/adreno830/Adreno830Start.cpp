@@ -2350,7 +2350,7 @@ IOReturn stageMetal(Adreno830Device *d,Adreno830Failure *f)
  * records, so a recovery's later attempt does not overwrite the wake's reading before the wake's line is printed. */
 static_assert(unsigned(A830CxKeptWords)==unsigned(Sm8750GpuKeptWords),"A830CxWakeReading holds Sm8750GpuPowerReadKept's words");
 static_assert(sizeof A830CxWakeReading::gdscUp==Sm8750GpuGdscWords*sizeof(uint32_t),"A830CxWakeReading holds the GDSC's words");
-uint32_t gKeptAfterPowerUp[Sm8750GpuKeptWords],gGdscAfterPowerUp[Sm8750GpuGdscWords];
+uint32_t gKeptAfterPowerUp[Sm8750GpuKeptWords],gGdscAfterPowerUp[Sm8750GpuGdscWords],gGdscAfterPowerOff[Sm8750GpuGdscWords];
 bool gKeptValid,gCxWakeArmed;
 A830CxWakeReading gCxWake;
 void keepPowerUpWords()
@@ -2367,9 +2367,12 @@ IOReturn opCxPowerOn(void *)
     TraceScope scope("cxPowerOn");
     const bool first=gCxWakeArmed;
     if(first) {
-        gCxWake=A830CxWakeReading{};
-        gCxWake.tcmRet=UINT32_MAX;
-        for(unsigned i=0;i<Sm8750GpuGdscWords;++i)gCxWake.gdscUp[i]=gGdscAfterPowerUp[i];
+        const A830CxWakeReading last=gCxWake;
+        A830CxWakeCarry(last,&gCxWake);
+        for(unsigned i=0;i<Sm8750GpuGdscWords;++i) {
+            gCxWake.gdscUp[i]=gGdscAfterPowerUp[i];
+            gCxWake.gdscOff[i]=gGdscAfterPowerOff[i];
+        }
         (void)Sm8750GpuPowerReadGdsc(&g830.power_io,gCxWake.gdscFound);
         gCxWake.rsccFound=rd(A830WinRscc,A830_RSCC_REG_BYTE(A8XX_RSCC_RSC_STATUS0_DRV0));
         if(gKeptValid && Sm8750GpuPowerReadKept(&g830.power_io,gCxWake.found)==Sm8750GpuPowerOk) {
@@ -2414,6 +2417,7 @@ IOReturn opCxPowerOff(void *,uint32_t *warnings)
     gCxWakeArmed=true;
     g830.power={};
     const Sm8750GpuPowerStatus status=Sm8750GpuPowerOff(&g830.power_io,&g830.power);
+    (void)Sm8750GpuPowerReadGdsc(&g830.power_io,gGdscAfterPowerOff);
     if(warnings)*warnings=g830.power.warnings;
     return scope.end(status==Sm8750GpuPowerOk?kIOReturnSuccess:kIOReturnIOError);
 }

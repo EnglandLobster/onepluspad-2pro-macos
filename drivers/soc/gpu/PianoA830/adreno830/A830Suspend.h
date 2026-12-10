@@ -129,11 +129,32 @@ struct A830CxWakeReading {
     uint32_t powerOffset,powerValue;           /* and its last register and value */
     uint64_t ahbReg;             /* a failed AHB-timeout read-back: the register's physical address (0 none) */
     uint32_t ahbRead;            /* and what it read */
-    /* The CX GDSC's GDSCR, CFG_GDSCR and GDS_HW_CTRL (Sm8750GpuPowerReadGdsc) after the last power-up, at this wake before the
-     * power-up, and where a failed power-up stopped (0 0 0 when it did not fail); the GPU RSC's RSC_STATUS0_DRV0 at this wake. */
-    uint32_t gdscUp[3],gdscFound[3],gdscFail[3];
+    /* The CX GDSC's GDSCR, CFG_GDSCR and GDS_HW_CTRL (Sm8750GpuPowerReadGdsc) after the last power-up, after the last power-off,
+     * at this wake before the power-up, and where a failed power-up stopped (0 0 0 when it did not fail); and the GPU RSC's
+     * RSC_STATUS0_DRV0 at this wake. The previous wake's are those of the last wake that powered up, the comparison for a
+     * failed one (a slumber of the GPU alone, with the SoC's CX up). */
+    uint32_t gdscUp[3],gdscOff[3],gdscFound[3],gdscFail[3];
     uint32_t rsccFound;
+    uint32_t gdscPrevOff[3],gdscPrevFound[3];
+    uint32_t rsccPrevFound;
+    bool prevValid;
 };
+
+/* A new wake's reading starts empty but carries the comparison: the last wake that powered up (its power-off and wake words,
+ * its RSC status), or, when the last one failed too, the comparison that one carried. */
+static inline void A830CxWakeCarry(const A830CxWakeReading &last,A830CxWakeReading *next)
+{
+    *next=A830CxWakeReading{};
+    next->tcmRet=UINT32_MAX;
+    const bool good=last.compared && !last.powerStatus && !last.ahbReg;
+    if(!good && !last.prevValid)return;
+    for(unsigned i=0;i<3;++i) {
+        next->gdscPrevOff[i]=good?last.gdscOff[i]:last.gdscPrevOff[i];
+        next->gdscPrevFound[i]=good?last.gdscFound[i]:last.gdscPrevFound[i];
+    }
+    next->rsccPrevFound=good?last.rsccFound:last.rsccPrevFound;
+    next->prevValid=true;
+}
 
 /* One step's evidence (the orchestrator fills it; the board prints it). Rails as RPMh vlvl, DDR in kBps. */
 struct A830SuspendReport {

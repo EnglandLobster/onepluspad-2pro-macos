@@ -1960,13 +1960,19 @@ void cxWakeNote(unsigned n, const A830CxWakeReading &cx)
              cx.powerBlock == Sm8750GpuGcc ? "GCC" : "GPU_CC", cx.powerOffset, cx.powerValue);
   else if (cx.ahbReg)
     snprintf(failure, sizeof failure, "; the AHB timeout at %#llx read back %08x", (unsigned long long)cx.ahbReg, cx.ahbRead);
-  char gdsc[160];
-  int g = snprintf(gdsc, sizeof gdsc, "; CX GDSC (GDSCR/CFG/HW_CTRL) after the last power-up %08x/%08x/%08x, at the wake %08x/%08x/%08x",
-                   cx.gdscUp[0], cx.gdscUp[1], cx.gdscUp[2], cx.gdscFound[0], cx.gdscFound[1], cx.gdscFound[2]);
-  if (cx.powerStatus && g > 0 && size_t(g) < sizeof gdsc)
-    snprintf(gdsc + g, sizeof gdsc - size_t(g), ", at the failure %08x/%08x/%08x", cx.gdscFail[0], cx.gdscFail[1], cx.gdscFail[2]);
-  piano_a830_note("gpu resume #%u: CX as found: GPU_CC %s; TCM_RET_CNTL %s%s%s%s; GPU RSC status %08x", n, kept, tcm,
-                  cx.coldFound ? ": CX lost, rebuilt cold" : "", failure, gdsc, cx.rsccFound);
+  piano_a830_note("gpu resume #%u: CX as found: GPU_CC %s; TCM_RET_CNTL %s%s%s", n, kept, tcm,
+                  cx.coldFound ? ": CX lost, rebuilt cold" : "", failure);
+  // The CX GDSC's words (GDSCR/CFG_GDSCR/GDS_HW_CTRL) and the GPU RSC's RSC_STATUS0_DRV0, on a line of their own: this wake against
+  // the last one that powered up. Every word in full (%08x); the console continues a long line on the next ("+ ").
+  char failed[48] = "";
+  if (cx.powerStatus) snprintf(failed, sizeof failed, ", failure %08x/%08x/%08x", cx.gdscFail[0], cx.gdscFail[1], cx.gdscFail[2]);
+  char prev[160] = "; no earlier wake that powered up";
+  if (cx.prevValid)
+    snprintf(prev, sizeof prev, "; the last good wake: off %08x/%08x/%08x, wake %08x/%08x/%08x, RSC %08x", cx.gdscPrevOff[0],
+             cx.gdscPrevOff[1], cx.gdscPrevOff[2], cx.gdscPrevFound[0], cx.gdscPrevFound[1], cx.gdscPrevFound[2], cx.rsccPrevFound);
+  piano_a830_note("gpu resume #%u: CX GDSC (GDSCR/CFG/HW_CTRL) up %08x/%08x/%08x, off %08x/%08x/%08x, wake %08x/%08x/%08x%s, RSC %08x%s", n,
+                  cx.gdscUp[0], cx.gdscUp[1], cx.gdscUp[2], cx.gdscOff[0], cx.gdscOff[1], cx.gdscOff[2], cx.gdscFound[0],
+                  cx.gdscFound[1], cx.gdscFound[2], failed, cx.rsccFound, prev);
 }
 
 void resumeGpu()
