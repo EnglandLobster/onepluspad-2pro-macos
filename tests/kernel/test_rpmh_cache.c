@@ -1150,10 +1150,15 @@ test_soccp_path_vote_and_gate(void)
 	assert(sleep_word(&plan, 0x50000u) == 0u && sleep_word(&plan, 0x50004u) == 0u);
 	assert(sleep_word(&plan, 0x50068u) == UINT32_MAX && wake_word(&plan, 0x50068u) == UINT32_MAX);  /* ACV: 0 both */
 
-	/* Out of D3 at a later suspend: both hold again. */
-	assert(piano_rpmh_soccp_gate(&cache, 0x2u) && !cache.soccp_parked);
+	/* Once parked, the gate stays open: after a CX collapse the register reads 0x1 (seen on the tablet), and no later
+	 * reading brings back the early image the votes were held for (Linux drops its boot vote once). */
+	cache.dirty = false;
+	assert(!piano_rpmh_soccp_gate(&cache, 0x1u) && !piano_rpmh_soccp_gate(&cache, 0x2u) &&
+	    !piano_rpmh_soccp_gate(&cache, 0x4u) && !piano_rpmh_soccp_gate(&cache, UINT32_MAX));
+	assert(cache.soccp_parked && !cache.dirty);
+	assert(strcmp(piano_soccp_dstate_name(0x1u), "unknown") == 0);
 	assert(piano_rpmh_plan_flush(&cache, 16u, &plan) == KERN_SUCCESS);
-	assert(sleep_word(&plan, 0x50018u) == UINT32_MAX && sleep_word(&plan, 0x5001Cu) == 0x20008002u);
+	assert(sleep_word(&plan, 0x50018u) == 0u && sleep_word(&plan, 0x5001Cu) == 0u);
 
 	struct captured_lines cap;
 	memset(&cap, 0, sizeof(cap));

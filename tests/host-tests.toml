@@ -856,6 +856,7 @@ paths = [
   "kernel/patches/xnu-12377.121.6/local/arm64-preserve-mmcx-sleep-vote-and-log-ddr-stats.patch",
   "kernel/patches/xnu-12377.121.6/local/arm64-withdraw-boot-chain-and-unused-HLOS-BCMs-in-the-sleep-.patch",
   "kernel/patches/xnu-12377.121.6/local/arm64-hold-the-SoCCP-s-bus-path-asleep-until-it-parks-in-D3.patch",
+  "kernel/patches/xnu-12377.121.6/local/arm64-keep-the-SoCCP-gate-open-once-its-image-has-parked.patch",
   "tests/kernel/test_rpmh_cache.c",
 ]
 run = '''
@@ -874,6 +875,8 @@ git -C "$OUT/xnu" apply --include=osfmk/arm64/piano_rpmh.h \
   "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-withdraw-boot-chain-and-unused-HLOS-BCMs-in-the-sleep-.patch"
 git -C "$OUT/xnu" apply --include=osfmk/arm64/piano_rpmh.h \
   "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-hold-the-SoCCP-s-bus-path-asleep-until-it-parks-in-D3.patch"
+git -C "$OUT/xnu" apply --include=osfmk/arm64/piano_rpmh.h \
+  "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-keep-the-SoCCP-gate-open-once-its-image-has-parked.patch"
 ! grep -qE '^\+.*(PIANO_RSC_TCS_CMD_WAIT|0x20u.*wr32|"mxa\.lvl")' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-add-unified-SM8750-RPMh-transport-sleep-cache-and-TCS-.patch" || exit 1
 ! grep -qE '^\+.*(PIANO_RSC_TCS_CMD_WAIT|0x20u.*wr32|PIANO_RSC_CMD_STATUS_COMPL)' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-wait-for-fresh-IRQ-and-order-cleanup-in-RPMh-active-TC.patch" || exit 1
 ! grep -q '__builtin_memcpy' "$OUT/xnu/osfmk/arm64/piano_rpmh.h" || exit 1
