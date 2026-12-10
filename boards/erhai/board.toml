@@ -270,6 +270,9 @@ rsc_drv = 0x16520000
 rsc_tcs_offset = 0xd00
 cmd_db = 0x81c60000
 cmd_db_size = 0x20000
+# The SoCCP's carveout (sm8750.dtsi soccp_mem); its D-state register is the kernel's (piano_soccp_dstate).
+soccp_base = 0x9ec00000
+soccp_size = 0x180000
 
 [audio]
 tlmm = 0x0f100000
