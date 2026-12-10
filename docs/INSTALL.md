@@ -87,7 +87,7 @@ python3 tools/install --serial DEVICE_SERIAL --bundle /path/to/build/bundle-maco
   --layout macos --work /path/to/private-install --erase-android
 ```
 
-备份完成后，安装器把 RAM 安装环境写进 `boot_a` 并读回核对，改分区表，擦除 `userdata` 和 `metadata`，写入 macOS 的四个分区（其中 `macos_nvram` 清零）和本机身份/传感器文件，先用 `fastboot boot` 临时启动新 `boot_a` 验证默认系统健康，再一次性写入 `boot_a`、整分区读回核对并重启。开机进入桌面，默认账户见 [FAQ](FAQ.md#默认账户和密码是什么)。
+备份完成后，安装器把 RAM 安装环境写进 `boot_a` 并读回核对，改分区表，擦除 `userdata` 和 `metadata`，写入 macOS 的三个分区（`macos_esp`；清零 `macos_nvram`；`macos` 先写系统盘的存储，最后写头块）和本机身份/传感器文件，先用 `fastboot boot` 临时启动新 `boot_a` 验证默认系统健康，再一次性写入 `boot_a`、整分区读回核对并重启。开机进入桌面，默认账户见 [FAQ](FAQ.md#默认账户和密码是什么)。
 
 ### 多系统
 

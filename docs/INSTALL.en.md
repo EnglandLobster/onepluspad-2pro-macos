@@ -87,7 +87,7 @@ python3 tools/install --serial DEVICE_SERIAL --bundle /path/to/build/bundle-maco
   --layout macos --work /path/to/private-install --erase-android
 ```
 
-After the backup, the installer parks the RAM installer in `boot_a` and reads it back, changes the partition table, erases `userdata` and `metadata`, writes the four macOS partitions (zeroing `macos_nvram`) and per-tablet identity/sensor files, verifies a healthy default boot of the new `boot_a` via `fastboot boot`, and finally flashes `boot_a` once, verifies its full SHA-256 readback and restarts into the desktop; the default account is in the [FAQ](FAQ.en.md#what-are-the-default-account-and-password).
+After the backup, the installer parks the RAM installer in `boot_a` and reads it back, changes the partition table, erases `userdata` and `metadata`, writes the three macOS partitions (`macos_esp`; zeroing `macos_nvram`; the system disk's store on `macos`, its header last) and per-tablet identity/sensor files, verifies a healthy default boot of the new `boot_a` via `fastboot boot`, and finally flashes `boot_a` once, verifies its full SHA-256 readback and restarts into the desktop; the default account is in the [FAQ](FAQ.en.md#what-are-the-default-account-and-password).
 
 ### Multi-boot
 

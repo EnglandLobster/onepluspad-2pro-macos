@@ -91,7 +91,7 @@ fastboot -s DEVICE_SERIAL boot /path/to/macos-boot.img
 
 ## 存储
 
-内部存储使用专门建立的四个分区：
+内部存储使用专门建立的三个分区：
 
 | 分区 | 类型 | 内容 |
 | --- | --- | --- |

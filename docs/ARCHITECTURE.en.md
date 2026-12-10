@@ -91,7 +91,7 @@ The continuing system is built with `--reset-after 0` and watched by both the ke
 
 ## Storage
 
-Internal storage uses four dedicated partitions:
+Internal storage uses three dedicated partitions:
 
 | Partition | Type | Contents |
 | --- | --- | --- |
