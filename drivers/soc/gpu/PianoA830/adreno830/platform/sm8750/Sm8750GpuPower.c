@@ -370,6 +370,22 @@ Sm8750GpuPowerStatus Sm8750GpuPowerReadGdsc(const Sm8750GpuPowerIo *io, uint32_t
     return Sm8750GpuPowerOk;
 }
 
+const uint32_t Sm8750GpuDiagCfgOffsets[Sm8750GpuDiagCfg] = {0x9088, 0x908c, 0x9090};
+const uint32_t Sm8750GpuDiagAonOffsets[Sm8750GpuDiagAon] = {0x9004, 0x9008, 0x9064, 0x90cc, 0x93a4, 0x93a8};
+
+Sm8750GpuPowerStatus Sm8750GpuPowerReadDiag(const Sm8750GpuPowerIo *io, Sm8750GpuPowerDiag *diag)
+{
+    if (!io || !io->read32 || !diag)
+        return Sm8750GpuPowerArgument;
+    for (unsigned i = 0; i < Sm8750GpuDiagCfg; i++)
+        if (io->read32(io->cookie, Sm8750GpuGpuCc, Sm8750GpuDiagCfgOffsets[i], &diag->cfg[i]))
+            return Sm8750GpuPowerIoError;
+    for (unsigned i = 0; i < Sm8750GpuDiagAon; i++)
+        if (io->read32(io->cookie, Sm8750GpuGpuCc, Sm8750GpuDiagAonOffsets[i], &diag->aon[i]))
+            return Sm8750GpuPowerIoError;
+    return io->read32(io->cookie, Sm8750GpuGcc, GccGpuCfgAhb, &diag->gcc_ahb) ? Sm8750GpuPowerIoError : Sm8750GpuPowerOk;
+}
+
 Sm8750GpuPowerStatus Sm8750GpuPowerOff(const Sm8750GpuPowerIo *io, Sm8750GpuPowerTrace *trace)
 {
     uint32_t value;

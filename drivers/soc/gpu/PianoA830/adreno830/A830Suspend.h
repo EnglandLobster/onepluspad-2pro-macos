@@ -138,6 +138,15 @@ struct A830CxWakeReading {
     uint32_t gdscPrevOff[3],gdscPrevFound[3];
     uint32_t rsccPrevFound;
     bool prevValid;
+    /* The APPS gfx/gmxc votes this power-up sent before it (Sm8750RpmhHostGx): hlvls, and its Sm8750Rpmh result (0 ok). */
+    uint8_t gfxHlvl,gmxcHlvl;
+    int16_t gxRpmh;
+    bool gxSent;
+    /* Sm8750GpuPowerReadDiag after the last power-up and where a failed one stopped: GPU_CC 0x9088/0x908c/0x9090, the CLK_OFF bits
+     * (bit 31) of the six always-on CBCRs as bits 0..5, and gcc_gpu_cfg_ahb_clk's CLK_OFF. */
+    uint32_t cfgUp[3],cfgFail[3];
+    uint8_t aonOffUp,aonOffFail;
+    bool ahbOffUp,ahbOffFail;
 };
 
 /* A new wake's reading starts empty but carries the comparison: the last wake that powered up (its power-off and wake words,

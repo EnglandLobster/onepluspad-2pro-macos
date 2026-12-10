@@ -98,6 +98,18 @@ enum {Sm8750GpuGdscWords = 3};
 extern const uint32_t Sm8750GpuGdscOffsets[Sm8750GpuGdscWords];
 Sm8750GpuPowerStatus Sm8750GpuPowerReadGdsc(const Sm8750GpuPowerIo *io, uint32_t words[Sm8750GpuGdscWords]);
 
+/* What else a CX GDSC power-up may wait on, as read: GPU_CC 0x9088, 0x908c and 0x9090 (after CFG_GDSCR), the always-on
+ * branches qcom_cc_really_probe enables (gpucc-sm8750.c gpu_cc_sm8750_critical_cbcrs: 0x9004, 0x9008, 0x9064, 0x90cc,
+ * 0x93a4, 0x93a8) and GCC's gcc_gpu_cfg_ahb_clk (0x71004). Whole words; CLK_OFF is bit 31 of each CBCR. */
+enum {Sm8750GpuDiagCfg = 3, Sm8750GpuDiagAon = 6};
+typedef struct {
+    uint32_t cfg[Sm8750GpuDiagCfg];
+    uint32_t aon[Sm8750GpuDiagAon];
+    uint32_t gcc_ahb;
+} Sm8750GpuPowerDiag;
+extern const uint32_t Sm8750GpuDiagCfgOffsets[Sm8750GpuDiagCfg], Sm8750GpuDiagAonOffsets[Sm8750GpuDiagAon];
+Sm8750GpuPowerStatus Sm8750GpuPowerReadDiag(const Sm8750GpuPowerIo *io, Sm8750GpuPowerDiag *diag);
+
 /* Reverse of Sm8750GpuPowerOn for slumber (design 4.2.3): branches off, both RCGs
  * parked on XO, PLL0 in standby with its configuration kept, the GPLL0 votes
  * dropped and the CX GDSC collapse requested. Votes are left to the caller, who
