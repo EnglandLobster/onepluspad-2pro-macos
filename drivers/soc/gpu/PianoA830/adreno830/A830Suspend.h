@@ -115,6 +115,22 @@ struct A830SuspendMachine {
     }
 };
 
+/* What the first CX power-up after a CX power-off found (Adreno830Start opCxPowerOn and opCxLostFound): whether the GPU's CX
+ * domain kept its state through the sleep, and where a failed power-up stopped. kept/found are Sm8750GpuPowerReadKept's
+ * words after the last power-up and at this wake. */
+enum : uint32_t {A830CxKeptWords=9};
+struct A830CxWakeReading {
+    uint32_t kept[A830CxKeptWords],found[A830CxKeptWords];
+    uint8_t compared;            /* words compared (0: no reading) */
+    uint32_t lost;               /* bit i: word i read otherwise than after the last power-up */
+    uint32_t tcmRet;             /* CX_MISC TCM_RET_CNTL after the power-up (UINT32_MAX: not read) */
+    bool coldFound;              /* the hardware showed the loss (A830PowerOps::cxLostFound's answer) */
+    uint8_t powerStatus,powerStep,powerBlock;  /* a failed Sm8750GpuPowerOn: Sm8750GpuPowerStatus, step, block */
+    uint32_t powerOffset,powerValue;           /* and its last register and value */
+    uint64_t ahbReg;             /* a failed AHB-timeout read-back: the register's physical address (0 none) */
+    uint32_t ahbRead;            /* and what it read */
+};
+
 /* One step's evidence (the orchestrator fills it; the board prints it). Rails as RPMh vlvl, DDR in kBps. */
 struct A830SuspendReport {
     int32_t result;              /* IOReturn of the step */
@@ -125,6 +141,7 @@ struct A830SuspendReport {
     uint32_t ddrBefore,ddrAfter,cxBefore,cxAfter,mxBefore,mxAfter;
     bool cxCollapsed;            /* the entry's CX power-off completed */
     bool alreadyAsleep;          /* the GPU was in a full slumber already (piano-gpu-idle=2) */
+    A830CxWakeReading cx;        /* kOn's wake: what its CX power-up found */
 };
 
 struct A830RsccSnap;

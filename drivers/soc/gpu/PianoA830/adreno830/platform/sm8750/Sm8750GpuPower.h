@@ -83,6 +83,16 @@ typedef struct {
 
 Sm8750GpuPowerStatus Sm8750GpuPowerOn(const Sm8750GpuPowerIo *io, Sm8750GpuPowerTrace *trace);
 
+/* The GPU_CC words the power-up programs and Sm8750GpuPowerOff leaves alone: PLL0's rate and configuration, both RCGs'
+ * configuration, the CX GDSC's wait values and RETAIN_FF. Linux writes them once (gpucc-sm8750.c probe:
+ * clk_lucid_evo_pll_configure, gdsc_init) and relies on GPU_CC keeping them through every GPU power collapse. A word
+ * read at a wake otherwise than after the last power-up therefore means GPU_CC itself lost power in between: CX
+ * collapsed under it, and with it everything in the GPU's CX domain. Reads only; GPU_CC needs gcc_gpu_cfg_ahb_clk,
+ * which the power-up sets and nothing turns off. */
+enum {Sm8750GpuKeptWords = 9};
+extern const uint32_t Sm8750GpuKeptOffsets[Sm8750GpuKeptWords];
+Sm8750GpuPowerStatus Sm8750GpuPowerReadKept(const Sm8750GpuPowerIo *io, uint32_t words[Sm8750GpuKeptWords]);
+
 /* Reverse of Sm8750GpuPowerOn for slumber (design 4.2.3): branches off, both RCGs
  * parked on XO, PLL0 in standby with its configuration kept, the GPLL0 votes
  * dropped and the CX GDSC collapse requested. Votes are left to the caller, who

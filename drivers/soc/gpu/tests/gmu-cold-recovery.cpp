@@ -195,8 +195,10 @@ struct ColdHarness {
     IOReturn cxPowerOffResult = kIOReturnSuccess;
     uint32_t cxPowerOffWarnings = 0;
     uint32_t gmuReads = 0;
+    uint32_t retiredSeqno = 9;
+    bool cxLostFoundVal = false;
 
-    void setup(uint32_t drainUs = 1000)
+    void setup(uint32_t drainUs = 1000, uint8_t slumber = A830SlumberOff)
     {
         std::memset(regs, 0, sizeof(regs));
         nowNs = 1000000;
@@ -209,6 +211,8 @@ struct ColdHarness {
         cxPowerOffResult = kIOReturnSuccess;
         cxPowerOffWarnings = 0;
         gmuReads = 0;
+        retiredSeqno = 9;
+        cxLostFoundVal = false;
         adreno830_status = Adreno830Status{};
 
         A830PowerIo io{this,
@@ -274,7 +278,7 @@ struct ColdHarness {
         };
         pops.irqEnable = [](void *, uint32_t, bool) {};
         pops.lastSubmitted = [](void *) -> uint32_t { return 10; };
-        pops.retired = [](void *) -> uint32_t { return 9; };
+        pops.retired = [](void *c) -> uint32_t { return static_cast<ColdHarness *>(c)->retiredSeqno; };
         pops.prepareCxCollapse = [](void *c) -> IOReturn {
             auto *h = static_cast<ColdHarness *>(c);
             h->calls.push_back("prepareCxCollapse");
@@ -293,8 +297,15 @@ struct ColdHarness {
         rops.replay = [](void *, uint32_t *n) -> IOReturn { *n = 0; return kIOReturnSuccess; };
         rops.cxAccessible = [](void *c) -> bool { return static_cast<ColdHarness *>(c)->cxAccessibleVal; };
 
+        pops.cxLostFound = [](void *c) -> bool {
+            auto *h = static_cast<ColdHarness *>(c);
+            h->calls.push_back("cxLostFound");
+            return h->cxLostFoundVal;
+        };
+
         A830PowerConfig pcfg{};
         pcfg.drainUs = drainUs;
+        pcfg.slumber = slumber;
         A830RecoveryConfig rcfg{};
         rcfg.enabled = true;
         rcfg.replay = true;
@@ -352,6 +363,91 @@ void testColdRestartFlow()
     std::puts("PASS: single cold CX collapse recovery, !cxAccessible path, StillOn abort, register-access drain guard");
 }
 
+/* The entry's verdict on CX (POWER_DOWN_COMPLETE) is taken before a system sleep that may collapse the whole CX rail: the wake asks
+ * the hardware again (A830PowerOps::cxLostFound) and rebuilds cold when it shows the loss, never the other way round. */
+void testColdFoundWake()
+{
+    ColdHarness h;
+    auto enter = [&h](uint32_t warnings) {
+        h.cxPowerOffWarnings = warnings;
+        for (uint32_t tcs = 0; tcs < A8XX_RSCC_TCS_COUNT; ++tcs)
+            h.regs[A830_RSCC_REG_BYTE(A8XX_RSCC_TCS_DRV0_STATUS(tcs)) & 0x3ffffu] = A8XX_RSCC_TCS_IDLE;
+        CHECK(h.power.enterSlumber(A830SlumberFull) == kIOReturnSuccess);
+        CHECK(h.power.phase() == A830PowerSlumber && !h.power.cxOn());
+        h.calls.clear();
+    };
+
+    /* 1. Another voter kept the CX GDSC at the entry; the wake finds CX lost: SMMU, CX timer and GMU firmware rebuilt. */
+    h.setup(1000, A830SlumberFull);
+    h.retiredSeqno = 10;
+    enter(Sm8750GpuOffCxStillOn);
+    CHECK(!h.power.cxLost());
+    h.cxLostFoundVal = true;
+    CHECK(h.power.wake(A830WakeExplicit) == kIOReturnSuccess);
+    CHECK(h.calls == (std::vector<std::string>{"cxPowerOn", "cxLostFound", "smmuRestore", "cxTimerSeed", "gmuStart", "cpStart",
+                                               "secureResume"}));
+    CHECK(h.lastGmuStartCxLost && h.power.stats().coldFound == 1 && !h.power.cxLost());
+
+    /* 2. The same entry with CX found kept: the warm wake as before. */
+    enter(Sm8750GpuOffCxStillOn);
+    h.cxLostFoundVal = false;
+    CHECK(h.power.wake(A830WakeExplicit) == kIOReturnSuccess);
+    CHECK(h.calls == (std::vector<std::string>{"cxPowerOn", "cxLostFound", "gmuStart", "cpStart", "secureResume"}));
+    CHECK(!h.lastGmuStartCxLost && h.power.stats().coldFound == 1);
+
+    /* 3. The entry saw CX collapse: cold whatever the reading says (a reading never turns a cold wake warm). */
+    enter(0);
+    CHECK(h.power.cxLost());
+    h.cxLostFoundVal = false;
+    CHECK(h.power.wake(A830WakeExplicit) == kIOReturnSuccess);
+    CHECK(h.count("smmuRestore") == 1 && h.lastGmuStartCxLost && h.power.stats().coldFound == 1);
+
+    std::puts("PASS: a wake rebuilds cold when the hardware shows CX lost after an entry that saw it kept, never the reverse");
+}
+
+/* Sm8750GpuPowerReadKept: what the power-off leaves alone reads the same after it, and a GPU_CC that lost power reads otherwise. */
+void testSm8750PowerKeptWords()
+{
+    struct RegCtx {
+        std::map<std::pair<uint32_t, uint32_t>, uint32_t> regs;
+    } ctx;
+    Sm8750GpuPowerIo io{};
+    io.cookie = &ctx;
+    io.read32 = [](void *c, unsigned b, uint32_t off, uint32_t *val) -> int {
+        auto &m = static_cast<RegCtx *>(c)->regs;
+        auto it = m.find({uint32_t(b), off});
+        *val = it == m.end() ? 0u : it->second;
+        return 0;
+    };
+    io.write32 = [](void *c, unsigned b, uint32_t off, uint32_t val) -> int {
+        static_cast<RegCtx *>(c)->regs[{uint32_t(b), off}] = val;
+        return 0;
+    };
+    io.delay_us = [](void *, unsigned) -> int { return 0; };
+    const auto cc = [&ctx](uint32_t off) -> uint32_t & { return ctx.regs[{uint32_t(Sm8750GpuGpuCc), off}]; };
+
+    /* GPU_CC as Sm8750GpuPowerOn leaves it (gpucc-sm8750.c gpu_cc_pll0_config, both RCGs' rate, the CX GDSC on). */
+    cc(0x0) = 0x80000005u; cc(0x4) = 1; cc(0x10) = 0x00440034u; cc(0x14) = 0x1555; cc(0x18) = 0x407;
+    cc(0x1c) = 2; cc(0x20) = 0x19660387u; cc(0x24) = 0x098060a0u; cc(0x28) = 0xb416cb20u;
+    cc(0x931c) = 0x201; cc(0x93f0) = 0x505; cc(0x9080) = 0x80228800u; cc(0x9084) = kGdscPowerDownComplete;
+    uint32_t up[Sm8750GpuKeptWords], down[Sm8750GpuKeptWords], lost[Sm8750GpuKeptWords];
+    CHECK(Sm8750GpuPowerReadKept(&io, up) == Sm8750GpuPowerOk);
+    CHECK(up[0] == 0x00440034u && up[8] == 0x228800u);
+
+    Sm8750GpuPowerTrace trace{};
+    CHECK(Sm8750GpuPowerOff(&io, &trace) == Sm8750GpuPowerOk);
+    CHECK((cc(0x9080) & 1) && cc(0x4) == 0);            /* the collapse request and PLL0 in standby changed nothing kept */
+    CHECK(Sm8750GpuPowerReadKept(&io, down) == Sm8750GpuPowerOk);
+    CHECK(std::memcmp(up, down, sizeof up) == 0);
+
+    /* GPU_CC back at its power-on state: every configuration word reads otherwise. */
+    for (uint32_t off : Sm8750GpuKeptOffsets) cc(off) = 0;
+    CHECK(Sm8750GpuPowerReadKept(&io, lost) == Sm8750GpuPowerOk);
+    for (unsigned i = 0; i < Sm8750GpuKeptWords; ++i) CHECK(lost[i] != up[i]);
+
+    std::puts("PASS: Sm8750GpuPowerReadKept: the power-off keeps the 9 words, a GPU_CC that lost power reads otherwise");
+}
+
 } // namespace
 
 int main()
@@ -359,5 +455,7 @@ int main()
     testSm8750PowerOffRejectsAllOnes();
     testGmuCollapseGxForCxOff();
     testColdRestartFlow();
+    testColdFoundWake();
+    testSm8750PowerKeptWords();
     return 0;
 }

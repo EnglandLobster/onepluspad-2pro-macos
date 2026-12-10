@@ -455,6 +455,11 @@ IOReturn A830PowerState::bringUp(uint8_t level,uint8_t bus,bool powerOn,uint16_t
         if(result!=kIOReturnSuccess)return result;
         __atomic_store_n(&cxOn_,true,__ATOMIC_RELEASE);
         if(config_.ahbTimeout)armAhbTimeout();
+        /* Asked at every power-up (the answer is also the wake's reading); it can only turn the wake cold. */
+        if(ops_.cxLostFound && ops_.cxLostFound(ops_.context) && !cxLost_) {
+            cxLost_=true;cxRestored_=false;
+            ++stats_.coldFound;
+        }
     }
     if(cxLost_ && !cxRestored_) {
         /* CX collapsed: the SMMU contexts and the CX timer are gone (4.4.2: re-seed only before the GMU reload, with

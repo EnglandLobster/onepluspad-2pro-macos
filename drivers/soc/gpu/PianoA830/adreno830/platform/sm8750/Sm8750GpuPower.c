@@ -333,6 +333,28 @@ Sm8750GpuPowerStatus Sm8750GpuPowerOn(const Sm8750GpuPowerIo *io, Sm8750GpuPower
     return Sm8750GpuPowerOk;
 }
 
+/* Masks: L carries CAL_L in [23:16] and the rate in [15:0]; ALPHA is 16 bits wide; an RCG's CFG is RcgCfgMask; GDSCR
+ * keeps EN_REST/EN_FEW/CLK_DIS in [23:12] and RETAIN_FF in bit 11 (its low bits are the collapse request). */
+const uint32_t Sm8750GpuKeptOffsets[Sm8750GpuKeptWords] = {
+    Pll0L, Pll0Alpha, Pll0ConfigCtl, Pll0ConfigCtlU, Pll0ConfigCtlU1, Pll0UserCtlU, GmuRcg + 4, HubRcg + 4, CxGdscr,
+};
+static const uint32_t kept_masks[Sm8750GpuKeptWords] = {
+    0xffffff, 0xffff, ~0u, ~0u, ~0u, ~0u, RcgCfgMask, RcgCfgMask, 0xfff000 | GdscRetainFf,
+};
+
+Sm8750GpuPowerStatus Sm8750GpuPowerReadKept(const Sm8750GpuPowerIo *io, uint32_t words[Sm8750GpuKeptWords])
+{
+    if (!io || !io->read32 || !words)
+        return Sm8750GpuPowerArgument;
+    for (unsigned i = 0; i < Sm8750GpuKeptWords; i++) {
+        uint32_t value;
+        if (io->read32(io->cookie, Sm8750GpuGpuCc, Sm8750GpuKeptOffsets[i], &value))
+            return Sm8750GpuPowerIoError;
+        words[i] = value & kept_masks[i];
+    }
+    return Sm8750GpuPowerOk;
+}
+
 Sm8750GpuPowerStatus Sm8750GpuPowerOff(const Sm8750GpuPowerIo *io, Sm8750GpuPowerTrace *trace)
 {
     uint32_t value;

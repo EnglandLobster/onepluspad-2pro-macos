@@ -1306,6 +1306,7 @@ IOReturn stageInputs(Adreno830Device *d,Adreno830Failure *f)
 
 /* ===== S1: power ===================================================================================================== */
 void bindGmuServices(Adreno830Device *d);
+void keepPowerUpWords();
 void recordTcs(const Sm8750RpmhResult &result)
 {
     uint64_t &w=adreno830_status.aux[5];
@@ -1418,6 +1419,7 @@ IOReturn stagePower(Adreno830Device *d,Adreno830Failure *f)
     /* CM3_SYSRESET: recorded only (expected 1; B1 writes it anyway, 4.2.1 step 10). */
     adreno830_status_step(A830S1StepCm3);
     recordPower(true,dwordOr(A8XX_GMUCX_CM3_SYSRESET,0));
+    keepPowerUpWords();
     return kIOReturnSuccess;
 }
 
@@ -2343,22 +2345,64 @@ IOReturn stageMetal(Adreno830Device *d,Adreno830Failure *f)
 }
 
 /* ===== S10: DCVS (and the power/recovery bindings, from S8 on) ======================================================= */
+/* What the first power-up after a CX power-off found (A830Suspend.h A830CxWakeReading): GPU_CC's kept words against the
+ * ones read after the last power-up, the power-up's own failure, and CX_MISC TCM_RET_CNTL. Only that first power-up
+ * records, so a recovery's later attempt does not overwrite the wake's reading before the wake's line is printed. */
+static_assert(unsigned(A830CxKeptWords)==unsigned(Sm8750GpuKeptWords),"A830CxWakeReading holds Sm8750GpuPowerReadKept's words");
+uint32_t gKeptAfterPowerUp[Sm8750GpuKeptWords];
+bool gKeptValid,gCxWakeArmed;
+A830CxWakeReading gCxWake;
+void keepPowerUpWords() {gKeptValid=Sm8750GpuPowerReadKept(&g830.power_io,gKeptAfterPowerUp)==Sm8750GpuPowerOk;}
+
 /* A830PowerOps (ARCHITECTURE 4.17 P1, 4.13.4): the stage bodies again, without their once-per-boot parts. The ones that
  * re-run a stage body open a trace scope ("g op <name>", A830Trace.h): their accesses get lines as the bring-up's did. The
  * OOB, interrupt-line and counter operations (P2 calls them around GX accesses) do not. */
 IOReturn opCxPowerOn(void *)
 {
     TraceScope scope("cxPowerOn");
+    const bool first=gCxWakeArmed;
+    if(first) {
+        gCxWake=A830CxWakeReading{};
+        gCxWake.tcmRet=UINT32_MAX;
+        if(gKeptValid && Sm8750GpuPowerReadKept(&g830.power_io,gCxWake.found)==Sm8750GpuPowerOk) {
+            gCxWake.compared=Sm8750GpuKeptWords;
+            for(unsigned i=0;i<Sm8750GpuKeptWords;++i) {
+                gCxWake.kept[i]=gKeptAfterPowerUp[i];
+                if(gCxWake.found[i]!=gKeptAfterPowerUp[i])gCxWake.lost|=1u<<i;
+            }
+        }
+    }
     g830.power={};
-    if(Sm8750GpuPowerOn(&g830.power_io,&g830.power)!=Sm8750GpuPowerOk)return scope.end(kIOReturnIOError);
+    const Sm8750GpuPowerStatus power=Sm8750GpuPowerOn(&g830.power_io,&g830.power);
+    if(power!=Sm8750GpuPowerOk) {
+        if(first) {
+            gCxWake.powerStatus=uint8_t(power);gCxWake.powerStep=uint8_t(g830.power.step);gCxWake.powerBlock=uint8_t(g830.power.block);
+            gCxWake.powerOffset=g830.power.offset;gCxWake.powerValue=g830.power.value;
+            gCxWakeArmed=false;
+        }
+        return scope.end(kIOReturnIOError);
+    }
     /* CX_MISC lost the AHB timeouts with CX: the annibale profile writes them again as S1 did, read back exactly (the design's
      * pagani-gpu-ahbto=1 is A830PowerState's armAhbTimeout after this operation). */
-    if(adreno830_annibale() && a830CxAhbTimeout(g830.cx_timer)!=kIOReturnSuccess)return scope.end(kIOReturnIOError);
+    if(adreno830_annibale() && a830CxAhbTimeout(g830.cx_timer)!=kIOReturnSuccess) {
+        if(first) {gCxWake.ahbReg=g830.cx_timer.ahb_reg;gCxWake.ahbRead=g830.cx_timer.ahb_read;gCxWakeArmed=false;}
+        return scope.end(kIOReturnIOError);
+    }
+    keepPowerUpWords();
     return scope.end(kIOReturnSuccess);
+}
+/* A830PowerOps::cxLostFound, right after opCxPowerOn: CX_MISC is clocked again, so TCM_RET_CNTL can be read. */
+bool opCxLostFound(void *)
+{
+    const uint32_t tcm=dwordOr(A8XX_CX_MISC_TCM_RET_CNTL,UINT32_MAX);
+    const bool lost=tcm!=1 || (gCxWakeArmed && gCxWake.lost);
+    if(gCxWakeArmed) {gCxWake.tcmRet=tcm;gCxWake.coldFound=lost;gCxWakeArmed=false;}
+    return lost;
 }
 IOReturn opCxPowerOff(void *,uint32_t *warnings)
 {
     TraceScope scope("cxPowerOff");
+    gCxWakeArmed=true;
     g830.power={};
     const Sm8750GpuPowerStatus status=Sm8750GpuPowerOff(&g830.power_io,&g830.power);
     if(warnings)*warnings=g830.power.warnings;
@@ -2704,7 +2748,8 @@ void bindPower(Adreno830Device *d)
     d->power_win={nullptr,powerWinRead,powerWinWrite,powerWinBarrier};
     d->power_env={nullptr,envNowNs,envSleepUs,envDelayUs,envLock,envUnlock,envWait,envWake,envStartThread};
     d->power_ops={nullptr,opCxPowerOn,opCxPowerOff,opSmmuRestore,opCxTimerSeed,opGmuStart,opGmuForceOff,opRsccSleep,opOobSet,
-                  opOobClear,opHfiSend,opCpStart,opSecureResume,opIrqEnable,opLastSubmitted,opRetired,opPrepareCxCollapse};
+                  opOobClear,opHfiSend,opCpStart,opSecureResume,opIrqEnable,opLastSubmitted,opRetired,opPrepareCxCollapse,
+                  opCxLostFound};
     d->recovery_ops={nullptr,ropFailInflight,ropGate,ropFenceSignal,ropIrqRestore,ropReadPipe,ropSnapshot,ropPlan,ropReplay,
                      ropQualificationLow,ropQualificationQuiesce,ropQualificationGxOff,ropQualificationStage,
                      [](void *) {return native_adreno_recovery_discard();},opRecoveryCxAccessible};
@@ -3431,6 +3476,7 @@ extern "C" int32_t adreno830_resume_gpu(bool wake,A830SuspendReport *report)
     uint32_t us=0;
     r->result=g830.power_state.resume(wake,&us);
     r->wakeUs=us;
+    r->cx=gCxWake;
     r->powerPhase=g830.power_state.phase();
     reportVotes(r,false);reportVotes(r,true);
     return r->result;

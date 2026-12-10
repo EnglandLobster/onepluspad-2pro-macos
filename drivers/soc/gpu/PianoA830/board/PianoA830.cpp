@@ -1931,6 +1931,39 @@ void votesUp(const char *where)
   suspendPublish();
 }
 
+// What the wake's CX power-up found (A830CxWakeReading): whether GPU_CC kept the words the power-up programs and CX_MISC its TCM
+// retention, and where a failed power-up stopped. One line after the wake's own.
+void cxWakeNote(unsigned n, const A830CxWakeReading &cx)
+{
+  static const char *const steps[] = {"none", "gcc ahb", "resets", "CX GDSC", "GPLL0", "PLL0", "RCGs", "branches", "done"};
+  static const char *const statuses[] = {"ok", "argument", "read/write failed", "timeout", "unexpected state"};
+  char kept[320];
+  int at = 0;
+  if (!cx.compared)
+    at = snprintf(kept, sizeof kept, "not compared (no reading after a power-up)");
+  else if (!cx.lost)
+    at = snprintf(kept, sizeof kept, "%u/%u words as after the last power-up", cx.compared, cx.compared);
+  else {
+    at = snprintf(kept, sizeof kept, "%u/%u words CHANGED since the last power-up:", __builtin_popcount(cx.lost), cx.compared);
+    for (unsigned i = 0; i < A830CxKeptWords && at > 0 && size_t(at) < sizeof kept; ++i)
+      if (cx.lost & (1u << i))
+        at += snprintf(kept + at, sizeof kept - size_t(at), " +%#x %08x->%08x", Sm8750GpuKeptOffsets[i], cx.kept[i], cx.found[i]);
+  }
+  char tcm[24];
+  if (cx.tcmRet == UINT32_MAX) snprintf(tcm, sizeof tcm, "not read");
+  else snprintf(tcm, sizeof tcm, "%#x", cx.tcmRet);
+  char failure[160] = "";
+  if (cx.powerStatus)
+    snprintf(failure, sizeof failure, "; the power-up stopped at %s (%s) on %s+%#x = %08x",
+             cx.powerStep < sizeof steps / sizeof steps[0] ? steps[cx.powerStep] : "?",
+             cx.powerStatus < sizeof statuses / sizeof statuses[0] ? statuses[cx.powerStatus] : "?",
+             cx.powerBlock == Sm8750GpuGcc ? "GCC" : "GPU_CC", cx.powerOffset, cx.powerValue);
+  else if (cx.ahbReg)
+    snprintf(failure, sizeof failure, "; the AHB timeout at %#llx read back %08x", (unsigned long long)cx.ahbReg, cx.ahbRead);
+  piano_a830_note("gpu resume #%u: CX as found: GPU_CC %s; TCM_RET_CNTL %s%s%s", n, kept, tcm,
+                  cx.coldFound ? ": CX lost, rebuilt cold" : "", failure);
+}
+
 void resumeGpu()
 {
   votesUp("kOn");
@@ -1950,6 +1983,7 @@ void resumeGpu()
   else
     piano_a830_note("gpu resume #%u: the gate open, the GPU left asleep (piano-gpu-suspend-wake=0): the first submission wakes it",
                     gSuspend.wakes);
+  if (gSuspendConfig.eagerWake) cxWakeNote(gSuspend.wakes + gSuspend.wakeFailures, r.cx);
   if (gDpu) {
     gDpu->release();
     gDpu = nullptr;
