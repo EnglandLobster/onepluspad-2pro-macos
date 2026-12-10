@@ -78,6 +78,7 @@ test_cmddb_arc_keepalive_and_handover(void)
 
 	struct piano_rpmh_cache cache;
 	memset(&cache, 0, sizeof(cache));
+	cache.soccp_parked = true;   /* the SoCCP in D3: its path vote and the gate are test_soccp_path_vote_and_gate */
 	assert(piano_rpmh_seed_from_cmddb(&cache, &db, sizeof(db)));
 
 	struct piano_rpmh_flush_plan plan;
@@ -442,6 +443,7 @@ test_non_keepalive_bcm_sleep_and_tcs_decode(void)
 
 	struct piano_rpmh_cache cache;
 	memset(&cache, 0, sizeof(cache));
+	cache.soccp_parked = true;
 	assert(piano_rpmh_seed_from_cmddb(&cache, &db, sizeof(db)));
 
 	/* Active vote on non-keepalive BCM (ACV) must seed sleep_val = 0 so SLEEP TCS withdraws it. */
@@ -990,6 +992,8 @@ test_boot_bus_votes_taken_into_sleep_set(void)
 	piano_rpmh_seed_tcs_slot(&cache, PIANO_RPMH_STATE_SLEEP, 0x50028u, 0x60001000u);
 	piano_rpmh_seed_tcs_slot(&cache, PIANO_RPMH_STATE_SLEEP, 0x30000u, 0x2u);
 
+	/* With the SoCCP in D3 (before it, test_soccp_path_vote_and_gate). */
+	assert(piano_rpmh_soccp_gate(&cache, 0x8u));
 	struct piano_rpmh_flush_plan plan;
 	assert(piano_rpmh_plan_flush(&cache, 16u, &plan) == KERN_SUCCESS);
 	uint32_t data = 0u;
@@ -1025,10 +1029,147 @@ test_boot_bus_votes_taken_into_sleep_set(void)
 	struct captured_lines cap;
 	memset(&cap, 0, sizeof(cap));
 	piano_rpmh_emit_boot_votes(&cache, capture_emitted_line, &cap);
-	assert(cap.count == 2u);
-	assert(strcmp(cap.lines[0], "piano-rpmh: boot bus votes in DRV-2 (4, 0 asleep, back at the wake): "
+	assert(cap.count == 3u);   /* the third, the SoCCP's path vote: test_soccp_path_vote_and_gate */
+	assert(strcmp(cap.lines[0], "piano-rpmh: boot bus votes in DRV-2 (4, standing asleep until the SoCCP is in D3, then 0 "
+	    "asleep and back at the wake): "
 	    "SN2(0x50018)=0x20004001, MM0(0x50028)=0x228e109f, MM1(0x5002c)=0x0, IP0(0x50038)=0x20000010") == 0);
 	assert(strcmp(cap.lines[1], "piano-rpmh: HLOS BCMs with no vote yet (1, 0 asleep and after the wake): CE0(0x50034)") == 0);
+}
+
+/* A cmd-db BCM entry with its aux data (struct bcm_db: le32 unit, le16 width, u8 vcd). */
+static void
+set_bcm(struct synthetic_cmddb *db, uint32_t i, const char *name, uint32_t addr, uint32_t unit, uint16_t width, uint8_t vcd)
+{
+	set_name8(db->bcms[i].id, name);
+	db->bcms[i].addr = addr;
+	db->bcms[i].len = 8u;
+	db->bcms[i].offset = (uint16_t)(i * 8u);
+	uint8_t *aux = &db->aux[i * 8u];
+	aux[0] = (uint8_t)unit;
+	aux[1] = (uint8_t)(unit >> 8);
+	aux[2] = (uint8_t)(unit >> 16);
+	aux[3] = (uint8_t)(unit >> 24);
+	aux[4] = (uint8_t)width;
+	aux[5] = (uint8_t)(width >> 8);
+	aux[6] = vcd;
+}
+
+static uint32_t
+sleep_word(const struct piano_rpmh_flush_plan *plan, uint32_t addr)
+{
+	uint32_t data = UINT32_MAX;
+	return plan_count_addr(plan->sleep, addr, &data, NULL) == 1u ? data & ~PIANO_BCM_COMMIT_BIT : UINT32_MAX;
+}
+
+static uint32_t
+wake_word(const struct piano_rpmh_flush_plan *plan, uint32_t addr)
+{
+	uint32_t data = UINT32_MAX;
+	return plan_count_addr(plan->wake, addr, &data, NULL) == 1u ? data & ~PIANO_BCM_COMMIT_BIT : UINT32_MAX;
+}
+
+/*
+ * The SoCCP's path vote from this board's cmd-db aux data (the AOP's cmd-db as Linux's debugfs dumps it on erhai:
+ * MC0 unit 4800000 width 16, SH0/SH1 4800000/64, SN0/SN2/SN3 530000/16, ACV 1/0) and the gate on it and on the boot
+ * chain's words, with DRV-2's boot words as the tablet leaves them (SH1 0x20000001, SN2 0x20004001, MM0 0x22e6109f, ACV 0).
+ */
+static void
+test_soccp_path_vote_and_gate(void)
+{
+	struct synthetic_cmddb db;
+	memset(&db, 0, sizeof(db));
+	db.hdr.version = 1u;
+	db.hdr.magic[0] = 0xdbu;
+	db.hdr.magic[1] = 0x30u;
+	db.hdr.magic[2] = 0x03u;
+	db.hdr.magic[3] = 0x0cu;
+	db.hdr.header[0].slv_id = PIANO_CMD_DB_SLV_BCM;
+	db.hdr.header[0].header_offset = (uint16_t)(offsetof(struct synthetic_cmddb, bcms) - sizeof(struct piano_cmddb_header));
+	db.hdr.header[0].data_offset = (uint16_t)(offsetof(struct synthetic_cmddb, aux) - sizeof(struct piano_cmddb_header));
+	db.hdr.header[0].cnt = 8u;
+	set_bcm(&db, 0u, "MC0", 0x50000u, 4800000u, 16u, 0u);
+	set_bcm(&db, 1u, "SH0", 0x50004u, 4800000u, 64u, 1u);
+	set_bcm(&db, 2u, "SH1", 0x50008u, 4800000u, 64u, 1u);
+	set_bcm(&db, 3u, "SN0", 0x50010u, 530000u, 16u, 3u);
+	set_bcm(&db, 4u, "SN2", 0x50018u, 530000u, 16u, 3u);
+	set_bcm(&db, 5u, "SN3", 0x5001Cu, 530000u, 16u, 3u);
+	set_bcm(&db, 6u, "MM0", 0x50028u, 4800000u, 32u, 4u);
+	set_bcm(&db, 7u, "ACV", 0x50068u, 1u, 0u, 13u);
+
+	struct piano_rpmh_cache cache;
+	memset(&cache, 0, sizeof(cache));
+	assert(piano_rpmh_seed_from_cmddb(&cache, &db, sizeof(db)));
+	assert(piano_rpmh_seed_boot_word(&cache, 0x50008u, 0x20000001u));
+	assert(piano_rpmh_seed_boot_word(&cache, 0x50018u, 0x20004001u));
+	assert(piano_rpmh_seed_boot_word(&cache, 0x50028u, 0x22e6109fu));
+	assert(piano_rpmh_seed_boot_word(&cache, 0x50068u, 0x0u));
+
+	/* Linux bcm-voter at 1200 kB/s: SN3 and SN0 x = y = 1200 x 16 / 16 x 1000 / 530000 = 2; SH0 and MC0 below one unit,
+	 * so 1; SH1 and ACV their enable bit; SN2 and MM0 are off the path. */
+	assert(piano_soccp_path_vote((const uint8_t *)"SN3\0\0\0\0", 530000u, 16u) == PIANO_BCM_TCS_CMD(0u, 1u, 2u, 2u));
+	const struct { uint32_t addr, vote; } path[] = {
+		{ 0x50000u, PIANO_BCM_TCS_CMD(0u, 1u, 1u, 1u) }, { 0x50004u, PIANO_BCM_TCS_CMD(0u, 1u, 1u, 1u) },
+		{ 0x50008u, PIANO_BCM_TCS_CMD(0u, 1u, 0u, 1u) }, { 0x50010u, PIANO_BCM_TCS_CMD(0u, 1u, 2u, 2u) },
+		{ 0x50018u, 0u }, { 0x5001Cu, PIANO_BCM_TCS_CMD(0u, 1u, 2u, 2u) }, { 0x50028u, 0u },
+		{ 0x50068u, PIANO_BCM_TCS_CMD(0u, 1u, 0u, 1u) },
+	};
+	for (size_t i = 0; i < sizeof(path) / sizeof(path[0]); i++) {
+		const struct piano_rpmh_cache_entry *e = NULL;
+		for (uint32_t k = 0; k < cache.count; k++) {
+			e = cache.entries[k].addr == path[i].addr ? &cache.entries[k] : e;
+		}
+		assert(e != NULL && e->soccp_vote == path[i].vote);
+	}
+
+	/* Not parked (from the boot on): the boot words stand, the path holds at least the SoCCP's vote, nothing else changes. */
+	struct piano_rpmh_flush_plan plan;
+	assert(!cache.soccp_parked);
+	assert(piano_rpmh_plan_flush(&cache, 16u, &plan) == KERN_SUCCESS);
+	assert(sleep_word(&plan, 0x50018u) == UINT32_MAX && wake_word(&plan, 0x50018u) == UINT32_MAX);  /* SN2 stands */
+	assert(sleep_word(&plan, 0x50028u) == UINT32_MAX && wake_word(&plan, 0x50028u) == UINT32_MAX);  /* MM0 stands */
+	assert(sleep_word(&plan, 0x50008u) == UINT32_MAX && wake_word(&plan, 0x50008u) == UINT32_MAX);  /* SH1: its word is the vote */
+	assert(sleep_word(&plan, 0x50010u) == 0x20008002u && wake_word(&plan, 0x50010u) == 0x20004001u); /* SN0 */
+	assert(sleep_word(&plan, 0x5001Cu) == 0x20008002u && wake_word(&plan, 0x5001Cu) == UINT32_MAX);  /* SN3 */
+	assert(sleep_word(&plan, 0x50000u) == UINT32_MAX && sleep_word(&plan, 0x50004u) == UINT32_MAX);  /* MC0, SH0 at 1 */
+	assert(sleep_word(&plan, 0x50068u) == 0x20000001u && wake_word(&plan, 0x50068u) == 0x0u);        /* ACV */
+
+	/* D0, D1, a register not read: no change. D3: the sets are written again without either. */
+	cache.dirty = false;
+	assert(!piano_rpmh_soccp_gate(&cache, 0x2u) && !piano_rpmh_soccp_gate(&cache, 0x4u) &&
+	    !piano_rpmh_soccp_gate(&cache, UINT32_MAX) && !cache.dirty);
+	assert(strcmp(piano_soccp_dstate_name(0x2u), "D0") == 0 && strcmp(piano_soccp_dstate_name(0x4u), "D1") == 0 &&
+	    strcmp(piano_soccp_dstate_name(0x8u), "D3") == 0 && strcmp(piano_soccp_dstate_name(UINT32_MAX), "not read") == 0);
+	assert(piano_rpmh_soccp_gate(&cache, 0x8u) && cache.soccp_parked && cache.dirty);
+	assert(!piano_rpmh_soccp_gate(&cache, 0x8u));
+	assert(piano_rpmh_plan_flush(&cache, 16u, &plan) == KERN_SUCCESS);
+	assert(sleep_word(&plan, 0x50018u) == 0u && wake_word(&plan, 0x50018u) == 0x20004001u);
+	assert(sleep_word(&plan, 0x50028u) == 0u && wake_word(&plan, 0x50028u) == 0x22e6109fu);
+	assert(sleep_word(&plan, 0x50008u) == 0u && wake_word(&plan, 0x50008u) == 0x20000001u);
+	assert(sleep_word(&plan, 0x50010u) == 0u && wake_word(&plan, 0x50010u) == 0x20004001u);
+	assert(sleep_word(&plan, 0x5001Cu) == 0u && wake_word(&plan, 0x5001Cu) == UINT32_MAX);
+	assert(sleep_word(&plan, 0x50000u) == 0u && sleep_word(&plan, 0x50004u) == 0u);
+	assert(sleep_word(&plan, 0x50068u) == UINT32_MAX && wake_word(&plan, 0x50068u) == UINT32_MAX);  /* ACV: 0 both */
+
+	/* Out of D3 at a later suspend: both hold again. */
+	assert(piano_rpmh_soccp_gate(&cache, 0x2u) && !cache.soccp_parked);
+	assert(piano_rpmh_plan_flush(&cache, 16u, &plan) == KERN_SUCCESS);
+	assert(sleep_word(&plan, 0x50018u) == UINT32_MAX && sleep_word(&plan, 0x5001Cu) == 0x20008002u);
+
+	struct captured_lines cap;
+	memset(&cap, 0, sizeof(cap));
+	piano_rpmh_emit_boot_votes(&cache, capture_emitted_line, &cap);
+	assert(cap.count == 3u);
+	assert(strcmp(cap.lines[2], "piano-rpmh: SoCCP path vote, 1200 kB/s (6, held asleep until it is in D3): "
+	    "MC0(0x50000)=0x20004001, SH0(0x50004)=0x20004001, SH1(0x50008)=0x20000001, "
+	    "SN0(0x50010)=0x20008002, SN3(0x5001c)=0x20008002, ACV(0x50068)=0x20000001") == 0);
+
+	/* The CX proxy while it starts: the maximum with the HLOS's own word, never cached; taken back, that word again. */
+	struct piano_rpmh_cache arcs;
+	memset(&arcs, 0, sizeof(arcs));
+	assert(piano_rpmh_proxy_word(&arcs, 0x30000u, 10u) == 10u && piano_rpmh_proxy_word(&arcs, 0x30000u, UINT32_MAX) == 0u);
+	assert(piano_rpmh_cache_update(&arcs, PIANO_RPMH_STATE_ACTIVE, 0x30000u, 3u));   /* the GPU's vote */
+	assert(piano_rpmh_proxy_word(&arcs, 0x30000u, 10u) == 10u && piano_rpmh_proxy_word(&arcs, 0x30000u, 2u) == 3u);
+	assert(piano_rpmh_proxy_word(&arcs, 0x30000u, UINT32_MAX) == 3u && arcs.entries[0].wake_val == 3u);
 }
 
 int
@@ -1045,6 +1186,7 @@ main(int argc, char **argv)
 	test_amc_timeout_marks_stuck_and_preserves_inflight_state();
 	test_non_keepalive_bcm_sleep_and_tcs_decode();
 	test_boot_bus_votes_taken_into_sleep_set();
+	test_soccp_path_vote_and_gate();
 	test_tcs_snap_dump_bounded_and_complete(emit_stdout);
 	test_disp_rsc_capture_and_format(emit_stdout);
 	test_mmcx_sleep_preserved();
