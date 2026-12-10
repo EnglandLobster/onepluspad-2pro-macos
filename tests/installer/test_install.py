@@ -41,8 +41,10 @@ from layout import (  # noqa: E402
     MACOS_NAME,
     Partition,
     Table,
+    commands,
     disk_capacity_mib,
     earlier_macos,
+    keep_partitions,
     macos_bytes,
     parse,
     plan,
@@ -100,6 +102,12 @@ def tablet_with_earlier_macos():
     parts += [Partition(macos.number, macos.first, split - 1, 'macos_root', TYPES[MACOS_NAME], GUID),
               Partition(macos.number + 1, split, macos.last, 'macos_data', TYPES[MACOS_NAME], GUID)]
     return replace(table, parts=parts)
+
+
+def distinct(table):
+    """TABLE with a unique GUID and attributes of its own for every partition, so that keeping them is observable."""
+    return replace(table, parts=[replace(p, guid=f'{p.number:08X}-0000-4000-8000-000000000000', flags=f'{p.number:016X}')
+                                 for p in table.parts])
 
 
 def old_table():
@@ -399,6 +407,10 @@ class FakeFastboot:
             self.channel.live['boot_a'] = bytes(4096)
         if 'flash' in args and args[-2] in self.channel.live:
             self.channel.live[args[-2]] = Path(args[-1]).read_bytes()
+        if 'flash' in args and args[-2] == 'macos_esp':
+            # The bundle's ESP image replaces every file the ESP held.
+            for path in [path for path in self.channel.files if path.startswith('/run/esp/')]:
+                del self.channel.files[path]
         return 'OKAY'
 
     def variable(self, name):
@@ -747,6 +759,189 @@ class Acceptance(unittest.TestCase):
         self.assertEqual([c[-2] for c in app.fb.commands if 'flash' in c],
                          ['boot_a', 'macos_esp', 'macos_nvram', MACOS_NAME, MACOS_NAME, 'boot_a'])
 
+    def test_keeping_android_and_linux_changes_only_the_macos_partitions(self):
+        layout = 'android-linux-macos'
+        earlier = distinct(tablet_with_earlier_macos())
+        kept = keep_partitions(earlier, plan(earlier, layout, 0))
+        # Partitions 1-19 bit for bit (geometry, type, name, unique GUID, attributes); one new macos over both old ones.
+        self.assertEqual(kept.parts[:19], earlier.parts[:19])
+        macos = kept.parts[19]
+        self.assertEqual((macos.number, macos.first, macos.last, macos.name, macos.kind, macos.guid),
+                         (20, earlier.parts[19].first, earlier.parts[20].last, MACOS_NAME, TYPES[MACOS_NAME], ''))
+        migrated = replace(kept, parts=kept.parts[:19] + [replace(macos, guid=GUID)])
+        self.assertEqual(commands(earlier, migrated), [
+            'sgdisk', '--set-alignment=1', '--delete=20', '--delete=21', f'--new=20:{macos.first}:{macos.last}',
+            f'--typecode=20:{TYPES[MACOS_NAME]}', '--change-name=20:macos', f'--partition-guid=20:{GUID}', '/dev/sda'])
+        # On this layout it is the table as it is, and nothing is written.
+        self.assertEqual(keep_partitions(migrated, plan(migrated, layout, 0)), migrated)
+        self.assertIsNone(commands(migrated, migrated))
+        # A plain install rewrites from userdata when it changes (with its identity and flags), and leaves it otherwise.
+        stock = stock_table()
+        fresh = plan(stock, layout, 0)
+        fresh = replace(fresh, parts=fresh.parts[:15] + [replace(p, guid=GUID) for p in fresh.parts[15:]])
+        cmd = commands(stock, fresh)
+        self.assertEqual([a for a in cmd if a.startswith('--delete=')], ['--delete=15'])
+        self.assertIn(f'--partition-guid=15:{stock.part("userdata").guid}', cmd)
+        self.assertIn(f'--attributes=15:=:0x{stock.part("userdata").flags}', cmd)
+        anew = plan(earlier, layout, 0)
+        anew = replace(anew, parts=anew.parts[:15] + [replace(p, guid=GUID) for p in anew.parts[15:]])
+        self.assertEqual([a for a in commands(earlier, anew) if a.startswith('--delete=')],
+                         [f'--delete={n}' for n in range(16, 22)])
+        # A table where the plan moves anything before macos is refused: another Linux split or Android size (unless
+        # given), the layout before macos_nvram, a stock tablet.
+        custom = distinct(plan(original_table(), layout, 0, linux_gib=100))
+        self.assertEqual(keep_partitions(custom, plan(custom, layout, 0, linux_gib=100)), custom)
+        larger = distinct(plan(original_table(), layout, 0, android_gib=32))
+        nvram = plan(original_table(), layout, 0).part('macos_nvram')
+        before_nvram = replace(migrated, parts=migrated.parts[:18] + [
+            Partition(19, nvram.first, nvram.first + 48 * GIB // SECTOR - 1, 'macos_root', TYPES[MACOS_NAME], GUID),
+            Partition(20, nvram.first + 48 * GIB // SECTOR, migrated.last, 'macos_data', TYPES[MACOS_NAME], GUID)])
+        for table, moved in ((custom, 'partition 17 \\(linux_data\\)'), (larger, 'partition 15 \\(userdata\\)'),
+                             (before_nvram, 'partition 19 \\(macos_nvram\\).*has macos_root'),
+                             (stock_table(), 'partition 15 \\(userdata\\)')):
+            with self.subTest(moved=moved), self.assertRaisesRegex(ValueError, 'Keeping Android and Linux needs ' + moved):
+                keep_partitions(table, plan(table, layout, 0))
+
+    def test_install_keeping_android_and_linux(self):
+        layout = 'android-linux-macos'
+        earlier = distinct(tablet_with_earlier_macos())
+        kept = keep_partitions(earlier, plan(earlier, layout, 0))
+        migrated = replace(kept, parts=kept.parts[:19] + [replace(kept.parts[19], guid=GUID)])
+        # boot_a with this bundle's Stage 0 and UEFI stays as it is; any other is hooked again and trial-booted first.
+        for name, table, boot, rehook in (('earlier', earlier, self.hooked_android_boot, False),
+                                          ('migrated', migrated, self.hooked_android_boot, False),
+                                          ('earlier-rehook', earlier, self.android_boot_bytes, True)):
+            with self.subTest(name=name):
+                self.log = io.StringIO()
+                app = self.app(apply=True, layout=layout, table=table, next_boot='linux')
+                app.args.keep_android_linux, app.args.erase_android, app.args.execute = True, False, True
+                app.args.work = app.work = self.root / ('keep-' + name)
+                app.channel.live['boot_a'] = boot
+                self.run_app(app)
+                final = app.channel.table
+                self.assertEqual(final.parts[:19], table.parts[:19])
+                self.assertEqual((final.parts[19].first, final.parts[19].last, final.parts[19].name),
+                                 (table.parts[19].first, table.last, MACOS_NAME))
+                self.assertEqual(len(final.parts), 20)
+                gpt = [c for c in app.channel.commands if c.startswith('sgdisk --set-alignment=')]
+                self.assertEqual([re.findall(r'--delete=(\d+)', c) for c in gpt],
+                                 [] if table is migrated else [['20', '21']])
+                self.assertFalse([c for c in app.fb.commands if 'erase' in c])
+                self.assertEqual([c[-2] for c in app.fb.commands if 'flash' in c],
+                                 ['boot_a'] * rehook + ['macos_esp', 'macos_nvram', MACOS_NAME, MACOS_NAME] +
+                                 ['boot_a'] * rehook)
+                self.assertEqual(app.fb.trial_boots, int(rehook))
+                if not rehook:
+                    self.assertEqual(app.channel.live['boot_a'], boot)
+                self.assertIn('installer-device set-next-boot linux', app.channel.commands)
+                self.assertNotIn('NEXT Stage', self.log.getvalue())
+                self.assertEqual(app.fb.commands[-1], ('reboot',))
+                # The rewritten ESP ends with the tablet's identity and the user's menu, after a trial boot too.
+                self.assertEqual(app.channel.files['/run/esp/' + identity.FILE], INSTALLED_IDENTITY)
+                self.assertEqual(app.channel.files['/run/esp/' + main.MENU], b'# customized unixnu.toml\n')
+
+    def keep_app(self, name, table, boot, layout='android-linux-macos', apply=True):
+        app = self.app(apply=apply, layout=layout, table=table)
+        app.args.keep_android_linux, app.args.erase_android, app.args.execute = True, False, apply
+        app.args.work = app.work = self.root / ('keep-' + name)
+        app.channel.live['boot_a'] = boot
+        return app
+
+    def test_keeping_android_and_linux_keeps_the_identity_or_refuses(self):
+        ecid, mac = bytes.fromhex('8877665544332211'), bytes.fromhex('020000000002')
+        # A v1 identity is kept as update keeps it: its ECID and Wi-Fi address in a v2 file. Without a menu of the
+        # user's, the ESP keeps the bundle's: nothing is written over it.
+        self.log = io.StringIO()
+        app = self.keep_app('v1', tablet_with_earlier_macos(), self.hooked_android_boot)
+        app.channel.files['/run/esp/' + identity.FILE] = pack_identity_v1(ecid, mac)
+        del app.channel.files['/run/esp/' + main.MENU]
+        self.run_app(app)
+        self.assertEqual(identity.unpack(app.channel.files['/run/esp/' + identity.FILE])[:2], (ecid, mac))
+        self.assertNotIn('/run/esp/' + main.MENU, app.channel.files)
+        self.assertNotIn('UPLOAD /run/unixnu.toml', app.channel.commands)
+        # Every installation writes an identity: an ESP without a readable one is refused, in the read-only plan
+        # too, before any write.
+        for name, installed in (('none', None), ('unreadable', b'not an identity')):
+            for apply in (False, True):
+                with self.subTest(name=name, apply=apply):
+                    self.log = io.StringIO()
+                    app = self.keep_app(f'{name}-{apply}', tablet_with_earlier_macos(), self.hooked_android_boot,
+                                        apply=apply)
+                    if installed is None:
+                        del app.channel.files['/run/esp/' + identity.FILE]
+                    else:
+                        app.channel.files['/run/esp/' + identity.FILE] = installed
+                    with self.assertRaisesRegex(ValueError, 'The ESP (has no|holds an unreadable) .*IDENTITY.BIN.*'
+                                                            'nothing was written.*resume'):
+                        self.run_app(app)
+                    self.assertFalse(self.writes(app))
+                    self.assertFalse((app.work / 'identity').exists())
+
+    def test_keeping_android_and_linux_refuses_to_add_or_drop_android(self):
+        # The layout must start the systems boot_a starts: a hooked boot_a with Android and a layout without, or the
+        # reverse, is refused before any write.
+        for name, boot, layout, refusal in (
+                ('drop', self.hooked_android_boot, 'linux-macos', 'holds the Android kernel.*would drop it'),
+                ('add', self.hooked_macos_boot, 'android-linux-macos', 'has no Android kernel.*would add it')):
+            with self.subTest(name=name):
+                app = self.keep_app('android-' + name, tablet_with_earlier_macos(), boot, layout=layout)
+                with self.assertRaisesRegex(ValueError, refusal):
+                    self.run_app(app)
+                self.assertFalse(self.writes(app))
+
+    def test_resume_a_keeping_installation(self):
+        # Stopped after the GPT write or after the ESP flash, resume finishes without an erase, without touching a
+        # boot_a it keeps, and writes the kept identity and menu over the rewritten ESP.
+        class Reset(Exception):
+            pass
+
+        def stop_after_gpt(app):
+            run = app.channel.run
+
+            def wrapped(command, **kwargs):
+                result = run(command, **kwargs)
+                if command.startswith('sgdisk --set-alignment='):
+                    raise Reset()
+                return result
+            app.channel.run = wrapped
+
+        def stop_after_esp(app):
+            save = app.save_state
+
+            def wrapped():
+                save()
+                if app.state['completed'][-1:] == ['flash:macos_esp']:
+                    raise Reset()
+            app.save_state = wrapped
+
+        for point, stop in (('gpt', stop_after_gpt), ('esp', stop_after_esp)):
+            with self.subTest(point=point):
+                app = self.keep_app('resume-' + point, tablet_with_earlier_macos(), self.hooked_android_boot)
+                stop(app)
+                with self.assertRaises(Reset):
+                    self.run_app(app)
+                if point == 'esp':
+                    # Running the keeping installation anew is refused: the rewritten ESP has no identity yet.
+                    again = self.keep_app('resume-again', app.channel.table, self.hooked_android_boot)
+                    again.channel.files = dict(app.channel.files)
+                    with self.assertRaisesRegex(ValueError, 'has no .*resume'):
+                        self.run_app(again)
+                    self.assertFalse(self.writes(again))
+                resumed = self.app(action='resume', apply=True, layout='android-linux-macos', table=app.channel.table)
+                resumed.args.erase_android, resumed.args.execute = False, True
+                resumed.args.work = resumed.work = app.work
+                resumed.channel.live = dict(app.channel.live)
+                resumed.channel.files = dict(app.channel.files)
+                with patch.object(main.Installer, 'compose_boot_target', side_effect=AssertionError('composed')):
+                    self.run_app(resumed)
+                self.assertFalse(resumed.state['rehook_boot'])
+                self.assertFalse([c for c in resumed.fb.commands if 'erase' in c])
+                self.assertFalse([c for c in resumed.fb.commands if 'flash' in c and c[-2] == 'boot_a'])
+                self.assertEqual(resumed.fb.trial_boots, 0)
+                self.assertEqual(resumed.channel.live['boot_a'], self.hooked_android_boot)
+                self.assertEqual(resumed.channel.files['/run/esp/' + identity.FILE], INSTALLED_IDENTITY)
+                self.assertEqual(resumed.channel.files['/run/esp/' + main.MENU], b'# customized unixnu.toml\n')
+
     def test_system_disk_capacity(self):
         for layout in LAYOUTS:
             capacity = disk_capacity_mib(layout)
@@ -1016,6 +1211,13 @@ class Acceptance(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'Live GPT differs'):
                 self.run_app(resumed)
             self.assertFalse(self.writes(resumed))
+        # --execute resumes only an installation that keeps Android and Linux.
+        resumed = self.app(action='resume', apply=True, layout='linux-macos', table=app.channel.table, bundle=bundle)
+        resumed.work = app.work
+        resumed.args.erase_android, resumed.args.execute = False, True
+        with self.assertRaisesRegex(ValueError, 'resume it with --erase-android'):
+            self.run_app(resumed)
+        self.assertFalse(self.writes(resumed))
         (bundle / 'install.json').write_text(json.dumps(manifest) + ' ')
         resumed = self.app(action='resume', apply=True, layout='linux-macos', table=app.channel.table, bundle=bundle)
         resumed.work = app.work
@@ -1612,7 +1814,13 @@ class Acceptance(unittest.TestCase):
                 main.cli(argv)
             args = installer.call_args[0][0]
             self.assertTrue(args.execute or args.erase_android)
-        for argv in (['install', *base, '--execute'], ['resume', *base, '--execute'], ['inspect', *base, '--execute']):
+        for argv in (['install', *base, '--keep-android-linux', '--execute'], ['resume', *base, '--execute']):
+            with patch.object(main, 'Installer') as installer:
+                main.cli(argv)
+            self.assertTrue(installer.call_args[0][0].execute)
+        for argv in (['install', *base, '--execute'], ['inspect', *base, '--execute'],
+                     ['install', *base, '--keep-android-linux', '--erase-android'],
+                     ['update', *base, '--keep-android-linux', '--execute']):
             with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
                 main.cli(argv)
 

@@ -106,7 +106,7 @@ After the backup, the installer parks the RAM installer in `boot_a` and reads it
 
 ## Upgrade
 
-To move an installed system to a new version, use `tools/install update`. **It updates only the boot components (the ESP files and, when Stage 0 or board UEFI changes, re-hooks `boot_a` losslessly): it does not erase Android, write the system disk on the `macos` partition, or change the partition table**, so your files and settings stay. A version whose system disk itself changes (Apple's system, where the cryptexes go or the scripts that lay out the disk) cannot be applied this way; the installer refuses and asks for a new installation. Coming from an earlier version with the two partitions `macos_root` and `macos_data` also requires a new installation: back up your files, then install as described under [Installation](#installation).
+To move an installed system to a new version, use `tools/install update`. **It updates only the boot components (the ESP files and, when Stage 0 or board UEFI changes, re-hooks `boot_a` losslessly): it does not erase Android, write the system disk on the `macos` partition, or change the partition table**, so your files and settings stay. A version whose system disk itself changes (Apple's system, where the cryptexes go or the scripts that lay out the disk) cannot be applied this way; the installer refuses. The same holds coming from an earlier version with the two partitions `macos_root` and `macos_data` (`0.7.x` and earlier). In both cases you can [reinstall macOS only](#reinstalling-macos-only) and keep Android and Linux, or install anew as described under [Installation](#installation).
 
 | Content | During an upgrade |
 | --- | --- |
@@ -136,6 +136,28 @@ python3 tools/install update --serial DEVICE_SERIAL --bundle /path/to/new-bundle
 Both commands first show the installed and the new version, including the project image identity `project_sha256`. Executing first backs up the replaced ESP boot files to `--work/update-backup/<time>/` (one directory per upgrade, so the same `--work` can be reused); if the identity file is absent or still v1, it writes a v2 identity first (preserving existing ECID and Wi‑Fi address), then rotates the previous `BOOT.BIN` / `UniXNU.efi` to `.PREV`, writes `.NEW` files, syncs and renames them; if `stage0` or board UEFI changed from `boot_a`, it also backs up `boot_a`, parks the RAM installer in `boot_a`, trial-boots `boot-target.img` to verify PMIC SDAM2 guard counter clearance, and flashes and reads back `boot_a` (rolling back both ESP files and original `boot_a` on failure); a missing sensor calibration pack is added. When it finishes, the tablet restarts into the new version. The older spelling `--erase-android` works here the same as `--execute`.
 
 **Rolling back**: repeated failed boots automatically fall back to the `.PREV` payload and pause on the menu (see [Boot guard and fallback](ARCHITECTURE.en.md#boot-guard-and-fallback)); you can also keep the old bundle and run `update` again with it to put the old files back.
+
+### Reinstalling macOS only
+
+When `update` cannot apply a version, you can reinstall macOS alone and keep Android and Linux with their data: add `--keep-android-linux` to the installation command, with the `--layout` that is installed, preview first, then execute with `--execute`.
+
+```sh
+python3 tools/install --serial DEVICE_SERIAL --bundle /path/to/new-bundle \
+  --layout android-linux-macos --work /path/to/private-install --keep-android-linux
+python3 tools/install --serial DEVICE_SERIAL --bundle /path/to/new-bundle \
+  --layout android-linux-macos --work /path/to/private-install --keep-android-linux --execute
+```
+
+| Content | When reinstalling macOS only |
+| --- | --- |
+| Partition table entries of the stock partitions, `userdata`, `linux_rootfs`, `linux_data`, `macos_esp` and `macos_nvram` | Unchanged: position, type, name, unique GUID and attributes |
+| Android and Linux data (`userdata`, `metadata`, `linux_*`) | Not erased, kept; the installer does not ask you to reflash Linux at the end |
+| `macos_root` and `macos_data` | Replaced by one `macos` partition spanning both; when the tablet already has the `macos` partition, the table is not changed |
+| The macOS system disk, ESP and NVRAM | Rewritten as in a new installation: the system disk's store first and its header last; the ESP gets the new bundle's contents; NVRAM is zeroed. **Your files and settings in macOS are erased**, so back them up first |
+| The tablet's identity (serial number, MLB, ECID, Wi‑Fi and Bluetooth addresses) and the menu configuration `EFI/UniXNU/unixnu.toml` | Kept as in an upgrade: read from the ESP in the preview and before any write, and written back after the ESP is rewritten. Every installation writes an identity file, so when the ESP has no readable one the installer refuses and writes nothing: usually an earlier reinstall of macOS stopped before writing the identity back, and `resume` with that run's bundle and `--work` finishes it |
+| `boot_a` | Left as it is when it already carries the new bundle's Stage 0 and board UEFI; otherwise re-hooked as in an upgrade: the RAM installer is parked first, and the new image is written after a verified temporary boot and read back in full |
+
+Before any write, the installer backs up the partition table and boot partitions to `--work/backup/` as usual; the stock Android boot partitions come from the same source as in an [installation](#installation): the `erhai-switch` archive when Linux is installed; layouts without Linux (`android-macos`, `macos`) have no such archive and need `--android-backup` with this tablet's original three boot partitions. Whether `--layout` has Android must match `boot_a`: the installation neither adds nor drops Android, and refuses a mismatch. The installer proceeds only on a tablet with macOS installed whose partitions before `macos` are exactly where the bundle's plan puts them. If the tablet was installed with `--android-gib` or `--linux-gib`, pass the same values and build the bundle with them; when anything would move, the installer names the partition, refuses and writes nothing. If it stops midway, run `resume` with the same bundle and the same `--work`, again executing with `--execute`.
 
 ## Recovery
 
@@ -199,7 +221,7 @@ python3 tools/install resume --serial DEVICE_SERIAL --bundle /path/to/bundle \
 
 `resume` requires the geometry, types, names, unique GUIDs and attributes of the tablet's partition table to match the saved plan; it does not change the table or overwrite backups, and performs only the erases and flashes not yet recorded as complete. A step interrupted after it finished but before the host recorded it is repeated, so `resume` is only for a first installation whose partitions are not yet in use, never for Data volumes in daily use.
 
-Before changing the partition table, the installer backs up the complete old `boot_a` and replaces it with the RAM installer, which carries an AVB footer and fills the partition, and reads the whole partition back before the table changes; any reset afterwards starts only the read-only RAM installer, never the old system on re-pointed partitions. **Do not erase `boot_a` yourself**: this tablet's ABL refuses `fastboot boot` when `boot_a` lacks an AVB footer (`Load Error`), which would strand the installation. However slow a transfer is, the RAM session does not end while the host is still sending commands.
+Before changing the partition table, the installer backs up the complete old `boot_a` and replaces it with the RAM installer, which carries an AVB footer and fills the partition, and reads the whole partition back before the table changes; any reset afterwards starts only the read-only RAM installer, never the old system on re-pointed partitions. When [reinstalling macOS only](#reinstalling-macos-only), `boot_a` stays as it is unless it needs re-hooking, and the table changes only the macOS partitions: a reset before or after `macos_esp` is written reaches the menu, Android and Ubuntu work as before, and macOS works once `resume` has finished; a reset while `macos_esp` is being written leaves the menu's FAT half written, so Android and Ubuntu are unreachable too until `resume` finishes from fastboot, though no data is lost. **Do not erase `boot_a` yourself**: this tablet's ABL refuses `fastboot boot` when `boot_a` lacks an AVB footer (`Load Error`), which would strand the installation. However slow a transfer is, the RAM session does not end while the host is still sending commands.
 
 ### Restore Android
 

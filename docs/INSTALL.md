@@ -106,7 +106,7 @@ python3 tools/install --serial DEVICE_SERIAL --bundle /path/to/build/bundle-maco
 
 ## 升级
 
-已装好的系统换成新版本，用 `tools/install update`。**它只更新启动组件（ESP 及必要时重挂的 `boot_a`）：不擦 Android，不写 `macos` 分区上的系统盘，不改分区表**，你的文件和设置都留着。系统盘本身（Apple 的系统、cryptex 位置或布局脚本）变了的版本不能这样升级，安装器会拒绝并要求重新安装。从 `macos_root`、`macos_data` 两个分区的旧版过来也必须重新安装：先备份文件，再按[安装](#安装)全新安装。
+已装好的系统换成新版本，用 `tools/install update`。**它只更新启动组件（ESP 及必要时重挂的 `boot_a`）：不擦 Android，不写 `macos` 分区上的系统盘，不改分区表**，你的文件和设置都留着。系统盘本身（Apple 的系统、cryptex 位置或布局脚本）变了的版本不能这样升级，安装器会拒绝。从 `macos_root`、`macos_data` 两个分区的旧版（`0.7.x` 及更早）过来也一样。这两种情况可以[只重装 macOS](#只重装-macos)，保留 Android 和 Linux；也可以按[安装](#安装)全新安装。
 
 | 内容 | 升级时 |
 | --- | --- |
@@ -136,6 +136,28 @@ python3 tools/install update --serial DEVICE_SERIAL --bundle /path/to/new-bundle
 两条命令都先显示已装的版本和新版本，包括项目映像的标识 `project_sha256`。执行时先把旧的 ESP 启动组件备份到 `--work/update-backup/<时间>/`（每次升级一个目录，同一个 `--work` 可以反复使用）；若 ESP 上缺少身份文件或仍为旧版 v1，则先在保留原有 ECID 与 Wi‑Fi 地址的前提下写出 v2 身份文件，再将旧 `BOOT.BIN` / `UniXNU.efi` 轮转为 `.PREV`，写 `.NEW` 文件、同步并改名；若新包的 `stage0` 或板级 UEFI 与当前 `boot_a` 不同，还会先备份旧 `boot_a` 并将 RAM 安装环境停泊进 `boot_a`，经 `fastboot boot` 临时试跑与 PMIC SDAM2 启动守卫计数校验后写入新 `boot_a` 并做全分区 SHA-256 读回（失败则自动回滚 ESP `.PREV` 与原 `boot_a`）；缺少传感器校准包时一并补写。完成后平板自动重启进新版本。旧写法 `--erase-android` 在这里和 `--execute` 等效。
 
 **回退**：新版本连续启动失败时会自动回退到 `.PREV` 载荷并停在菜单（见[启动守卫与回退](ARCHITECTURE.md#启动守卫与回退)）；也可以保留旧的安装包，用旧安装包再运行一次 `update` 换回旧版。
+
+### 只重装 macOS
+
+`update` 不能升级时，可以只重装 macOS，Android 和 Linux 连同数据都保留：在安装命令上加 `--keep-android-linux`，`--layout` 与已装的一致，先预览，再用 `--execute` 执行。
+
+```sh
+python3 tools/install --serial DEVICE_SERIAL --bundle /path/to/new-bundle \
+  --layout android-linux-macos --work /path/to/private-install --keep-android-linux
+python3 tools/install --serial DEVICE_SERIAL --bundle /path/to/new-bundle \
+  --layout android-linux-macos --work /path/to/private-install --keep-android-linux --execute
+```
+
+| 内容 | 只重装 macOS 时 |
+| --- | --- |
+| 原厂分区、`userdata`、`linux_rootfs`、`linux_data`、`macos_esp`、`macos_nvram` 的分区表项 | 位置、类型、名字、唯一 GUID 和属性都不变 |
+| Android 和 Linux 的数据（`userdata`、`metadata`、`linux_*`） | 不擦，保留；结束时不提示重刷 Linux |
+| `macos_root` 和 `macos_data` | 换成一个覆盖两者的 `macos` 分区；平板上已经是 `macos` 分区时分区表不改 |
+| macOS 的系统盘、ESP、NVRAM | 和全新安装一样重写：系统盘先写存储、最后写头块；ESP 换成新安装包的内容；NVRAM 清零。**macOS 上的文件和设置都会清空**，请先自己备份 |
+| 本机身份（序列号、MLB、ECID、Wi‑Fi 和蓝牙地址）和菜单配置 `EFI/UniXNU/unixnu.toml` | 和升级一样保留：预览和执行时都先从 ESP 读出，重写 ESP 后写回。每次安装都会写身份文件，所以 ESP 上没有可读的身份文件时拒绝执行，什么都不写：这通常是上一次只重装 macOS 在写回身份之前停下了，用那次的安装包和 `--work` 运行 `resume` 做完 |
+| `boot_a` | 已带新安装包的 Stage 0 和板级 UEFI 时不动；否则和升级一样重挂：先停泊 RAM 安装环境，临时启动核验后再写入，并整分区读回核对 |
+
+写盘之前照常把分区表和启动分区备份到 `--work/backup/`，原厂 Android 启动分区的来源与[安装](#安装)相同：含 Linux 时取自 `erhai-switch` 存档；没有 Linux 的布局（`android-macos`、`macos`）没有这份存档，要用 `--android-backup` 指定这台平板原厂的三个启动分区。`--layout` 里有没有 Android 要和 `boot_a` 一致，安装不增删 Android，不一致时拒绝执行。安装器只在平板已装 macOS、并且按安装包算出的 `macos` 之前各分区与平板上的完全一致时执行。当初安装用过 `--android-gib` 或 `--linux-gib` 的，传同样的值，并用同样的参数构建安装包；对不上时，安装器指出哪个分区会动，拒绝执行，什么都不写。中途停下时，用同一个安装包和同一个 `--work` 运行 `resume`，执行时同样用 `--execute`。
 
 ## 恢复
 
@@ -199,7 +221,7 @@ python3 tools/install resume --serial DEVICE_SERIAL --bundle /path/to/bundle \
 
 `resume` 要求平板上分区表的几何、类型、名字、唯一 GUID 和属性都与保存的计划相同；不再改表、不覆盖备份，只做还没记录完成的擦除和刷写。一步做完、主机还没记下时中断，这一步会重做，所以 `resume` 只用于首次安装、还没投入使用的分区，不能续跑已经日用的数据卷。
 
-改分区表之前，安装器把旧的 `boot_a` 完整备份，换成带 AVB 尾部、填满整个分区的 RAM 安装环境，整分区读回核对后才改表，所以之后任何复位都只进只读的 RAM 安装环境，不会在已改的分区上启动旧系统。**不要自己擦除 `boot_a`**：这台平板的 ABL 在 `boot_a` 缺 AVB 尾部时拒绝 `fastboot boot`（`Load Error`），安装就没法继续。只要主机还在发命令，传输再慢 RAM 会话也不会中途结束。
+改分区表之前，安装器把旧的 `boot_a` 完整备份，换成带 AVB 尾部、填满整个分区的 RAM 安装环境，整分区读回核对后才改表，所以之后任何复位都只进只读的 RAM 安装环境，不会在已改的分区上启动旧系统。[只重装 macOS](#只重装-macos) 时 `boot_a` 不需重挂就不换，分区表也只改 macOS 的分区：写 `macos_esp` 之前或写完之后复位，照常进菜单，Android 和 Ubuntu 照常能用，macOS 等 `resume` 做完；正在写 `macos_esp` 时复位，菜单所在的 FAT 只写了一半，Android 和 Ubuntu 也进不去，要在 fastboot 里用 `resume` 做完，数据不会丢。**不要自己擦除 `boot_a`**：这台平板的 ABL 在 `boot_a` 缺 AVB 尾部时拒绝 `fastboot boot`（`Load Error`），安装就没法继续。只要主机还在发命令，传输再慢 RAM 会话也不会中途结束。
 
 ### 恢复 Android
 

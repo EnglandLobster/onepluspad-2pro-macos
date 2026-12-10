@@ -11,9 +11,10 @@
 
 在运行任何会触碰平板或写入磁盘的命令前，必须先逐项询问用户并取得明确答复：
 
-1. **操作目标（三选一）**
+1. **操作目标（四选一）**
    - `fresh`：首次全新安装，或更换系统卷/分区方案（**会清空整台平板 Android、Linux、macOS 的全部用户数据**）
    - `update`：在系统盘相同的版本之间无损升级（保留 `macos` 分区上系统盘里的全部文件与设置、Android、Linux 及现有分区表；系统盘本身变化或从 `macos_root`/`macos_data` 旧布局过来时不能升级，须备份后重新安装；若 `stage0` 或板级 UEFI 有变化会自动重挂并校验 `boot_a`）
+   - `keep`：保留 Android 和 Linux（连同数据与分区表项），只重装 macOS；用于 `update` 不能升级的情况，包括从 `macos_root`/`macos_data` 旧布局（`0.7.x` 及更早）升到单个 `macos` 分区的版本（**会清空 macOS 上的全部文件与设置**）
    - `recover`：查看状态 `inspect`、中断后续跑 `resume`、回退升级或恢复原厂 Android `restore-android`
 2. **平板硬件规格**
    - 型号确认：必须是国内版一加平板 2 Pro（`OPD2413`，且 Bootloader 已解锁、当前活动槽为 A 槽；海外版 OnePlus Pad 3 不支持）
@@ -24,7 +25,7 @@
    - `android-macos`：Android + macOS 双系统
    - `linux-macos`：Ubuntu + macOS 双系统
    - `android-linux-macos`：Android + Ubuntu + macOS 三系统
-4. **自定义分区大小（仅 `fresh` 全新安装可选）**
+4. **自定义分区大小（仅 `fresh` 全新安装可选；`keep` 时必须与当初安装用的值相同）**
    - 是否保留默认值：默认 Android `userdata` 为 `16 GiB`；含 Linux 时剩余空间与 macOS 对半平分（Linux 系统固定 `60 GiB` + 其余作 `linux_data`）。
    - 如需调整：询问用户 `--android-gib <GiB>`（>= `16`）和/或 `--linux-gib <GiB>`（>= `68`，其中 `60 GiB` 固定给 `linux_rootfs`），剩余空间自动分配给 `macos`（仍须保留足够空间，过小会被安装器拒绝）。
 5. **主机与路径**
@@ -34,6 +35,7 @@
    - 若为 `update` 且此前曾装过本仓库版本，是否还保留原有旧安装包目录（供万一需要用旧包回退）
 6. **破坏性二次确认**
    - 若操作为 `fresh` 或 `restore-android`，**必须显式列出将擦除全部用户数据**，等待用户明确回复“确认清空并继续”后才可传入 `--erase-android`。
+   - 若操作为 `keep`，**必须显式说明 macOS 上的文件与设置会清空**、Android 和 Linux 保留，等待用户明确确认后才可传入 `--execute`；`keep` 不接受 `--erase-android`。
 
 ---
 
@@ -159,6 +161,34 @@ python3 tools/install update \
 
 ---
 
+## 状态 3C：保留 Android 和 Linux，只重装 macOS（`keep`）
+
+> 适用场景：`update` 因系统盘变化或旧的 `macos_root`/`macos_data` 布局而拒绝，用户要保留 Android 和 Linux。**清空 macOS 上的全部用户数据，不擦 `userdata`、`metadata` 和 `linux_*`。**
+
+### 第 1 步：只读预览
+
+```sh
+python3 tools/install \
+  --serial "$DEVICE_SERIAL" \
+  --bundle /path/to/build/bundle-<LAYOUT> \
+  --layout <LAYOUT> \
+  --work /path/to/private-install \
+  --keep-android-linux \
+  [--android-gib <GIB>] \
+  [--linux-gib <GIB>]
+```
+
+- `<LAYOUT>` 必须与已装的一致（有没有 Android 要与 `boot_a` 一致，不一致时安装器拒绝）；当初安装传过 `--android-gib`/`--linux-gib` 的，传同样的值，安装包也要用同样的参数构建。
+- 没有 Linux 的布局（`android-macos`、`macos`）没有 `erhai-switch` 存档，必须加 `--android-backup /path/to/original-android`（这台平板原厂的 `boot_a.img`、`init_boot_a.img`、`vendor_boot_a.img`）。
+- 预览会读 ESP：显示保留本机身份与用户的 `unixnu.toml`。报 `The ESP has no …IDENTITY.BIN` 或 `holds an unreadable …` 时已拒绝且零写入，通常是上一次 `keep` 在写回身份前中断：改用那次的 `--bundle`、`--work` 运行 `resume … --execute`，不要换新 `--work` 重跑。
+- 预览里第 1–19 个分区应与平板现有的完全一致，只有 `macos_root`/`macos_data` 换成一个 `macos` 分区（已经是 `macos` 分区时显示 `GPT unchanged`），且没有 `erase userdata`/`erase metadata`。安装器报 `Keeping Android and Linux needs partition …` 时表示该分区会移动，已拒绝且零写入：核对分区大小参数，不要改用 `fresh` 除非用户同意清空全部数据。
+
+### 第 2 步：在用户确认后执行
+
+在上一步命令后追加 `--execute`。安装器照常先备份分区表和启动分区（含 Linux 时从 `erhai-switch` 存档取原厂 Android 三件套），并从 ESP 读出本机身份与用户的 `unixnu.toml`（与 `update` 相同），再改分区表、刷写系统盘（先存储后头块）、ESP 与 NVRAM，把身份与菜单配置写回；`boot_a` 已带新包的 `stage0` 与板级 UEFI 时不写，否则按升级的方式停泊、临时试跑、写入并读回。结束时不打印重刷 Linux 的指引，也不要去重刷。
+
+---
+
 ## 状态 4：中断续跑、回退与恢复 Android
 
 | 当前情况 | 执行动作 |
@@ -166,6 +196,7 @@ python3 tools/install update \
 | 升级后开不了机或出现新回归 | 先连续失败触发看门狗自动回退 `.PREV`；或进 fastboot 用**旧版本安装包**再执行一次 `tools/install update ... --execute` |
 | 全新安装写盘前失败、`boot_a` 尚在 RAM 安装器且 GPT 未改 | 刷回主机备份：`fastboot -s "$DEVICE_SERIAL" flash boot_a /path/to/private-install/backup/current/boot_a.img && fastboot -s "$DEVICE_SERIAL" reboot` |
 | 全新安装改表后中断（终端提示已改 GPT） | **不得重新跑 `install`**，须使用完全相同的 `--bundle` 和 `--work` 运行 `python3 tools/install resume --serial "$DEVICE_SERIAL" --bundle ... --work ... --erase-android` |
+| 只重装 macOS（`keep`）中途停下 | 使用完全相同的 `--bundle` 和 `--work` 运行 `python3 tools/install resume --serial "$DEVICE_SERIAL" --bundle ... --work ... --execute`，不擦 Android 与 Linux。写 `macos_esp` 时中断的，菜单进不去，Android 和 Ubuntu 也要等 `resume` 做完才能进，数据不丢 |
 | 需要彻底退回原厂 Android | 使用首次安装保留的 `backup/` 运行 `python3 tools/install restore-android --serial "$DEVICE_SERIAL" --installer-image /path/to/installer.img --backup /path/to/private-install/backup --erase-android` |
 
 ---

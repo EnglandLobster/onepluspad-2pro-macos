@@ -199,11 +199,36 @@ def plan(table, layout, disk_bytes, *, android_gib=None, linux_gib=None):
     return Table(table.sectors, table.last, table.guid, parts)
 
 
+def keep_partitions(old, new):
+    """NEW for an installation that keeps Android and Linux: every partition of OLD that NEW leaves in place stays as it
+    is, unique GUID and attributes included, and only the macos partition may be new. On the earlier layout that
+    replaces macos_root and macos_data with one macos partition over both; on this layout nothing changes."""
+    where = lambda p: (p.number, p.first, p.last, p.name, p.kind)
+    parts = []
+    for p in new.parts:
+        o = old.parts[p.number - 1] if p.number <= len(old.parts) else None
+        if o and where(o) == where(p):
+            parts.append(o)
+            continue
+        need(p.name == MACOS_NAME,
+             f'Keeping Android and Linux needs partition {p.number} ({p.name}) at {p.first}-{p.last}, where this tablet '
+             f'has {f"{o.name} at {o.first}-{o.last}" if o else "none"}; pass the --android-gib and --linux-gib of its '
+             'installation with a bundle built for them, or install without --keep-android-linux')
+        parts.append(p)
+    return replace(new, parts=parts)
+
+
 def commands(old, new):
-    """Use the distribution GPT writer; preserve userdata identity and flags."""
+    """Use the distribution GPT writer; rewrite the entries from the first one after the protected fourteen that
+    changes, and preserve userdata identity and flags. None when the table stays as it is."""
+    same = 14
+    while same < min(len(old.parts), len(new.parts)) and old.parts[same] == new.parts[same]:
+        same += 1
+    if same == len(old.parts) == len(new.parts):
+        return None
     cmd = ['sgdisk', '--set-alignment=1']
-    cmd += [f'--delete={p.number}' for p in old.parts[14:]]
-    for p in new.parts[14:]:
+    cmd += [f'--delete={p.number}' for p in old.parts[same:]]
+    for p in new.parts[same:]:
         cmd += [f'--new={p.number}:{p.first}:{p.last}', f'--typecode={p.number}:{p.kind}',
                 f'--change-name={p.number}:{p.name}']
         if p.guid:
