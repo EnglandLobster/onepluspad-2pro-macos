@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Host tests for the shared product cache, scoped board keys, userland stamps and the system disk's store image."""
+import ast
 import fcntl
 import hashlib
 import io
@@ -453,6 +454,22 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertEqual(id0, id1)
         self.assertNotEqual(key0, key1)
         self.assertNotEqual(key0, vol_mod['disk_cache_key'](id0, 'd' * 64, 204800, tools))
+
+    def test_volume_group_uuid_is_the_same_on_board_disk_and_kernel(self):
+        # The System and Data volume group's UUID is written three times: the board's /chosen/boot-uuid (kern.bootuuid for
+        # launchd's libignition), image/build_volumes.py UUID['Data'] (the Data volume, whose UUID the group takes) and the
+        # kernel's XNU_OWNER_DATA_VOLUME_UUID (imported patch droidvm/0008, the Data volume the kernel mounts). The two
+        # outside the board carry no cross-reference: build_volumes.py's bytes key the Data seed, so an edit there rebuilds
+        # the system disk, and the imported patch is not edited.
+        board = tomllib.loads((REPO / 'boards/erhai/board.toml').read_text())['adt']['chosen']['string']['boot-uuid']
+        uuid = next(node.value for node in ast.parse((REPO / 'image/build_volumes.py').read_text()).body
+                    if isinstance(node, ast.Assign) and getattr(node.targets[0], 'id', None) == 'UUID')
+        disk = next(v.value for k, v in zip(uuid.keys, uuid.values) if getattr(k, 'value', None) == 'Data')
+        version = tomllib.loads((REPO / 'pins/kernel.lock.toml').read_text())['xnu']['version']
+        kernel = [line.split('"')[1] for patch_file in sorted((REPO / 'kernel/patches' / version).rglob('*.patch'))
+                  for line in patch_file.read_text(errors='replace').splitlines()
+                  if line.startswith('+#define XNU_OWNER_DATA_VOLUME_UUID ')]
+        self.assertEqual({board, disk, *kernel}, {board}, (board, disk, kernel))
 
     def test_macos_helper_keys_only_the_project_image_of_a_mac_build(self):
         # A Mac host builds only the project image (image/build_volumes.py refuses the system disk there): its helper and

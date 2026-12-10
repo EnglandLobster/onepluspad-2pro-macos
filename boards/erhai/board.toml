@@ -17,8 +17,9 @@ osenvironment = "main"
 crypto-hash-method = "sha2-384"
 # The Preboot volume of the system disk, which the kernel mounts before launchd starts (image/build_volumes.py).
 owner-preboot-uuid = "0BAB6062-B9B4-4F63-BA6D-B774C1509568"
-# The volume group of the System and Data volumes (image/build_volumes.py), as iBoot gives it: kern.bootuuid, which launchd's
-# dyld (libignition) reads to find the group's boot directory in Preboot.
+# The volume group of the System and Data volumes, as iBoot gives it: kern.bootuuid, which launchd's dyld (libignition) reads
+# to find the group's boot directory in Preboot. Also image/build_volumes.py UUID['Data'] and the kernel's
+# XNU_OWNER_DATA_VOLUME_UUID (droidvm/0008); tests/build/test_build_cache.py keeps the three equal.
 boot-uuid = "8748FE31-7E7F-4BFA-A7E2-7A4F5E14D0F6"
 
 [adt.chosen.u32]
