@@ -239,3 +239,4 @@ The installer checks the backup's device, disk and protected partitions, writes 
 
 - **At startup**: hold a Volume key at power-on to open the `UniXNU` menu, move with Volume Up/Down and confirm with Power (`Fastboot` is at the bottom of the menu).
 - **From inside a running OS**: run `sudo boot-switch next macos|linux|android|menu` inside macOS or Ubuntu and restart normally; switching writes only the one-shot request kept across resets in PMIC SDAM2 and never rewrites `boot_a`. In Ubuntu, inspect or change the default entry with `boot-switch list` and `sudo boot-switch default macos|linux|android`.
+- **Do not take Android system updates (OTA)**: on a layout with Android, do not install ColorOS updates in stock Android. A virtual A/B update writes the new system in place into slot A's dynamic partitions, after which the menu's Android no longer starts; a later update may also overwrite `boot_a`, and the menu disappears.

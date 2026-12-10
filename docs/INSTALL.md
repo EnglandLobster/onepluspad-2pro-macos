@@ -239,3 +239,4 @@ python3 tools/install restore-android --serial DEVICE_SERIAL \
 
 - **启动时选系统**：开机按住音量键打开 `UniXNU` 菜单，音量上/下移动，电源键确认（菜单底部可直接选 `Fastboot`）。
 - **系统内切到另一系统**：在 macOS 或 Ubuntu 内运行 `sudo boot-switch next macos|linux|android|menu` 后正常重启；切换只写入 PMIC SDAM2 里跨复位保留的一次性请求，不改写 `boot_a`。在 Ubuntu 内查看或修改默认系统用 `boot-switch list` 与 `sudo boot-switch default macos|linux|android`。
+- **不要接收 Android 的系统更新（OTA）**：含 Android 的布局装好后，不要在原厂 Android 里安装 ColorOS 更新。虚拟 A/B 更新会把新系统就地写进 A 槽的动态分区，菜单里的 Android 随之无法启动；之后的更新还可能改写 `boot_a`，菜单会消失。
