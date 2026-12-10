@@ -138,3 +138,4 @@ local/arm64-withdraw-boot-chain-and-unused-HLOS-BCMs-in-the-sleep-.patch
 local/arm64-feed-the-s2idle-watchdog-from-the-PMIC-RTC-alarm.patch
 local/arm64-hold-the-SoCCP-s-bus-path-asleep-until-it-parks-in-D3.patch
 local/arm64-keep-the-SoCCP-gate-open-once-its-image-has-parked.patch
+local/arm64-vote-xo.lvl-on-at-every-wake-as-Linux-s-clk-rpmh-does.patch

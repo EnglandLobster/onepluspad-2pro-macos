@@ -93,6 +93,19 @@ test_cmddb_arc_keepalive_and_handover(void)
 	assert(plan_count_addr(plan.sleep, 0x3000Cu, NULL, NULL) == 0u); /* lcx */
 	assert(plan_count_addr(plan.sleep, 0x30010u, NULL, NULL) == 0u); /* lmx */
 	assert(plan_count_addr(plan.sleep, 0x30014u, NULL, NULL) == 0u); /* mxa excluded */
+	/* Each ARC's WAKE word. xo.lvl is this kernel's (Linux's clk-rpmh bi_tcxo for its consumers): 3 again at every wake.
+	 * cx.lvl and nsp2.lvl have no owner yet: 0 from the first sleep on and no WAKE word, as an unused rpmhpd domain after
+	 * sync_state. A driver's ACTIVE vote (the GPU's gfx.lvl, say) becomes the WAKE word, 0 still asleep. */
+	assert(plan_count_addr(plan.wake, 0x30004u, &data, &resp) == 1u && data == PIANO_RPMH_XO_ON && resp);
+	assert(plan_count_addr(plan.wake, 0x30000u, NULL, NULL) == 0u && plan_count_addr(plan.wake, 0x30008u, NULL, NULL) == 0u);
+	assert(piano_rpmh_cache_update(&cache, PIANO_RPMH_STATE_ACTIVE, 0x30008u, 2u));
+	assert(piano_rpmh_plan_flush(&cache, 16u, &plan) == KERN_SUCCESS);
+	assert(plan_count_addr(plan.sleep, 0x30008u, &data, NULL) == 1u && data == 0u);
+	assert(plan_count_addr(plan.wake, 0x30008u, &data, &resp) == 1u && data == 2u && resp);
+	/* Its owner taking the vote back to 0 leaves nothing to write: 0 awake and asleep. */
+	assert(piano_rpmh_cache_update(&cache, PIANO_RPMH_STATE_ACTIVE, 0x30008u, 0u));
+	assert(piano_rpmh_plan_flush(&cache, 16u, &plan) == KERN_SUCCESS);
+	assert(plan_count_addr(plan.sleep, 0x30008u, NULL, NULL) == 0u && plan_count_addr(plan.wake, 0x30008u, NULL, NULL) == 0u);
 
 	/* Keepalive BCMs: SN0 (0x50018) sleep=0 valid=0, wake=1 valid=1; SN2 (0x5001C) not keepalive. */
 	assert(plan_count_addr(plan.sleep, 0x50018u, &data, &resp) == 1u &&
