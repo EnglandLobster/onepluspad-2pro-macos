@@ -24,3 +24,6 @@ To be listed anonymously or under a different name, leave a message in Issues.
 - 浅夏
 - Greco
 - SAM
+- 梁嘉辉
+- Fan.RR
+- 万川API
