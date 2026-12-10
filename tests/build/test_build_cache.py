@@ -275,6 +275,29 @@ class SystemDiskStoreTest(unittest.TestCase):
             with patch('os.lseek', side_effect=OSError(errno.EIO, 'I/O error')), self.assertRaises(OSError):
                 list(packed_ramdisk.data_ranges(stream, 1 << 20))
 
+    def test_store_holds_each_page_where_the_disk_has_it_whatever_the_read_buffer(self):
+        # The probes for data and holes run on the descriptor under the reader's buffer. With a buffer larger than the hole before a
+        # range (Python 3.14 opens files with 128 KiB), seeking to the range lands inside what the buffer read ahead and moves no
+        # descriptor; the rest of the range must still come from the range, not from where the probe for its end left the descriptor.
+        import builtins
+        import functools
+        import packed_ramdisk
+        disk = self.root / 'disk.img'
+        pages = {0: b'\x11' * 4096, **{i: bytes([i]) * 4096 for i in range(4, 68)}}
+        with disk.open('wb') as stream:
+            stream.truncate(2 << 20)
+            for page, data in pages.items():
+                stream.seek(page * 4096)
+                stream.write(data)
+        with disk.open('rb') as stream:
+            if len(list(packed_ramdisk.data_ranges(stream, 2 << 20))) < 2:
+                self.skipTest('the filesystem of the test directory reports no holes')
+        with patch('builtins.open', functools.partial(builtins.open, buffering=128 << 10)):
+            count, present, _ = system_disk.store_image(disk, self.root / 'disk.sparse', 4 << 20)
+        _, blocks, _ = self.decode(self.root / 'disk.sparse')
+        self.assertEqual((count, present), (512, len(pages)))
+        self.assertEqual({b - 2: data for b, data in blocks.items() if b >= 2}, pages)
+
     def test_store_pages_is_the_largest_whole_mib_disk_that_fits(self):
         for partition in (237271756800, 106255253504, 70 << 30):
             with self.subTest(partition=partition):
