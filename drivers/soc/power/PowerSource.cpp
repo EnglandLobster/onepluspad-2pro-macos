@@ -5,13 +5,11 @@
 #include "PowerSourceMap.h"
 #include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSString.h>
-#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/IOPMPowerSource.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include <kern/clock.h>
-#include <libkern/c++/OSData.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSSymbol.h>
@@ -53,17 +51,7 @@ public:
         OSSafeReleaseNULL(packSerial);
         IOPMPowerSource::free();
     }
-    void initPackSerial() {
-        uint64_t chip = 0;
-        if (IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane)) {
-            if (OSData *id = OSDynamicCast(OSData, chosen->getProperty("unique-chip-id")))
-                if (id->getLength() >= sizeof(chip)) memcpy(&chip, id->getBytesNoCopy(), sizeof(chip));
-            chosen->release();
-        }
-        char buf[erhaipower::kPackSerialBuf];
-        if (erhaipower::formatPackSerial(chip, buf) > 0)
-            packSerial = OSString::withCString(buf);
-    }
+    void initPackSerial() { packSerial = OSString::withCString(erhaipower::kPackSerial); }
     void registerPack() {
         if (pack) pack->registerService(kIOServiceSynchronous);
     }

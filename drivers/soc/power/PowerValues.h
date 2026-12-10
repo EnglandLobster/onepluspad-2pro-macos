@@ -137,19 +137,11 @@ inline ReserveView reserve(Reserve &r, const PowerValues &p, uint64_t now) {
 }
 
 // SM8750/OPLUS charger firmware (linux-sm8750 qcom_battmgr.c:3198-3220, 3805-3888) does not expose a battery
-// serial number; derive a stable 22-character pack serial ("ERHAI-<16 uppercase hex>") from /chosen/unique-chip-id
-// (non-17/18 length so powerd's Apple manufacture-date decoder returns nil). Returns 0 if chipId == 0.
-constexpr size_t kPackSerialBuf = 6 + 16 + 1;
-inline size_t formatPackSerial(uint64_t chipId, char out[kPackSerialBuf]) {
-    if (!chipId) { out[0] = '\0'; return 0; }
-    static constexpr char kHex[] = "0123456789ABCDEF";
-    static constexpr char kPrefix[] = "ERHAI-";
-    for (size_t i = 0; i < 6; ++i) out[i] = kPrefix[i];
-    for (unsigned i = 0; i < 16; ++i)
-        out[6 + i] = kHex[(chipId >> ((15u - i) * 4u)) & 0xfu];
-    out[22] = '\0';
-    return 22;
-}
+// serial number. powerd keeps one health history per serial and the tablet has one internal pack, so the serial is a
+// constant: it is not derived from /chosen/unique-chip-id, the device's identity, which would then appear in every
+// battery report a user pastes. 22 characters, so powerd's Apple manufacture-date decoder (17 or 18) returns nil.
+constexpr char kPackSerial[] = "ERHAI-BATTERY-INTERNAL";
+static_assert(sizeof(kPackSerial) - 1 == 22, "pack serial length");
 
 // Retains the last valid cycle count across transient F_SLOW timeouts/errors and ADSP transport resets.
 struct PackCycles {
