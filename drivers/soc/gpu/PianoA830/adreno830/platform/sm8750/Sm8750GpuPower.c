@@ -21,7 +21,7 @@ enum {
 enum {
     CbcrEnable = 1u << 0, CbcrHwCtl = 1u << 1, CbcrNocFsm = 7u << 28, CbcrNocFsmOn = 2u << 28, CbcrClkOff = 1u << 31,
     PllOutctrl = 1u << 0, PllResetN = 1u << 2, PllLockDet = 1u << 31, PllStandby = 0, PllRun = 1, PllOutputs = 7,
-    GdscSwCollapse = 1u << 0, GdscRetainFf = 1u << 11, GdscPwrOn = 1u << 31, GdscPowerDownComplete = 1u << 15,
+    GdscSwCollapse = 1u << 0, GdscRetainFf = 1u << 11, GdscPowerUpComplete = 1u << 16, GdscPowerDownComplete = 1u << 15,
     RcgUpdate = 1u << 0, RcgRootEn = 1u << 1, RcgRootOff = 1u << 31,
     RcgCfgMask = 0x10371f,                  /* SRC_DIV, SRC_SEL, MODE, HW_CLK_CTRL */
     Gpll0Votes = 0x18000,
@@ -292,10 +292,13 @@ Sm8750GpuPowerStatus Sm8750GpuPowerOn(const Sm8750GpuPowerIo *io, Sm8750GpuPower
     if ((s = deassert(c, CxBcr)) || (s = deassert(c, GmuBcr)))
         return s;
 
-    /* gpu_cc_cx_gdsc: wait values 2/2/8, SW_COLLAPSE off, PWR_ON in gds_hw_ctrl, RETAIN_FF_ENABLE. */
+    /* gpu_cc_cx_gdsc: wait values 2/2/8, SW_COLLAPSE off, POWER_UP_COMPLETE in CFG_GDSCR, RETAIN_FF_ENABLE. The stock
+     * device tree gives this GDSC qcom,support-cfg-gdscr, and the stock gdsc-regulator.c poll_gdsc_status then waits for
+     * CFG_GDSCR bit 16, the GDSC's own power-up acknowledgement (gds_hw_ctrl is read only for its timeout message). The
+     * GDS_HW_CTRL PWR_ON that Linux's gdsc.c polls instead stayed clear after a CX collapse of the SoC (0x2e000002). */
     trace->step = Sm8750GpuStepCxGdsc;
     if ((s = update(c, Sm8750GpuGpuCc, CxGdscr, 0xfff007, 0x228000)) || (s = wait_us(c, 1)) ||
-        (s = poll(c, Sm8750GpuGpuCc, CxGdsHwCtrl, GdscPwrOn, GdscPwrOn, 2000)) || (s = wait_us(c, 1)) ||
+        (s = poll(c, Sm8750GpuGpuCc, CxCfgGdscr, GdscPowerUpComplete, GdscPowerUpComplete, 2000)) || (s = wait_us(c, 1)) ||
         (s = update(c, Sm8750GpuGpuCc, CxGdscr, GdscRetainFf, GdscRetainFf)))
         return s;
 

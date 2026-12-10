@@ -2476,9 +2476,9 @@ bool qualificationCxAccessible()
      * and the ENABLE-only test sent the exit strict and then unsafe). */
     bool accessible=cxOn && windows;
     if(accessible) {
-        const bool read=!powerRead(nullptr,Sm8750GpuGpuCc,SM8750_GPUCC_CX_GDS_HW_CTRL,&gdsc) && gdsc!=UINT32_MAX;
+        const bool read=!powerRead(nullptr,Sm8750GpuGpuCc,SM8750_GPUCC_CX_CFG_GDSCR,&gdsc) && gdsc!=UINT32_MAX;
         flags|=read?A830CxFlagReadGdsc:0u;
-        accessible=read && (gdsc&SM8750_GDSC_PWR_ON);
+        accessible=read && (gdsc&SM8750_GDSC_CFG_POWER_UP_COMPLETE);
     }
     if(accessible) {
         const bool read=!powerRead(nullptr,Sm8750GpuGpuCc,SM8750_GPUCC_AHB_CBCR,&ahb) && ahb!=UINT32_MAX;
@@ -2537,9 +2537,9 @@ IOReturn opPrepareCxCollapse(void *)
     const IOReturn quiesced=quiesceForRecovery();
     if(quiesced!=kIOReturnSuccess)return scope.end(quiesced);
     uint32_t gdsc=0;
-    if(powerRead(nullptr,Sm8750GpuGpuCc,SM8750_GPUCC_CX_GDS_HW_CTRL,&gdsc) || gdsc==UINT32_MAX)
+    if(powerRead(nullptr,Sm8750GpuGpuCc,SM8750_GPUCC_CX_CFG_GDSCR,&gdsc) || gdsc==UINT32_MAX)
         return scope.end(kIOReturnIOError);
-    if(gdsc&SM8750_GDSC_PWR_ON) {
+    if(gdsc&SM8750_GDSC_CFG_POWER_UP_COMPLETE) {
         bool reset=false;
         if(qualificationCxAccessible()) {
             uint32_t value=0;

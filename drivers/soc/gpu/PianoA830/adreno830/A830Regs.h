@@ -656,7 +656,7 @@
 #define SM8750_GPUCC_CX_BCR             0x907Cu        /* bit0=1 表示处于复位 */
 #define SM8750_GPUCC_CX_GDSCR           0x9080u
 #define SM8750_GPUCC_CX_CFG_GDSCR       0x9084u        /* bit16 POWER_UP_COMPLETE，bit15 POWER_DOWN_COMPLETE */
-#define SM8750_GPUCC_CX_GDS_HW_CTRL     0x9094u        /* bit31 PWR_ON：上电轮询只看这里 [HW] */
+#define SM8750_GPUCC_CX_GDS_HW_CTRL     0x9094u        /* bit31 PWR_ON：只作读数；SoC 的 CX 塌缩后它不再反映上电，开关状态看 CFG_GDSCR（原厂 qcom,support-cfg-gdscr） */
 #define SM8750_GPUCC_AHB_CBCR           0x90BCu        /* HALT_DELAY：置位后延时 10 µs，不轮询 */
 #define SM8750_GPUCC_SLEEP_CBCR         0x90CCu        /* 关键：只置位 */
 #define SM8750_GPUCC_CX_GMU_CBCR        0x90D4u

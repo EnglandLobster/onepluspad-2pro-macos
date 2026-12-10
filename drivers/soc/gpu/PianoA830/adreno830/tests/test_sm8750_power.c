@@ -16,7 +16,7 @@ typedef struct {
     uint32_t gcc[0x80000 / 4], gpucc[0xa000 / 4];
     uint32_t latched[2];                    /* RCG configuration in effect: GMU, hub */
     unsigned now, gdsc_on_at, gdsc_off_at, pll_lock_at, ahb_ready_at;
-    int pll_never_locks, gdsc_never_on, cx_other_voter;
+    int pll_never_locks, gdsc_never_on, cx_other_voter, hw_ctrl_stale;
     unsigned fail_read_at, fail_write_at, fail_delay_at;
     uint32_t stuck_cbcr, stuck_on_cbcr, fsm_cbcr, fsm_field, frozen_rcg;
     unsigned reads, writes, delays, seq, seq_user_out, seq_outctrl, pll_cfg_writes, cxo_aon_writes, ahb_writes;
@@ -121,7 +121,7 @@ static int model_read(void *cookie, unsigned block, uint32_t offset, uint32_t *v
         if (offset == 0x71004 && x->ahb_writes)
             x->ahb_readback = 1;
     } else if (offset == 0x9094) {
-        v = gdsc_on(x) ? 0x80000000u : 0;
+        v = gdsc_on(x) && !x->hw_ctrl_stale ? 0x80000000u : 0x2e000002u;
     } else if (offset == 0x9084) {
         v = gdsc_on(x) ? 1u << 16 : 1u << 15;                   /* POWER_UP / POWER_DOWN_COMPLETE */
     } else if (offset == 0) {
@@ -331,7 +331,13 @@ int main(void)
     /* Timeouts point at the register that never settled. */
     reset(&m);
     m.gdsc_never_on = 1;
-    check_trace(on(&t), Sm8750GpuPowerTimeout, &t, Sm8750GpuStepCxGdsc, Sm8750GpuGpuCc, 0x9094, 0);
+    check_trace(on(&t), Sm8750GpuPowerTimeout, &t, Sm8750GpuStepCxGdsc, Sm8750GpuGpuCc, 0x9084, 1u << 15);
+    /* After a CX collapse of the SoC GDS_HW_CTRL kept PWR_ON clear (0x2e000002) with the GDSC requested on: the power-up
+     * waits for the GDSC's own POWER_UP_COMPLETE (stock qcom,support-cfg-gdscr), not for GDS_HW_CTRL. */
+    reset(&m);
+    m.hw_ctrl_stale = 1;
+    CHECK(on(&t) == Sm8750GpuPowerOk);
+    check_on_state();
     reset(&m);
     m.stuck_cbcr = 0x90d4;
     s = on(&t);
