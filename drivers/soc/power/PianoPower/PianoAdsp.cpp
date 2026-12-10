@@ -587,6 +587,7 @@ void survey(PianoAdspSurvey *s) {
 }
 
 void service(uint32_t bits);
+void watchSoccp();
 
 // ---- RPMh proxy votes ----
 bool readCmdDb(uint8_t *copy) {
@@ -913,7 +914,7 @@ void serviceGlink() {
 void service(uint32_t bits) {
     ObserveWrite observing;
     if ((bits & kEvAop) && gQmp.ram) qcom_qmp_step(&gQmp);
-    if (bits & (kEvSmp2p | kEvGlink | kEvSend)) serviceSmp2p();
+    if (bits & (kEvSmp2p | kEvGlink | kEvSend)) {serviceSmp2p(); watchSoccp();}
     if (bits & (kEvGlink | kEvSend)) {applyClients(); serviceGlink();}
     piano_qrtr_poll();   // server changes a client's open asked for (PianoQrtr.c)
 }
@@ -1251,6 +1252,9 @@ constexpr uint32_t kSoccpD3 = 1u << 3, kSoccpStartMs = 5000, kSoccpPollMs = 10;
 constexpr uint64_t kSoccpBase = ERHAI_ADSP_SOCCP_BASE, kSoccpSize = ERHAI_ADSP_SOCCP_SIZE;
 Image gSoccpImage;
 QcomSmp2p gSoccpP2p;
+QcomSmemPartition gSoccpPart;
+bool gSoccpWatch;
+uint32_t gSoccpBits;
 QcomRpmhResource gCx, gMx;
 const char *soccpDstateName(uint32_t v) {
     return v == 0xffffffffu ? "not read" : v & kSoccpD3 ? "D3" : v & 4u ? "D1" : v & 2u ? "D0" : "unknown";
@@ -1295,6 +1299,18 @@ uint32_t serviceSoccpSmp2p(const QcomSmemPartition &part) {
     return value;
 }
 
+// After the start, at every SMP2P event (each system wake drains them): a change of the SoCCP's slave-kernel bits (fatal 0, ready 1,
+// handover 2), with the D-state then. Linux takes the same bits as interrupts; an image that crashed or started again shows here.
+void watchSoccp() {
+    if (!gSoccpWatch) return;
+    const uint32_t bits = serviceSoccpSmp2p(gSoccpPart);
+    if (bits == gSoccpBits) return;
+    const uint32_t now = piano_soccp_dstate();
+    say("soccp: slave-kernel %#x -> %#x, D-state %#x (%s)%s", gSoccpBits, bits, now, soccpDstateName(now),
+        bits & ~gSoccpBits & kFatal ? ": FATAL" : "");
+    gSoccpBits = bits;
+}
+
 // Every outcome ends in one line that starts "soccp: result:", with the load's result and how long D3 took.
 void startSoccp(bool serviceDsp) {
     const uint32_t before = piano_soccp_dstate();
@@ -1312,7 +1328,7 @@ void startSoccp(bool serviceDsp) {
     }
     say("soccp: image/soccp.mbn, %llu bytes, %u segments (%s); the early image is in %s (D-state %#x)", (unsigned long long)image.size,
         image.mdt.count, image.mdt.relocatable ? "relocatable" : "fixed", soccpDstateName(before), before);
-    QcomSmemPartition part = {};
+    QcomSmemPartition &part = gSoccpPart;
     const bool smp2p = !qcom_smem_partition(&gSmem, QCOM_SMEM_HOST_APPS, kSoccpPid, &part) &&
         !allocItemIn(part, kSoccpItemOut, QCOM_SMP2P_ITEM_BYTES);
     if (volatile uint8_t *out = smp2p ? itemIn(part, kSoccpItemOut, nullptr) : nullptr) {
@@ -1343,6 +1359,8 @@ void startSoccp(bool serviceDsp) {
         now = piano_soccp_dstate();
     }
     const uint64_t took = nowMs() - started;
+    gSoccpBits = bits;   // watchSoccp from here on
+    gSoccpWatch = true;
     (void)soccpProxy(false);
     if (now & kSoccpD3)
         say("soccp: result: started through PAS %u, in D3 %llu ms after auth_and_reset (D-state %#x, SMP2P slave-kernel %#x); the "
