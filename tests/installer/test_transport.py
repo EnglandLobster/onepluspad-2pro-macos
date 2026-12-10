@@ -97,9 +97,24 @@ class TransportTest(unittest.TestCase):
         # The trial boot's macOS debug gadget adds ACM ports with its own serial number next to the installer's.
         ports = {'/dev/ttyACM0': 'PIANODBG', '/dev/ttyACM1': 'PIANODBG', '/dev/ttyACM2': '28330443'}
         with unittest.mock.patch.object(transport.glob, 'glob', lambda p: sorted(ports) if 'ttyACM' in p else []), \
+                unittest.mock.patch.object(transport, 'UDEV', Path('/nonexistent/udev')), \
                 unittest.mock.patch.object(transport, 'usb_serial', lambda tty: ports['/dev/' + tty]):
             self.assertEqual(transport.installer_ports('28330443'), ['/dev/ttyACM2'])
             self.assertEqual(transport.installer_ports(None), sorted(ports))
+
+    def test_installer_port_waits_for_udev(self):
+        # 12-10: a freshly booted RAM installer's node was opened before udev had given it the plugdev group (EACCES).
+        # With udevd running, a node counts once its /dev/serial/by-id link exists, which udev makes after the rules.
+        links = {'/dev/serial/by-id/usb-Linux_USB_gadget_Erhai_RAM_installer_28330443-if00': '/dev/ttyACM2'}
+        found = {'/dev/ttyACM*': ['/dev/ttyACM2'], '/dev/serial/by-id/*': []}
+        with tempfile.TemporaryDirectory() as tmp, \
+                unittest.mock.patch.object(transport, 'UDEV', Path(tmp)), \
+                unittest.mock.patch.object(transport.glob, 'glob', lambda p: found.get(p, [])), \
+                unittest.mock.patch.object(transport.os.path, 'realpath', lambda p: links.get(p, p)), \
+                unittest.mock.patch.object(transport, 'usb_serial', lambda tty: '28330443'):
+            self.assertEqual(transport.installer_ports('28330443'), [])
+            found['/dev/serial/by-id/*'] = sorted(links)
+            self.assertEqual(transport.installer_ports('28330443'), ['/dev/ttyACM2'])
 
     def test_macos_installer_port_is_chosen_by_usb_device_serial(self):
         ram = '/dev/cu.usbmodemdecafbad1'
