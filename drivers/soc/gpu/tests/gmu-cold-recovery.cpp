@@ -435,13 +435,14 @@ void testSm8750PowerKeptWords()
     io.delay_us = [](void *, unsigned) -> int { return 0; };
     const auto cc = [&ctx](uint32_t off) -> uint32_t & { return ctx.regs[{uint32_t(Sm8750GpuGpuCc), off}]; };
 
-    /* GPU_CC as Sm8750GpuPowerOn leaves it (gpucc-sm8750.c gpu_cc_pll0_config, both RCGs' rate, the CX GDSC on). */
+    /* GPU_CC as Sm8750GpuPowerOn leaves it (gpucc-sm8750.c gpu_cc_pll0_config, both RCGs' rate, the CX GDSC on); the
+     * power-off parks the RCGs on XO, so their CFG is not a kept word. */
     cc(0x0) = 0x80000005u; cc(0x4) = 1; cc(0x10) = 0x00440034u; cc(0x14) = 0x1555; cc(0x18) = 0x407;
     cc(0x1c) = 2; cc(0x20) = 0x19660387u; cc(0x24) = 0x098060a0u; cc(0x28) = 0xb416cb20u;
     cc(0x931c) = 0x201; cc(0x93f0) = 0x505; cc(0x9080) = 0x80228800u; cc(0x9084) = kGdscPowerDownComplete;
     uint32_t up[Sm8750GpuKeptWords], down[Sm8750GpuKeptWords], lost[Sm8750GpuKeptWords];
     CHECK(Sm8750GpuPowerReadKept(&io, up) == Sm8750GpuPowerOk);
-    CHECK(up[0] == 0x00440034u && up[8] == 0x228800u);
+    CHECK(up[0] == 0x00440034u && up[6] == 0x228800u);
 
     Sm8750GpuPowerTrace trace{};
     CHECK(Sm8750GpuPowerOff(&io, &trace) == Sm8750GpuPowerOk);

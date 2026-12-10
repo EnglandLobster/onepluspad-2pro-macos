@@ -20,6 +20,7 @@ typedef struct {
     unsigned fail_read_at, fail_write_at, fail_delay_at;
     uint32_t stuck_cbcr, stuck_on_cbcr, fsm_cbcr, fsm_field, frozen_rcg;
     unsigned reads, writes, delays, seq, seq_user_out, seq_outctrl, pll_cfg_writes, cxo_aon_writes, ahb_writes;
+    unsigned gpucc_writes_before_gdsc;      /* GPU_CC writes since the CX GDSC's collapse was requested */
     int ahb_readback;
     const char *violation;
 } Model;
@@ -149,6 +150,11 @@ static int model_read(void *cookie, unsigned block, uint32_t offset, uint32_t *v
     return 0;
 }
 
+static uint32_t old_gdsc(const Model *x)
+{
+    return x->gpucc[0x9080 / 4];
+}
+
 static int model_write(void *cookie, unsigned block, uint32_t offset, uint32_t value)
 {
     Model *x = cookie;
@@ -172,16 +178,28 @@ static int model_write(void *cookie, unsigned block, uint32_t offset, uint32_t v
         *r = value;
         return 0;
     }
+    if (offset != 0x9080 && (old_gdsc(x) & 1))
+        x->gpucc_writes_before_gdsc++;
     switch (offset) {
     case 0x9008:                                                /* GPU_CC_CXO_AON_CLK: enable never sticks */
         x->cxo_aon_writes++;
         *r = 0x80000000u;
         return 0;
     case 0x9080:
-        if ((old & 1) && !(value & 1))
+        if ((old & 1) && !(value & 1)) {
             x->gdsc_on_at = x->now + GdscDelay;
-        if (!(old & 1) && (value & 1))
+            /* Linux's state before its power-up after a CX collapse (12-10 trace): nothing written in GPU_CC first, and
+             * the shared RCGs parked on XO with CFG 0. A CFG left on another source is what an RCG takes when CX comes
+             * back, and that power-up stalled on the device. */
+            if (x->gpucc[0x931c / 4] & RcgMask || x->gpucc[0x93f0 / 4] & RcgMask)
+                violate(x, "CX GDSC powered up with an RCG's CFG off XO");
+            if (x->gpucc_writes_before_gdsc)
+                violate(x, "GPU_CC written before the CX GDSC powered up");
+        }
+        if (!(old & 1) && (value & 1)) {
             x->gdsc_off_at = x->now + GdscDelay;
+            x->gpucc_writes_before_gdsc = 0;
+        }
         break;
     case 0x0:
         if ((value & 1) && !(old & 1))
@@ -311,6 +329,15 @@ int main(void)
     m.gpucc[0x18 / 4] &= ~4u;                                   /* odd output off */
     check_trace(on(&t), Sm8750GpuPowerUnexpectedState, &t, Sm8750GpuStepPll0, Sm8750GpuGpuCc, 0x18, 0x403);
 
+    /* After a CX collapse of the SoC: GDSC collapsed, GX_AHB_FF and CB lost their enables (read before the power-up:
+     * EN 29 of the six always-on CBCRs). They are back on before the GDSC powers up. */
+    reset(&m);
+    for (size_t i = 0; i < sizeof(critical) / sizeof(critical[0]); i++)
+        m.gpucc[critical[i] / 4] = 0x80000001u;
+    m.gpucc[0x9064 / 4] = m.gpucc[0x93a4 / 4] = 0x80000000u;
+    CHECK(on(&t) == Sm8750GpuPowerOk && t.step == Sm8750GpuStepDone);
+    check_on_state();
+
     /* The AHB clock already on: no write, no settle delay. */
     reset(&m);
     m.gcc[0x71004 / 4] = 1;
@@ -407,13 +434,13 @@ int main(void)
     const unsigned base_reads = m.reads, base_writes = m.writes, base_delays = m.delays;
     s = off(&t);
     CHECK(s == Sm8750GpuPowerOk && t.step == Sm8750GpuStepOffDone && t.warnings == 0 && !m.violation);
-    for (size_t i = 0; i < sizeof(waited) / sizeof(waited[0]); i++)
-        CHECK(!(m.gpucc[waited[i] / 4] & 1));
+    for (size_t i = 0; i < sizeof(waited) / sizeof(waited[0]); i++)     /* the always-on branches stay enabled */
+        CHECK(!(m.gpucc[waited[i] / 4] & 1) == !(waited[i] == 0x90d4 || waited[i] == 0x93e8 || waited[i] == 0x90e8));
     for (size_t i = 0; i < sizeof(critical) / sizeof(critical[0]); i++)
         CHECK(m.gpucc[critical[i] / 4] & 1);
     CHECK(!(m.gcc[0x71010 / 4] & 1) && !(m.gcc[0x71150 / 4] & 1) && (m.gcc[0x71004 / 4] & 1));
     CHECK(m.latched[0] == 0 && m.latched[1] == 0);
-    CHECK((m.gpucc[0x931c / 4] & RcgMask) == 0x201 && (m.gpucc[0x93f0 / 4] & RcgMask) == 0x505);
+    CHECK((m.gpucc[0x931c / 4] & RcgMask) == 0 && (m.gpucc[0x93f0 / 4] & RcgMask) == 0);      /* parked: CFG on XO */
     CHECK((m.gpucc[0x9318 / 4] & 3) == 0 && (m.gpucc[0x93ec / 4] & 3) == 0);
     CHECK((m.gpucc[0] & 5) == 4 && (m.gpucc[0x18 / 4] & 7) == 0 && m.gpucc[1] == 0 && m.gpucc[0x10 / 4] == 0x00440034);
     CHECK((m.gcc[0x52000 / 4] & 0x18000) == 0 && (m.gpucc[0x9080 / 4] & 1));

@@ -118,7 +118,7 @@ struct A830SuspendMachine {
 /* What the first CX power-up after a CX power-off found (Adreno830Start opCxPowerOn and opCxLostFound): whether the GPU's CX
  * domain kept its state through the sleep, and where a failed power-up stopped. kept/found are Sm8750GpuPowerReadKept's
  * words after the last power-up and at this wake. */
-enum : uint32_t {A830CxKeptWords=9};
+enum : uint32_t {A830CxKeptWords=7};
 /* The clocks a CX GDSC power-up may wait on, as bits: per always-on CBCR i (0x9004, 0x9008, 0x9064, 0x90cc, 0x93a4, 0x93a8) its
  * CLK_OFF (bit 31) and enable (bit 0); gcc_gpu_cfg_ahb_clk's CLK_OFF and enable; GCC's votes for GPU_CC's GPLL0 branches (0x52000
  * bits 15, 16) and GPLL0's LOCK_DET. valid 0: not read. */
