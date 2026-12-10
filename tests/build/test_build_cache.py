@@ -454,40 +454,33 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertNotEqual(key0, key1)
         self.assertNotEqual(key0, vol_mod['disk_cache_key'](id0, 'd' * 64, 204800, tools))
 
-    @unittest.skip('macOS hosts do not build or scan the single-container system disk yet: the native helper no longer stages the system volume')
-    def test_native_data_helper_does_not_change_root_inputs(self):
+    def test_macos_helper_keys_only_the_project_image_of_a_mac_build(self):
+        # A Mac host builds only the project image (image/build_volumes.py refuses the system disk there): its helper and
+        # recipe are inputs of a Mac build's project image, never of the system disk on any host.
         repo = cloned_repo(self.root, ['image', 'tools'])
         desktop = runpy.run_path(str(repo / 'tools/build-support/desktop.py'))
+        volumes = runpy.run_path(str(repo / 'tools/build-support/volumes.py'))
+        tools = tomllib.loads((repo / 'pins/image-tools.lock.toml').read_text())
         profile = self.root / 'profile.toml'
         profile.write_text('')
-        with patch.object(root_inputs, 'REPO', repo), patch.object(sys, 'platform', 'darwin'):
-            before = desktop['_recipe_volume_digests'](profile)
-            identity = root_inputs.identity(before['SystemOS'])
-            helper = repo / 'image/apfs_macos.py'
-            helper.write_text(helper.read_text().replace("localized = 'English.lproj'", "localized = 'French.lproj'"))
-            after = desktop['_recipe_volume_digests'](profile)
-            self.assertNotEqual(before['Data'], after['Data'])
-            self.assertEqual(identity, root_inputs.identity(after['SystemOS']))
-            # Documentation and the inactive Linux recipe have no effect on the native layout.
-            root_key = runpy.run_path(str(repo / 'tools/build-support/volumes.py'))['root_cache_key']
-            tools = tomllib.loads((repo / 'pins/image-tools.lock.toml').read_text())
-            cache_before = root_key(identity, tools)
-            original = helper.read_text()
-            self.assertIn('"""Copy file contents and metadata', original)
-            helper.write_text(original.replace('"""Copy file contents and metadata', '"""Copy archive members'))
-            self.assertEqual(identity, root_inputs.identity(after['SystemOS']))
-            self.assertNotEqual(cache_before, root_key(identity, tools))
-            script = repo / 'image/system-template.sh'
-            script.write_text(script.read_text() + '# another Linux recipe comment\n')
-            self.assertEqual(identity, root_inputs.identity(after['SystemOS']))
-            recipe = repo / 'image/system-macos.toml'
-            original = recipe.read_text()
-            for old, new in [('nobrowse,owners', 'nobrowse,noowners'), ('.Trashes', '.Changed'),
-                             ('"--xattrs"', '"--no-xattrs"'), ('"-p", ', ''),
-                             ('0x00188081', '0x00008000'), ('sbin/mount.real', 'sbin/mount.saved')]:
-                with self.subTest(old=old):
-                    recipe.write_text(original.replace(old, new))
-                    self.assertNotEqual(identity, root_inputs.identity(after['SystemOS']))
+        helper, recipe = repo / 'image/apfs_macos.py', repo / 'image/system-macos.toml'
+
+        def keys(platform):
+            with patch.object(root_inputs, 'REPO', repo), patch.object(sys, 'platform', platform):
+                identity = root_inputs.identity(False)
+                return dict(identity=identity, disk=volumes['disk_cache_key'](identity, 'd' * 64, 204800, tools),
+                            project=volumes['project_cache_key'](desktop['_recipe_volume_digests'](profile)['Project'], tools))
+        before = {platform: keys(platform) for platform in ('linux', 'darwin')}
+        helper.write_text(helper.read_text() + '# another helper comment\n')
+        recipe.write_text(recipe.read_text() + '# another recipe comment\n')
+        after = {platform: keys(platform) for platform in ('linux', 'darwin')}
+        self.assertEqual(before['linux']['identity'], after['linux']['identity'])
+        self.assertEqual(before['darwin']['identity'], after['darwin']['identity'])
+        self.assertEqual(before['linux']['identity'], before['darwin']['identity'])
+        self.assertEqual(before['linux']['disk'], after['linux']['disk'])
+        self.assertEqual(before['linux']['project'], after['linux']['project'])
+        self.assertNotEqual(before['darwin']['project'], after['darwin']['project'])
+        self.assertNotEqual(before['linux']['project'], before['darwin']['project'])
 
     def test_kernel_toolchain_change_disallows_incremental_build(self):
         repo = cloned_repo(self.root, ['tools', 'pins', 'kernel'])
