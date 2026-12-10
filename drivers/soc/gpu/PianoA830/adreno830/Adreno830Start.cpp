@@ -1394,6 +1394,13 @@ IOReturn stagePower(Adreno830Device *d,Adreno830Failure *f)
     if(rc!=Sm8750RpmhOk)
         return refuse(f,A830S1StepRails,A830ReasonRpmh,d->host.last.step,uint64_t(int64_t(rc)),d->host.last.tcs,
                       rc==Sm8750RpmhTimeout?kIOReturnTimeout:kIOReturnIOError);
+    /* The CX GDSC's other supplies, gfx.lvl and gmxc.lvl at their enable levels, before its first power-up as before every later
+     * one (A830PowerOps::gxSupply); S5 takes them back once the GMU votes its own. */
+    rc=Sm8750RpmhHostGx(&d->host,1);
+    recordTcs(d->host.last);
+    if(rc!=Sm8750RpmhOk)
+        return refuse(f,A830S1StepRails,A830ReasonRpmh,d->host.last.step,uint64_t(int64_t(rc)),d->host.last.tcs,
+                      rc==Sm8750RpmhTimeout?kIOReturnTimeout:kIOReturnIOError);
     /* GCC/GPU_CC power-up (4.2.1). */
     d->power_io={nullptr,powerRead,powerWrite,powerDelay};
     d->power={};
@@ -1839,7 +1846,15 @@ IOReturn stageGmu(Adreno830Device *d,Adreno830Failure *f)
         *f={};
         r=gmuStartOnce(d,d->level,d->bus,false,f,&fatal);
         recordGmu();
-        if(r==kIOReturnSuccess)return kIOReturnSuccess;
+        if(r==kIOReturnSuccess) {
+            /* The GMU's RSC votes gfx and gmxc itself now: S1's APPS votes go (A830PowerOps::gxSupply). */
+            const int rc=Sm8750RpmhHostGx(&d->host,0);
+            recordTcs(d->host.last);
+            if(rc!=Sm8750RpmhOk)
+                return refuse(f,A830S5StepGxSupply,A830ReasonRpmh,d->host.last.step,uint64_t(int64_t(rc)),d->host.last.tcs,
+                              kIOReturnIOError);
+            return kIOReturnSuccess;
+        }
         /* gpu/fullopp1: the ACD feature or table refused (HFI M3, step 0x13): the next attempt starts without ACD, so the GPU runs
          * under the DCVS's ACD-off 734 MHz cap instead of not at all (ANALYSIS.md 3.6 R1). */
         if(!fatal && d->acd_ready && d->board->qualification_fullopp==1 && d->hfi.failure().step==A830S5StepM1+2) {
@@ -2351,6 +2366,7 @@ IOReturn stageMetal(Adreno830Device *d,Adreno830Failure *f)
 static_assert(unsigned(A830CxKeptWords)==unsigned(Sm8750GpuKeptWords),"A830CxWakeReading holds Sm8750GpuPowerReadKept's words");
 static_assert(sizeof A830CxWakeReading::gdscUp==Sm8750GpuGdscWords*sizeof(uint32_t),"A830CxWakeReading holds the GDSC's words");
 uint32_t gKeptAfterPowerUp[Sm8750GpuKeptWords],gGdscAfterPowerUp[Sm8750GpuGdscWords],gGdscAfterPowerOff[Sm8750GpuGdscWords];
+
 bool gKeptValid,gCxWakeArmed;
 A830CxWakeReading gCxWake;
 void keepPowerUpWords()
@@ -2402,6 +2418,13 @@ IOReturn opCxPowerOn(void *)
     }
     keepPowerUpWords();
     return scope.end(kIOReturnSuccess);
+}
+/* A830PowerOps::gxSupply: the APPS gfx/gmxc votes around the CX GDSC (Sm8750RpmhHostGx); the send waits for both to complete. */
+IOReturn opGxSupply(void *,bool on)
+{
+    const int rc=Sm8750RpmhHostGx(&g830.host,on?1:0);
+    recordTcs(g830.host.last);
+    return rc==Sm8750RpmhOk?kIOReturnSuccess:kIOReturnIOError;
 }
 /* A830PowerOps::cxLostFound, right after opCxPowerOn: CX_MISC is clocked again, so TCM_RET_CNTL can be read. */
 bool opCxLostFound(void *)
@@ -2762,7 +2785,7 @@ void bindPower(Adreno830Device *d)
     d->power_env={nullptr,envNowNs,envSleepUs,envDelayUs,envLock,envUnlock,envWait,envWake,envStartThread};
     d->power_ops={nullptr,opCxPowerOn,opCxPowerOff,opSmmuRestore,opCxTimerSeed,opGmuStart,opGmuForceOff,opRsccSleep,opOobSet,
                   opOobClear,opHfiSend,opCpStart,opSecureResume,opIrqEnable,opLastSubmitted,opRetired,opPrepareCxCollapse,
-                  opCxLostFound};
+                  opCxLostFound,opGxSupply};
     d->recovery_ops={nullptr,ropFailInflight,ropGate,ropFenceSignal,ropIrqRestore,ropReadPipe,ropSnapshot,ropPlan,ropReplay,
                      ropQualificationLow,ropQualificationQuiesce,ropQualificationGxOff,ropQualificationStage,
                      [](void *) {return native_adreno_recovery_discard();},opRecoveryCxAccessible};

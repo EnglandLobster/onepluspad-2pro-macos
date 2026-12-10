@@ -298,6 +298,10 @@ struct ColdHarness {
         rops.replay = [](void *, uint32_t *n) -> IOReturn { *n = 0; return kIOReturnSuccess; };
         rops.cxAccessible = [](void *c) -> bool { return static_cast<ColdHarness *>(c)->cxAccessibleVal; };
 
+        pops.gxSupply = [](void *c, bool on) -> IOReturn {
+            static_cast<ColdHarness *>(c)->calls.push_back(on ? "gx:on" : "gx:off");
+            return kIOReturnSuccess;
+        };
         pops.cxLostFound = [](void *c) -> bool {
             auto *h = static_cast<ColdHarness *>(c);
             h->calls.push_back("cxLostFound");
@@ -375,6 +379,8 @@ void testColdFoundWake()
             h.regs[A830_RSCC_REG_BYTE(A8XX_RSCC_TCS_DRV0_STATUS(tcs)) & 0x3ffffu] = A8XX_RSCC_TCS_IDLE;
         CHECK(h.power.enterSlumber(A830SlumberFull) == kIOReturnSuccess);
         CHECK(h.power.phase() == A830PowerSlumber && !h.power.cxOn());
+        /* The APPS gfx/gmxc votes go after the CX GDSC is collapsed, never before. */
+        CHECK(h.calls.size() >= 2 && h.calls[h.calls.size() - 2] == "cxPowerOff" && h.calls.back() == "gx:off");
         h.calls.clear();
     };
 
@@ -385,15 +391,17 @@ void testColdFoundWake()
     CHECK(!h.power.cxLost());
     h.cxLostFoundVal = true;
     CHECK(h.power.wake(A830WakeExplicit) == kIOReturnSuccess);
-    CHECK(h.calls == (std::vector<std::string>{"cxPowerOn", "cxLostFound", "smmuRestore", "cxTimerSeed", "gmuStart", "cpStart",
-                                               "secureResume"}));
+    /* gfx/gmxc voted (and completed) before the CX power-up clears SW_COLLAPSE; taken back once the GMU's RSC holds its own. */
+    CHECK(h.calls == (std::vector<std::string>{"gx:on", "cxPowerOn", "cxLostFound", "smmuRestore", "cxTimerSeed", "gmuStart",
+                                               "gx:off", "cpStart", "secureResume"}));
     CHECK(h.lastGmuStartCxLost && h.power.stats().coldFound == 1 && !h.power.cxLost());
 
     /* 2. The same entry with CX found kept: the warm wake as before. */
     enter(Sm8750GpuOffCxStillOn);
     h.cxLostFoundVal = false;
     CHECK(h.power.wake(A830WakeExplicit) == kIOReturnSuccess);
-    CHECK(h.calls == (std::vector<std::string>{"cxPowerOn", "cxLostFound", "gmuStart", "cpStart", "secureResume"}));
+    CHECK(h.calls == (std::vector<std::string>{"gx:on", "cxPowerOn", "cxLostFound", "gmuStart", "gx:off", "cpStart",
+                                               "secureResume"}));
     CHECK(!h.lastGmuStartCxLost && h.power.stats().coldFound == 1);
 
     /* 3. The entry saw CX collapse: cold whatever the reading says (a reading never turns a cold wake warm). */

@@ -115,6 +115,11 @@ struct A830PowerOps {
      * cold boot test for A7xx/A8xx). The entry's own reading (Sm8750GpuOffCxStillOn) cannot see a collapse of the whole
      * CX rail during a system sleep that came after it. May be null (no such reading: the entry's verdict stands). */
     bool (*cxLostFound)(void *context)=nullptr;
+    /* The CX GDSC's other supplies from APPS (Sm8750RpmhHostGx: gfx.lvl and gmxc.lvl at their enable levels), as Linux's
+     * power-domain hierarchy votes them around the GDSC (sm8750.dtsi gxclkctl: GFX, GMXC, GPU_CC_CX_GDSC): on before every
+     * cxPowerOn, completed before it clears SW_COLLAPSE; off once gmuStart succeeded (the GMU's RSC then votes both itself)
+     * and after every cxPowerOff (nothing is sent when already off). May be null (no such supplies). */
+    IOReturn (*gxSupply)(void *context,bool on)=nullptr;
 };
 
 enum A830PowerPhase : uint8_t {

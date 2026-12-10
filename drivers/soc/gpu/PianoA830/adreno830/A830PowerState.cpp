@@ -420,6 +420,7 @@ IOReturn A830PowerState::enterLocked(uint8_t mode,uint64_t now)
         uint32_t warnings=0;
         result=ops_.cxPowerOff(ops_.context,&warnings);
         stats_.warnings=warnings;
+        if(result==kIOReturnSuccess && ops_.gxSupply)result=ops_.gxSupply(ops_.context,false);
         if(result!=kIOReturnSuccess) {fail(A830SlumberStepPowerOff,result,A830FaultSlumber);return result;}
         lostCx=!(warnings&Sm8750GpuOffCxStillOn);
         __atomic_store_n(&cxOn_,false,__ATOMIC_RELEASE);
@@ -451,6 +452,7 @@ IOReturn A830PowerState::bringUp(uint8_t level,uint8_t bus,bool powerOn,uint16_t
     if(powerOn) {
         at(A830WakeStepPowerOn);
         if(!ops_.cxPowerOn)return kIOReturnUnsupported;
+        if(ops_.gxSupply && (result=ops_.gxSupply(ops_.context,true))!=kIOReturnSuccess)return result;
         result=ops_.cxPowerOn(ops_.context);
         if(result!=kIOReturnSuccess)return result;
         __atomic_store_n(&cxOn_,true,__ATOMIC_RELEASE);
@@ -486,6 +488,9 @@ IOReturn A830PowerState::bringUp(uint8_t level,uint8_t bus,bool powerOn,uint16_t
         holdQualificationLow(false);
     }
     rsccSlept_=false;cxLost_=false;cxRestored_=false;
+    /* The GMU's RSC votes gfx and gmxc itself from here on (its wake TCS): APPS takes its own back, as Linux's hierarchy does once
+     * the domains are idle. */
+    if(ops_.gxSupply && (result=ops_.gxSupply(ops_.context,false))!=kIOReturnSuccess)return result;
     __atomic_store_n(&ifpcActive_,ifpcWanted_,__ATOMIC_RELEASE);
     at(A830WakeStepCp);
     result=ops_.cpStart(ops_.context,restart?*restart:ops_.lastSubmitted(ops_.context),subStep);
@@ -642,6 +647,7 @@ IOReturn A830PowerState::collapseCxForRecovery()
     if(result!=kIOReturnSuccess)return result;
     uint32_t warnings=0;
     result=ops_.cxPowerOff(ops_.context,&warnings);
+    if(result==kIOReturnSuccess && ops_.gxSupply)result=ops_.gxSupply(ops_.context,false);
     if(result!=kIOReturnSuccess)return result;
     if(warnings&Sm8750GpuOffCxStillOn)return kIOReturnNotReady;
     setCxState(false,true);

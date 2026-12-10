@@ -286,6 +286,11 @@ paths = ["drivers/soc/gpu/PianoA830/adreno830/platform/sm8750/Sm8750GpuPower.", 
 run = "cc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all drivers/soc/gpu/PianoA830/adreno830/tests/test_sm8750_power.c drivers/soc/gpu/PianoA830/adreno830/platform/sm8750/Sm8750GpuPower.c -o $OUT/t && $OUT/t"
 
 [[test]]
+name = "gpu-sm8750-rpmh"
+paths = ["drivers/soc/gpu/PianoA830/adreno830/platform/sm8750/Sm8750Rpmh.", "drivers/soc/gpu/PianoA830/adreno830/tests/test_sm8750_rpmh.c"]
+run = "cc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -pthread drivers/soc/gpu/PianoA830/adreno830/tests/test_sm8750_rpmh.c drivers/soc/gpu/PianoA830/adreno830/platform/sm8750/Sm8750Rpmh.c -o $OUT/t && $OUT/t"
+
+[[test]]
 name = "gpu-bin-selection"
 paths = ["drivers/soc/gpu/"]
 run = '''
