@@ -102,7 +102,7 @@ python3 tools/install --serial DEVICE_SERIAL --bundle /path/to/build/bundle-maco
 
 2. 含 Linux 的形态安装完成后，将 `tools/boot-switch/linux/install`（`DESTDIR=<mounted-rootfs>`）装入你的 Ubuntu 根文件系统以生成 `/boot/erhai/`，再按终端输出的 `fastboot erase` 与 `fastboot -S 256M flash` 命令刷入 `linux_rootfs` 与 `linux_data`，全程不再改写 `boot_a`。
 
-3. 日常切换：开机按住音量键唤起 `UniXNU` 菜单，或在 macOS / Ubuntu 内运行 `sudo boot-switch next macos|linux|android|menu`；在 Ubuntu 内查看或修改默认系统用 `boot-switch list` / `sudo boot-switch default macos|linux|android`（macOS 下不改写 `macos_esp`，需改默认项可在 Ubuntu 内或直接编辑 `unixnu.toml`）。
+3. 日常切换：开机按住音量键唤起 `UniXNU` 菜单，或在 macOS / Ubuntu 内运行 `sudo boot-switch next macos|linux|android|menu`；在 Ubuntu 内查看或修改默认系统用 `boot-switch list` / `sudo boot-switch default macos|linux|android`（macOS 下不改写 `macos_esp`，需改默认项可在 Ubuntu 内或直接编辑 `unixnu.toml`）。多系统时菜单倒计时 5 秒后进入默认项；时长是 `EFI/UniXNU/unixnu.toml` 里 `[boot]` 段的 `timeout`（秒，0 为不停留直接进入），在 Ubuntu 内或直接编辑该文件修改，升级会保留。
 
 ## 升级
 

@@ -102,7 +102,7 @@ After the backup, the installer parks the RAM installer in `boot_a` and reads it
 
 2. On layouts with Linux, after installation completes, stage `tools/boot-switch/linux/install` (`DESTDIR=<mounted-rootfs>`) into your Ubuntu rootfs so `/boot/erhai/` is populated, then erase and flash `linux_rootfs` and `linux_data` using the `fastboot` commands printed at the end without touching `boot_a`.
 
-3. Everyday switching: hold a Volume key at power-on to open the `UniXNU` menu, or run `sudo boot-switch next macos|linux|android|menu` inside macOS or Ubuntu; in Ubuntu, inspect or change the default entry with `boot-switch list` and `sudo boot-switch default macos|linux|android` (`macos_esp` stays read-only under macOS, so change defaults from Ubuntu or by editing `unixnu.toml`).
+3. Everyday switching: hold a Volume key at power-on to open the `UniXNU` menu, or run `sudo boot-switch next macos|linux|android|menu` inside macOS or Ubuntu; in Ubuntu, inspect or change the default entry with `boot-switch list` and `sudo boot-switch default macos|linux|android` (`macos_esp` stays read-only under macOS, so change defaults from Ubuntu or by editing `unixnu.toml`). With more than one system the menu counts down 5 seconds before it boots the default entry; the length is `timeout` (seconds, 0 to boot without stopping) in the `[boot]` section of `EFI/UniXNU/unixnu.toml`, changed from Ubuntu or by editing that file, and an update keeps it.
 
 ## Upgrade
 
