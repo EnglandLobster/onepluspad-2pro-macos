@@ -2375,6 +2375,18 @@ uint8_t aonOff(const Sm8750GpuPowerDiag &d)
     for(unsigned i=0;i<Sm8750GpuDiagAon;++i)bits|=uint8_t((d.aon[i]>>31)<<i);
     return bits;
 }
+A830CxClocks cxClocks(const Sm8750GpuPowerDiag &d)
+{
+    A830CxClocks c{};
+    c.aonOff=aonOff(d);
+    for(unsigned i=0;i<Sm8750GpuDiagAon;++i)c.aonEn|=uint8_t((d.aon[i]&1u)<<i);
+    c.ahbOff=uint8_t(d.gcc_ahb>>31);c.ahbEn=uint8_t(d.gcc_ahb&1u);
+    c.gpll0Vote=uint8_t(d.gcc_vote>>15&1u);c.gpll0DivVote=uint8_t(d.gcc_vote>>16&1u);c.gpll0Lock=uint8_t(d.gpll0_mode>>31);
+    c.valid=true;
+    return c;
+}
+/* The clocks as a wake finds them, before its gxSupply and power-up (only the first power-up after a power-off reads them). */
+A830CxClocks gClocksPre;
 bool gKeptValid,gCxWakeArmed;
 A830CxWakeReading gCxWake;
 void keepPowerUpWords()
@@ -2401,6 +2413,7 @@ IOReturn opCxPowerOn(void *)
         for(unsigned i=0;i<Sm8750GpuDiagCfg;++i)gCxWake.cfgUp[i]=gDiagAfterPowerUp.cfg[i];
         gCxWake.aonOffUp=aonOff(gDiagAfterPowerUp);gCxWake.ahbOffUp=gDiagAfterPowerUp.gcc_ahb>>31;
         gCxWake.gfxHlvl=gGxLast.gfx;gCxWake.gmxcHlvl=gGxLast.gmxc;gCxWake.gxRpmh=gGxLast.rc;gCxWake.gxSent=gGxLast.sent;
+        gCxWake.clocksPre=gClocksPre;gClocksPre=A830CxClocks{};
         (void)Sm8750GpuPowerReadGdsc(&g830.power_io,gCxWake.gdscFound);
         gCxWake.rsccFound=rd(A830WinRscc,A830_RSCC_REG_BYTE(A8XX_RSCC_RSC_STATUS0_DRV0));
         if(gKeptValid && Sm8750GpuPowerReadKept(&g830.power_io,gCxWake.found)==Sm8750GpuPowerOk) {
@@ -2438,6 +2451,10 @@ IOReturn opCxPowerOn(void *)
 /* A830PowerOps::gxSupply: the APPS gfx/gmxc votes around the CX GDSC (Sm8750RpmhHostGx); the send waits for both to complete. */
 IOReturn opGxSupply(void *,bool on)
 {
+    if(on && gCxWakeArmed) {
+        Sm8750GpuPowerDiag diag{};
+        gClocksPre=Sm8750GpuPowerReadDiag(&g830.power_io,&diag)==Sm8750GpuPowerOk?cxClocks(diag):A830CxClocks{};
+    }
     const int rc=Sm8750RpmhHostGx(&g830.host,on?1:0);
     recordTcs(g830.host.last);
     if(on)gGxLast={uint8_t(g830.host.gfx_hlvl),uint8_t(g830.host.gmxc_hlvl),int16_t(rc),true};

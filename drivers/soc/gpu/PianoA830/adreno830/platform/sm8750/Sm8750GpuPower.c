@@ -383,7 +383,9 @@ Sm8750GpuPowerStatus Sm8750GpuPowerReadDiag(const Sm8750GpuPowerIo *io, Sm8750Gp
     for (unsigned i = 0; i < Sm8750GpuDiagAon; i++)
         if (io->read32(io->cookie, Sm8750GpuGpuCc, Sm8750GpuDiagAonOffsets[i], &diag->aon[i]))
             return Sm8750GpuPowerIoError;
-    return io->read32(io->cookie, Sm8750GpuGcc, GccGpuCfgAhb, &diag->gcc_ahb) ? Sm8750GpuPowerIoError : Sm8750GpuPowerOk;
+    return io->read32(io->cookie, Sm8750GpuGcc, GccGpuCfgAhb, &diag->gcc_ahb) ||
+           io->read32(io->cookie, Sm8750GpuGcc, GccClockVote, &diag->gcc_vote) ||
+           io->read32(io->cookie, Sm8750GpuGcc, GccGpll0Mode, &diag->gpll0_mode) ? Sm8750GpuPowerIoError : Sm8750GpuPowerOk;
 }
 
 Sm8750GpuPowerStatus Sm8750GpuPowerOff(const Sm8750GpuPowerIo *io, Sm8750GpuPowerTrace *trace)

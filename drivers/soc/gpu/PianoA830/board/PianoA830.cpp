@@ -1985,6 +1985,18 @@ void cxWakeNote(unsigned n, const A830CxWakeReading &cx)
              cx.cfgFail[2], cx.aonOffFail, cx.ahbOffFail);
   piano_a830_note("gpu resume #%u: CX supplies: APPS %s; GPU_CC 9088/908c/9090 up %08x/%08x/%08x, AON CLK_OFF %02x, cfg_ahb CLK_OFF %u%s", n,
                   gx, cx.cfgUp[0], cx.cfgUp[1], cx.cfgUp[2], cx.aonOffUp, cx.ahbOffUp, fail);
+  // The same clocks as this wake and the last good one found them, before the votes and the power-up: per always-on CBCR (bit i as
+  // above) CLK_OFF and enable, gcc_gpu_cfg_ahb_clk CLK_OFF/enable, GCC's GPLL0 branch votes for GPU_CC (bit 15/16) and GPLL0's lock.
+  auto clocks = [](char *out, size_t size, const A830CxClocks &c) {
+    if (!c.valid) snprintf(out, size, "not read");
+    else
+      snprintf(out, size, "AON CLK_OFF %02x EN %02x, cfg_ahb CLK_OFF %u EN %u, GPLL0 votes %u/%u lock %u", c.aonOff, c.aonEn, c.ahbOff,
+               c.ahbEn, c.gpll0Vote, c.gpll0DivVote, c.gpll0Lock);
+  };
+  char pre[96], prevPre[96];
+  clocks(pre, sizeof pre, cx.clocksPre);
+  clocks(prevPre, sizeof prevPre, cx.clocksPrevPre);
+  piano_a830_note("gpu resume #%u: CX clocks before the power-up: this wake %s; the last good wake %s", n, pre, prevPre);
 }
 
 void resumeGpu()

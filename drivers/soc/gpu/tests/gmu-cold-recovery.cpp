@@ -466,14 +466,17 @@ void testCxWakeCarry()
     good.gdscFound[0] = 0x7222f801u;
     good.rsccFound = 0x10006u;
     good.tcmRet = 1;
+    good.clocksPre = A830CxClocks{0x02, 0x3f, 0, 1, 1, 1, 1, true};
     A830CxWakeCarry(good, &failed);
+    CHECK(failed.clocksPrevPre.valid && failed.clocksPrevPre.aonEn == 0x3f && !failed.clocksPre.valid);
     CHECK(failed.prevValid && failed.gdscPrevOff[2] == 0x2a00010au && failed.gdscPrevFound[0] == 0x7222f801u &&
           failed.rsccPrevFound == 0x10006u && failed.tcmRet == UINT32_MAX && !failed.compared);
     failed.compared = 9;
     failed.powerStatus = Sm8750GpuPowerTimeout;
     failed.gdscFound[0] = 0x02228801u;
     A830CxWakeCarry(failed, &next);
-    CHECK(next.prevValid && next.gdscPrevFound[0] == 0x7222f801u && next.rsccPrevFound == 0x10006u);
+    CHECK(next.prevValid && next.gdscPrevFound[0] == 0x7222f801u && next.rsccPrevFound == 0x10006u &&
+          next.clocksPrevPre.aonOff == 0x02 && next.clocksPrevPre.gpll0Lock == 1);
     A830CxWakeCarry(A830CxWakeReading{}, &next);
     CHECK(!next.prevValid);
     std::puts("PASS: a failed wake's line compares with the last wake that powered up");

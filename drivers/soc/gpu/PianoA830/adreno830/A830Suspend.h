@@ -119,6 +119,14 @@ struct A830SuspendMachine {
  * domain kept its state through the sleep, and where a failed power-up stopped. kept/found are Sm8750GpuPowerReadKept's
  * words after the last power-up and at this wake. */
 enum : uint32_t {A830CxKeptWords=9};
+/* The clocks a CX GDSC power-up may wait on, as bits: per always-on CBCR i (0x9004, 0x9008, 0x9064, 0x90cc, 0x93a4, 0x93a8) its
+ * CLK_OFF (bit 31) and enable (bit 0); gcc_gpu_cfg_ahb_clk's CLK_OFF and enable; GCC's votes for GPU_CC's GPLL0 branches (0x52000
+ * bits 15, 16) and GPLL0's LOCK_DET. valid 0: not read. */
+struct A830CxClocks {
+    uint8_t aonOff,aonEn,ahbOff,ahbEn,gpll0Vote,gpll0DivVote,gpll0Lock;
+    bool valid;
+};
+
 struct A830CxWakeReading {
     uint32_t kept[A830CxKeptWords],found[A830CxKeptWords];
     uint8_t compared;            /* words compared (0: no reading) */
@@ -147,6 +155,8 @@ struct A830CxWakeReading {
     uint32_t cfgUp[3],cfgFail[3];
     uint8_t aonOffUp,aonOffFail;
     bool ahbOffUp,ahbOffFail;
+    /* The clocks at this wake before gxSupply and the power-up, and at the last good wake: A830CxClocks of Sm8750GpuPowerReadDiag. */
+    A830CxClocks clocksPre,clocksPrevPre;
 };
 
 /* A new wake's reading starts empty but carries the comparison: the last wake that powered up (its power-off and wake words,
@@ -162,6 +172,7 @@ static inline void A830CxWakeCarry(const A830CxWakeReading &last,A830CxWakeReadi
         next->gdscPrevFound[i]=good?last.gdscFound[i]:last.gdscPrevFound[i];
     }
     next->rsccPrevFound=good?last.rsccFound:last.rsccPrevFound;
+    next->clocksPrevPre=good?last.clocksPre:last.clocksPrevPre;
     next->prevValid=true;
 }
 

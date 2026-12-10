@@ -100,12 +100,15 @@ Sm8750GpuPowerStatus Sm8750GpuPowerReadGdsc(const Sm8750GpuPowerIo *io, uint32_t
 
 /* What else a CX GDSC power-up may wait on, as read: GPU_CC 0x9088, 0x908c and 0x9090 (after CFG_GDSCR), the always-on
  * branches qcom_cc_really_probe enables (gpucc-sm8750.c gpu_cc_sm8750_critical_cbcrs: 0x9004, 0x9008, 0x9064, 0x90cc,
- * 0x93a4, 0x93a8) and GCC's gcc_gpu_cfg_ahb_clk (0x71004). Whole words; CLK_OFF is bit 31 of each CBCR. */
+ * 0x93a4, 0x93a8), GCC's gcc_gpu_cfg_ahb_clk (0x71004) and GPU_CC's GPLL0 feed (its branch votes, GPLL0's lock). Whole words;
+ * CLK_OFF is bit 31 and the enable bit 0 of each CBCR. GPU_CC's XO comes from bi_tcxo_div2, an RPMh clock with no GCC register. */
 enum {Sm8750GpuDiagCfg = 3, Sm8750GpuDiagAon = 6};
 typedef struct {
     uint32_t cfg[Sm8750GpuDiagCfg];
     uint32_t aon[Sm8750GpuDiagAon];
     uint32_t gcc_ahb;
+    uint32_t gcc_vote;                      /* GCC 0x52000: gcc_gpu_gpll0_clk_src BIT(15), _div_ BIT(16) (HALT_DELAY: no status) */
+    uint32_t gpll0_mode;                    /* GCC GPLL0 MODE: LOCK_DET bit 31 */
 } Sm8750GpuPowerDiag;
 extern const uint32_t Sm8750GpuDiagCfgOffsets[Sm8750GpuDiagCfg], Sm8750GpuDiagAonOffsets[Sm8750GpuDiagAon];
 Sm8750GpuPowerStatus Sm8750GpuPowerReadDiag(const Sm8750GpuPowerIo *io, Sm8750GpuPowerDiag *diag);
