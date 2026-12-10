@@ -1960,8 +1960,13 @@ void cxWakeNote(unsigned n, const A830CxWakeReading &cx)
              cx.powerBlock == Sm8750GpuGcc ? "GCC" : "GPU_CC", cx.powerOffset, cx.powerValue);
   else if (cx.ahbReg)
     snprintf(failure, sizeof failure, "; the AHB timeout at %#llx read back %08x", (unsigned long long)cx.ahbReg, cx.ahbRead);
-  piano_a830_note("gpu resume #%u: CX as found: GPU_CC %s; TCM_RET_CNTL %s%s%s", n, kept, tcm,
-                  cx.coldFound ? ": CX lost, rebuilt cold" : "", failure);
+  char gdsc[160];
+  int g = snprintf(gdsc, sizeof gdsc, "; CX GDSC (GDSCR/CFG/HW_CTRL) after the last power-up %08x/%08x/%08x, at the wake %08x/%08x/%08x",
+                   cx.gdscUp[0], cx.gdscUp[1], cx.gdscUp[2], cx.gdscFound[0], cx.gdscFound[1], cx.gdscFound[2]);
+  if (cx.powerStatus && g > 0 && size_t(g) < sizeof gdsc)
+    snprintf(gdsc + g, sizeof gdsc - size_t(g), ", at the failure %08x/%08x/%08x", cx.gdscFail[0], cx.gdscFail[1], cx.gdscFail[2]);
+  piano_a830_note("gpu resume #%u: CX as found: GPU_CC %s; TCM_RET_CNTL %s%s%s%s; GPU RSC status %08x", n, kept, tcm,
+                  cx.coldFound ? ": CX lost, rebuilt cold" : "", failure, gdsc, cx.rsccFound);
 }
 
 void resumeGpu()

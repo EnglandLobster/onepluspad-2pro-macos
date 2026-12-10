@@ -93,6 +93,11 @@ enum {Sm8750GpuKeptWords = 9};
 extern const uint32_t Sm8750GpuKeptOffsets[Sm8750GpuKeptWords];
 Sm8750GpuPowerStatus Sm8750GpuPowerReadKept(const Sm8750GpuPowerIo *io, uint32_t words[Sm8750GpuKeptWords]);
 
+/* The CX GDSC's three words as they read (GDSCR, CFG_GDSCR, GDS_HW_CTRL), whole: the state its power-up depends on. */
+enum {Sm8750GpuGdscWords = 3};
+extern const uint32_t Sm8750GpuGdscOffsets[Sm8750GpuGdscWords];
+Sm8750GpuPowerStatus Sm8750GpuPowerReadGdsc(const Sm8750GpuPowerIo *io, uint32_t words[Sm8750GpuGdscWords]);
+
 /* Reverse of Sm8750GpuPowerOn for slumber (design 4.2.3): branches off, both RCGs
  * parked on XO, PLL0 in standby with its configuration kept, the GPLL0 votes
  * dropped and the CX GDSC collapse requested. Votes are left to the caller, who

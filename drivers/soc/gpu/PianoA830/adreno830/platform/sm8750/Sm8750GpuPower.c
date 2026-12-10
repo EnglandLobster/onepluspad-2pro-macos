@@ -358,6 +358,18 @@ Sm8750GpuPowerStatus Sm8750GpuPowerReadKept(const Sm8750GpuPowerIo *io, uint32_t
     return Sm8750GpuPowerOk;
 }
 
+const uint32_t Sm8750GpuGdscOffsets[Sm8750GpuGdscWords] = {CxGdscr, CxCfgGdscr, CxGdsHwCtrl};
+
+Sm8750GpuPowerStatus Sm8750GpuPowerReadGdsc(const Sm8750GpuPowerIo *io, uint32_t words[Sm8750GpuGdscWords])
+{
+    if (!io || !io->read32 || !words)
+        return Sm8750GpuPowerArgument;
+    for (unsigned i = 0; i < Sm8750GpuGdscWords; i++)
+        if (io->read32(io->cookie, Sm8750GpuGpuCc, Sm8750GpuGdscOffsets[i], &words[i]))
+            return Sm8750GpuPowerIoError;
+    return Sm8750GpuPowerOk;
+}
+
 Sm8750GpuPowerStatus Sm8750GpuPowerOff(const Sm8750GpuPowerIo *io, Sm8750GpuPowerTrace *trace)
 {
     uint32_t value;

@@ -129,6 +129,10 @@ struct A830CxWakeReading {
     uint32_t powerOffset,powerValue;           /* and its last register and value */
     uint64_t ahbReg;             /* a failed AHB-timeout read-back: the register's physical address (0 none) */
     uint32_t ahbRead;            /* and what it read */
+    /* The CX GDSC's GDSCR, CFG_GDSCR and GDS_HW_CTRL (Sm8750GpuPowerReadGdsc) after the last power-up, at this wake before the
+     * power-up, and where a failed power-up stopped (0 0 0 when it did not fail); the GPU RSC's RSC_STATUS0_DRV0 at this wake. */
+    uint32_t gdscUp[3],gdscFound[3],gdscFail[3];
+    uint32_t rsccFound;
 };
 
 /* One step's evidence (the orchestrator fills it; the board prints it). Rails as RPMh vlvl, DDR in kBps. */

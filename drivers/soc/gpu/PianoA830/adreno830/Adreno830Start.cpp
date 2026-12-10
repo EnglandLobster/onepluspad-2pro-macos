@@ -2349,10 +2349,15 @@ IOReturn stageMetal(Adreno830Device *d,Adreno830Failure *f)
  * ones read after the last power-up, the power-up's own failure, and CX_MISC TCM_RET_CNTL. Only that first power-up
  * records, so a recovery's later attempt does not overwrite the wake's reading before the wake's line is printed. */
 static_assert(unsigned(A830CxKeptWords)==unsigned(Sm8750GpuKeptWords),"A830CxWakeReading holds Sm8750GpuPowerReadKept's words");
-uint32_t gKeptAfterPowerUp[Sm8750GpuKeptWords];
+static_assert(sizeof A830CxWakeReading::gdscUp==Sm8750GpuGdscWords*sizeof(uint32_t),"A830CxWakeReading holds the GDSC's words");
+uint32_t gKeptAfterPowerUp[Sm8750GpuKeptWords],gGdscAfterPowerUp[Sm8750GpuGdscWords];
 bool gKeptValid,gCxWakeArmed;
 A830CxWakeReading gCxWake;
-void keepPowerUpWords() {gKeptValid=Sm8750GpuPowerReadKept(&g830.power_io,gKeptAfterPowerUp)==Sm8750GpuPowerOk;}
+void keepPowerUpWords()
+{
+    gKeptValid=Sm8750GpuPowerReadKept(&g830.power_io,gKeptAfterPowerUp)==Sm8750GpuPowerOk;
+    (void)Sm8750GpuPowerReadGdsc(&g830.power_io,gGdscAfterPowerUp);
+}
 
 /* A830PowerOps (ARCHITECTURE 4.17 P1, 4.13.4): the stage bodies again, without their once-per-boot parts. The ones that
  * re-run a stage body open a trace scope ("g op <name>", A830Trace.h): their accesses get lines as the bring-up's did. The
@@ -2364,6 +2369,9 @@ IOReturn opCxPowerOn(void *)
     if(first) {
         gCxWake=A830CxWakeReading{};
         gCxWake.tcmRet=UINT32_MAX;
+        for(unsigned i=0;i<Sm8750GpuGdscWords;++i)gCxWake.gdscUp[i]=gGdscAfterPowerUp[i];
+        (void)Sm8750GpuPowerReadGdsc(&g830.power_io,gCxWake.gdscFound);
+        gCxWake.rsccFound=rd(A830WinRscc,A830_RSCC_REG_BYTE(A8XX_RSCC_RSC_STATUS0_DRV0));
         if(gKeptValid && Sm8750GpuPowerReadKept(&g830.power_io,gCxWake.found)==Sm8750GpuPowerOk) {
             gCxWake.compared=Sm8750GpuKeptWords;
             for(unsigned i=0;i<Sm8750GpuKeptWords;++i) {
@@ -2378,6 +2386,7 @@ IOReturn opCxPowerOn(void *)
         if(first) {
             gCxWake.powerStatus=uint8_t(power);gCxWake.powerStep=uint8_t(g830.power.step);gCxWake.powerBlock=uint8_t(g830.power.block);
             gCxWake.powerOffset=g830.power.offset;gCxWake.powerValue=g830.power.value;
+            (void)Sm8750GpuPowerReadGdsc(&g830.power_io,gCxWake.gdscFail);
             gCxWakeArmed=false;
         }
         return scope.end(kIOReturnIOError);
