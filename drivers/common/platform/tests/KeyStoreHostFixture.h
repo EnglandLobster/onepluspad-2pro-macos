@@ -36,6 +36,16 @@ using task_t = MockTask *;
 inline uid_t gCurrentUid = 0;
 inline uid_t kauth_getuid() { return gCurrentUid; }
 
+// The tests run caller and service in one address space, so a user address is a host pointer.
+using user_addr_t = uint64_t;
+inline int copyin(user_addr_t uaddr, void *kaddr, size_t len)
+{
+    if (!uaddr)
+        return 14;  // EFAULT
+    std::memcpy(kaddr, reinterpret_cast<const void *>(static_cast<uintptr_t>(uaddr)), len);
+    return 0;
+}
+
 struct IOLock {
     std::mutex mu;
 };

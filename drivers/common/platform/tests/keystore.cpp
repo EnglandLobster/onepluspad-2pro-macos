@@ -73,6 +73,64 @@ void destroyService(AppleKeyStore *service)
     service->free();
     service->release();
 }
+
+// The DER aks_set_configuration sends: SET { SEQUENCE { UTF8String key, value } ... }.
+struct ConfigItem {
+    std::string key;
+    uint8_t tag;
+    std::vector<uint8_t> value;
+};
+
+void derTlv(std::vector<uint8_t> &out, uint8_t tag, const std::vector<uint8_t> &content)
+{
+    out.push_back(tag);
+    if (content.size() >= 0x100) {
+        out.push_back(0x82);
+        out.push_back(static_cast<uint8_t>(content.size() >> 8));
+    } else if (content.size() >= 0x80) {
+        out.push_back(0x81);
+    }
+    out.push_back(static_cast<uint8_t>(content.size()));
+    out.insert(out.end(), content.begin(), content.end());
+}
+
+std::vector<uint8_t> configDer(const std::vector<ConfigItem> &items)
+{
+    std::vector<uint8_t> body;
+    for (const ConfigItem &item : items) {
+        std::vector<uint8_t> seq;
+        derTlv(seq, 0x0c, std::vector<uint8_t>(item.key.begin(), item.key.end()));
+        derTlv(seq, item.tag, item.value);
+        derTlv(body, 0x30, seq);
+    }
+    std::vector<uint8_t> der;
+    derTlv(der, 0x31, body);
+    return der;
+}
+
+const ConfigItem kGpOff{"gp", 0x02, {0x7f, 0xff, 0xff, 0xff}};
+const ConfigItem kPasscode{"p", 0x04, {'s', 'e', 'c', 'r', 'e', 't'}};
+
+IOReturn setConfig(IOUserClient *client, int64_t bag, const std::vector<uint8_t> &der)
+{
+    uint64_t in[3] = {static_cast<uint64_t>(bag), reinterpret_cast<uintptr_t>(der.data()), der.size()};
+    IOExternalMethodArguments args{in, 3};
+    return client->externalMethod(30, &args);
+}
+
+// Returns the grace period, or -1 when the dictionary has none.
+IOReturn getGracePeriod(IOUserClient *client, int64_t bag, int64_t &gp)
+{
+    uint64_t in = static_cast<uint64_t>(bag);
+    uint8_t buf[64]{};
+    IOExternalMethodArguments args{&in, 1, nullptr, 0, buf, sizeof(buf)};
+    IOReturn rc = client->externalMethod(31, &args);
+    std::map<std::string, int64_t> decoded;
+    gp = -1;
+    if (rc == kIOReturnSuccess && decodeDerState(buf, args.structureOutputSize, decoded) && decoded.count("gp"))
+        gp = decoded["gp"];
+    return rc;
+}
 }  // namespace
 
 int main()
@@ -104,6 +162,7 @@ int main()
                                    "com.apple.keystore.config.bind_kek_to_kb", "com.apple.keystore.device",
                                    "com.apple.keystore.filevault", "com.apple.keystore.stash.access"}};
     MockTask chronod{false, {"com.apple.chrono.event-service-publisher", "com.apple.private.chrono-extension-host"}};
+    MockTask sysadminctl{false, {"com.apple.private.admin.writeconfig"}};
 
     // Every caller opens, as on macOS. Without a policy row it reads the device keybag's lock state, a -uid
     // state query answers as for bluetoothd, and key wrapping, the keybag lifecycle and the system bag's
@@ -130,6 +189,9 @@ int main()
                 assert(decodeDerState(buf, ds.structureOutputSize, decoded));
                 assert(decoded["sls"] == 0 && decoded["ss"] == 4 && decoded["bh"] == 0);
             }
+            // The configuration too.
+            int64_t gp = 0;
+            assert(getGracePeriod(c, bag, gp) == kIOReturnSuccess && gp == 0);
         }
         uint64_t user = static_cast<uint64_t>(static_cast<int64_t>(-501)), lock = 0;
         IOExternalMethodArguments userLock{&user, 1, &lock, 1};
@@ -139,6 +201,8 @@ int main()
             IOExternalMethodArguments ds{&user, 1, nullptr, 0, buf, sizeof(buf)};
             assert(c->externalMethod(sel, &ds) == kIOReturnNotFound);
         }
+        int64_t gp = 0;
+        assert(getGracePeriod(c, -501, gp) == kIOReturnNotFound);
         uint64_t in[2] = {0, 7}, out = 0;
         uint8_t key[16]{1}, blob[32]{};
         IOExternalMethodArguments w{in, 2, &out, 1, blob, sizeof(blob), nullptr, 0, key, sizeof(key)};
@@ -154,6 +218,51 @@ int main()
         c->release();
     }
     assert(service->newUserClient(nullptr, &systemSecd, 0, nullptr, nullptr) == kIOReturnNotReady);
+
+    // Grace period (MKBDeviceSetGracePeriod / MKBDeviceGetGracePeriod): any caller changes it with a passcode
+    // or ACM handle, a config.set holder (loginwindow) without one; every caller reads the same value.
+    {
+        IOUserClient *admin = openAs(service, sysadminctl, 501);
+        IOUserClient *lw = openAs(service, loginwindow, 0);
+        IOUserClient *reader = openAs(service, chronod, 501);
+        int64_t gp = -1;
+        assert(setConfig(admin, -3, configDer({kGpOff})) == kIOReturnNotPermitted);
+        assert(setConfig(admin, -3, configDer({{"gp", 0x02, {0x3c}}, {"p", 0x04, {}}})) == kIOReturnNotPermitted);
+        assert(setConfig(admin, -3, configDer({kGpOff, kPasscode})) == kIOReturnSuccess);
+        assert(getGracePeriod(reader, -3, gp) == kIOReturnSuccess && gp == 0x7fffffff);
+        assert(getGracePeriod(lw, 0, gp) == kIOReturnSuccess && gp == 0x7fffffff);
+        assert(setConfig(admin, 0, configDer({{"acmh", 0x04, {1, 2, 3, 4}}, {"gp", 0x02, {0x01, 0x2c}}})) ==
+               kIOReturnSuccess);
+        assert(getGracePeriod(reader, 0, gp) == kIOReturnSuccess && gp == 300);
+        assert(setConfig(lw, -3, configDer({{"gp", 0x02, {0x00}}})) == kIOReturnSuccess);
+        assert(getGracePeriod(reader, -3, gp) == kIOReturnSuccess && gp == 0);
+
+        // Passcodes of 200 and 300 bytes take the one- and two-byte DER length forms.
+        for (size_t n : {size_t(200), size_t(300)}) {
+            ConfigItem longPasscode{"p", 0x04, std::vector<uint8_t>(n, 'x')};
+            assert(setConfig(admin, -3, configDer({{"gp", 0x02, {0x05}}, longPasscode})) == kIOReturnSuccess);
+        }
+
+        // Other configuration keys need the Secure Enclave; out-of-range periods and bad DER are refused.
+        assert(setConfig(admin, -3, configDer({kGpOff, kPasscode, {"bd", 0x02, {0x01}}})) == kIOReturnNotPermitted);
+        assert(setConfig(admin, -3, configDer({{"gp", 0x02, {0xff}}, kPasscode})) == kIOReturnBadArgument);
+        assert(setConfig(admin, -3, configDer({{"gp", 0x02, {0x00, 0x80, 0x00, 0x00, 0x00}}, kPasscode})) ==
+               kIOReturnBadArgument);
+        assert(setConfig(admin, -3, configDer({kPasscode})) == kIOReturnBadArgument);
+        std::vector<uint8_t> truncated = configDer({kGpOff, kPasscode});
+        truncated.pop_back();
+        truncated[1] = static_cast<uint8_t>(truncated.size() - 2);
+        assert(setConfig(admin, -3, truncated) == kIOReturnBadArgument);
+        assert(setConfig(admin, -3, std::vector<uint8_t>(kMaxConfigBytes + 1, 0x31)) == kIOReturnBadArgument);
+        uint64_t nullIn[3] = {static_cast<uint64_t>(-3), 0, 8};
+        IOExternalMethodArguments nullArgs{nullIn, 3};
+        assert(admin->externalMethod(30, &nullArgs) == kIOReturnBadArgument);
+        assert(setConfig(admin, -501, configDer({kGpOff, kPasscode})) == kIOReturnNotFound);
+        assert(getGracePeriod(reader, -3, gp) == kIOReturnSuccess && gp == 5);
+        admin->release();
+        lw->release();
+        reader->release();
+    }
 
     // 1. bluetoothd (root + BluetoothServices -> kCapState): system state only; -501 state returns NotFound;
     //    key wrap/unwrap and keybag management return NotPermitted.
@@ -314,7 +423,7 @@ int main()
         IOExternalMethodArguments genArgs{userWrap, 2, &genOut, 1};
         assert(secd->externalMethod(40, &genArgs) == kAksError);
     }
-    for (uint32_t sel : {1u, 8u, 15u, 16u, 18u, 31u, 36u, 43u, 73u, 74u, 78u, 142u, 1000u}) {
+    for (uint32_t sel : {1u, 8u, 15u, 16u, 18u, 32u, 36u, 43u, 73u, 74u, 78u, 142u, 1000u}) {
         IOExternalMethodArguments x{wrapIn, 2, &wrapOut, 1, stateBuf, sizeof(stateBuf)};
         assert(secd->externalMethod(sel, &x) == kAksError);
     }

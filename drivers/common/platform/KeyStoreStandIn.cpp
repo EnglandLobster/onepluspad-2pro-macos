@@ -11,6 +11,10 @@
 // Every task may open the service: macOS's AppleSEPKeyStore refuses no task at open and checks entitlements
 // per selector. What needs no entitlement there needs none here: the lock-state queries (selectors 7, 17, 35,
 // allowed for every client in AppleSEPKeyStore's handle check).
+// The keybag configuration (30, 31) needs none either; it holds only the screen-lock grace period. macOS's
+// Secure Enclave accepts a change with the user's passcode or an ACM context, or for a
+// com.apple.keystore.config.set holder; this service has no passcode to check one against and only requires
+// that one was supplied. The period lives in memory and starts at 0 (immediately).
 // Key wrapping, the keybag lifecycle and the system bag's handle, UUID and generation stay behind the
 // capability whitelist (kClientPolicy). Unauthorized -uid device-state queries return kIOReturnNotFound
 // (matching upstream AppleKeyStoreState) so LocalAuthentication stays on OpenDirectory / acm_fastsim=1.
@@ -22,6 +26,7 @@
 #include <IOKit/IOUserClient.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSData.h>
+#include <libkern/copyio.h>
 #include <libkern/crypto/sha2.h>
 #include <string.h>
 #include <sys/kauth.h>
@@ -30,9 +35,11 @@ namespace erhai_aks {
 constexpr uint32_t kSelCreateBag = 2, kSelSaveBag = 3, kSelUnloadBag = 4, kSelSetSystem = 5, kSelLoadBag = 6;
 constexpr uint32_t kSelLockState = 7, kSelWrapKey = 10, kSelUnwrapKey = 11, kSelUnlockBag = 12, kSelLockBag = 13;
 constexpr uint32_t kSelGetSystem = 14, kSelDeviceState = 17, kSelBagUuid = 23, kSelExtendedDeviceState = 35;
-constexpr uint32_t kSelGeneration = 40, kSelCacheFlow = 160;
+constexpr uint32_t kSelSetConfig = 30, kSelGetConfig = 31, kSelGeneration = 40, kSelCacheFlow = 160;
 
 constexpr size_t kMinChipIdBytes = 8, kTagBytes = 8, kMaxKeyBytes = 256, kUserBlobBytes = 24;
+constexpr size_t kMaxConfigBytes = 1024;  // a configuration DER: the grace period plus a passcode or ACM handle
+constexpr int64_t kMaxGracePeriod = 0x7fffffff;  // MobileKeyBag reads this value as "screen lock off"
 constexpr uint64_t kSystemHandle = 0, kLockedState = 1, kUnlockedSinceBoot = 4;
 constexpr uint32_t kStateFlags = 4, kUnlockedState = 0, kMinUserUid = 500;
 constexpr int32_t kStagingHandle = 1, kSessionHandle = -2;
@@ -43,6 +50,7 @@ constexpr IOReturn kAksNotFound = static_cast<IOReturn>(0xe00002f0);  // kIORetu
 constexpr uint32_t kCapState = 1u << 0;  // system keybag handle, UUID, generation and cache flow (14, 23, 40, 160)
 constexpr uint32_t kCapKeys  = 1u << 1;  // wrap/unwrap keys and own session/user keybag crypto
 constexpr uint32_t kCapBags  = 1u << 2;  // create/save/load/set_system/unlock/lock/unload user keybags
+constexpr uint32_t kCapConfig = 1u << 3;  // change the configuration without a passcode or ACM handle
 
 struct ClientRule {
     const char *entitlement;
@@ -57,10 +65,12 @@ struct ClientRule {
 //   - domain.select + config.set.user_uuid (root): matches only /usr/libexec/applekeystored
 //     (excludes keybagd which lacks domain.select, and opendirectoryd/loginwindow/storagekitd which lack config.set.user_uuid)
 //   - BluetoothServices (root): bluetoothd
+//   - config.set: loginwindow; AppleSEPKeyStore passes it to the Secure Enclave with every configuration change
 constexpr ClientRule kClientPolicy[] = {
     {"com.apple.keystore.access-keychain-keys", nullptr, false, kCapState | kCapKeys},
     {"com.apple.keystore.domain.select", "com.apple.keystore.config.set.user_uuid", true, kCapState | kCapBags},
     {"com.apple.BluetoothServices", nullptr, true, kCapState},
+    {"com.apple.keystore.config.set", nullptr, false, kCapConfig},
 };
 
 void wipe(void *buf, size_t n)
@@ -237,6 +247,7 @@ class UserBagStore {
     IOLock *fLock = nullptr;
     Node *fHead = nullptr;
     Staging fStaging{false, false, 0};
+    int64_t fGracePeriod = 0;
 
     Node *findLocked(uint32_t uid) const
     {
@@ -288,6 +299,21 @@ public:
     }
 
     bool ready() const { return fLock != nullptr; }
+
+    int64_t gracePeriod() const
+    {
+        IOLockLock(fLock);
+        const int64_t value = fGracePeriod;
+        IOLockUnlock(fLock);
+        return value;
+    }
+
+    void setGracePeriod(int64_t value)
+    {
+        IOLockLock(fLock);
+        fGracePeriod = value;
+        IOLockUnlock(fLock);
+    }
 
     IOReturn createBag(int32_t &handleOut)
     {
@@ -588,20 +614,24 @@ size_t derIntegerContent(int64_t v, uint8_t out[9])
     return n;
 }
 
-size_t encodeDeviceState(uint8_t *out, size_t capacity, int64_t sls, int64_t bh)
+struct DerEntry {
+    const char *key;
+    int64_t value;
+};
+
+// libaks dictionary: SET { SEQUENCE { UTF8String key, INTEGER value } ... }.
+template <size_t N>
+size_t encodeDerDict(const DerEntry (&entries)[N], uint8_t *out, size_t capacity)
 {
-    struct Entry { const char *key; int64_t value; };
-    const Entry entries[] = {{"ss", kStateFlags}, {"sls", sls}, {"sb", 0}, {"sfa", 0}, {"sgs", 0},
-                             {"sas", 0}, {"sgpe", 0}, {"srcd", 0}, {"sms", 0}, {"bh", bh}};
     size_t total = 0;
-    for (const Entry &e : entries) {
+    for (const DerEntry &e : entries) {
         uint8_t c[9];
         total += 2 + (2 + strlen(e.key)) + (2 + derIntegerContent(e.value, c));
     }
     DerWriter w{out, capacity};
     w.put(0x31);
     w.len(total);
-    for (const Entry &e : entries) {
+    for (const DerEntry &e : entries) {
         uint8_t c[9];
         size_t kl = strlen(e.key), il = derIntegerContent(e.value, c);
         w.put(0x30);
@@ -616,6 +646,83 @@ size_t encodeDeviceState(uint8_t *out, size_t capacity, int64_t sls, int64_t bh)
             w.put(c[i]);
     }
     return w.ok ? w.n : 0;
+}
+
+size_t encodeDeviceState(uint8_t *out, size_t capacity, int64_t sls, int64_t bh)
+{
+    const DerEntry entries[] = {{"ss", kStateFlags}, {"sls", sls}, {"sb", 0}, {"sfa", 0}, {"sgs", 0},
+                                {"sas", 0}, {"sgpe", 0}, {"srcd", 0}, {"sms", 0}, {"bh", bh}};
+    return encodeDerDict(entries, out, capacity);
+}
+
+// One DER tag and length at p[at], short form or one/two length bytes; at moves to the contents.
+bool derHeader(const uint8_t *p, size_t end, size_t &at, uint8_t &tag, size_t &len)
+{
+    if (end - at < 2)
+        return false;
+    tag = p[at++];
+    const uint8_t first = p[at++];
+    if (first < 0x80) {
+        len = first;
+    } else if (first == 0x81 && end - at >= 1) {
+        len = p[at++];
+    } else if (first == 0x82 && end - at >= 2) {
+        len = (static_cast<size_t>(p[at]) << 8) | p[at + 1];
+        at += 2;
+    } else {
+        return false;
+    }
+    return len <= end - at;
+}
+
+bool derKeyIs(const uint8_t *key, size_t len, const char *name)
+{
+    return len == strlen(name) && memcmp(key, name, len) == 0;
+}
+
+// What aks_set_configuration sends for MKBDeviceSetGracePeriod: "gp" (INTEGER) and, when the caller has
+// one, the passcode "p" or the ACM context "acmh" (OCTET STRING).
+struct ConfigChange {
+    bool hasGracePeriod = false, hasCredential = false, hasOther = false;
+    int64_t gracePeriod = 0;
+};
+
+bool parseConfigChange(const uint8_t *p, size_t n, ConfigChange &change)
+{
+    size_t at = 0, len = 0;
+    uint8_t tag = 0;
+    if (!derHeader(p, n, at, tag, len) || tag != 0x31 || at + len != n)
+        return false;
+    while (at < n) {
+        if (!derHeader(p, n, at, tag, len) || tag != 0x30)
+            return false;
+        const size_t end = at + len;
+        size_t keyLen = 0, valueLen = 0;
+        uint8_t valueTag = 0;
+        if (!derHeader(p, end, at, tag, keyLen) || tag != 0x0c)
+            return false;
+        const uint8_t *key = p + at;
+        at += keyLen;
+        if (!derHeader(p, end, at, valueTag, valueLen) || at + valueLen != end)
+            return false;
+        const uint8_t *value = p + at;
+        at = end;
+        if (derKeyIs(key, keyLen, "gp")) {
+            if (valueTag != 0x02 || valueLen == 0 || valueLen > 8)
+                return false;
+            uint64_t v = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int8_t>(value[0])));
+            for (size_t i = 1; i < valueLen; ++i)
+                v = (v << 8) | value[i];
+            change.gracePeriod = static_cast<int64_t>(v);
+            change.hasGracePeriod = true;
+        } else if (derKeyIs(key, keyLen, "p") || derKeyIs(key, keyLen, "acmh")) {
+            if (valueTag == 0x04 && valueLen != 0)
+                change.hasCredential = true;
+        } else {
+            change.hasOther = true;
+        }
+    }
+    return true;
 }
 
 bool hasEntitlement(task_t task, const char *name)
@@ -794,6 +901,58 @@ class AppleKeyStoreUserClient final : public IOUserClient {
         IOReturn rc = writeOutput(args, digest, 16);
         wipe(digest, sizeof(digest));
         return rc;
+    }
+
+    // The configuration belongs to the device keybag; a -uid handle answers like the device-state queries.
+    IOReturn configBag(uint64_t handle) const
+    {
+        if (!fStore)
+            return kAksError;
+        if (isSystemBag(handle))
+            return kIOReturnSuccess;
+        uint32_t uid = 0;
+        int32_t canon = 0;
+        bool unlocked = false;
+        return resolveUser(handle, false, uid, canon, unlocked);
+    }
+
+    // aks_set_configuration: scalars (bag, address and length of the DER in the caller's memory).
+    IOReturn setConfiguration(IOExternalMethodArguments *args) const
+    {
+        if (args->scalarInputCount != 3 || !args->scalarInput || args->scalarOutputCount != 0)
+            return kIOReturnBadArgument;
+        IOReturn rc = configBag(args->scalarInput[0]);
+        if (rc != kIOReturnSuccess)
+            return rc;
+        const uint64_t len = args->scalarInput[2];
+        if (!len || len > kMaxConfigBytes)
+            return kIOReturnBadArgument;
+        uint8_t der[kMaxConfigBytes];
+        if (copyin(static_cast<user_addr_t>(args->scalarInput[1]), der, static_cast<size_t>(len)) != 0)
+            return kIOReturnBadArgument;
+        ConfigChange change;
+        const bool parsed = parseConfigChange(der, static_cast<size_t>(len), change);
+        wipe(der, sizeof(der));
+        if (!parsed || !change.hasGracePeriod || change.gracePeriod < 0 || change.gracePeriod > kMaxGracePeriod)
+            return kIOReturnBadArgument;
+        if (change.hasOther || (!change.hasCredential && !hasCap(kCapConfig)))
+            return kIOReturnNotPermitted;
+        fStore->setGracePeriod(change.gracePeriod);
+        return kIOReturnSuccess;
+    }
+
+    // aks_get_configuration: scalar bag; struct out: the DER dictionary MKBGetDeviceConfigurations reads.
+    IOReturn getConfiguration(IOExternalMethodArguments *args) const
+    {
+        if (args->scalarInputCount != 1 || !args->scalarInput || args->scalarOutputCount != 0)
+            return kIOReturnBadArgument;
+        IOReturn rc = configBag(args->scalarInput[0]);
+        if (rc != kIOReturnSuccess)
+            return rc;
+        const DerEntry entries[] = {{"gp", fStore->gracePeriod()}};
+        uint8_t der[32];
+        size_t n = encodeDerDict(entries, der, sizeof(der));
+        return n ? writeOutput(args, der, n) : kIOReturnNoSpace;
     }
 
 public:
@@ -980,6 +1139,10 @@ public:
             return hasCap(kCapKeys) ? unwrapKey(args) : kIOReturnNotPermitted;
         case kSelBagUuid:
             return hasCap(kCapState) ? bagUuid(args) : kIOReturnNotPermitted;
+        case kSelSetConfig:
+            return setConfiguration(args);
+        case kSelGetConfig:
+            return getConfiguration(args);
         case kSelGeneration: {
             if (!hasCap(kCapState))
                 return kIOReturnNotPermitted;
