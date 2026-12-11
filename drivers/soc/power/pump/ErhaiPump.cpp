@@ -256,6 +256,8 @@ struct Telemetry {
     uint8_t end;
     bool responded, delivering, needsBuckOff, buckReady, blocked, faulted;
     const char *lastExit, *lastRetry;
+    int rearmDiffMv, rearmIbusMa;
+    unsigned rearmSetMv;
     uint32_t exits, code, rehandshakes, rxErrors, txErrors, missedAsks, attachment;
     int32_t model, ibus[2], vbusMv, vbatMv, connectorMc[2], connectorResult[2];
     uint64_t frames, framesOver1Ms;
@@ -758,6 +760,9 @@ void ErhaiPump::publishTelemetry(const Telemetry &t)
     p.flag("Faulted", t.faulted);
     if (t.lastExit) p.text("LastExit", t.lastExit);
     if (t.lastRetry) p.text("LastRetry", t.lastRetry);
+    p.num("RearmDiffMV", uint64_t(int64_t(t.rearmDiffMv)), 64);
+    p.num("RearmIbusMA", uint64_t(int64_t(t.rearmIbusMa)), 64);
+    p.num("RearmSetMV", t.rearmSetMv);
     p.num("Exits", t.exits);
     p.num("RequestCode", t.code);
     if (t.model >= 0) p.num("AdapterModel", uint32_t(t.model));
@@ -804,6 +809,9 @@ void ErhaiPump::telemetry(uint64_t now)
     if (session) {
         t.lastExit = session->lastExit;
         t.lastRetry = session->lastRetry;
+        t.rearmDiffMv = session->rearmDiffMv;
+        t.rearmIbusMa = session->rearmIbusMa;
+        t.rearmSetMv = session->rearmSetMv;
         t.exits = session->exits;
         t.code = session->requestCode();
         t.rehandshakes = session->rehandshakes;

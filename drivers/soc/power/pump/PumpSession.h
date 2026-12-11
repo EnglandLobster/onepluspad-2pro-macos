@@ -86,6 +86,8 @@ public:
 
     // Telemetry.
     const char *lastExit = nullptr, *lastRetry = nullptr;
+    int rearmDiffMv = 0, rearmIbusMa = 0;   // PPS: VBUS - 2 VBAT and IBUS at the primary in the poll of the last rearm
+    unsigned rearmSetMv = 0;                // ... and the request then
     unsigned exits = 0, rehandshakes = 0, rxErrors = 0, txErrors = 0, missedAsks = 0;
     int model() const { return modelReceived_ ? modelVer_ : -1; }
     // The adapter's rated watts: a SUPERVOOC model's rating once its model id arrived, a PPS session's APDO maximum
@@ -1832,7 +1834,7 @@ private:
         if (pps_.engaged) {
             int slaveMa = 0;
             const int fed = ppsFeed();
-            if (fed) return fed == kEAGAIN ? ppsRelease(true) : fed;
+            if (fed) return fed == kEAGAIN ? ppsRearm("pps-window", cvbus, cvbat, cibus) : fed;
             if (!pps_.slaveFailures || now_ >= pps_.slaveRetryAt) {
                 if (ppsShare(cibus, diff, umin(pps_.sourceMa, pps_.cellMa), &slaveMa)) {
                     // Remove any uncertain enable; retry on the next observation.
@@ -1860,7 +1862,7 @@ private:
             if (cibus < kPpsMinIbusMa) {
                 if (++pps_.lowCount >= 4) {
                     if (pps_.curve->steps[pps_.idx].last) return kENODATA;
-                    return ppsRelease(true);
+                    return ppsRearm("pps-low-ibus", cvbus, cvbat, cibus);
                 }
             } else {
                 pps_.lowCount = 0;
@@ -1907,7 +1909,7 @@ private:
                 exhaustedSig_[1] = pps_.maxMv;
                 exhaustedSig_[2] = pps_.limitMa;
             }
-            return ppsRelease(true);
+            return ppsRearm("pps-entry-timeout", cvbus, cvbat, cibus);
         }
         return 0;
     }
@@ -1927,6 +1929,14 @@ private:
         return now > target ? now - step : now + step;
     }
 
+    // A counted release, and what the primary measured in that poll (telemetry).
+    int ppsRearm(const char *why, int vbus, int vbat, int ibus) {
+        lastRetry = why;
+        rearmDiffMv = vbus - 2 * vbat;
+        rearmIbusMa = ibus;
+        rearmSetMv = pps_.setMv;
+        return ppsRelease(true);
+    }
     // pps_cp_release: the pumps off, the buck back. Nonzero when the pumps could not be stopped.
     int ppsRelease(bool count) {
         if (pps_.engaged && ppsDisengage()) return kEIO;
