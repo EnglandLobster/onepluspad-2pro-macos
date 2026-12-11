@@ -8,9 +8,11 @@
 // SHA-256 MAC and SHA-256 counter-mode XOR stream keyed from /chosen/unique-chip-id (with UID and class
 // domain separation for user bags) — not hardware SEP protection and not RFC 3394 AES Key Wrap.
 //
-// Access is governed by a capability whitelist table (kClientPolicy). Unlisted callers (loginwindow,
-// keybagd, opendirectoryd, APFS, LocalAuthenticationRemoteService, authd, SecurityAgent) receive
-// kIOReturnNotReady on open(), and unauthorized -uid device-state queries return kIOReturnNotFound
+// Every task may open the service: macOS's AppleSEPKeyStore refuses no task at open and checks entitlements
+// per selector. What needs no entitlement there needs none here: the lock-state queries (selectors 7, 17, 35,
+// allowed for every client in AppleSEPKeyStore's handle check).
+// Key wrapping, the keybag lifecycle and the system bag's handle, UUID and generation stay behind the
+// capability whitelist (kClientPolicy). Unauthorized -uid device-state queries return kIOReturnNotFound
 // (matching upstream AppleKeyStoreState) so LocalAuthentication stays on OpenDirectory / acm_fastsim=1.
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
@@ -37,8 +39,8 @@ constexpr int32_t kStagingHandle = 1, kSessionHandle = -2;
 constexpr IOReturn kAksError = static_cast<IOReturn>(0xe00002bc);
 constexpr IOReturn kAksNotFound = static_cast<IOReturn>(0xe00002f0);  // kIOReturnNotFound -> MobileKeyBag -8
 
-// Capabilities granted by kClientPolicy on open().
-constexpr uint32_t kCapState = 1u << 0;  // read-only system keybag state
+// Capabilities granted by kClientPolicy on open(). Lock state needs none.
+constexpr uint32_t kCapState = 1u << 0;  // system keybag handle, UUID, generation and cache flow (14, 23, 40, 160)
 constexpr uint32_t kCapKeys  = 1u << 1;  // wrap/unwrap keys and own session/user keybag crypto
 constexpr uint32_t kCapBags  = 1u << 2;  // create/save/load/set_system/unlock/lock/unload user keybags
 
@@ -880,6 +882,8 @@ public:
                 return kIOReturnBadArgument;
             return fStore ? fStore->setUnlocked(args->scalarInput[0], false) : kAksError;
         case kSelCacheFlow: {
+            if (!hasCap(kCapState))
+                return kIOReturnNotPermitted;
             if (args->scalarInputCount > 0) {
                 if (!args->scalarInput)
                     return kAksError;
@@ -894,6 +898,8 @@ public:
             return kIOReturnSuccess;
         }
         case kSelGetSystem: {
+            if (!hasCap(kCapState))
+                return kIOReturnNotPermitted;
             if (args->scalarOutputCount < 1 || !args->scalarOutput)
                 return kIOReturnBadArgument;
             if (args->scalarInputCount == 0) {
@@ -973,8 +979,10 @@ public:
         case kSelUnwrapKey:
             return hasCap(kCapKeys) ? unwrapKey(args) : kIOReturnNotPermitted;
         case kSelBagUuid:
-            return bagUuid(args);
+            return hasCap(kCapState) ? bagUuid(args) : kIOReturnNotPermitted;
         case kSelGeneration: {
+            if (!hasCap(kCapState))
+                return kIOReturnNotPermitted;
             if (args->scalarInputCount != 2 || !args->scalarInput || !args->scalarOutput || args->scalarOutputCount != 1)
                 return kIOReturnBadArgument;
             if (!isSystemBag(args->scalarInput[0])) {
@@ -1016,8 +1024,6 @@ class AppleKeyStore final : public IOService {
                 continue;
             caps |= rule.caps;
         }
-        if (!caps)
-            return kIOReturnNotReady;
         AppleKeyStoreUserClient *client = new AppleKeyStoreUserClient;
         if (!client)
             return kIOReturnNoMemory;

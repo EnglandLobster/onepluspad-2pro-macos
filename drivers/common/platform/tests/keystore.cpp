@@ -103,15 +103,55 @@ int main()
     MockTask applekeystored{true, {"com.apple.keystore.domain.select", "com.apple.keystore.config.set.user_uuid",
                                    "com.apple.keystore.config.bind_kek_to_kb", "com.apple.keystore.device",
                                    "com.apple.keystore.filevault", "com.apple.keystore.stash.access"}};
+    MockTask chronod{false, {"com.apple.chrono.event-service-publisher", "com.apple.private.chrono-extension-host"}};
 
-    // Closed whitelist boundary: every unlisted caller (including non-root without entitlement and LA UI/daemons)
-    // receives kIOReturnNotReady on open().
+    // Every caller opens, as on macOS. Without a policy row it reads the device keybag's lock state, a -uid
+    // state query answers as for bluetoothd, and key wrapping, the keybag lifecycle and the system bag's
+    // handle, UUID, generation and cache flow return NotPermitted.
     for (MockTask *caller : {&loginwindow, &keybagd, &opendirectoryd, &apfs, &laRemote, &authd,
-                             &securityAgent, &plainNonRoot, &userBt, &nonRootAksd}) {
-        IOUserClient *out = reinterpret_cast<IOUserClient *>(1);
-        assert(service->newUserClient(caller, caller, 0, nullptr, &out) == kIOReturnNotReady && !out);
-        out = reinterpret_cast<IOUserClient *>(1);
-        assert(service->newUserClient(caller, caller, 0, &out) == kIOReturnNotReady && !out);
+                             &securityAgent, &plainNonRoot, &userBt, &nonRootAksd, &chronod}) {
+        IOUserClient *viaDict = nullptr, *viaType = nullptr;
+        gCurrentUid = caller->admin ? 0 : 501;
+        assert(service->newUserClient(caller, caller, 0, nullptr, &viaDict) == kIOReturnSuccess && viaDict);
+        assert(service->newUserClient(caller, caller, 0, &viaType) == kIOReturnSuccess && viaType);
+        viaType->release();
+        IOUserClient *c = viaDict;
+        IOExternalMethodArguments open0{};
+        assert(c->externalMethod(0, &open0) == kIOReturnSuccess);
+        for (int64_t bag : {int64_t(0), int64_t(-3)}) {
+            uint64_t raw = static_cast<uint64_t>(bag), lock = 0;
+            IOExternalMethodArguments ls{&raw, 1, &lock, 1};
+            assert(c->externalMethod(7, &ls) == kIOReturnSuccess && lock == 4);
+            for (uint32_t sel : {17u, 35u}) {
+                uint8_t buf[256]{};
+                IOExternalMethodArguments ds{&raw, 1, nullptr, 0, buf, sizeof(buf)};
+                assert(c->externalMethod(sel, &ds) == kIOReturnSuccess);
+                std::map<std::string, int64_t> decoded;
+                assert(decodeDerState(buf, ds.structureOutputSize, decoded));
+                assert(decoded["sls"] == 0 && decoded["ss"] == 4 && decoded["bh"] == 0);
+            }
+        }
+        uint64_t user = static_cast<uint64_t>(static_cast<int64_t>(-501)), lock = 0;
+        IOExternalMethodArguments userLock{&user, 1, &lock, 1};
+        assert(c->externalMethod(7, &userLock) == kAksError);
+        uint8_t buf[256]{};
+        for (uint32_t sel : {17u, 35u}) {
+            IOExternalMethodArguments ds{&user, 1, nullptr, 0, buf, sizeof(buf)};
+            assert(c->externalMethod(sel, &ds) == kIOReturnNotFound);
+        }
+        uint64_t in[2] = {0, 7}, out = 0;
+        uint8_t key[16]{1}, blob[32]{};
+        IOExternalMethodArguments w{in, 2, &out, 1, blob, sizeof(blob), nullptr, 0, key, sizeof(key)};
+        assert(c->externalMethod(10, &w) == kIOReturnNotPermitted);
+        IOExternalMethodArguments u{in, 2, nullptr, 0, key, sizeof(key), nullptr, 0, blob, 24};
+        assert(c->externalMethod(11, &u) == kIOReturnNotPermitted);
+        for (uint32_t sel : {2u, 3u, 4u, 5u, 6u, 12u, 13u, 14u, 40u, 160u}) {
+            IOExternalMethodArguments b{in, 1, &out, 1};
+            assert(c->externalMethod(sel, &b) == kIOReturnNotPermitted);
+        }
+        IOExternalMethodArguments id{in, 1, nullptr, 0, buf, 16};
+        assert(c->externalMethod(23, &id) == kIOReturnNotPermitted);
+        c->release();
     }
     assert(service->newUserClient(nullptr, &systemSecd, 0, nullptr, nullptr) == kIOReturnNotReady);
 
