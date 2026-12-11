@@ -336,6 +336,7 @@ private:
         unsigned sourceMa = 0, cellMa = 0, targetMa = 0, pumpLimitMa = 0;
         bool held = false;                             // adc_held, pps_adc_hold
         bool engaged = false, slaveEngaged = false;    // pps_cp_engaged, pps_slave_engaged
+        bool carrying = false;                         // the pumps measured kPpsMinIbusMa since this engage
         bool buckOff = false, buckAcked = false;       // buck_off; the model acknowledged ICL = 0
         bool ovpQuiet = false;                         // a leg was switched off since the last fault read
         unsigned highBus = 0, lowCount = 0, rearms = 0, entryFailures = 0, slaveFailures = 0;
@@ -464,7 +465,9 @@ private:
             s.needsBuckOff = pps_.buckOff;
             s.buckReady = pps_.buckAcked;
             if (ppsRunning()) {
-                s.delivering = state_ == PpsCharge;
+                // Delivering once the engaged pumps carry: a bus that only left 5 V is no delivery, and a
+                // session that never got there must not count as one for the model's retry slots.
+                s.delivering = pps_.engaged && pps_.carrying;
                 s.ppsWantMv = uint16_t(pps_.setMv);
                 s.ppsWantMa = uint16_t(pps_.setMa);
                 s.ppsCellMa = uint16_t(pps_.cellMa);
@@ -1849,7 +1852,10 @@ private:
             if (leg > int(kPpsLegMa)) target = umin(target, unsigned(imax(0, cibus + slaveMa - 500)));
             cibus += slaveMa;
             // A working converter with measured input ends the failure episode.
-            if (cibus >= kPpsMinIbusMa) pps_.rearms = 0;
+            if (cibus >= kPpsMinIbusMa) {
+                pps_.rearms = 0;
+                pps_.carrying = true;
+            }
             pps_.fedAt = now_;
             if (cibus < kPpsMinIbusMa) {
                 if (++pps_.lowCount >= 4) {
@@ -1995,6 +2001,7 @@ private:
         if (!ret) ret = write8(m, sc8547a::kModeWatchdog, kPpsWatchdog);
         if (!ret) {
             pps_.engaged = true;   // an enable with a lost acknowledgement may have switched
+            pps_.carrying = false;
             ret = setChgEnable(m, true);
         }
         if (ret) ppsDisengage();

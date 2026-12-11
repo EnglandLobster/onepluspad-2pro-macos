@@ -104,6 +104,7 @@ struct World {
     int apdoMinMv = 3300, apdoMaxMv = 11000, lineMohm = 120, ppsCeilMv = 0;
     bool ppsEn = false, refusePps = false; int ppsReqMv = 0; unsigned ppsReqMa = 0;
     unsigned ppsBusMa = 0;                 // into the pumps
+    unsigned pumpAcceptMa = 0;             // the most the switching pumps draw, 0 no limit
     // A DCP that is HVDCP too: the firmware detects it when asked (BATT_SET_QC 0) and then reports 0x81; a 9 V request
     // raises VBUS unless qcStuck.
     bool hvdcp = false, qcStuck = false;
@@ -139,6 +140,7 @@ struct World {
         int ma = online() && pumpOn() ? (vbusMv - 2 * cellMv - 100) * 1000 / (200 + lineMohm) : 0;
         if (ma < 0) ma = 0;
         if (ma > int(ppsReqMa)) ma = int(ppsReqMa);
+        if (pumpAcceptMa && ma > int(pumpAcceptMa)) ma = int(pumpAcceptMa);
         ppsBusMa = unsigned(ma);
         const bool s1 = chip[1].on();
         chip[0].ibusMa = s1 ? ma / 2 : ma;
@@ -794,6 +796,28 @@ int main(int argc, char **argv) {
                "PPS sessions before 9 V %u, again %d after %llu ms at 9 V, pumping %d (IBUS %u mA), overlap %llu ms, "
                "PDO while switching %u", ppsOpens, back, (unsigned long long)slot, pumping, w.ppsBusMa,
                (unsigned long long)w.overlapMs, w.pdoWhilePump);
+    }
+    // Pumps that engage on a PPS source but never carry (under 300 mA): every session ends rearm-exhausted. Such a
+    // session never delivered, so PPS comes back from 9 V in the three slots of a route that did not deliver
+    // (30, 120, 480 s after 9 V is stable), and 9 V charges in between.
+    if (want("ppsidle")) {
+        World w; w.logModel = true;
+        w.pd = true; w.adapterType = 17; w.adapterSvooc = false; w.apdoMa = 5000; w.pumpAcceptMa = 200;
+        uint64_t idleMs = 0, nineMs = 0;   // online with neither the buck nor the pumps carrying; at 9 V
+        bool delivered = false;
+        w.until([&] {
+            if (w.online() && !w.buckActive() && w.ppsBusMa < 300) idleMs++;
+            if (w.online() && w.vbusMv == 9000 && w.buckActive()) nineMs++;
+            delivered |= w.st.delivering;
+            return false;
+        }, 900000);
+        if (verbose) w.dump();
+        report("ppsidle", !delivered && w.ppsOpens == 4 && w.s->lastExit && !strcmp(w.s->lastExit, "rearm-exhausted") &&
+               nineMs >= 800000 && !w.overlapMs,
+               "no delivery reported, four PPS sessions in 15 min (the first, then three slots), 9 V the rest",
+               "delivered %d, PPS sessions %u, last exit %s, without input %llu ms, at 9 V %llu ms, overlap %llu ms",
+               delivered, w.ppsOpens, w.s->lastExit ? w.s->lastExit : "-", (unsigned long long)idleMs,
+               (unsigned long long)nineMs, (unsigned long long)w.overlapMs);
     }
     // The source lowers its PPS grant mid-session (USB property 36): the same APDO, so the session goes on at the
     // new current, with no revert and no new session.

@@ -764,7 +764,9 @@ void ppsEntry() {
     const std::vector<std::pair<unsigned, unsigned>> entry = {
         {8400, 1000}, {8400, 1500}, {8400, 2000}, {8400, 2500}, {8400, 3000}, {8400, 3500}, {8250, 4000}};
     assert(b.requests == entry);
-    assert(st.delivering && st.needsBuckOff && st.buckReady);
+    assert(!st.delivering && st.needsBuckOff && st.buckReady);   // engaged; delivering once the next poll measures
+    b.run(500);
+    assert(st.delivering);
     const size_t ovp = b.sim.find(0, 0, 0x04, [](uint16_t v) { return v == 0x71; });
     const size_t wdt = b.sim.find(ovp, 0, 0x09, [](uint16_t v) { return v == 0x14; });
     const size_t en = b.sim.find(wdt, 0, 0x07, chgOn);
@@ -879,6 +881,7 @@ void ppsSlowAck() {
     assert(!b.sim.pump[0].on() && st.needsBuckOff && st.end == PumpStatus::Running);
     b.holdBuck = false;
     for (int i = 0; i < 6 && !b.sim.pump[0].on(); i++) b.run(100);
+    b.run(500);
     assert(b.sim.pump[0].on() && st.delivering);
     Bench n;
     n.holdBuck = true;
@@ -890,6 +893,26 @@ void ppsSlowAck() {
     assert(held >= 7000 && held <= 7000 + 600 && !n.sim.pump[0].on());   // judged at the next 500 ms poll
     printf("  slow acknowledgement: engaged after 4 s; unacknowledged, the buck back after %llu ms\n",
            (unsigned long long)held);
+}
+
+// 18c. Pumps that engage but never carry 300 mA on a row that is not the last (P946-957): each time the buck is
+// given back and counted, the third ends the session rearm-exhausted and Failed; the session never reports
+// delivering, so the model does not take it for a delivery.
+void ppsIdle() {
+    Bench b;
+    b.src.acceptMa = 200;
+    b.open(5000);
+    unsigned engages = 0;
+    bool on = false, delivered = false;
+    while (b.sim.out.status.end == PumpStatus::Running) {
+        b.run(100);
+        if (b.sim.pump[0].on() && !on) engages++;
+        on = b.sim.pump[0].on();
+        delivered |= b.sim.out.status.delivering;
+    }
+    assert(b.sim.out.status.end == PumpStatus::Failed && !strcmp(b.sim.s.lastExit, "rearm-exhausted"));
+    assert(engages == 3 && !delivered && !b.sim.out.status.exhausted && !b.sim.pump[0].on());
+    printf("  idle pumps: %u engages under 300 mA, rearm-exhausted, never delivering\n", engages);
 }
 
 // 19. The servo at the ceiling: at 4.2 V a 370 mOhm cable needs more than the ceiling for 5 A, so the request stays
@@ -1120,6 +1143,7 @@ int main() {
     ppsRise();
     ppsExhausted();
     ppsSlowAck();
+    ppsIdle();
     ppsCeiling();
     ppsOvp();
     ppsOvpOnStop();
@@ -1127,5 +1151,5 @@ int main() {
     ppsFull();
     irqDefers();
     declinedAsk();
-    puts("pump session: 26 scenarios ok");
+    puts("pump session: 27 scenarios ok");
 }

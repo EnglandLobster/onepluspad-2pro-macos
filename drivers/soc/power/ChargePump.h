@@ -12,7 +12,7 @@ namespace erhaipower {
 struct PumpStatus {
     bool ready = false;            // both pumps, the interrupt and the D+/D- switch are there
     bool responded = false;        // the adapter answered SVOOC during this attachment
-    bool delivering = false;       // handshake done, the pump delivers or is about to
+    bool delivering = false;       // SUPERVOOC: handshake done, the pump delivers or is about to; PPS: the engaged pumps carry
     bool needsBuckOff = false;     // the curve went out: the buck must be suspended (ICL 0)
     bool buckReady = false;        // a qualifying buck sample was received
     bool blocked = false;          // the connector is too hot: no pump
