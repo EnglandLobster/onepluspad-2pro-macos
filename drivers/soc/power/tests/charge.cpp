@@ -197,6 +197,17 @@ int main() {
         s.run(20000); assert(s.find(ChgEn, 1, at) < 0);
         s.run(8000); assert(!s.m.full() && s.find(ChgEn, 1, at) >= 0 && s.find(SetFull, 0, at) >= 0);
     }
+    { // A full in the warm region below 100 % is the warm float voltage reached: charging off, but not charged;
+      // at 100 % it is. Cooler, the next region's recharge threshold restarts the charge.
+        Sim s; s.dcp(); s.f.battery.temp = 460; s.f.battery.capacity = 8100; s.tick();
+        assert(s.find(Fv, 4130) >= 0);
+        s.f.battery.mv = 4090; s.f.battery.ma = 500; s.run(28000);
+        assert(s.m.cell.phase == Cell::Full && !s.m.full() && s.lastEnable() == 0 && s.find(SetFull, 1) < 0);
+        s.f.battery.capacity = 10000; s.tick(); assert(s.m.full());
+        s.f.battery.capacity = 8100; s.tick(); assert(!s.m.full());
+        const size_t at = s.mark(); s.f.battery.temp = 300; s.f.battery.ma = 0; s.run(28000);
+        assert(s.m.cell.phase == Cell::Normal && !s.m.full() && s.find(ChgEn, 1, at) >= 0 && s.lastEnable() == 1);
+    }
     { // Leaving the warm region raises FV: off, FV, on.
         Sim s; s.f.battery.temp = 460; s.tick();
         assert(s.find(Fv, 4130) >= 0);
@@ -710,7 +721,7 @@ int main() {
     assert(usbc_pan_next(&pan, wire) == 24);
     pbat_put32(wire, USBC_PAN_OWNER); pbat_put32(wire + 4, 2); pbat_put32(wire + 8, 0x16);
     assert(usbc_pan_receive(&pan, wire, 32) == UsbcPanNotified);
-    puts("PASS: source paths, 9 V fallback and backoff, cell supervision, hold, refused and lost writes, readback, transport and removal, "
+    puts("PASS: source paths, 9 V fallback and backoff, cell supervision, warm full, hold, refused and lost writes, readback, transport and removal, "
          "pump sessions, retries, protections, buck tail, source reset, guessed sources, close and open timeouts, stale reports, "
          "QC detection, rise and failure, PPS entry, requests, buck, 3 A and 5 A sources, revert and hand-over, retry slot, "
          "refusals, exhausted, close timeout, SUPERVOOC first, removal");

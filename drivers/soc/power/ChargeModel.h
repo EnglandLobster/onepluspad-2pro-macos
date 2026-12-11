@@ -67,7 +67,7 @@ struct ChargeModel {
     // with 5 % hysteresis; 0 or 100 means unlimited (charge to full).
     static constexpr unsigned kLimitMin = 55, kLimitMax = 100, kLimitDelta = 5;
     static bool validLimit(unsigned n) { return n == 0 || (n >= kLimitMin && n <= kLimitMax); }
-    bool full() const { return online && cell.phase == Cell::Full; }
+    bool full() const { return online && cell.charged(sample.soc); }
     bool raised(const Facts &f) const { return online && supply.raisedPath() && supply.risen(f); }
     // The input is changing: a 9 V request taken while VBUS is not there
     // yet, a pump session open or closing, a retry waiting for 5 V, a PPS
