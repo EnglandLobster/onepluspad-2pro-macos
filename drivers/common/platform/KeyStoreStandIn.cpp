@@ -12,9 +12,13 @@
 // per selector. What needs no entitlement there needs none here: the lock-state queries (selectors 7, 17, 35,
 // allowed for every client in AppleSEPKeyStore's handle check).
 // The keybag configuration (30, 31) needs none either; it holds only the screen-lock grace period. macOS's
-// Secure Enclave accepts a change with the user's passcode or an ACM context, or for a
-// com.apple.keystore.config.set holder; this service has no passcode to check one against and only requires
-// that one was supplied. The period lives in memory and starts at 0 (immediately).
+// Secure Enclave accepts a change with the user's passcode or an ACM context; this service has no passcode
+// to check one against and only requires that one was supplied. The period lives in memory and starts at 0
+// (immediately).
+// The exception is a task that matches no kClientPolicy row but is entitled to authenticate the user against
+// the keybag or to unlock it (kUnlockEntitlements). Such a task decides from the keybag's lock state whether
+// the user must enter a password, and this keybag never locks: loginwindow, told it was unlocked, closed the
+// screen lock on wake without a password. It gets kIOReturnNotReady on open(), as when the service is absent.
 // Key wrapping, the keybag lifecycle and the system bag's handle, UUID and generation stay behind the
 // capability whitelist (kClientPolicy). Unauthorized -uid device-state queries return kIOReturnNotFound
 // (matching upstream AppleKeyStoreState) so LocalAuthentication stays on OpenDirectory / acm_fastsim=1.
@@ -50,7 +54,6 @@ constexpr IOReturn kAksNotFound = static_cast<IOReturn>(0xe00002f0);  // kIORetu
 constexpr uint32_t kCapState = 1u << 0;  // system keybag handle, UUID, generation and cache flow (14, 23, 40, 160)
 constexpr uint32_t kCapKeys  = 1u << 1;  // wrap/unwrap keys and own session/user keybag crypto
 constexpr uint32_t kCapBags  = 1u << 2;  // create/save/load/set_system/unlock/lock/unload user keybags
-constexpr uint32_t kCapConfig = 1u << 3;  // change the configuration without a passcode or ACM handle
 
 struct ClientRule {
     const char *entitlement;
@@ -65,12 +68,21 @@ struct ClientRule {
 //   - domain.select + config.set.user_uuid (root): matches only /usr/libexec/applekeystored
 //     (excludes keybagd which lacks domain.select, and opendirectoryd/loginwindow/storagekitd which lack config.set.user_uuid)
 //   - BluetoothServices (root): bluetoothd
-//   - config.set: loginwindow; AppleSEPKeyStore passes it to the Secure Enclave with every configuration change
 constexpr ClientRule kClientPolicy[] = {
     {"com.apple.keystore.access-keychain-keys", nullptr, false, kCapState | kCapKeys},
     {"com.apple.keystore.domain.select", "com.apple.keystore.config.set.user_uuid", true, kCapState | kCapBags},
     {"com.apple.BluetoothServices", nullptr, true, kCapState},
-    {"com.apple.keystore.config.set", nullptr, false, kCapConfig},
+};
+
+// Authenticate the user against the keybag (console, device.verify), select a user's keybag domain
+// (domain.select) or unlock with its stash (stash.access). Holders on macOS 27.3: loginwindow, authd,
+// SecurityAgent, passwd, su, LocalAuthenticationRemoteService, userauthd, bioutil, keybagd, opendirectoryd,
+// fdesetup, softwareupdated, suhelperd, bubbled, Home; applekeystored and coreauthd match a policy row first.
+constexpr const char *kUnlockEntitlements[] = {
+    "com.apple.keystore.console",
+    "com.apple.keystore.device.verify",
+    "com.apple.keystore.domain.select",
+    "com.apple.keystore.stash.access",
 };
 
 void wipe(void *buf, size_t n)
@@ -935,7 +947,7 @@ class AppleKeyStoreUserClient final : public IOUserClient {
         wipe(der, sizeof(der));
         if (!parsed || !change.hasGracePeriod || change.gracePeriod < 0 || change.gracePeriod > kMaxGracePeriod)
             return kIOReturnBadArgument;
-        if (change.hasOther || (!change.hasCredential && !hasCap(kCapConfig)))
+        if (change.hasOther || !change.hasCredential)
             return kIOReturnNotPermitted;
         fStore->setGracePeriod(change.gracePeriod);
         return kIOReturnSuccess;
@@ -1186,6 +1198,12 @@ class AppleKeyStore final : public IOService {
             if (rule.requiredAlso && !hasEntitlement(task, rule.requiredAlso))
                 continue;
             caps |= rule.caps;
+        }
+        if (!caps) {
+            for (const char *name : kUnlockEntitlements) {
+                if (hasEntitlement(task, name))
+                    return kIOReturnNotReady;
+            }
         }
         AppleKeyStoreUserClient *client = new AppleKeyStoreUserClient;
         if (!client)

@@ -139,10 +139,14 @@ int main()
     assert(service->start(nullptr) && service->publications == 1);
 
     // Real macOS 27.3 caller profiles (verified from 26C5035r OS volume).
-    MockTask loginwindow{true, {"com.apple.keystore.console", "com.apple.keystore.domain.console",
-                                "com.apple.keystore.config.set", "com.apple.keystore.stash.access"}};
+    MockTask loginwindow{true, {"com.apple.keystore.config.set", "com.apple.keystore.console",
+                                "com.apple.keystore.device", "com.apple.keystore.device.smart-card",
+                                "com.apple.keystore.domain.console", "com.apple.keystore.stash.access"}};
     MockTask keybagd{true, {"com.apple.keystore.config.bind_kek_to_kb", "com.apple.keystore.config.set.user_uuid",
-                            "com.apple.keystore.stash.access", "com.apple.keystore.filevault"}};
+                            "com.apple.keystore.device", "com.apple.keystore.device.verify",
+                            "com.apple.keystore.escrow.create", "com.apple.keystore.filevault",
+                            "com.apple.keystore.stash.access"}};
+    MockTask userauthd{false, {"com.apple.keystore.device", "com.apple.keystore.device.verify"}};
     MockTask opendirectoryd{true, {"com.apple.keystore.domain.select", "com.apple.keystore.filevault"}};
     MockTask apfs{true, {"com.apple.keystore.filevault"}};
     MockTask laRemote{false, {"com.apple.keystore.console", "com.apple.keystore.device",
@@ -162,13 +166,29 @@ int main()
                                    "com.apple.keystore.config.bind_kek_to_kb", "com.apple.keystore.device",
                                    "com.apple.keystore.filevault", "com.apple.keystore.stash.access"}};
     MockTask chronod{false, {"com.apple.chrono.event-service-publisher", "com.apple.private.chrono-extension-host"}};
+    MockTask notificationCenter{false, {"com.apple.chrono.event-service-publisher",
+                                        "com.apple.private.chrono-extension-host", "com.apple.chrono.widgetRenderer"}};
     MockTask sysadminctl{false, {"com.apple.private.admin.writeconfig"}};
+    MockTask lockScreen{false, {"com.apple.private.admin.writeconfig", "com.apple.private.CoreAuthentication.SPI"}};
+    MockTask syspolicyd{true, {"com.apple.keystore.filevault", "com.apple.private.CoreAuthentication.SPI"}};
 
-    // Every caller opens, as on macOS. Without a policy row it reads the device keybag's lock state, a -uid
-    // state query answers as for bluetoothd, and key wrapping, the keybag lifecycle and the system bag's
+    // A caller without a policy row that may authenticate the user or unlock the keybag (console,
+    // device.verify, domain.select, stash.access) stays on the path it had without the service: loginwindow
+    // would otherwise take the never-locking keybag for unlocked and skip the password on wake.
+    for (MockTask *caller : {&loginwindow, &keybagd, &opendirectoryd, &laRemote, &authd, &securityAgent,
+                             &userauthd, &nonRootAksd}) {
+        IOUserClient *out = reinterpret_cast<IOUserClient *>(1);
+        gCurrentUid = caller->admin ? 0 : 501;
+        assert(service->newUserClient(caller, caller, 0, nullptr, &out) == kIOReturnNotReady && !out);
+        out = reinterpret_cast<IOUserClient *>(1);
+        assert(service->newUserClient(caller, caller, 0, &out) == kIOReturnNotReady && !out);
+    }
+
+    // Every other caller opens, as on macOS. Without a policy row it reads the device keybag's lock state, a
+    // -uid state query answers as for bluetoothd, and key wrapping, the keybag lifecycle and the system bag's
     // handle, UUID, generation and cache flow return NotPermitted.
-    for (MockTask *caller : {&loginwindow, &keybagd, &opendirectoryd, &apfs, &laRemote, &authd,
-                             &securityAgent, &plainNonRoot, &userBt, &nonRootAksd, &chronod}) {
+    for (MockTask *caller : {&apfs, &plainNonRoot, &userBt, &chronod, &notificationCenter, &sysadminctl,
+                             &lockScreen, &syspolicyd}) {
         IOUserClient *viaDict = nullptr, *viaType = nullptr;
         gCurrentUid = caller->admin ? 0 : 501;
         assert(service->newUserClient(caller, caller, 0, nullptr, &viaDict) == kIOReturnSuccess && viaDict);
@@ -220,22 +240,20 @@ int main()
     assert(service->newUserClient(nullptr, &systemSecd, 0, nullptr, nullptr) == kIOReturnNotReady);
 
     // Grace period (MKBDeviceSetGracePeriod / MKBDeviceGetGracePeriod): any caller changes it with a passcode
-    // or ACM handle, a config.set holder (loginwindow) without one; every caller reads the same value.
+    // or ACM handle; every caller reads the same value.
     {
         IOUserClient *admin = openAs(service, sysadminctl, 501);
-        IOUserClient *lw = openAs(service, loginwindow, 0);
+        IOUserClient *pane = openAs(service, lockScreen, 501);
         IOUserClient *reader = openAs(service, chronod, 501);
         int64_t gp = -1;
         assert(setConfig(admin, -3, configDer({kGpOff})) == kIOReturnNotPermitted);
         assert(setConfig(admin, -3, configDer({{"gp", 0x02, {0x3c}}, {"p", 0x04, {}}})) == kIOReturnNotPermitted);
         assert(setConfig(admin, -3, configDer({kGpOff, kPasscode})) == kIOReturnSuccess);
         assert(getGracePeriod(reader, -3, gp) == kIOReturnSuccess && gp == 0x7fffffff);
-        assert(getGracePeriod(lw, 0, gp) == kIOReturnSuccess && gp == 0x7fffffff);
-        assert(setConfig(admin, 0, configDer({{"acmh", 0x04, {1, 2, 3, 4}}, {"gp", 0x02, {0x01, 0x2c}}})) ==
+        assert(getGracePeriod(pane, 0, gp) == kIOReturnSuccess && gp == 0x7fffffff);
+        assert(setConfig(pane, 0, configDer({{"acmh", 0x04, {1, 2, 3, 4}}, {"gp", 0x02, {0x01, 0x2c}}})) ==
                kIOReturnSuccess);
         assert(getGracePeriod(reader, 0, gp) == kIOReturnSuccess && gp == 300);
-        assert(setConfig(lw, -3, configDer({{"gp", 0x02, {0x00}}})) == kIOReturnSuccess);
-        assert(getGracePeriod(reader, -3, gp) == kIOReturnSuccess && gp == 0);
 
         // Passcodes of 200 and 300 bytes take the one- and two-byte DER length forms.
         for (size_t n : {size_t(200), size_t(300)}) {
@@ -260,7 +278,7 @@ int main()
         assert(setConfig(admin, -501, configDer({kGpOff, kPasscode})) == kIOReturnNotFound);
         assert(getGracePeriod(reader, -3, gp) == kIOReturnSuccess && gp == 5);
         admin->release();
-        lw->release();
+        pane->release();
         reader->release();
     }
 
