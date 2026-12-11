@@ -9,7 +9,7 @@
 
 大版本：深度睡眠，睡眠时芯片的 CX 电源域断电（断电时间占比 0 → 98–99%）；macOS 的系统卷和数据卷合进同一个 APFS 容器，磁盘布局与 Mac 一致，用户数据可用空间增加约 29 GB。从 `0.7.x` 升级需要只重装 macOS（`tools/install --keep-android-linux`），macOS 上的文件会清空，Android 和 Linux 连同数据保留。
 
-- **深度睡眠**：睡眠时 CX 电源域断电、内存自刷新；连续 6 次各 60 秒的睡眠里 CX 断电时间占 98–99%（此前各版本为 0），每次按时醒来，图形、触摸、显示、存储、Wi-Fi、蓝牙、视频解码和扬声器醒后正常。睡前撤回开机链和不用的 HLOS BCM 投票；Wi-Fi 的 PCIe0 按 Linux 的顺序挂起；安全协处理器（SoCCP）的镜像启动后停在 D3，它的总线路径在睡眠中撤票；s2idle 看门狗由 PMIC RTC 闹钟喂。GPU 下电时两个共享 RCG 停在 XO、不把频率写回 CFG，三个常开分支时钟不关，与 Linux 的 `clk_rcg2_shared_disable` 和 `clk_branch2_aon_ops` 一致：以前写回的 CFG 在 CX 断电后指向已停的时钟源，GPU 的 CX GDSC 上电卡住。
+- **深度睡眠**：睡眠时 CX 电源域断电、内存自刷新；连续 6 次各 60 秒的睡眠里 CX 断电时间占 98–99%（此前各版本为 0），每次按时醒来，图形、触摸、显示、存储、Wi-Fi、蓝牙、视频解码和扬声器醒后正常。睡前撤回开机链和不用的 HLOS BCM 投票；Wi-Fi 的 PCIe0 按 Linux 的顺序挂起；管 USB Type-C 和充电的 SoC 控制处理器（SoCCP）的镜像启动后停在 D3，它的总线路径在睡眠中撤票；s2idle 看门狗由 PMIC RTC 闹钟喂。GPU 下电时两个共享 RCG 停在 XO、不把频率写回 CFG，三个常开分支时钟不关，与 Linux 的 `clk_rcg2_shared_disable` 和 `clk_branch2_aon_ops` 一致：以前写回的 CFG 在 CX 断电后指向已停的时钟源，GPU 的 CX GDSC 上电卡住。
 - **单容器磁盘布局**：`macos_root`（系统卷，固定约 51.5 GB）和 `macos_data`（数据卷，185.7 GB）合成一个 `macos` 分区，里面是一个 APFS 容器，系统卷、数据卷和 Preboot 组成卷组，与 Mac 相同；系统卷与 Preboot 实际只占约 21.7 GB。512 GB 机型装好后用户数据可用空间从约 184 GB 增加到 212.8 GB（同一份初始数据，+16%）。OS cryptex 放在 Preboot 卷，由 launchd 的 dyld 按 Apple 的方式加载（去掉了导入补丁里跳过 cryptex 加载的标志，`/chosen` 补上 `boot-uuid`）。离线制作卷组的工具来自 macOS-DroidVM。
 - **只重装 macOS**：`install --keep-android-linux` 只替换 macOS 的分区和内容，原厂分区、`userdata`、`linux_*` 的分区表项与数据、本机身份和菜单配置都保留；分区位置会变、布局与已装 `boot_a` 是否带 Android 不一致、身份文件缺失或读不出时，写盘前拒绝。中断后用 `resume` 续跑。
 - **安装器串口**：RAM 安装环境的串口要等 udev 建好 `/dev/serial/by-id` 链接（权限已设好）才打开，修复重挂 `boot_a` 后偶发的权限错误。
