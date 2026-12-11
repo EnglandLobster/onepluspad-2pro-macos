@@ -763,21 +763,18 @@ inline constexpr uint8_t kProbeIes5[] = {kDot11ElementRates, 8, 0x8c, 0x12, 0x98
 inline constexpr uint8_t kProbeIes24[] = {kDot11ElementRates, 8, 0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24,
                                           kDot11ElementExtRates, 4, 0x30, 0x48, 0x60, 0x6c};
 
-// Level 7's own scan number `n` (0, 1, ...): with bit 9 the first is an active scan with a directed probe on the 5 GHz
-// channels the station may transmit on, the second the same on 2.4 GHz (a network that hides its name answers only a probe
-// that names it), and the rest passive over every channel; without bit 9 all are passive. Returns the kind (1, 2, 3).
-inline uint32_t planScan(const Sta &s, uint32_t n, WmiScanRequest &req)
+// A scan's channels and probes by kind: 1, an active scan with a directed probe naming `ssid` on the 5 GHz channels the station
+// may transmit on; 2, the same on 2.4 GHz (a network that hides its name answers only a probe that names it); 3, passive over
+// every channel. A kind with no channel of its own becomes 3. Returns the kind planned; the identifiers are the caller's.
+// Level 7's own scans and the menu's scans for a name (WifiNameScan.h) plan with it.
+inline uint32_t planDirected(WmiScanRequest &req, const ChanList *chanList, uint32_t kind, const uint8_t *ssid,
+                             uint32_t ssidLength)
 {
-  renew(req);
-  req.scanId = kAssocScanId + n;
-  req.requestorId = kWmiScanRequestorId;
-  req.vdevId = s.options.vdevId;
-  uint32_t kind = (s.options.flags & kStaFlagDirected) ? (n == 0 ? 1u : n == 1 ? 2u : 3u) : 3u;
   for (int pass = 0; pass < 2; ++pass) {
     req.channelCount = 0;
-    if (s.env.chanList && s.env.chanList->count) {
-      for (uint32_t i = 0; i < s.env.chanList->count && req.channelCount < sizeof req.channels / sizeof req.channels[0]; ++i) {
-        const ChanListEntry &e = s.env.chanList->entry[i];
+    if (chanList && chanList->count) {
+      for (uint32_t i = 0; i < chanList->count && req.channelCount < sizeof req.channels / sizeof req.channels[0]; ++i) {
+        const ChanListEntry &e = chanList->entry[i];
         const bool five = e.freq >= 4900, passive = (e.info & kWmiChanInfoPassive) != 0;
         if (kind == 1 && (!five || passive)) continue;
         if (kind == 2 && (five || passive)) continue;
@@ -799,12 +796,24 @@ inline uint32_t planScan(const Sta &s, uint32_t n, WmiScanRequest &req)
   }
   req.passive = kind == 3;
   if (kind != 3) {
-    req.ssidLength = s.ssidLength;
-    for (uint32_t i = 0; i < s.ssidLength && i < kSsidMax; ++i) req.ssid[i] = s.ssid[i];
+    req.ssidLength = ssidLength;
+    for (uint32_t i = 0; i < ssidLength && i < kSsidMax; ++i) req.ssid[i] = ssid[i];
     req.extraIe = kind == 1 ? kProbeIes5 : kProbeIes24;
     req.extraIeLength = kind == 1 ? uint32_t(sizeof kProbeIes5) : uint32_t(sizeof kProbeIes24);
   }
   return kind;
+}
+
+// Level 7's own scan number `n` (0, 1, ...): with bit 9 the first is kind 1 (directed, 5 GHz), the second kind 2 (directed,
+// 2.4 GHz), the rest kind 3 (passive); without bit 9 all are passive. Returns the kind (1, 2, 3).
+inline uint32_t planScan(const Sta &s, uint32_t n, WmiScanRequest &req)
+{
+  renew(req);
+  req.scanId = kAssocScanId + n;
+  req.requestorId = kWmiScanRequestorId;
+  req.vdevId = s.options.vdevId;
+  const uint32_t kind = (s.options.flags & kStaFlagDirected) ? (n == 0 ? 1u : n == 1 ? 2u : 3u) : 3u;
+  return planDirected(req, s.env.chanList, kind, s.ssid, s.ssidLength);
 }
 
 }  // namespace stadetail

@@ -374,7 +374,7 @@ constexpr uint32_t kVersionBytes = 384;
 
 // SCAN_REQ (the parts read; 5528 bytes on 27.3, SCAN_REQ_MULTIPLE 5352): version, BSS type, BSSID, the SSID's length at 16 and
 // its bytes at 20, the scan type at 0x34 (27.3, as sheng's). Type 3 asks for the results already held: sheng answers it at once
-// from those, without a scan (kScanTypeCached); the type is read for the log, so one boot shows which type CoreWLAN sends.
+// from those, without a scan (kScanTypeCached); "Join Other Network" sends type 1 with the name.
 constexpr uint32_t kScanReqSsidLengthAt = 16, kScanReqSsidAt = 20, kScanReqTypeAt = 0x34;
 constexpr uint32_t kScanTypeCached = 3;
 
@@ -983,7 +983,8 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
         a.error = kErrPowerOff;
         return a;
       }
-      // The SSID of a directed scan is read for the log only: the answer is the whole list (the radio's own scans hear them all).
+      // The answer is the whole list. A scan for a name the list did not have went on the air before this, in the kext
+      // (scanAskNeedsProbe): its probe answers are in the list now.
       s.cursor = 0;
       s.cacheCleared = false;
       ++s.scanRequests;
@@ -1254,20 +1255,51 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
   }
 }
 
-// The SSID length a SCAN_REQ names (0: all networks) and its scan type (0xffffffff: not read — a short buffer or a
-// SCAN_REQ_MULTIPLE, which has no type field), both for the log; reads the request's buffer through `io`.
-inline void scanReqInfo(const Req &rq, const UserIo &io, uint32_t &ssidLength, uint32_t &scanType)
+// What a SCAN_REQ asks for that this driver acts on: the name (0 bytes: every network; a name the buffer does not hold whole
+// counts as none) and the scan type (0xffffffff: not read — a short buffer or a SCAN_REQ_MULTIPLE, which has no type field).
+struct ScanAsk {
+  uint32_t ssidLength = 0;
+  uint8_t ssid[kSsidMax] = {};
+  uint32_t scanType = 0xffffffffu;
+};
+
+// Reads the request's buffer through `io`.
+inline void scanReqInfo(const Req &rq, const UserIo &io, ScanAsk &ask)
 {
-  ssidLength = 0;
-  scanType = 0xffffffffu;
+  ask = ScanAsk();
   uint8_t head[kScanReqTypeAt + 4];
   if (rq.length < kScanReqSsidAt || detail::copyIn(rq, io, head, sizeof head)) return;
   auto word = [&head](uint32_t at) {
     return uint32_t(head[at]) | uint32_t(head[at + 1]) << 8 | uint32_t(head[at + 2]) << 16 | uint32_t(head[at + 3]) << 24;
   };
-  ssidLength = word(kScanReqSsidLengthAt);
-  if (ssidLength > kSsidMax) ssidLength = 0;
-  if (rq.length >= kScanReqTypeAt + 4) scanType = word(kScanReqTypeAt);
+  const uint32_t length = word(kScanReqSsidLengthAt);
+  if (length <= kSsidMax && rq.length >= kScanReqSsidAt + length) {
+    ask.ssidLength = length;
+    for (uint32_t i = 0; i < length; ++i) ask.ssid[i] = head[kScanReqSsidAt + i];
+  }
+  if (rq.length >= kScanReqTypeAt + 4) ask.scanType = word(kScanReqTypeAt);
+}
+
+// Whether an access point of the list says the name the scan asks for (a network that hides its name says none).
+inline bool scanListNames(const ScanSnapshot &list, const ScanAsk &ask)
+{
+  for (uint32_t i = 0; i < list.count; ++i) {
+    const Bss &b = list.bss[i];
+    if (b.hidden || b.ssidLength != ask.ssidLength) continue;
+    bool same = true;
+    for (uint32_t k = 0; k < ask.ssidLength && same; ++k) same = b.ssid[k] == ask.ssid[k];
+    if (same) return true;
+  }
+  return false;
+}
+
+// A SCAN_REQ the held list cannot answer: it names one network, does not ask for the held results (type 3), the radio is on,
+// and no access point in the list says that name. An access point that hides its name answers only a probe request that
+// carries it, so the kext runs such a scan on the air (WifiNameScan.h) before it answers. Every other scan — every network,
+// the held results, a name the list has — is answered from the list at once, as before.
+inline bool scanAskNeedsProbe(const State &s, const ScanAsk &ask)
+{
+  return s.power && ask.ssidLength && ask.scanType != kScanTypeCached && !scanListNames(s.scan, ask);
 }
 
 // The user client's request data may ride inside the structure the client passed — kernel memory the kext holds — instead of

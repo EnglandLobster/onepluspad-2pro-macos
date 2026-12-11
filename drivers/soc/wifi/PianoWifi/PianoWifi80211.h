@@ -643,14 +643,31 @@ errno_t PianoWifi80211::apple80211(bool set, pianowifi::a80211::Req &rq, const p
     return ENXIO;
   }
   const bool scanSet = set && (type == kScanReq || type == kScanReqMultiple);
-  uint32_t directed = 0, scanType = 0xffffffffu;
-  uint64_t nowNs = 0;
-  absolutetime_to_nanoseconds(mach_continuous_time(), &nowNs);
+  ScanAsk ask;
   IOLockLock(fLock);
   if (scanSet) {
     refreshScanLocked();
-    if (type == kScanReq) scanReqInfo(rq, io, directed, scanType);
+    if (type == kScanReq) scanReqInfo(rq, io, ask);
   }
+  // A scan for a name the list does not name (a network that hides it): its probes go out before the answer, which airportd reads
+  // the moment this returns (CARD_CAPABILITIES bit 46 is not set), so the list it reads has what they heard.
+  int probe = -1;   // -1: answered from the list as it was; else piano_wifi_scan_name's result
+  uint64_t probeMs = 0;
+  bool named = false;
+  if (scanSet && scanAskNeedsProbe(*fState, ask)) {
+    IOLockUnlock(fLock);
+    const uint64_t from = mach_continuous_time();
+    probe = piano_wifi_scan_name(ask.ssid, ask.ssidLength);
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_continuous_time() - from, &ns);
+    probeMs = ns / 1000000;
+    IOLockLock(fLock);
+    refreshScanLocked();
+    named = scanListNames(fState->scan, ask);
+  }
+  for (uint32_t i = 0; i < pianowifi::kSsidMax; ++i) ask.ssid[i] = 0;
+  uint64_t nowNs = 0;
+  absolutetime_to_nanoseconds(mach_continuous_time(), &nowNs);
   fState->nowNs = nowNs;
   Answer a = handle(*fState, kIdentity, set, rq, io, fScratch);
   const uint32_t generation = fState->association.generation, result = fState->association.result;
@@ -718,7 +735,7 @@ errno_t PianoWifi80211::apple80211(bool set, pianowifi::a80211::Req &rq, const p
   IOLockUnlock(fLock);
   if (first) {
     char extra[64] = "";
-    if (scanSet) snprintf(extra, sizeof extra, "; %u network(s)%s", unsigned(networks), directed ? ", a directed scan" : "");
+    if (scanSet) snprintf(extra, sizeof extra, "; %u network(s)%s", unsigned(networks), ask.ssidLength ? ", a directed scan" : "");
     else if (type == kScanResult && !set) snprintf(extra, sizeof extra, "; cursor %u of %u", unsigned(cursor), unsigned(networks));
     if (type == kCardCapabilities && !set)
       note80211("%s: PianoWifiMixedSecurityCaps advertises TKIP bit 1, WPA bit 13, WPA2 bit 14", fIfName);
@@ -764,13 +781,20 @@ errno_t PianoWifi80211::apple80211(bool set, pianowifi::a80211::Req &rq, const p
       if (scanSet)
         note80211("%s: scan %llu asked by %s[%d]: %s len %u -> %d, scan type %s (%u network(s) in the list%s)", fIfName, serial,
                   proc, proc_selfpid(), requestName(type), unsigned(length), a.error,
-                  scanType == 0xffffffffu ? "?" : (scanType == kScanTypeCached ? "3 (the held results)" : "other"),
-                  unsigned(networks), directed ? ", a directed scan" : "");
+                  ask.scanType == 0xffffffffu ? "?" : (ask.scanType == kScanTypeCached ? "3 (the held results)" : "other"),
+                  unsigned(networks), ask.ssidLength ? ", a directed scan" : "");
       else
         note80211("%s: scan %llu read to its end by %s[%d]: %u record(s) served, the list end answered %d", fIfName, serial, proc,
                   proc_selfpid(), unsigned(records), a.error);
     }
   }
+  // PianoWifiNamedScanV1: every scan that went on the air for a name, whatever the scan-line budget (the name's length only)
+  if (probe != -1)
+    note80211("%s: PianoWifiNamedScanV1 a scan for a name of %u byte(s) the list did not name: the radio's scans -> %d (%s) "
+              "after %llu ms; %u network(s) in the list, the name %s", fIfName, unsigned(ask.ssidLength), probe,
+              probe == 0 ? "ended, the list published" : probe == EIO ? "none of them ran" : probe == ENXIO ? "the radio is not up"
+              : probe == ECANCELED ? "a newer ask, a stop or a join took its place" : probe == ETIMEDOUT ? "no answer in time"
+              : "refused", (unsigned long long)probeMs, unsigned(networks), named ? "in it" : "NOT in it");
   if (a.effects & kDoScanStarted) scanStarted();
   return a.error ? a.error : EJUSTRETURN;   // EJUSTRETURN: answered, nothing after this filter runs (ifnet_ioctl makes it 0)
 }

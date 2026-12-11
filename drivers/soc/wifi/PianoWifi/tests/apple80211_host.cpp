@@ -762,15 +762,62 @@ int main()
     r.rq.type = kScanReq;
     r.rq.length = 0x80;
     r.rq.data = User::kBase;
-    uint32_t ssidLength = 99, scanType = 0;
-    scanReqInfo(r.rq, r.io, ssidLength, scanType);
-    CHECK(ssidLength == 4 && scanType == kScanTypeCached);
+    ScanAsk ask;
+    scanReqInfo(r.rq, r.io, ask);
+    CHECK(ask.ssidLength == 4 && std::memcmp(ask.ssid, "cafe", 4) == 0 && ask.scanType == kScanTypeCached);
     r.put32(kScanReqTypeAt, 1);
-    scanReqInfo(r.rq, r.io, ssidLength, scanType);
-    CHECK(scanType == 1);
+    scanReqInfo(r.rq, r.io, ask);
+    CHECK(ask.scanType == 1);
     r.rq.length = 0x20;   // a buffer too short for the type: not read (SCAN_REQ_MULTIPLE has no type field either)
-    scanReqInfo(r.rq, r.io, ssidLength, scanType);
-    CHECK(scanType == 0xffffffffu && ssidLength == 4);
+    scanReqInfo(r.rq, r.io, ask);
+    CHECK(ask.scanType == 0xffffffffu && ask.ssidLength == 4);
+    r.rq.length = kScanReqSsidAt + 3;   // the name cut short by the buffer: no name
+    scanReqInfo(r.rq, r.io, ask);
+    CHECK(ask.ssidLength == 0);
+    r.rq.length = 0x80;
+    r.put32(kScanReqSsidLengthAt, kSsidMax + 1);   // longer than a name can be: no name
+    scanReqInfo(r.rq, r.io, ask);
+    CHECK(ask.ssidLength == 0 && ask.scanType == 1);
+    r.put32(kScanReqSsidLengthAt, 4);
+    // Which scans go on the air for their name before the answer (the kext's piano_wifi_scan_name), which are answered from
+    // the list at once as before: only a name the list does not say, asked live, with the radio on.
+    {
+      auto asking = [](const char *name, uint32_t type) {
+        ScanAsk a;
+        a.ssidLength = uint32_t(std::strlen(name));
+        std::memcpy(a.ssid, name, a.ssidLength);
+        a.scanType = type;
+        return a;
+      };
+      State st;
+      st.scan.bss[0] = network(1, "home-5g", 5180, -48, true);
+      st.scan.bss[1] = network(2, "cafe", 2437, -71, false);
+      st.scan.bss[2] = network(3, "", 5200, -40, true);   // an access point that hides its name: an empty one
+      st.scan.bss[2].hidden = true;
+      st.scan.bss[3] = network(4, "\0\0\0\0\0\0", 2412, -40, true);   // or zeros of its name's length
+      st.scan.bss[3].ssidLength = 6;
+      std::memset(st.scan.bss[3].ssid, 0, 6);
+      st.scan.bss[3].hidden = true;
+      st.scan.count = 4;
+      CHECK(!scanAskNeedsProbe(st, asking("cafe", 1)));                  // a network the list names: from the list
+      CHECK(!scanAskNeedsProbe(st, asking("home-5g", 0xffffffffu)));
+      CHECK(scanAskNeedsProbe(st, asking("hidden", 1)));                 // a name only a probe can bring: on the air
+      CHECK(scanAskNeedsProbe(st, asking("hidden", 0xffffffffu)));
+      CHECK(scanAskNeedsProbe(st, asking("caf", 1)) && scanAskNeedsProbe(st, asking("cafe2", 1)));   // whole names only
+      CHECK(!scanAskNeedsProbe(st, asking("hidden", kScanTypeCached)));  // the held results asked for: from the list
+      CHECK(!scanAskNeedsProbe(st, asking("", 1)));                      // every network: from the list
+      ScanAsk zeros = asking("", 1);
+      zeros.ssidLength = 6;   // the nameless entry's own bytes do not name it
+      CHECK(scanAskNeedsProbe(st, zeros));
+      st.power = false;                                                  // the radio off: the request's own answer, as before
+      CHECK(!scanAskNeedsProbe(st, asking("hidden", 1)));
+      st.power = true;
+      // once the probe's answer named the entry (the list refreshed), the same scan is answered from the list
+      st.scan.bss[2].hidden = false;
+      st.scan.bss[2].ssidLength = 6;
+      std::memcpy(st.scan.bss[2].ssid, "hidden", 6);
+      CHECK(!scanAskNeedsProbe(st, asking("hidden", 1)) && scanListNames(st.scan, asking("hidden", 1)));
+    }
     Answer a = r.ask(true, kScanReq, 5528);
     CHECK(a.error == 0 && (a.effects & kDoScanStarted) && r.st.scanRequests == 1);
     // The user-client/raw-get loop returns 0 for each complete record, then exactly 5 at the list end.  The tail after the

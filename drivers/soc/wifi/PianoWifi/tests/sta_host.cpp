@@ -6,6 +6,7 @@
 // disconnect, a stop, and the teardown each time.
 //   c++ -std=c++20 -Wall -Wextra -Werror -I.. sta_host.cpp -o /tmp/sta_host && /tmp/sta_host
 #include "WifiProfile.h"
+#include "WifiNameScan.h"
 #include "WifiSta.h"
 #include "WifiUserControl.h"
 #include <cstdio>
@@ -470,7 +471,7 @@ struct Model {
   uint32_t upAid = 0;
   uint8_t upBssid[6] = {};
   std::vector<uint8_t> authFrame, assocFrame, deauthFrame;
-  uint32_t authorizeValue = 0xffffffff, scans = 0;
+  uint32_t authorizeValue = 0xffffffff, scans = 0, nameScans = 0;
   bool peerCreated = false, peerDeleted = false, down = false, stopped = false;
   // how it behaves
   bool answerAuth = true, answerAssoc = true, sendPeerMap = true, confirmAssoc = true, answerScan = true;
@@ -727,7 +728,9 @@ struct Model {
     case kWmiCmdStartScan: {
       ++scans;
       const uint8_t *c = wmiFind(tlvs, left, kWmiTagStartScanCmd, &size);
-      CHECK(c && wmiGet(c, 0) == kAssocScanId + scans - 1);
+      const bool forName = c && (wmiGet(c, 0) == kNameScanId || wmiGet(c, 0) == kNameScanId + 1);   // the menu's (WifiNameScan.h)
+      if (forName) ++nameScans;
+      CHECK(c && (forName || wmiGet(c, 0) == kAssocScanId + scans - nameScans - 1));
       if (!c) return;
       Scan sc;
       sc.passive = (wmiGet(c, 14) & kWmiScanFlagPassive) != 0;
@@ -1219,6 +1222,130 @@ static void testUserStopCycles()
   CHECK(starts == 1 && staAppleAssociateResult(m.sta) == 2);
 }
 
+// The menu's scan for a name (WifiNameScan.h) against the model, stepped as the kext's nameScanTurn steps it: the scan events
+// to the machine, the commands to the firmware. Returns the step that ended it.
+static uint32_t runNameScan(Model &m, NameScan &n, uint32_t waitMs = 1000)
+{
+  for (uint32_t turn = 0; turn < 100000; ++turn) {
+    m.now += 2;
+    for (size_t i = 0; i < m.pending.size();) {
+      if (m.pending[i].at > m.now) {
+        ++i;
+        continue;
+      }
+      const Model::Pending p = m.pending[i];
+      m.pending.erase(m.pending.begin() + long(i));
+      WmiScanEvent ev;
+      if (p.id == uint32_t(kWmiEvtScan) && wmiParseScanEvent(ev, p.payload.data(), uint32_t(p.payload.size())))
+        CHECK(nameScanEvent(n, ev));
+    }
+    WmiScanRequest req;
+    const NameScanStep step = nameScanRun(n, &m.chanList, 0, waitMs, m.now, req);
+    if (step == kNameScanSend) {
+      uint8_t command[kStaOutBytes];
+      WmiWriter w;
+      const uint32_t length = wmiBuildStartScan(w, command, sizeof command, req);
+      CHECK(length != 0);
+      m.onCommand(command, length);
+      nameScanSent(n, req, m.now);
+    } else if (step != kNameScanWait) {
+      return step;
+    }
+  }
+  return kNameScanWait;
+}
+
+// "Join Other Network" with a network that hides its name: the list has its access point only as a nameless entry, and a
+// SCAN_REQ naming it is answered from the list only after probes that carry the name went out (the front end's side of this:
+// apple80211_host.cpp, scanAskNeedsProbe). The answer names the entry, and the join of that name then finds it in the list.
+static void testNameScan()
+{
+  const std::vector<uint8_t> name(kName, kName + sizeof kName);
+  const uint8_t nothing[1] = {};
+  const uint16_t cap = kDot11CapEss | kDot11CapPrivacy;
+  for (uint32_t freq : {5200u, 2437u}) {   // the hidden access point on either band
+    Model m;
+    m.networks();   // regulatory rules for 2.4 GHz, 5170-5250 and the radar 5250-5330; two visible access points
+    m.list.count = 0;
+    addToList(m.list, beacon(kOther, kName, 4, true, true, cap), 5180, -60);   // a visible network of another name
+    addToList(m.list, beacon(kAp5, nothing, 0, true, freq > 4900, cap), freq, -42);
+    CHECK(m.list.count == 2 && m.list.entries[1].hidden);
+    m.hiddenAnswers = true;
+    m.hiddenFreq = freq;
+    NameScan n;
+    nameScanBegin(n, kName, sizeof kName);
+    CHECK(runNameScan(m, n) == kNameScanOver && !nameScanActive(n));
+    // two scans, both active and naming the network with their band's rates: the 5 GHz channels it may transmit on (5260-5320
+    // are radar, passive: left out), then the 13 of 2.4 GHz; the menu's identifiers, in turn
+    CHECK(m.nameScans == 2 && m.scanLog.size() == 2 && n.ran == 2 && n.refused == 0 && n.late == 0);
+    CHECK(!m.scanLog[0].passive && m.scanLog[0].ssids == 1 && m.scanLog[0].ssid == name);
+    CHECK(m.scanLog[0].freqs == std::vector<uint32_t>({5180, 5200, 5220, 5240}));
+    CHECK(m.scanLog[0].ies == std::vector<uint8_t>(stadetail::kProbeIes5, stadetail::kProbeIes5 + sizeof stadetail::kProbeIes5));
+    CHECK(!m.scanLog[1].passive && m.scanLog[1].ssid == name && m.scanLog[1].channels == 13 && m.scanLog[1].ieLength == 16);
+    CHECK(n.count == 2 && n.scanId == kNameScanId + 1);
+    // the probe answer named the nameless entry; the visible one is as it was; the name does not stay in the machine
+    CHECK(m.list.count == 2 && !m.list.entries[1].hidden && m.list.entries[1].ssidLength == sizeof kName &&
+          std::memcmp(m.list.entries[1].ssidRaw, kName, sizeof kName) == 0 && m.list.entries[1].probes == 1);
+    CHECK(m.list.entries[0].ssidLength == 4 && n.ssidLength == 0 && n.ssid[0] == 0);
+    // the join of that name (the menu's ASSOCIATE): found in the list, no scan of its own, joined on the access point's channel
+    m.deauthAfterUpMs = 100;
+    m.begin(fastOptions());
+    CHECK(m.run() == kStaDone && m.sta.aid == 5 && m.scans == 2);
+    CHECK(std::memcmp(m.upBssid, kAp5, 6) == 0 && m.startFreq == freq);
+  }
+  {   // before the probes the same join does not find it in the list (what the menu's join met without them)
+    Model m;
+    m.networks();
+    m.list.count = 0;
+    addToList(m.list, beacon(kAp5, nothing, 0, true, true, cap), 5200, -42);
+    m.begin(fastOptions());
+    CHECK(!stadetail::choose(m.sta).found);
+  }
+  {   // a domain without a 5 GHz channel to transmit on: only the 2.4 GHz scan (no passive scan in its place: it names nobody)
+    Model m;
+    m.reg.seen = true;
+    m.reg.ruleCount = 2;
+    m.reg.rule[0] = RegRule{2402, 2482, 40, 20, 0};
+    m.reg.rule[1] = RegRule{5250, 5330, 80, 23, kRegRuleFlagRadar};
+    chanListBuild(m.chanList, m.reg, true);
+    NameScan n;
+    nameScanBegin(n, kName, sizeof kName);
+    CHECK(runNameScan(m, n) == kNameScanOver && m.nameScans == 1 && n.ran == 1);
+    CHECK(!m.scanLog[0].passive && m.scanLog[0].ssid == name && m.scanLog[0].channels == 13);
+  }
+  {   // a firmware that never ends them: each scan runs out of its time, the next band follows, nothing ran
+    Model m;
+    m.networks();
+    m.answerScan = false;
+    NameScan n;
+    nameScanBegin(n, kName, sizeof kName);
+    CHECK(runNameScan(m, n, 300) == kNameScanOver && m.nameScans == 2 && n.ran == 0 && n.late == 2);
+  }
+  {   // the firmware refuses the start (its event) or the owner could not send it: counted refused, the other band goes on;
+      // a late event of an earlier identifier ends nothing of the running scan
+    Model m;
+    m.networks();
+    m.answerScan = false;
+    NameScan n;
+    nameScanBegin(n, kName, sizeof kName);
+    WmiScanRequest req;
+    CHECK(nameScanRun(n, &m.chanList, 0, 1000, m.now, req) == kNameScanSend);
+    nameScanSent(n, req, m.now);
+    WmiScanEvent ev;
+    ev.scanId = req.scanId ^ 1u;
+    ev.type = kWmiScanEvCompleted;
+    CHECK(nameScanEvent(n, ev) && !n.done);
+    ev.scanId = req.scanId;
+    ev.type = kWmiScanEvStartFailed;
+    CHECK(nameScanEvent(n, ev) && n.done && n.refused == 1);
+    ev.scanId = kAssocScanId;   // not the menu's: left to level 7's machine
+    CHECK(!nameScanEvent(n, ev));
+    CHECK(nameScanRun(n, &m.chanList, 0, 1000, m.now, req) == kNameScanSend && n.kind == 2);
+    nameScanNotSent(n);
+    CHECK(nameScanRun(n, &m.chanList, 0, 1000, m.now, req) == kNameScanOver && n.refused == 2 && n.ran == 0);
+  }
+}
+
 int main()
 {
   testUserStopCycles();
@@ -1231,6 +1358,7 @@ int main()
   testJoinWpa2();
   testJoinOpen();
   testFailures();
+  testNameScan();
   std::printf(failures ? "sta_host: %d check(s) failed\n" : "sta_host: all passed\n", failures);
   return failures ? 1 : 0;
 }

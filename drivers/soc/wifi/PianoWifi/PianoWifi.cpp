@@ -106,6 +106,7 @@ void erhai_wifi_release_firmware();
 #include "WifiSmmuWindow.h"
 #include <Sm8750SmmuLock.h>
 #include "WifiSta.h"
+#include "WifiNameScan.h"
 #include "WifiAssocSnapshot.h"
 #include "WifiUserControl.h"
 #include "WifiSurvey.h"
@@ -3961,6 +3962,37 @@ bool bgScanEvent(uint32_t id, const uint8_t *payload, uint32_t length)
   return true;
 }
 
+// The menu's scans for a name (WifiNameScan.h, PianoWifiNamedScanV1): PianoWifi80211's ask (piano_wifi_scan_name), under
+// gProfileLock — its serial, the name, the serial the radio's thread took and the one it answered, with the result. One ask at
+// a time: a newer one replaces an older one (whose caller then answers from the list). gNameScan is the radio thread's.
+struct NameAsk {
+  uint32_t serial = 0, taken = 0, answered = 0, ssidLength = 0;
+  int result = 0;
+  uint8_t ssid[kSsidMax] = {};
+};
+NameAsk gNameAsk;
+uint32_t gNameSerial;
+NameScan gNameScan;
+uint32_t gNameServing;            // the serial gNameScan runs for
+uint64_t gNameScanAt;
+uint32_t gNameProbesBefore;       // the list's probe answers when it began (the log: how many its scans brought)
+
+bool nameScanEventHook(uint32_t id, const uint8_t *payload, uint32_t length)
+{
+  WmiScanEvent ev;
+  return id == uint32_t(kWmiEvtScan) && wmiParseScanEvent(ev, payload, length) && nameScanEvent(gNameScan, ev);
+}
+
+void nameAnswer(uint32_t serial, int result)
+{
+  IOLockLock(gProfileLock);
+  if (gNameAsk.serial == serial) {
+    gNameAsk.answered = serial;
+    gNameAsk.result = result;
+  }
+  IOLockUnlock(gProfileLock);
+}
+
 // Boot 10r counted the access point's block-ack action frames (category 3); boot 10s answers them (WifiBa.h, piano-wifi-rxba):
 // an ADDBA request is kept for its TID here, and the ladder's turn (baTurn) sets up the TID's queue for the window and sends our
 // response; a DELBA of the access point's sets the TID back to a window of one. The completions of our responses are taken here.
@@ -4052,6 +4084,7 @@ bool staHook(void *, uint32_t id, const uint8_t *payload, uint32_t length, uint6
   if (level8Event(id, payload, length)) return true;
   if (baEvent(id, payload, length)) return true;
   if (bgScanEvent(id, payload, length)) return true;
+  if (nameScanEventHook(id, payload, length)) return true;
   return staOnEvent(gSta, id, payload, length, now);
 }
 
@@ -4403,6 +4436,41 @@ extern "C" int piano_wifi_set_country(const char *alpha2)
   uint32_t mine = next;
   (void)__atomic_compare_exchange_n(&gCountryAsk, &mine, serial << 16, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
   return ETIMEDOUT;
+}
+
+// A SCAN_REQ of the front end's that names a network its list does not name, in the requester's thread: the radio's thread runs
+// the scans for the name (nameScanTurn) and this returns once they ended and the list with their answers is published (0), or
+// EIO when none of them ran, ENXIO when the radio is not up or goes down, ECANCELED when a newer ask, a stop or a join took its
+// place, ETIMEDOUT past the radio's own worst case: a background scan's end, then both scans with their deadlines. An ask not
+// taken yet is withdrawn; one taken runs on and its answer is dropped.
+extern "C" int piano_wifi_scan_name(const uint8_t *ssid, uint32_t length)
+{
+  if (!ssid || !length || length > kSsidMax) return EINVAL;
+  if (!gProfileLock || !piano_wifi_assoc_radio_usable()) return ENXIO;
+  IOLockLock(gProfileLock);
+  uint32_t serial = ++gNameSerial;
+  if (!serial) serial = ++gNameSerial;
+  gNameAsk.serial = serial;
+  gNameAsk.ssidLength = length;
+  for (uint32_t i = 0; i < kSsidMax; ++i) gNameAsk.ssid[i] = i < length ? ssid[i] : 0;
+  IOLockUnlock(gProfileLock);
+  // bgScanTurn's deadline for a scan (scanWaitMs + 3000), then nameScanRun's two (scanWaitMs each): the radio answers by then
+  const uint64_t until = nowMs() + 3ull * (gArgs.scanWaitMs + 3000);
+  for (;;) {
+    IOSleep(20);   // the period of level 7's idle loop, which takes the ask; piano_wifi_set_country waits by the same step
+    const bool usable = piano_wifi_assoc_radio_usable() != 0, late = nowMs() >= until;
+    IOLockLock(gProfileLock);
+    const bool mine = gNameAsk.serial == serial, answered = mine && gNameAsk.answered == serial;
+    const int result = answered ? gNameAsk.result : !mine ? ECANCELED : !usable ? ENXIO : ETIMEDOUT;
+    const bool over = answered || !mine || !usable || late;
+    if (over && mine) {   // the name does not stay
+      gNameAsk.serial = 0;
+      gNameAsk.ssidLength = 0;
+      for (uint32_t i = 0; i < kSsidMax; ++i) gNameAsk.ssid[i] = 0;
+    }
+    IOLockUnlock(gProfileLock);
+    if (over) return result;
+  }
 }
 
 // Boot 10q: the station's power save (wanted: the boot argument, then the sysctl; applied: what the firmware was told for the
@@ -5538,7 +5606,9 @@ __attribute__((noinline)) void bgScanTurn(IOService *owner, uint64_t now, uint64
   // (review of ee9980a, #3) with the menu binding on (piano-wifi-apple80211), a scan again every piano-wifi-bgscan s while
   // associated, so that the menu's snapshot follows the networks around; without it only the fast pass's one
   if (gBgScan == kBgScanOver && gArgs.bgScanS && gBgScanNext && now >= gBgScanNext && !stopping) gBgScan = kBgScanArmed;
-  if (gBgScan == kBgScanArmed && !stopping && (idle || (gSta.step == kStaAssociated && now >= openedAt + 10000))) {
+  // (one scan at a time: the menu's scan for a name first)
+  if (gBgScan == kBgScanArmed && !stopping && !nameScanActive(gNameScan) &&
+      (idle || (gSta.step == kStaAssociated && now >= openedAt + 10000))) {
     static WmiScanRequest request;   // a few hundred bytes: not on the ladder's stack
     request = gLink.request;         // level 6's channels (the regulatory list's), its dwell times
     gBgScanIdNow = kBgScanId + (gBgScanCount & 1u);   // the two ids in turn: a late event of the last one ends nothing
@@ -5603,6 +5673,61 @@ __attribute__((noinline)) void bgScanTurn(IOService *owner, uint64_t now, uint64
          (unsigned long long)(now - gBgScanAt), gLink.scan.count, gBgScanSeed,
          publish ? "published" : "not published: the list published before stays");
     if (publish) publishScan(owner, gLink.scan, gArgs.bssid != 0);
+  }
+}
+
+// Each turn of level 7's loops: the menu's ask for a name taken when the loop may take the channel away (`mayScan`: no station,
+// or one associated with its port open, as a background scan's) and no background scan runs; its scans sent and awaited; at
+// their end the list is published (the probe answers' names in it) and the ask answered. An ask the loop may not take waits.
+__attribute__((noinline)) void nameScanTurn(IOService *owner, uint64_t now, bool mayScan)
+{
+  if (!nameScanActive(gNameScan)) {
+    if (!mayScan || gBgScan == kBgScanSent || !gProfileLock) return;
+    uint8_t ssid[kSsidMax] = {};
+    uint32_t length = 0, serial = 0;
+    IOLockLock(gProfileLock);
+    if (gNameAsk.serial && gNameAsk.taken != gNameAsk.serial) {
+      serial = gNameAsk.taken = gNameAsk.serial;
+      length = gNameAsk.ssidLength;
+      for (uint32_t i = 0; i < kSsidMax; ++i) ssid[i] = gNameAsk.ssid[i];
+    }
+    IOLockUnlock(gProfileLock);
+    if (!serial) return;
+    nameScanBegin(gNameScan, ssid, length);
+    for (uint32_t i = 0; i < kSsidMax; ++i) ssid[i] = 0;
+    gNameServing = serial;
+    gNameScanAt = now;
+    gNameProbesBefore = gLink.scan.probes;
+    note("level 7: PianoWifiNamedScanV1 the menu asks for a network of %u byte(s) the list does not name: probes that name it, "
+         "%s", unsigned(length), gSta.step == kStaAssociated ? "beside the association" : "no station");
+  }
+  static WmiScanRequest request;   // a few hundred bytes: not on the ladder's stack
+  switch (nameScanRun(gNameScan, &gLink.chanList, gLink.options.vdevId, gArgs.scanWaitMs, now, request)) {
+  case kNameScanSend: {
+    const uint32_t kind = gNameScan.kind;
+    WmiWriter w;
+    const uint32_t n = wmiBuildStartScan(w, gL8Out, sizeof gL8Out, request);
+    const int rc = n ? linkSendWmi(gLink, gL8Out, n) : -1;
+    if (rc == 0) return;   // the transport is busy: the next turn
+    if (rc == 1) nameScanSent(gNameScan, request, now);
+    else nameScanNotSent(gNameScan);
+    note("level 7: PianoWifiNamedScanV1 scan %s: active, a probe naming the network, %u channel(s): %s",
+         kind == 1 ? "5 GHz" : "2.4 GHz", request.channelCount, rc == 1 ? "asked for" : "NOT sent");
+    return;
+  }
+  case kNameScanOver: {
+    const uint32_t ran = gNameScan.ran, refused = gNameScan.refused, late = gNameScan.late;
+    if (ran) publishScan(owner, gLink.scan, gArgs.bssid != 0);
+    note("level 7: PianoWifiNamedScanV1 done after %llu ms: %u scan(s) ended, %u refused, %u out of time; %u probe answer(s), "
+         "%u network(s) in the list, %s",
+         (unsigned long long)(now - gNameScanAt), ran, refused, late, gLink.scan.probes - gNameProbesBefore, gLink.scan.count,
+         ran ? "published" : "not published");
+    nameAnswer(gNameServing, ran ? 0 : EIO);
+    gNameServing = 0;
+    return;
+  }
+  default:
+    return;
   }
 }
 
@@ -5876,27 +6001,48 @@ __attribute__((noinline)) const char *rejoinWait(IOService *owner, uint32_t wait
   return nullptr;
 }
 
+// Asks the firmware to stop scan `id`; 1 when the command went out.
+int stopScan(uint32_t id)
+{
+  WmiScanRequest request;
+  request.scanId = id;
+  WmiWriter w;
+  uint8_t command[64];
+  const uint32_t n = wmiBuildStopScan(w, command, sizeof command, request);
+  int rc = 0;
+  const uint64_t until = nowMs() + 300;
+  do {
+    rc = n ? linkSendWmi(gLink, command, n) : -1;
+    if (rc) break;
+    linkRun(gLink, nowMs());
+    IOSleep(2);
+  } while (nowMs() < until);
+  return rc;
+}
+
+// The menu's scan for a name ends before it ran out (a stop, a join that takes the radio, the level's end): its running scan
+// stopped, its ask answered with `error` (the front end answers the SCAN_REQ from the list).
+void nameScanStop(int error, const char *why)
+{
+  if (!nameScanActive(gNameScan)) return;
+  const int rc = gNameScan.sent && !gNameScan.done ? stopScan(gNameScan.scanId) : 1;
+  nameScanEnd(gNameScan);
+  nameAnswer(gNameServing, error);
+  gNameServing = 0;
+  note("level 7: PianoWifiNamedScanV1 the scan for a name ends early: %s (stop %s) -> %d", why,
+       rc == 1 ? "sent or not needed" : "refused or timed out", error);
+}
+
 __attribute__((noinline)) void userStopScans()
 {
   const uint32_t ids[2] = {gBgScan == kBgScanSent ? gBgScanIdNow : 0u,
                            gSta.scanAsked && !gSta.scanDone ? gSta.scanId : 0u};
   for (uint32_t id : ids) {
     if (!id) continue;
-    WmiScanRequest request;
-    request.scanId = id;
-    WmiWriter w;
-    uint8_t command[64];
-    const uint32_t n = wmiBuildStopScan(w, command, sizeof command, request);
-    int rc = 0;
-    const uint64_t until = nowMs() + 300;
-    do {
-      rc = n ? linkSendWmi(gLink, command, n) : -1;
-      if (rc) break;
-      linkRun(gLink, nowMs());
-      IOSleep(2);
-    } while (nowMs() < until);
+    const int rc = stopScan(id);
     note("PianoWifiPowerLifecycleV1 stop scan: %s", rc == 1 ? "sent" : "transport refused or timed out");
   }
+  nameScanStop(ECANCELED, "the radio's user control or a join");
   // an idle round cut short counts for nothing (PianoWifiScanExpireV1)
   if (gBgScanIdle && gBgScan == kBgScanSent && gLink.scan.round) --gLink.scan.round;
   gBgScanIdle = false;
@@ -6065,6 +6211,7 @@ int level7(IOService *owner)
     const WifiJoinRequest request = joinRequest();
     if (gUserControl.allowed(user) && request.canStart(now)) {
       if (gBgScan == kBgScanSent) userStopScans();
+      nameScanStop(ECANCELED, "a join takes the radio");
       break;
     }
     gUserControl.stopped(user);  // no station exists between joins
@@ -6077,6 +6224,7 @@ int level7(IOService *owner)
       if (gBgScan == kBgScanNone) gBgScan = kBgScanArmed;
       bgScanTurn(owner, now, 0, false, true);
     }
+    nameScanTurn(owner, now, true);
     if (gLink.step == kLinkStopped || mhiHealth(gMhiIo, gBoot.bhi).dead()) { why = "the idle firmware stopped"; break; }
     IOSleep(20);
   }
@@ -6138,6 +6286,7 @@ int level7(IOService *owner)
       restartTurn(owner, now, firstOpenAt, stopping);
       bgScanTurn(owner, now, firstOpenAt, stopping);
     }
+    nameScanTurn(owner, now, !stopping && gSta.step == kStaAssociated && gSta.authorized && !gSta.disconnect);
     const uint32_t user = gUserControl.read();
     const WifiJoinRequest request = joinRequest();
     if (!stopping && (gUserControl.pending(user) || gUserControl.radioStop())) {
@@ -6257,6 +6406,8 @@ int level7(IOService *owner)
     if (gL8.on && gSta.step != kStaProfileWait) waitForTx(txBlocked);
     else IOSleep(gSta.step == kStaProfileWait ? 20 : 2);
   }
+  // the next pass may be a rejoin whose own scans need the radio, or the loop's end
+  nameScanStop(ECANCELED, "the station's join ended");
   const uint64_t finishedAt = nowMs();
   recordAppleJoin(generation, 2, finishedAt);
   // an end that was not ours (the firmware's beacon miss, the access point's deauthentication or disassociation, a kickout with
@@ -6335,6 +6486,7 @@ int level7(IOService *owner)
   }
   break;
   }   // the rejoin's loop
+  nameScanStop(ENXIO, "level 7 ends");
   if (why) note("level 7: the loop ended early: %s (step %d: %s)", why, gSta.step, staStepName(gSta.step));
   const bool done = gSta.step == kStaDone;
   const int at = done ? gSta.step : gSta.failedStep;

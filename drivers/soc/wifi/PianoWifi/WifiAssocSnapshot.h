@@ -63,6 +63,12 @@ int piano_wifi_user_control(uint32_t operation);
 int piano_wifi_country(char *alpha2, uint32_t *generation);
 int piano_wifi_set_country(const char *alpha2);
 
+// A scan for one network by its name (1 to 32 bytes; a SCAN_REQ naming a network the list does not name): the radio sends
+// probe requests that carry the name and returns 0 once those scans ended and the scan list with their answers is published;
+// EIO when none ran, ENXIO while the radio is not up, ECANCELED when a newer ask, a stop or a join took its place, ETIMEDOUT
+// when the radio did not answer within its own worst case. The name is not logged or kept.
+int piano_wifi_scan_name(const uint8_t *ssid, uint32_t length);
+
 #ifdef __cplusplus
 }
 #endif
